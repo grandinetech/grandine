@@ -7,7 +7,8 @@ use fork_choice_control::{
     BlobSidecarByBlobId, BlockCheckpoint, BlockRootBySlot, DataColumnSidecarByColumnId,
     EnvelopeByBlockRoot, EnvelopeRootBySlot, ExecutionPayloadBySlotAndRoot, FastConfirmedRoot,
     FinalizedBlockByRoot, FinalizedValidatorCount, FinalizedValidators, SlotBlobId,
-    SlotByStateRoot, SlotColumnId, StateByBlockRoot, StateCheckpoint, UnfinalizedBlockByRoot,
+    SlotByStateRoot, SlotColumnId, StateByBlockRoot, StateCheckpoint, TimelyEnvelopeByBlockRoot,
+    UnfinalizedBlockByRoot,
 };
 use tracing::{info, warn};
 use types::preset::Preset;
@@ -79,6 +80,8 @@ pub fn print<P: Preset>(
     let mut block_checkpoint_entries = EntriesInfo::new("block_checkpoint");
     let mut envelope_by_block_root_entries = EntriesInfo::new("envelopes_by_block_root");
     let mut envelope_root_by_slot_entries = EntriesInfo::new("envelope_roots_by_slot");
+    let mut timely_envelope_by_block_root_entries =
+        EntriesInfo::new("timely_envelopes_by_block_root");
     let mut finalized_validator_entries = EntriesInfo::new("finalized_validators");
     let mut fast_confirmed_root_entries = EntriesInfo::new("fast_confirmed_root");
 
@@ -115,6 +118,8 @@ pub fn print<P: Preset>(
             envelope_by_block_root_entries.track(&key, length);
         } else if EnvelopeRootBySlot::has_prefix(&key) {
             envelope_root_by_slot_entries.track(&key, length);
+        } else if TimelyEnvelopeByBlockRoot::has_prefix(&key) {
+            timely_envelope_by_block_root_entries.track(&key, length);
         } else if FinalizedValidators::has_prefix(&key) || FinalizedValidatorCount::has_prefix(&key)
         {
             finalized_validator_entries.track(&key, length);
@@ -143,6 +148,7 @@ pub fn print<P: Preset>(
         block_checkpoint_entries,
         envelope_by_block_root_entries,
         envelope_root_by_slot_entries,
+        timely_envelope_by_block_root_entries,
         finalized_validator_entries,
         fast_confirmed_root_entries,
     ];

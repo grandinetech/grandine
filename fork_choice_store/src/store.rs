@@ -4596,7 +4596,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         //
         // This must come after the checks above. Delayed envelopes are forwarded to other peers and
         // only one is kept for each block, so an unsigned one must never be delayed.
-        if self.should_check_data_availability_at_slot(slot)
+        if origin.data_availability_policy().check()
+            && self.should_check_data_availability_at_slot(slot)
             && !self.indices_of_missing_data_columns(block).is_empty()
         {
             return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
@@ -4870,19 +4871,21 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
-        let mut header = state.latest_block_header();
+        if matches!(origin.state_root_policy(), StateRootPolicy::Verify) {
+            let mut header = state.latest_block_header();
 
-        header.state_root = state.hash_tree_root();
+            header.state_root = state.hash_tree_root();
 
-        let header_root = header.hash_tree_root();
+            let header_root = header.hash_tree_root();
 
-        ensure!(
-            envelope.message().block_root() == header_root,
-            Error::<P>::ExecutionPayloadBeaconBlockRootMismatch {
-                expected: Box::new(header_root),
-                actual: Box::new(beacon_block_root),
-            },
-        );
+            ensure!(
+                envelope.message().block_root() == header_root,
+                Error::<P>::ExecutionPayloadBeaconBlockRootMismatch {
+                    expected: Box::new(header_root),
+                    actual: Box::new(beacon_block_root),
+                },
+            );
+        }
 
         let parent_beacon_block_root = state.latest_block_header().parent_root;
 
@@ -5640,6 +5643,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &mut self,
         envelope: Arc<E>,
         is_before_deadline: bool,
+        is_persisted: bool,
     ) {
         let slot = envelope.message().slot();
         let beacon_block_root = envelope.message().block_root();
@@ -5663,6 +5667,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             // It was inherited, caught up, or set for an envelope the execution engine rejected.
             // Keep the block optimistic until the execution engine rules on it.
             // A verdict that arrived early is replayed after this.
+            // A persisted envelope is no exception: the verdict is not stored with it.
             if first_delivery && !is_block_invalid {
                 self.unfinalized[&location.segment_id][location.position]
                     .chain_link
@@ -5671,7 +5676,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
 
         if !is_block_invalid && let Some(envelope) = envelope.into_full() {
-            self.execution_payload_envelope_cache.insert(envelope);
+            self.execution_payload_envelope_cache
+                .insert(envelope, is_persisted);
         }
 
         // `get_node_children` in `consensus-specs` only includes the full node of a block once
