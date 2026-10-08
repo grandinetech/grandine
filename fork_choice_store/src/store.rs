@@ -2785,8 +2785,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > the `bid.slot` is the current slot or the next slot
         if bid.slot < self.slot() || bid.slot > self.slot().saturating_add(1) {
-            return Ok(ExecutionPayloadBidAction::Ignore(
-                "the `bid.slot` is the current slot or the next slot",
+            return Ok(ExecutionPayloadBidAction::Unusable(
+                "`bid.slot` is neither the current slot nor the next slot",
             ));
         }
 
@@ -2795,7 +2795,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // The arrival time decides, not the store tick.
         // Pre-Gloas slots have no tick at `PAYLOAD_ATTESTATION_DUE_BPS`.
         if received_before_payload_attestation_deadline {
-            return Ok(ExecutionPayloadBidAction::Ignore(
+            return Ok(ExecutionPayloadBidAction::Unusable(
                 "the bid is received before the payload attestation deadline of the previous slot",
             ));
         }
@@ -2821,7 +2821,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         let Some(parent) = self.chain_link(bid.parent_block_root) else {
             return Ok(ExecutionPayloadBidAction::Ignore(
-                "the `bid.parent_block_root` is the hash tree root of a known beacon block in fork choice",
+                "`bid.parent_block_root` is not the root of a known beacon block in fork choice",
             ));
         };
 
@@ -2840,7 +2840,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         //
         // Checked before the parent state is loaded, unlike in the spec, because it needs no state.
         if !self.is_bid_compatible_with_head(bid) {
-            return Ok(ExecutionPayloadBidAction::Ignore(
+            return Ok(ExecutionPayloadBidAction::Unusable(
                 "the bid is not compatible with the current head branch",
             ));
         }
@@ -2851,8 +2851,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         if bid_epoch
             > accessors::get_current_epoch(&parent_state).saturating_add(P::MinSeedLookahead::U64)
         {
-            return Ok(ExecutionPayloadBidAction::Ignore(
-                "the bid's slot is within the parent's proposer lookahead",
+            return Ok(ExecutionPayloadBidAction::Unusable(
+                "the bid's slot is outside the parent's proposer lookahead",
             ));
         }
 
@@ -2874,13 +2874,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 .get(&(dependent_root, bid.slot, proposer_index))
         else {
             return Ok(ExecutionPayloadBidAction::Ignore(
-                "the `SignedProposerPreferences` where `preferences.proposal_slot` is equal to `bid.slot` has been seen",
+                "no `SignedProposerPreferences` for `bid.slot` has been seen",
             ));
         };
 
         // > `bid.fee_recipient` matches the `fee_recipient` from the proposer's `SignedProposerPreferences` associated with `bid.slot`.
         if bid.fee_recipient != proposer_preference.message.fee_recipient {
-            return Ok(ExecutionPayloadBidAction::Ignore(
+            return Ok(ExecutionPayloadBidAction::Unusable(
                 "`bid.fee_recipient` does not match the `fee_recipient` from the proposer's `SignedProposerPreferences` associated with `bid.slot`",
             ));
         }
@@ -2891,7 +2891,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .and_then(|chain_link| chain_link.block.execution_gas_limit())
         else {
             return Ok(ExecutionPayloadBidAction::Ignore(
-                "the `bid.parent_block_hash` is the block hash of a known execution payload in fork choice",
+                "`bid.parent_block_hash` is not the block hash of a known execution payload in fork choice",
             ));
         };
 
@@ -2907,7 +2907,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             bid.gas_limit,
             proposer_preference.message.target_gas_limit,
         ) {
-            return Ok(ExecutionPayloadBidAction::Ignore(
+            return Ok(ExecutionPayloadBidAction::Unusable(
                 "bid gas_limit is not compatible with target_gas_limit",
             ));
         }
@@ -2936,7 +2936,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         };
 
         let Some(post_gloas_state) = state.post_gloas() else {
-            return Ok(ExecutionPayloadBidAction::Ignore("state pre-gloas"));
+            return Ok(ExecutionPayloadBidAction::Unusable("state pre-gloas"));
         };
 
         let builder = post_gloas_state.builders().get(builder_index)?;
@@ -2985,8 +2985,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > the `bid.value` is less or equal than the builder's excess balance
         if !predicates::can_builder_cover_bid(post_gloas_state, builder_index, bid.value)? {
-            return Ok(ExecutionPayloadBidAction::Ignore(
-                "the `bid.value` is less or equal than the builder's excess balance",
+            return Ok(ExecutionPayloadBidAction::Unusable(
+                "`bid.value` exceeds the builder's excess balance",
             ));
         }
 
@@ -2999,7 +2999,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 });
 
             if parent_payload_exits_builder {
-                return Ok(ExecutionPayloadBidAction::Ignore("builder may exit"));
+                return Ok(ExecutionPayloadBidAction::Unusable("builder may exit"));
             }
         }
 

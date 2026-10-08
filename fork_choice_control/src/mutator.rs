@@ -2990,12 +2990,19 @@ where
                              (payload_bid: {payload_bid:?})",
                         );
 
-                        Err(message)
+                        Err(ValidationOutcomeWithReason::Ignore(message))
                     }
-                    ExecutionPayloadBidOutcome::Ignored(message) => Err(message),
+                    ExecutionPayloadBidOutcome::Ignored(message) => {
+                        Err(ValidationOutcomeWithReason::Ignore(message))
+                    }
                 }
             }
-            ExecutionPayloadBidAction::Ignore(message) => Err(message),
+            ExecutionPayloadBidAction::Ignore(message) => {
+                Err(ValidationOutcomeWithReason::Ignore(message))
+            }
+            ExecutionPayloadBidAction::Unusable(message) => {
+                Err(ValidationOutcomeWithReason::Unusable(message))
+            }
         });
 
         match result {
@@ -3016,8 +3023,8 @@ where
                     Ok(ValidationOutcomeWithReason::Accept),
                 );
             }
-            Ok(Err(message)) => {
-                debug_with_peers!("payload bid ignored (reason: {message})");
+            Ok(Err(outcome)) => {
+                debug_with_peers!("payload bid ignored (outcome: {outcome:?})");
 
                 let (gossip_id, sender) = origin.split();
 
@@ -3025,10 +3032,7 @@ where
                     self.send_to_p2p(P2pMessage::Ignore(gossip_id));
                 }
 
-                reply_execution_payload_bid_validation_result_to_http_api(
-                    sender,
-                    Ok(ValidationOutcomeWithReason::Ignore(message)),
-                );
+                reply_execution_payload_bid_validation_result_to_http_api(sender, Ok(outcome));
             }
             Err(error) => {
                 let source = error.to_string();
