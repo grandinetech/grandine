@@ -2702,6 +2702,9 @@ pub async fn publish_execution_payload_bid<P: Preset, W: Wait>(
             Ok(StatusCode::OK)
         }
         Ok(ValidationOutcomeWithReason::Ignore(_)) => Ok(StatusCode::OK),
+        Ok(ValidationOutcomeWithReason::Unusable(reason)) => {
+            Err(Error::InvalidPayloadBid(anyhow!(reason)))
+        }
         Err(error) => Err(Error::InvalidPayloadBid(error)),
     }
 }

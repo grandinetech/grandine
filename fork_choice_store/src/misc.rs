@@ -1271,6 +1271,8 @@ pub enum ExecutionPayloadBidAction<P: Preset> {
         bid_limit: u64,
     },
     Ignore(&'static str),
+    /// Ignored because the bid cannot be used
+    Unusable(&'static str),
 }
 
 /// What [`Store::apply_execution_payload_bid`] did with a bid.
