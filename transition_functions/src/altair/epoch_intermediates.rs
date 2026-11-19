@@ -496,6 +496,8 @@ mod spec_tests {
         ["consensus-spec-tests/tests/minimal/fulu/rewards/*/*/*"]      [fulu_minimal]      [Minimal] [types::fulu::beacon_state::BeaconState<Minimal>]      [INACTIVITY_PENALTY_QUOTIENT_BELLATRIX];
         ["consensus-spec-tests/tests/mainnet/gloas/rewards/*/*/*"]     [gloas_mainnet]     [Mainnet] [types::gloas::beacon_state::BeaconState<Mainnet>]     [INACTIVITY_PENALTY_QUOTIENT_BELLATRIX];
         ["consensus-spec-tests/tests/minimal/gloas/rewards/*/*/*"]     [gloas_minimal]     [Minimal] [types::gloas::beacon_state::BeaconState<Minimal>]     [INACTIVITY_PENALTY_QUOTIENT_BELLATRIX];
+        ["consensus-spec-tests/tests/mainnet/pq/rewards/*/*/*"]        [pq_mainnet]        [Mainnet] [types::pq::beacon_state::BeaconState<Mainnet>]        [INACTIVITY_PENALTY_QUOTIENT_BELLATRIX];
+        ["consensus-spec-tests/tests/minimal/pq/rewards/*/*/*"]        [pq_minimal]        [Minimal] [types::pq::beacon_state::BeaconState<Minimal>]        [INACTIVITY_PENALTY_QUOTIENT_BELLATRIX];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {

@@ -6,6 +6,7 @@
 
 CONSENSUS_SPEC_TESTS = 'consensus-spec-tests'
 
+# `pq/fork` is ignored: PQ networks start at genesis, and upgrading to PQ needs the EIP-8483 state.
 CONSENSUS_IGNORED_GLOBS = %w[
   .version
   **/*.md
@@ -23,6 +24,7 @@ CONSENSUS_IGNORED_GLOBS = %w[
   tests/*/*/ssz_static/PartialDataColumnSidecar/*/*/*.{ssz_snappy,yaml}
   tests/*/heze/*/*/*/*/*.{ssz_snappy,yaml}
   tests/*/*/networking/*/pyspec_tests/*/*.{ssz_snappy,yaml}
+  tests/*/pq/fork/*/pyspec_tests/*/*.{ssz_snappy,yaml}
 ].map! { |glob| File.join(CONSENSUS_SPEC_TESTS, glob) }
 
 SSZ_SPEC_TESTS = 'ssz-spec-tests'
