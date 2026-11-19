@@ -20,7 +20,7 @@ use futures::{
 use helper_functions::{
     accessors, electra,
     error::SignatureKind,
-    gloas, phase0, predicates,
+    gloas, phase0, pq, predicates,
     signing::SignForSingleFork,
     verifier::{MultiVerifier, Triple, Verifier},
 };
@@ -418,11 +418,22 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
                 ..
             }) = result
             {
+                if let Some(pq_aggregate_and_proof) = aggregate_and_proof.pq() {
+                    pq::verify_aggregate_and_proof(
+                        config,
+                        state,
+                        pq_aggregate_and_proof,
+                        pq_prover::aggregate_backend(),
+                    )?;
+
+                    continue;
+                }
+
                 let message = aggregate_and_proof.message();
                 let signature = aggregate_and_proof.signature();
 
                 let aggregator_index = message.aggregator_index();
-                let selection_proof = message.selection_proof();
+                let selection_proof = message.selection_proof().unwrap_or_default();
 
                 let public_key = self
                     .controller
@@ -449,8 +460,9 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
 
         let attestation_triples = messages
             .par_iter()
-            .map(|attestation| {
+            .filter_map(|attestation| {
                 attestation_triple(config, self.controller.pubkey_cache(), attestation, state)
+                    .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -593,13 +605,14 @@ impl<P: Preset, W: Wait> VerifyAttestationBatchTask<P, W> {
                     None
                 }
             })
-            .map(|attestation| {
+            .filter_map(|attestation| {
                 attestation_triple(
                     self.controller.chain_config(),
                     self.controller.pubkey_cache(),
                     attestation,
                     state,
                 )
+                .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -614,7 +627,7 @@ fn attestation_triple<P: Preset>(
     pubkey_cache: &PubkeyCache,
     attestation: &Attestation<P>,
     state: &BeaconState<P>,
-) -> Result<Triple> {
+) -> Result<Option<Triple>> {
     let triple = match attestation {
         Attestation::Phase0(attestation) => {
             let indexed_attestation = phase0::get_indexed_attestation(state, attestation)?;
@@ -676,9 +689,16 @@ fn attestation_triple<P: Preset>(
 
             triple
         }
+        // XMSS signatures cannot be batched with BLS ones.
+        Attestation::PqSingle(attestation) => {
+            pq::verify_single_attestation(config, state, attestation)?;
+            return Ok(None);
+        }
+        // Aggregates are verified with their proofs in `verify_aggregate_batch_signatures`.
+        Attestation::Pq(_) => return Ok(None),
     };
 
-    Ok(triple)
+    Ok(Some(triple))
 }
 
 struct AggregateWithOrigin<P: Preset> {
