@@ -54,8 +54,8 @@ use types::{
     bellatrix::primitives::Gas,
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, EnvelopeExecutionRequests,
-        SignatureRef, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        SignatureRef, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -74,7 +74,6 @@ use types::{
         },
         containers::{
             Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayloadBid,
-            SignedExecutionPayloadBid,
         },
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
@@ -582,7 +581,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 parent_execution_requests.is_none_or(|execution_requests| {
                     state
                         .builders()
-                        .get(bid.message.builder_index)
+                        .get(bid.message().builder_index)
                         .is_ok_and(|builder| !is_builder_exiting(builder, execution_requests))
                 })
             })
@@ -2748,7 +2747,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         origin: &ExecutionPayloadBidOrigin,
         received_before_payload_attestation_deadline: bool,
     ) -> Result<ExecutionPayloadBidAction<P>> {
-        let bid = &payload_bid.message;
+        let bid = payload_bid.message();
         let builder_index = bid.builder_index;
 
         // Deviation from the spec: a self-build bid is included in a block by the proposer that
@@ -2966,7 +2965,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let is_past_bid_limit = bid_count >= bid_limit;
 
         if is_past_bid_limit
-            && builder_bids.is_some_and(|builder_bids| bid.value <= builder_bids.best.message.value)
+            && builder_bids
+                .is_some_and(|builder_bids| bid.value <= builder_bids.best.message().value)
         {
             return Ok(ExecutionPayloadBidAction::Ignore(BID_LIMIT_REACHED));
         }
@@ -2991,13 +2991,45 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         }
 
-        if origin.verify_signatures() {
-            let pubkey = self.pubkey_cache.get_or_insert(builder.pubkey)?;
+        // BLS verification would decompress the padded XMSS keys of a PQ state as BLS keys.
+        ensure!(
+            (payload_bid.phase() == Phase::Pq) == (state.phase() == Phase::Pq),
+            Error::<P>::InvalidExecutionPayloadBidSignature { payload_bid },
+        );
 
+        if origin.verify_signatures() {
             // > `signed_execution_payload_bid.signature` is valid builder's signature
-            if let Err(error) =
-                bid.verify(&self.chain_config, &state, payload_bid.signature, pubkey)
-            {
+            let result = match payload_bid.signature() {
+                SignatureRef::Bls(signature) => {
+                    let pubkey = self.pubkey_cache.get_or_insert(builder.pubkey)?;
+
+                    bid.verify(&self.chain_config, &state, signature, pubkey)
+                }
+                SignatureRef::Xmss(signature) => {
+                    let leaf_index = u64::from(signature.leaf_index());
+                    let signing_root =
+                        SignForSingleFork::<P>::signing_root(bid, &self.chain_config, &state);
+
+                    let valid = pq::is_builder_bid_leaf_index(leaf_index)
+                        && xmss::verify_u64(
+                            &unpadded_pubkey(&builder.pubkey),
+                            leaf_index,
+                            signing_root.as_fixed_bytes(),
+                            signature,
+                        );
+
+                    if valid {
+                        Ok(())
+                    } else {
+                        Err(helper_functions::error::Error::SignatureInvalid(
+                            SignatureKind::ExecutionPayloadBid,
+                        )
+                        .into())
+                    }
+                }
+            };
+
+            if let Err(error) = result {
                 // Deviation from the spec: a bid past the limit with an invalid signature is
                 // rejected, not ignored. `consensus-specs` checks the limit before the signature,
                 // but the signature is verified here to keep bids past the limit for the proposer.
@@ -5724,7 +5756,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     ) -> ExecutionPayloadBidOutcome {
         let bids = self
             .accepted_payload_bids
-            .entry(payload_bid.message.slot)
+            .entry(payload_bid.message().slot)
             .or_default();
 
         apply_payload_bid(bids, payload_bid, bid_limit)
@@ -8283,7 +8315,7 @@ fn builder_bids_for_parent<P: Preset>(
 fn is_bid_value_not_highest<P: Preset>(bids: &BidsAtSlot<P>, bid: &ExecutionPayloadBid<P>) -> bool {
     builder_bids_for_parent(bids, bid.parent_block_hash, bid.parent_block_root)
         .filter_map(|builder_bids| builder_bids.counted.as_ref())
-        .map(|counted| counted.message.value)
+        .map(|counted| counted.message().value)
         .max()
         .is_some_and(|highest_value| bid.value <= highest_value)
 }
@@ -8294,7 +8326,7 @@ fn apply_payload_bid<P: Preset>(
     payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     bid_limit: u64,
 ) -> ExecutionPayloadBidOutcome {
-    let bid = &payload_bid.message;
+    let bid = payload_bid.message();
 
     // > [IGNORE] This is the highest value bid seen for the slot and parent
     if is_bid_value_not_highest(bids, bid) {
@@ -8339,7 +8371,7 @@ fn apply_payload_bid<P: Preset>(
     // > A bid past the builder's bid limit is still ignored for gossip,
     // > so the proposer does not forward it.
     if builder_bids.count >= bid_limit {
-        if bid.value <= builder_bids.best.message.value {
+        if bid.value <= builder_bids.best.message().value {
             return ExecutionPayloadBidOutcome::Ignored(BID_LIMIT_REACHED);
         }
 
@@ -8354,7 +8386,7 @@ fn apply_payload_bid<P: Preset>(
     // highest counted bid, which this one exceeds. Values are compared anyway to be safe.
     builder_bids.count = builder_bids.count.saturating_add(1);
 
-    if bid.value > builder_bids.best.message.value {
+    if bid.value > builder_bids.best.message().value {
         builder_bids.best = payload_bid.clone_arc();
     }
 
@@ -8365,7 +8397,12 @@ fn apply_payload_bid<P: Preset>(
 
 #[cfg(test)]
 mod payload_bid_tests {
-    use types::{gloas::containers::ExecutionPayloadBid, preset::Minimal};
+    use types::{
+        gloas::containers::{
+            ExecutionPayloadBid, SignedExecutionPayloadBid as GloasSignedExecutionPayloadBid,
+        },
+        preset::Minimal,
+    };
 
     use super::*;
 
@@ -8373,21 +8410,24 @@ mod payload_bid_tests {
     const PARENT_BLOCK_ROOT: H256 = H256::repeat_byte(2);
 
     fn bid(builder_index: BuilderIndex, value: Gwei) -> Arc<SignedExecutionPayloadBid<Minimal>> {
-        Arc::new(SignedExecutionPayloadBid {
-            message: ExecutionPayloadBid {
-                builder_index,
-                parent_block_hash: PARENT_BLOCK_HASH,
-                parent_block_root: PARENT_BLOCK_ROOT,
-                value,
-                ..ExecutionPayloadBid::default()
-            },
-            ..SignedExecutionPayloadBid::default()
-        })
+        Arc::new(
+            GloasSignedExecutionPayloadBid {
+                message: ExecutionPayloadBid {
+                    builder_index,
+                    parent_block_hash: PARENT_BLOCK_HASH,
+                    parent_block_root: PARENT_BLOCK_ROOT,
+                    value,
+                    ..ExecutionPayloadBid::default()
+                },
+                ..GloasSignedExecutionPayloadBid::default()
+            }
+            .into(),
+        )
     }
 
     fn best_value(bids: &BidsAtSlot<Minimal>, builder_index: BuilderIndex) -> Option<Gwei> {
         bids.get(&(builder_index, PARENT_BLOCK_HASH, PARENT_BLOCK_ROOT))
-            .map(|builder_bids| builder_bids.best.message.value)
+            .map(|builder_bids| builder_bids.best.message().value)
     }
 
     // Bids validated concurrently may be applied in any order. A lower bid validated before a
