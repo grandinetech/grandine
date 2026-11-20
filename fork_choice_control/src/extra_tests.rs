@@ -2998,7 +2998,7 @@ fn gloas_forkchoice_updated_after_invalid_head_payload_sends_payload_under_empty
         .expect("Gloas blocks have payload bids")
         .parent_block_hash;
 
-    let payload_1_hash = envelope_1.message.payload.block_hash;
+    let payload_1_hash = envelope_1.message().block_hash();
 
     context.on_slot(block_1.message().slot());
 
@@ -3046,7 +3046,7 @@ fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload() 
     let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
-    let payload_1_hash = envelope_1.message.payload.block_hash;
+    let payload_1_hash = envelope_1.message().block_hash();
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
@@ -3083,7 +3083,7 @@ fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload_pa
     let (block_3, _) = context.empty_block(&state_2, 3, H256::default());
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
-    let payload_1_hash = envelope_1.message.payload.block_hash;
+    let payload_1_hash = envelope_1.message().block_hash();
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
