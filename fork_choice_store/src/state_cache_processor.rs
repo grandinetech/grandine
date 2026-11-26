@@ -113,7 +113,7 @@ impl<P: Preset> StateCacheProcessor<P> {
             store,
             block_root,
             slot,
-            ALLOWED_EMPTY_SLOTS_MULTIPLIER,
+            Self::allowed_empty_slots(store),
             store_result_state,
             should_print_slot_processing_warning(),
         )
@@ -136,10 +136,28 @@ impl<P: Preset> StateCacheProcessor<P> {
             store,
             block_root,
             slot,
-            ALLOWED_EMPTY_SLOTS_MULTIPLIER_FOR_BLOCK_SYNC,
+            Self::allowed_empty_slots_for_block_sync(store),
             store.is_forward_synced(),
             should_print_slot_processing_warning(),
         )
+    }
+
+    /// The most empty slots a state can be advanced through, outside of block sync.
+    #[must_use]
+    pub const fn allowed_empty_slots<S: Storage<P>>(store: &Store<P, S>) -> u64 {
+        store
+            .store_config()
+            .max_empty_slots
+            .saturating_mul(ALLOWED_EMPTY_SLOTS_MULTIPLIER)
+    }
+
+    /// The most empty slots a state can be advanced through during block sync.
+    #[must_use]
+    pub const fn allowed_empty_slots_for_block_sync<S: Storage<P>>(store: &Store<P, S>) -> u64 {
+        store
+            .store_config()
+            .max_empty_slots
+            .saturating_mul(ALLOWED_EMPTY_SLOTS_MULTIPLIER_FOR_BLOCK_SYNC)
     }
 
     pub fn state_at_slot<S: Storage<P>>(
@@ -166,7 +184,7 @@ impl<P: Preset> StateCacheProcessor<P> {
             store,
             block_root,
             slot,
-            ALLOWED_EMPTY_SLOTS_MULTIPLIER,
+            Self::allowed_empty_slots(store),
             store.is_forward_synced(),
             false,
         )?
@@ -188,7 +206,7 @@ impl<P: Preset> StateCacheProcessor<P> {
             state,
             block_root,
             slot,
-            ALLOWED_EMPTY_SLOTS_MULTIPLIER,
+            Self::allowed_empty_slots(store),
             should_print_slot_processing_warning(),
             &self.currently_processing,
         )?;
@@ -212,7 +230,7 @@ impl<P: Preset> StateCacheProcessor<P> {
         store: &Store<P, S>,
         block_root: H256,
         slot: Slot,
-        allowed_empty_slots_multiplier: u64,
+        max_empty_slots: u64,
         store_result_state: bool,
         warn_on_slot_processing: bool,
     ) -> Result<Option<Arc<BeaconState<P>>>> {
@@ -236,7 +254,7 @@ impl<P: Preset> StateCacheProcessor<P> {
                     state,
                     block_root,
                     slot,
-                    allowed_empty_slots_multiplier,
+                    max_empty_slots,
                     warn_on_slot_processing,
                     &self.currently_processing,
                 )?;
@@ -255,7 +273,7 @@ fn process_slots<P: Preset, S: Storage<P>>(
     mut state: Arc<BeaconState<P>>,
     block_root: H256,
     slot: Slot,
-    allowed_empty_slots_multiplier: u64,
+    max_empty_slots: u64,
     warn_on_slot_processing: bool,
     currently_processing: &AtomicUsize,
 ) -> Result<Arc<BeaconState<P>>> {
@@ -264,11 +282,6 @@ fn process_slots<P: Preset, S: Storage<P>>(
     if from_slot >= slot {
         return Ok(state);
     }
-
-    let max_empty_slots = store
-        .store_config()
-        .max_empty_slots
-        .saturating_mul(allowed_empty_slots_multiplier);
 
     if from_slot.saturating_add(max_empty_slots) < slot {
         bail!(Error::StateFarBehind {
