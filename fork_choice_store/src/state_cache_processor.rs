@@ -142,6 +142,15 @@ impl<P: Preset> StateCacheProcessor<P> {
         )
     }
 
+    /// The most empty slots a state can be advanced through, outside of block sync.
+    #[must_use]
+    pub const fn allowed_empty_slots<S: Storage<P>>(store: &Store<P, S>) -> u64 {
+        store
+            .store_config()
+            .max_empty_slots
+            .saturating_mul(ALLOWED_EMPTY_SLOTS_MULTIPLIER)
+    }
+
     pub fn state_at_slot<S: Storage<P>>(
         &self,
         pubkey_cache: &PubkeyCache,

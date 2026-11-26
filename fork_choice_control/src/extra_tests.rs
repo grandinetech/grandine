@@ -655,6 +655,290 @@ fn finalizes_and_prunes_many_segments_correctly() {
     });
 }
 
+// States in empty slots are not produced by any block, so no block records their state roots.
+// They should still be found by state root after they are archived.
+//
+// ```text
+// | epoch 0| epoch 1| epoch 2| epoch 3| epoch 4|   ...  |epoch 11|
+// |--□--□--|--------|□------▣|-------▣|□-------|--------|□-------|
+// |  1  2  |        |3      4|       5|6       |        |7       |
+// ```
+//
+// Block 6 finalizes block 3 and causes everything before it to be archived.
+// Block 7 moves the head far enough that its state no longer holds the roots of archived slots,
+// so they have to be found in storage. It no longer holds the roots of slots right after the anchor
+// either, so they have to be found in the state of block 5.
+#[test]
+fn finds_archived_states_in_empty_slots_by_state_root() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 5, H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, start_of_epoch(2), H256::default());
+    let (block_4, state_4) = context.block_justifying_current_epoch(&state_3, 2, H256::default());
+    let (block_5, state_5) = context.block_justifying_current_epoch(&state_4, 3, H256::default());
+    let (block_6, state_6) = context.empty_block(&state_5, start_of_epoch(4), H256::default());
+    let (block_7, _) = context.empty_block(&state_6, start_of_epoch(11), H256::default());
+
+    context.on_slot(start_of_epoch(11));
+
+    for block in [
+        &block_1, &block_2, &block_3, &block_4, &block_5, &block_6, &block_7,
+    ] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(2);
+
+    assert_eq!(
+        context.anchor_block().message().hash_tree_root(),
+        block_3.message().hash_tree_root(),
+    );
+
+    for slot in GENESIS_SLOT..=start_of_epoch(11) {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// Unfinalized states in empty slots are not in storage.
+// They should be found by state root in the state of the head.
+//
+// ```text
+// | epoch 0|
+// |--□--□--|
+// |  1  2  |
+// ```
+#[test]
+fn finds_unfinalized_states_in_empty_slots_by_state_root() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 5, H256::default());
+
+    context.on_slot(5);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+
+    for slot in GENESIS_SLOT..=5 {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// States in empty slots after the head block are not in its state either.
+// They should be found in the head state advanced to the current slot.
+//
+// ```text
+// | epoch 0| epoch 1|
+// |--□--□--|------  |
+// |  1  2  |      ^ current slot
+// ```
+#[test]
+fn finds_states_in_empty_slots_after_the_head_by_state_root() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 5, H256::default());
+
+    context.on_slot(5);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_slot(start_of_epoch(1) + 5);
+
+    for slot in GENESIS_SLOT..=start_of_epoch(1) + 5 {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// The head state is not advanced to look up state roots if it is more than `max_empty_slots`
+// (32 in tests) slots behind the current slot, like when the node is syncing. States in empty
+// slots after the head should then not be found by state root, but states up to the head should,
+// and unknown state roots should not be found rather than cause errors.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  |epoch 12|
+// |--□--□--|--------|--------|^-------|
+// |  1  2  |        |        |current slot
+// ```
+#[test]
+fn finds_states_in_empty_slots_by_state_root_with_head_far_behind() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 5, H256::default());
+
+    context.on_slot(5);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_slot(start_of_epoch(12));
+
+    for slot in GENESIS_SLOT..=5 {
+        context.assert_state_found_by_state_root(slot);
+    }
+
+    context.assert_state_in_slot_not_found_by_state_root(6);
+    context.assert_state_not_found_by_state_root(H256::repeat_byte(0xff));
+}
+
+// Without finality, unfinalized states in empty slots older than `SLOTS_PER_HISTORICAL_ROOT`
+// (64 in the minimal preset) slots before the head are not in its state either.
+// They should be found in states of older blocks.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  | epoch 7| epoch 8|   ...  |epoch 12|   ...  |epoch 18|
+// |--□-----|--------|--------|----□---|--------|--------|----□---|--------|------□-|
+// |  1     |        |        |    2   |        |        |    3   |        |      4 |
+// ```
+#[test]
+fn finds_unfinalized_states_in_empty_slots_by_state_root_past_the_head_state() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 60, H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, 100, H256::default());
+    let (block_4, _) = context.empty_block(&state_3, 150, H256::default());
+
+    context.on_slot(150);
+
+    for block in [&block_1, &block_2, &block_3, &block_4] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+
+    for slot in GENESIS_SLOT..=150 {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// Without finality, a gap longer than `SLOTS_PER_HISTORICAL_ROOT` (64 in the minimal preset) slots
+// loses the roots of its earliest empty slots. States in empty slots before the gap should still
+// be found in the state of the block right before it.
+//
+// ```text
+// | epoch 0| epoch 1| epoch 2| epoch 3|   ...  |epoch 25|
+// |--□-----|--------|--------|------□-|--------|□-------|
+// |  1     |        |        |      2 |        |3       |
+// ```
+#[test]
+fn finds_unfinalized_states_in_empty_slots_by_state_root_before_long_gaps() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 30, H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, start_of_epoch(25), H256::default());
+
+    context.on_slot(start_of_epoch(25));
+
+    for block in [&block_1, &block_2, &block_3] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+
+    // States in the gap cannot be computed by slot either.
+    for slot in (GENESIS_SLOT..=30).chain([start_of_epoch(25)]) {
+        context.assert_state_found_by_state_root(slot);
+    }
+
+    // The state of block 3 holds the roots of the last 64 slots of the gap, but states that far
+    // after block 2 cannot be computed. They should not be found rather than cause errors.
+    for slot in start_of_epoch(17)..start_of_epoch(25) {
+        let state_root = accessors::get_state_root_at_slot(&*state_3, slot)
+            .expect("state of block 3 should hold the roots of the 64 slots before it");
+
+        context.assert_state_not_found_by_state_root(state_root);
+    }
+}
+
+// The archived batch spans more than `SLOTS_PER_HISTORICAL_ROOT` (64 in the minimal preset) slots.
+// The head state (block 6) no longer holds the state roots of the earliest empty slots,
+// so they have to be taken from the state of block 2.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  | epoch 5|   ...  |epoch 10|epoch 11|epoch 12|
+// |-□------|--------|--------|□-------|--------|□------▣|-------▣|□-------|
+// | 1      |        |        |2       |        |3      4|       5|6       |
+// ```
+//
+// Block 6 finalizes block 3 and causes everything before it to be archived.
+#[test]
+fn finds_archived_states_in_empty_slots_by_state_root_across_long_batches() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, start_of_epoch(5), H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, start_of_epoch(10), H256::default());
+    let (block_4, state_4) = context.block_justifying_current_epoch(&state_3, 10, H256::default());
+    let (block_5, state_5) = context.block_justifying_current_epoch(&state_4, 11, H256::default());
+    let (block_6, _) = context.empty_block(&state_5, start_of_epoch(12), H256::default());
+
+    context.on_slot(start_of_epoch(12));
+
+    for block in [&block_1, &block_2, &block_3, &block_4, &block_5, &block_6] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(10);
+
+    assert_eq!(
+        context.anchor_block().message().hash_tree_root(),
+        block_3.message().hash_tree_root(),
+    );
+
+    for slot in GENESIS_SLOT..start_of_epoch(10) {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// The archived gap between blocks 1 and 2 is longer than `SLOTS_PER_HISTORICAL_ROOT`
+// (64 in the minimal preset), so no later state holds the roots of its earliest empty slots.
+// They have to be computed by advancing the state of block 1 through the gap.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  |epoch 10|epoch 11|epoch 12|
+// |-□------|--------|--------|□------▣|-------▣|□-------|
+// | 1      |        |        |2      3|       4|5       |
+// ```
+//
+// Block 5 finalizes block 2 and causes everything before it to be archived.
+#[test]
+fn finds_archived_states_in_empty_slots_by_state_root_after_long_gaps() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, start_of_epoch(10), H256::default());
+    let (block_3, state_3) = context.block_justifying_current_epoch(&state_2, 10, H256::default());
+    let (block_4, state_4) = context.block_justifying_current_epoch(&state_3, 11, H256::default());
+    let (block_5, _) = context.empty_block(&state_4, start_of_epoch(12), H256::default());
+
+    context.on_slot(start_of_epoch(12));
+
+    for block in [&block_1, &block_2, &block_3, &block_4, &block_5] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(10);
+
+    assert_eq!(
+        context.anchor_block().message().hash_tree_root(),
+        block_2.message().hash_tree_root(),
+    );
+
+    for slot in GENESIS_SLOT..start_of_epoch(10) {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
 // This covers a bug we found in `Store::unload_old_states` while implementing in-memory mode.
 // The bug would cause blocks to become anchors while having unloaded post-states, making it
 // impossible to access their post-states or compute the post-states of their descendants.

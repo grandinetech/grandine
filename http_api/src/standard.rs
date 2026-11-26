@@ -670,9 +670,11 @@ pub async fn state_root<P: Preset, W: Wait>(
     EthPath(state_id): EthPath<StateId>,
 ) -> Result<EthResponse<RootResponse>, Error> {
     let root_without_state = match state_id {
-        StateId::Root(root) => controller
-            .slot_by_state_root(root)?
-            .map(|status| status.map(|_| root)),
+        StateId::Root(root) => Some(
+            tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(root))?
+                .ok_or(Error::StateNotFound)?
+                .map(|_| root),
+        ),
         StateId::Slot(slot) => controller
             .stored_block_by_slot(slot)?
             .map(|status| status.map(|block| block.block.message().state_root())),
@@ -706,9 +708,11 @@ pub async fn state_fork<P: Preset, W: Wait>(
         StateId::Slot(slot) => controller.status_at_slot(slot)?.map(|status| {
             status.map(|()| chain_config.fork_at_epoch(misc::compute_epoch_at_slot::<P>(slot)))
         }),
-        StateId::Root(root) => controller.slot_by_state_root(root)?.map(|status| {
-            status.map(|slot| chain_config.fork_at_epoch(misc::compute_epoch_at_slot::<P>(slot)))
-        }),
+        StateId::Root(root) => Some(
+            tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(root))?
+                .ok_or(Error::StateNotFound)?
+                .map(|slot| chain_config.fork_at_epoch(misc::compute_epoch_at_slot::<P>(slot))),
+        ),
         StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => None,
     };
 
@@ -749,7 +753,7 @@ pub async fn state_finality_checkpoints<P: Preset, W: Wait>(
         }
 
         StateId::Root(state_root) => tokio::task::block_in_place(|| {
-            let slot = controller.slot_by_state_root(state_root)?;
+            let slot = controller.slot_by_state_root_blocking(state_root)?;
 
             slot.and_then(|slot| {
                 controller
@@ -994,7 +998,7 @@ fn state_validator_balances<P: Preset, W: Wait>(
         ),
         StateId::Slot(slot) => tokio::task::block_in_place(|| controller.balances_at_slot(slot))?,
         StateId::Root(state_root) => tokio::task::block_in_place(|| {
-            let slot = controller.slot_by_state_root(state_root)?;
+            let slot = controller.slot_by_state_root_blocking(state_root)?;
 
             slot.and_then(|slot| controller.balances_at_slot(slot.value).transpose())
                 .transpose()
@@ -1043,10 +1047,11 @@ pub async fn state_committees<P: Preset, W: Wait>(
 ) -> Result<EthResponse<Vec<StateCommitteeResponse>>, Error> {
     let stored_slot = match state_id {
         StateId::Slot(slot) => Some(slot),
-        StateId::Root(state_root) => {
-            tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .map(|slot| slot.value)
-        }
+        StateId::Root(state_root) => Some(
+            tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                .ok_or(Error::StateNotFound)?
+                .value,
+        ),
         StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => None,
     };
 
@@ -1095,10 +1100,13 @@ pub async fn state_committees<P: Preset, W: Wait>(
         }
     }
 
-    let (state_slot, response) = match state_id {
-        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+    let (state_slot, response) = match stored_slot {
+        Some(slot) => (
+            slot,
+            tokio::task::block_in_place(|| controller.validators_and_randao_mixes_at_slot(slot))?,
+        ),
+        None => {
             let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
-
             let slot = state.value.slot();
 
             let response = state.map(|state| {
@@ -1111,22 +1119,6 @@ pub async fn state_committees<P: Preset, W: Wait>(
             });
 
             (slot, Some(response))
-        }
-        StateId::Slot(slot) => (
-            slot,
-            tokio::task::block_in_place(|| controller.validators_and_randao_mixes_at_slot(slot))?,
-        ),
-        StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
-
-            (
-                slot,
-                tokio::task::block_in_place(|| {
-                    controller.validators_and_randao_mixes_at_slot(slot)
-                })?,
-            )
         }
     };
 
@@ -1266,9 +1258,10 @@ pub async fn state_sync_committees<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Altair {
                 return Err(Error::StatePreAltair);
@@ -1359,9 +1352,10 @@ pub async fn state_proposer_lookahead<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Fulu {
                 return Err(Error::StatePreFulu);
@@ -1429,9 +1423,10 @@ pub async fn state_builder_pending_withdrawals<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Gloas {
                 return Err(Error::StatePreGloas);
@@ -1499,9 +1494,10 @@ pub async fn state_builder_pending_payments<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Gloas {
                 return Err(Error::StatePreGloas);
@@ -1567,9 +1563,10 @@ pub async fn state_pending_consolidations<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
                 return Err(Error::StatePreElectra);
@@ -1631,9 +1628,10 @@ pub async fn state_pending_deposits<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
                 return Err(Error::StatePreElectra);
@@ -1701,9 +1699,10 @@ pub async fn state_pending_partial_withdrawals<P: Preset, W: Wait>(
             )
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
                 return Err(Error::StatePreElectra);
@@ -1754,9 +1753,10 @@ pub async fn state_ptc<P: Preset, W: Wait>(
         }
         StateId::Slot(slot) => (slot, None),
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             (slot, None)
         }
@@ -1812,9 +1812,10 @@ pub async fn state_randao<P: Preset, W: Wait>(
         }
         StateId::Slot(slot) => (slot, None),
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             (slot, None)
         }
@@ -5849,9 +5850,11 @@ fn validators_and_balances<P: Preset, W: Wait>(
             tokio::task::block_in_place(|| controller.validators_and_balances_at_slot(*slot))?,
         ),
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(*state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot = tokio::task::block_in_place(|| {
+                controller.slot_by_state_root_blocking(*state_root)
+            })?
+            .ok_or(Error::StateNotFound)?
+            .value;
 
             (
                 slot,
@@ -5946,9 +5949,10 @@ fn state_builders<P: Preset, W: Wait>(
             tokio::task::block_in_place(|| controller.builders_and_finalized_epoch_at_slot(slot))?
         }
         StateId::Root(state_root) => {
-            let slot = tokio::task::block_in_place(|| controller.slot_by_state_root(state_root))?
-                .ok_or(Error::StateNotFound)?
-                .value;
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
             if controller.chain_config().phase_at_slot::<P>(slot) < Phase::Gloas {
                 return Err(Error::StatePreGloas);
