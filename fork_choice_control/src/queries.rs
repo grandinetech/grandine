@@ -23,7 +23,7 @@ use helper_functions::{accessors, misc};
 use itertools::{Either, Itertools as _};
 use pubkey_cache::PubkeyCache;
 use serde::Serialize;
-use ssz::{Hc, SszListMut};
+use ssz::{Hc, SszHash as _, SszListMut};
 use std_ext::ArcExt;
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
@@ -56,7 +56,7 @@ use types::{
         containers::Checkpoint,
         primitives::{Epoch, ExecutionBlockHash, Gwei, H256, Slot, UnixSeconds, ValidatorIndex},
     },
-    preset::Preset,
+    preset::{Preset, SlotsPerHistoricalRoot},
     traits::{self, BeaconState as _, PostGloasBeaconState, SignedBeaconBlock as _},
 };
 
@@ -1669,8 +1669,12 @@ where
             .clone()
     }
 
-    pub fn slot_by_state_root(&self, state_root: H256) -> Result<Option<WithStatus<Slot>>> {
-        let store = self.store_snapshot();
+    pub fn slot_by_state_root_blocking(
+        &self,
+        state_root: H256,
+    ) -> Result<Option<WithStatus<Slot>>> {
+        let snapshot = self.snapshot();
+        let store = &snapshot.store_snapshot;
 
         if let Some(chain_link) = store.chain_link_by_state_root(state_root) {
             return Ok(Some(WithStatus {
@@ -1682,11 +1686,25 @@ where
 
         let pruned_up_to_slot = self.storage().pruned_up_to_slot()?;
 
-        Ok(self
+        if let Some(slot) = self
             .storage()
             .slot_by_state_root(state_root)?
             .filter(|slot| *slot >= pruned_up_to_slot)
-            .map(|slot| WithStatus::valid(slot, store.is_slot_finalized(slot))))
+        {
+            return Ok(Some(WithStatus::valid(slot, store.is_slot_finalized(slot))));
+        }
+
+        Ok(
+            slot_in_memory_state_roots(&snapshot, state_root)?.map(|slot| WithStatus {
+                value: slot,
+                status: store
+                    .chain_link_before_or_at(slot)
+                    .map_or(PayloadStatus::Valid, |chain_link| {
+                        store.reported_payload_status(chain_link)
+                    }),
+                finalized: store.is_slot_finalized(slot),
+            }),
+        )
     }
 
     #[must_use]
@@ -2040,11 +2058,12 @@ where
     //                      It will also only search the canonical chain.
     //                      `Store` used to have an index mapping state roots to block roots.
     //                      Consider bringing that back.
-    pub fn state_by_state_root(
+    pub fn state_by_state_root_blocking(
         &self,
         state_root: H256,
     ) -> Result<Option<WithStatus<Arc<BeaconState<P>>>>> {
-        let store = self.store_snapshot();
+        let snapshot = self.snapshot();
+        let store = &snapshot.store_snapshot;
 
         if let Some(with_status) = store.state_by_state_root(state_root) {
             return Ok(Some(with_status));
@@ -2056,6 +2075,10 @@ where
         {
             let finalized = store.is_slot_finalized(state.slot());
             return Ok(Some(WithStatus::valid(state, finalized)));
+        }
+
+        if let Some(slot) = slot_in_memory_state_roots(&snapshot, state_root)? {
+            return snapshot.state_at_slot_blocking(slot);
         }
 
         Ok(None)
@@ -3567,6 +3590,111 @@ impl<P: Preset> From<Arc<BeaconState<P>>> for FinalityCheckpoints {
     }
 }
 
+// States in empty slots are not produced by any block, so their roots are only recorded in
+// `state.state_roots` of later states.
+// Each state holds the roots of the `SLOTS_PER_HISTORICAL_ROOT` slots before it, so this walks back
+// from the tip of the canonical chain one window at a time until it reaches the anchor.
+// Slots before the anchor are not searched. If they are not in storage, their blocks may not be
+// either, and computing their states without the blocks would produce wrong ones.
+fn slot_in_memory_state_roots<P: Preset>(
+    snapshot: &Snapshot<P>,
+    state_root: H256,
+) -> Result<Option<Slot>> {
+    let store = &snapshot.store_snapshot;
+    let anchor_slot = store.anchor().slot();
+
+    // Later states hold roots of slots further after the block before them than a state can be
+    // advanced through. States in those slots cannot be computed, like by slot, so their roots
+    // are treated as unknown.
+    let allowed_empty_slots = StateCacheProcessor::allowed_empty_slots(store);
+
+    let is_computable = |slot: Slot| {
+        store
+            .chain_link_before_or_at(slot)
+            .is_some_and(|chain_link| slot <= chain_link.slot().saturating_add(allowed_empty_slots))
+    };
+
+    let mut chain = store.canonical_chain().peekable();
+
+    // `Store::head` may fall back to a block outside the canonical chain when there are no
+    // viable forks. Slots are resolved to states through the canonical chain, so the roots
+    // must come from it too.
+    let Some(tip) = chain.peek().copied() else {
+        return Ok(None);
+    };
+
+    let mut state = tip.state(store);
+
+    loop {
+        let state_slot = state.slot();
+        let window_start = state_slot.saturating_sub(SlotsPerHistoricalRoot::<P>::U64);
+
+        if let Some(slot) = slot_in_state_roots(
+            &state,
+            window_start.max(anchor_slot)..state_slot,
+            state_root,
+        ) {
+            return Ok(Some(slot).filter(|slot| is_computable(*slot)));
+        }
+
+        if window_start <= anchor_slot {
+            break;
+        }
+
+        // The oldest block in the window holds the roots of the slots before the window.
+        // If there is none, the gap before the window is longer than `SLOTS_PER_HISTORICAL_ROOT`.
+        // Roots of the slots in the gap are lost, but the next older block holds the older ones.
+        let Some(chain_link) =
+            core::iter::from_fn(|| chain.next_if(|chain_link| chain_link.slot() >= window_start))
+                .filter(|chain_link| chain_link.slot() < state_slot)
+                .last()
+                .or_else(|| chain.next())
+        else {
+            break;
+        };
+
+        state = chain_link.state(store);
+    }
+
+    // Slots after the tip of the chain are empty, and no state in the chain holds their roots.
+    // The tip state has to be advanced through them, so this is left for last.
+    // Advancing it further than `max_empty_slots` on every miss would cost too much,
+    // so the slots after the tip are only searched when it is no further behind than that.
+    let tip_slot = tip.slot();
+    let latest_slot = store.slot();
+    let max_empty_slots = store.store_config().max_empty_slots;
+
+    if latest_slot <= tip_slot || tip_slot.saturating_add(max_empty_slots) < latest_slot {
+        return Ok(None);
+    }
+
+    let Some(with_status) = snapshot.state_at_slot_blocking(latest_slot)? else {
+        return Ok(None);
+    };
+
+    let state = with_status.value;
+    let window_start = latest_slot.saturating_sub(SlotsPerHistoricalRoot::<P>::U64);
+
+    if let Some(slot) =
+        slot_in_state_roots(&state, window_start.max(tip_slot)..latest_slot, state_root)
+    {
+        return Ok(Some(slot));
+    }
+
+    // slot_in_state_roots doesn't cover latest_slot itself.
+    Ok((state.hash_tree_root() == state_root).then_some(latest_slot))
+}
+
+fn slot_in_state_roots<P: Preset>(
+    state: &BeaconState<P>,
+    slots: Range<Slot>,
+    state_root: H256,
+) -> Option<Slot> {
+    slots
+        .rev()
+        .find(|slot| *state.state_roots().mod_index(*slot) == state_root)
+}
+
 #[derive(Debug, Error)]
 enum Error {
     #[error(
@@ -3666,13 +3794,13 @@ mod tests {
 
         assert_eq!(
             controller
-                .slot_by_state_root(genesis_state_root)?
+                .slot_by_state_root_blocking(genesis_state_root)?
                 .map(|with_status| with_status.value),
             Some(GENESIS_SLOT),
         );
         assert!(
             controller
-                .slot_by_state_root(H256::repeat_byte(1))?
+                .slot_by_state_root_blocking(H256::repeat_byte(1))?
                 .is_none()
         );
 

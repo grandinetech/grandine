@@ -47,7 +47,7 @@ use types::{
         containers::SignedBeaconBlockHeader,
         primitives::{Epoch, H256, Slot},
     },
-    preset::Preset,
+    preset::{Preset, SlotsPerHistoricalRoot},
     redacting_url::RedactingUrl,
     storage::{BeaconStateFrame, BeaconStateFrameCursor, BeaconStatePatch, BeaconStatePatchCursor},
     traits::{self, BeaconBlock, BeaconState as _, SignedBeaconBlock as _, SszValidatorList},
@@ -742,7 +742,8 @@ impl<P: Preset> Storage<P> {
         let anchor_slot = self.anchor_slot.load(Ordering::SeqCst);
         let mut update_finalized_validators = false;
         let mut states_to_save = Vec::new();
-        let mut newer_finalized_slot = None;
+        let mut newer_finalized = None::<&ChainLink<P>>;
+        let mut empty_slot_state = None::<Arc<BeaconState<P>>>;
 
         for (chain_link, finalized) in chain {
             let block_root = chain_link.block_root;
@@ -770,11 +771,52 @@ impl<P: Preset> Storage<P> {
             }
 
             if finalized {
+                let newer = newer_finalized.replace(chain_link);
+
                 if !self.prune_storage_enabled() {
                     batch.push(serialize(
                         SlotByStateRoot(block.message().state_root()),
                         state_slot,
                     )?);
+
+                    // Roots of states in empty slots are taken from `state.state_roots` of a later
+                    // state, filling the gap between this block and the newer one.
+                    // Batches overlap by one block, so gaps outside the batch are covered by others.
+                    if let Some(newer) = newer {
+                        let gap_start = state_slot.saturating_add(1);
+                        let gap_end = newer.slot();
+
+                        // No later state holds the roots of slots more than
+                        // `SLOTS_PER_HISTORICAL_ROOT` before the newer block.
+                        let recorded_start = gap_end
+                            .saturating_sub(SlotsPerHistoricalRoot::<P>::U64)
+                            .clamp(gap_start, gap_end);
+
+                        if gap_start < recorded_start {
+                            for (slot, state_root) in self.compute_empty_slot_state_roots(
+                                chain_link.state(store),
+                                gap_start..recorded_start,
+                            )? {
+                                batch.push(serialize(SlotByStateRoot(state_root), slot)?);
+                            }
+                        }
+
+                        for slot in recorded_start..gap_end {
+                            // The head state is always in memory. States of older blocks may have
+                            // been unloaded, and loading them may replay blocks.
+                            let state =
+                                empty_slot_state.get_or_insert_with(|| store.head().state(store));
+
+                            // Fall back to the newer block's state if the head is too far ahead.
+                            if accessors::get_state_root_at_slot(&**state, slot).is_err() {
+                                *state = newer.state(store);
+                            }
+
+                            let state_root = accessors::get_state_root_at_slot(&**state, slot)?;
+
+                            batch.push(serialize(SlotByStateRoot(state_root), slot)?);
+                        }
+                    }
                 }
 
                 let is_epoch_start = misc::is_epoch_start::<P>(state_slot);
@@ -796,11 +838,10 @@ impl<P: Preset> Storage<P> {
                     update_finalized_validators = true;
                 }
 
-                let empty_hierarchy_slots = newer_finalized_slot
-                    .replace(state_slot)
+                let empty_hierarchy_slots = newer
                     .filter(|_| !self.prune_storage_enabled())
-                    .map(|newer_slot| {
-                        (state_slot.saturating_add(1)..newer_slot)
+                    .map(|newer| {
+                        (state_slot.saturating_add(1)..newer.slot())
                             .filter(|slot| {
                                 self.hierarchy
                                     .contains::<P>(&self.config, anchor_slot, *slot)
@@ -919,6 +960,39 @@ impl<P: Preset> Storage<P> {
                 link_state.into_iter().chain(empty_slot_states)
             },
         )
+    }
+
+    // Computes roots of states in empty slots after `state` by advancing it through them.
+    // Each advanced state holds the roots of the `SLOTS_PER_HISTORICAL_ROOT` slots before it,
+    // so this advances one window at a time.
+    fn compute_empty_slot_state_roots(
+        &self,
+        mut state: Arc<BeaconState<P>>,
+        slots: Range<Slot>,
+    ) -> Result<Vec<(Slot, H256)>> {
+        let mut state_roots = vec![];
+        let mut window_start = slots.start;
+
+        while window_start < slots.end {
+            let window_end = window_start
+                .saturating_add(SlotsPerHistoricalRoot::<P>::U64)
+                .min(slots.end);
+
+            combined::process_slots(
+                &self.config,
+                &self.pubkey_cache,
+                state.make_mut(),
+                window_end,
+            )?;
+
+            for slot in window_start..window_end {
+                state_roots.push((slot, accessors::get_state_root_at_slot(&*state, slot)?));
+            }
+
+            window_start = window_end;
+        }
+
+        Ok(state_roots)
     }
 
     fn append_finalized_states(
