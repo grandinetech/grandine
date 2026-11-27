@@ -114,7 +114,7 @@ impl<P: Preset> Pool<P> {
             .ok_or_else(|| anyhow!("Pool::aggregate_messages called with a Phase 0 BeaconState"))?;
 
         let subcommittee_pubkeys =
-            accessors::get_sync_subcommittee_pubkeys(state, subcommittee_index)?;
+            accessors::get_sync_subcommittee_pubkeys(state, contribution.slot, subcommittee_index)?;
 
         let mut aggregate = Aggregate {
             aggregation_bits,
@@ -191,8 +191,11 @@ impl<P: Preset> Pool<P> {
             .post_altair()
             .ok_or_else(|| anyhow!("Pool::aggregate_messages called with a Phase 0 BeaconState"))?;
 
-        let subcommittee_pubkeys =
-            accessors::get_sync_subcommittee_pubkeys(state, contribution_data.subcommittee_index)?;
+        let subcommittee_pubkeys = accessors::get_sync_subcommittee_pubkeys(
+            state,
+            contribution_data.slot,
+            contribution_data.subcommittee_index,
+        )?;
 
         let pool_aggregates = self.aggregates(contribution_data).await;
         let mut pool_aggregates = pool_aggregates.write().await;
