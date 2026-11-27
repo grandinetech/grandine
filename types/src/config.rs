@@ -1086,14 +1086,15 @@ impl Config {
         }
     }
 
-    /// <https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.0/specs/phase0/fork-choice.md#get_slot_component_duration_ms>
+    /// <https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md#get_slot_component_duration_ms>
     #[must_use]
     pub fn slot_component_duration(&self, bps: u64) -> Duration {
-        // Rounds down to whole milliseconds, like the spec.
+        // Rounds to the nearest whole millisecond, like the spec.
         let millis = self
             .slot_duration_ms
             .as_millis()
             .saturating_mul(bps.into())
+            .saturating_add((BASIS_POINTS / 2).into())
             .checked_div(BASIS_POINTS.into())
             .and_then(|millis| millis.try_into().ok())
             .unwrap_or(u64::MAX);
@@ -1658,7 +1659,10 @@ mod tests {
 
     // A custom config's slot duration or bps saturates the duration rather than panicking.
     #[test_case(Duration::from_secs(12), 2_500 => Duration::from_secs(3))]
-    #[test_case(Duration::from_secs(12), 3_333 => Duration::from_millis(3_999); "rounds down to whole milliseconds")]
+    #[test_case(Duration::from_secs(12), 3_333 => Duration::from_millis(4_000); "rounds up to the nearest millisecond")]
+    #[test_case(Duration::from_secs(12), 6_667 => Duration::from_millis(8_000); "rounds 8000.4 down to the nearest millisecond")]
+    #[test_case(Duration::from_millis(1), 4_999 => Duration::ZERO; "rounds 0.4999 down")]
+    #[test_case(Duration::from_millis(1), 5_000 => Duration::from_millis(1); "rounds half up")]
     #[test_case(Duration::MAX, BASIS_POINTS => Duration::from_millis(u64::MAX))]
     #[test_case(Duration::from_secs(12), u64::MAX => Duration::from_millis(u64::MAX))]
     fn slot_component_duration_scales_and_saturates(
