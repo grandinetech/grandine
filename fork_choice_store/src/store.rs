@@ -5519,6 +5519,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         if !is_block_invalid && let Some(envelope) = envelope.into_full() {
             self.execution_payload_envelope_cache.insert(envelope);
         }
+
+        // `get_node_children` in `consensus-specs` only includes the full node of a block once
+        // `is_payload_verified` returns `True`. The head is computed on demand there, so it can
+        // move to the full node as soon as the payload is verified.
+        if first_delivery {
+            self.update_head_segment_id();
+        }
     }
 
     pub fn apply_blob_sidecar(&mut self, blob_sidecar: Arc<BlobSidecar<P>>) {

@@ -2566,7 +2566,11 @@ where
                     Ok(ValidationOutcome::Accept),
                 );
 
-                self.accept_execution_payload_envelope(&wait_group, envelope, seen_before_deadline);
+                let head_notified = self.accept_execution_payload_envelope(
+                    &wait_group,
+                    envelope,
+                    seen_before_deadline,
+                );
 
                 if should_generate_event
                     && let Some(chain_link) = self.store.chain_link(beacon_block_root)
@@ -2586,9 +2590,11 @@ where
                     // Post-Gloas head events go out regardless, like everywhere else.
                     // The events are sent again once the verdict validates the payload.
                     // See `Mutator::handle_potential_head_change`.
+                    //
+                    // A head that moved to this block has had its events sent already.
                     let head = self.store.head();
 
-                    if head.block_root == beacon_block_root {
+                    if head.block_root == beacon_block_root && !head_notified {
                         let head = head.clone();
                         let payload_status = self.store.head_payload_status();
                         let execution_optimistic =
@@ -3429,7 +3435,12 @@ where
             .update_chain_payload_statuses(latest_valid_hash, None);
         self.update_store_snapshot();
 
-        self.handle_potential_head_change(wait_group, &old_head, head_was_optimistic);
+        self.handle_potential_head_change(
+            wait_group,
+            &old_head,
+            head_was_optimistic,
+            ReorgSource::PayloadResponse,
+        );
     }
 
     fn handle_notified_new_payload(
@@ -3525,15 +3536,23 @@ where
             );
         }
 
-        self.handle_potential_head_change(wait_group, &old_head, head_was_optimistic);
+        self.handle_potential_head_change(
+            wait_group,
+            &old_head,
+            head_was_optimistic,
+            ReorgSource::PayloadResponse,
+        );
     }
 
+    // Returns whether the head moved to another block.
+    // `Mutator::notify_about_reorganization` has then notified everyone about the new head.
     fn handle_potential_head_change(
         &self,
         wait_group: &W,
         old_head: &ChainLink<P>,
         head_was_optimistic: bool,
-    ) {
+        reorg_source: ReorgSource,
+    ) -> bool {
         let head = self.store.head();
         let head_changed = head.block_root != old_head.block_root;
 
@@ -3553,14 +3572,12 @@ where
         }
 
         if head_changed {
-            self.notify_about_reorganization(
-                wait_group.clone(),
-                old_head,
-                ReorgSource::PayloadResponse,
-            );
+            self.notify_about_reorganization(wait_group.clone(), old_head, reorg_source);
 
             self.spawn_preprocess_head_state_for_next_slot_task();
         }
+
+        head_changed
     }
 
     // Post-Gloas fork choice can move the head between the nodes of one block.
@@ -4096,23 +4113,40 @@ where
         reply_block_validation_result_to_http_api(sender, Err(error));
     }
 
+    // Returns whether the execution engine and event subscribers have already been notified about
+    // the current head, so that callers do not notify them again.
     fn accept_execution_payload_envelope(
         &mut self,
         wait_group: &W,
         envelope: Arc<impl traits::SignedExecutionPayloadEnvelope<P>>,
         is_before_deadline: bool,
-    ) {
+    ) -> bool {
         let beacon_block_root = envelope.message().block_root();
         let execution_block_hash = envelope.message().block_hash();
+        let old_head = self.store.head().clone();
+        let head_was_optimistic = self.store.head_node_payload_status().is_optimistic();
 
+        // A verified payload adds the full node of its block to fork choice, so the head may move.
         self.store_mut()
             .apply_execution_payload_envelope(envelope, is_before_deadline);
 
         self.update_store_snapshot();
 
+        // Handled before the delayed payload statuses, which compare against the head after this.
+        let head_changed = self.handle_potential_head_change(
+            wait_group,
+            &old_head,
+            head_was_optimistic,
+            ReorgSource::ExecutionPayloadEnvelope,
+        );
+
+        let mut payload_statuses_replayed = false;
+
         // `notify_new_payload` is called during the envelope validation, so the payload status
         // may arrive before the payload is even handled in the mutator
         if let Some(payload_statuses) = self.delayed_until_payload.remove(&execution_block_hash) {
+            payload_statuses_replayed = true;
+
             for (payload_status, _) in payload_statuses {
                 self.handle_notified_new_payload(
                     wait_group,
@@ -4123,7 +4157,13 @@ where
             }
         }
 
-        self.notify_forkchoice_updated(self.store.head());
+        // A reorganization notifies the execution engine and event subscribers about the new head.
+        // Payload statuses replayed after it may change the head's status, so they are told again.
+        let head_notified = head_changed && !payload_statuses_replayed;
+
+        if !head_notified {
+            self.notify_forkchoice_updated(self.store.head());
+        }
 
         if self.store.head().block_root == beacon_block_root {
             self.prepare_execution_payload_for_head(beacon_block_root);
@@ -4139,6 +4179,8 @@ where
         }
 
         self.spawn_persist_execution_payload_envelopes_task(wait_group);
+
+        head_notified
     }
 
     fn accept_blob_sidecar(&mut self, wait_group: &W, blob_sidecar: &Arc<BlobSidecar<P>>) {
