@@ -41,7 +41,7 @@ all_files = IO.popen(['find', CONSENSUS_SPEC_TESTS, '-type', 'f', '-print0'], IO
   io.each_line("\0").map { |line| line.delete_suffix("\0") }
 end
 
-covered_globs = IO.popen(%W[grep -ErohI #{CONSENSUS_SPEC_TESTS}/tests/[^\"`]+]) do |io|
+covered_globs = IO.popen(%W[git grep --untracked -EohI #{CONSENSUS_SPEC_TESTS}/tests/[^\"`]+]) do |io|
   io.each_line.map do |line|
     File.join(line.chomp!, '*.{ssz_snappy,yaml}')
   end
@@ -69,7 +69,7 @@ all_files = IO.popen(['find', SSZ_SPEC_TESTS, '-type', 'f', '-print0'], IO::RDON
   io.each_line("\0").map { |line| line.delete_suffix("\0") }
 end
 
-covered_globs = IO.popen(%W[grep -ErohI #{SSZ_SPEC_TESTS}/fixtures/[^\"`]+\\.json]) do |io|
+covered_globs = IO.popen(%W[git grep --untracked -EohI #{SSZ_SPEC_TESTS}/fixtures/[^\"`]+\\.json]) do |io|
   io.each_line.map { |line| line.chomp }
 end
 
