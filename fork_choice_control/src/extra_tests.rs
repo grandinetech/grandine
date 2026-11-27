@@ -4886,11 +4886,14 @@ fn fast_confirmation_rule_runs_at_the_start_of_every_slot() {
     // Epoch 1 is only justified by the block in slot 16. Until then the observed justified
     // checkpoint stays in epoch 0, so the Fast Confirmation Rule falls back to the finalized block
     // (genesis) for the whole of epoch 2.
+    //
+    // Committee weights are computed precisely, so ranges spanning the epoch boundary need no
+    // safety margin. That lets the block in slot 6 be confirmed in slots 10 to 12.
     assert_eq!(
         confirmed_slots,
         [
             0, 0, 0, 0, 0, 1, 2, // slots 1-7
-            3, 5, 5, 5, 5, 7, 7, 7, // slots 8-15
+            3, 5, 6, 6, 6, 7, 7, 7, // slots 8-15
             0, 0, 0, 0, 0, 0, 0, 0,  // slots 16-23
             19, // slot 24
         ],
