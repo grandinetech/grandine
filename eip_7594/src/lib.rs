@@ -305,6 +305,11 @@ fn get_fulu_data_column_sidecars<P: Preset>(
         }
     );
 
+    // > if len(kzg_commitments) == 0: return []
+    if blob_count == 0 {
+        return Ok(vec![]);
+    }
+
     let mut sidecars = vec![];
     for column_index in 0..P::NumberOfColumns::USIZE {
         let column = ContiguousList::try_from_iter(
@@ -337,6 +342,11 @@ fn get_data_column_sidecars_post_gloas<P: Preset>(
     cells_and_kzg_proofs: &[CellsAndKzgProofs<P>],
 ) -> Result<Vec<Arc<DataColumnSidecar<P>>>> {
     let blob_count = cells_and_kzg_proofs.len();
+
+    // > if len(cells_and_kzg_proofs) == 0: return []
+    if blob_count == 0 {
+        return Ok(vec![]);
+    }
 
     let mut sidecars = vec![];
     for column_index in 0..P::NumberOfColumns::USIZE {
@@ -380,6 +390,8 @@ pub fn construct_data_column_sidecars<P: Preset>(
         .into()),
         SignedBeaconBlock::Fulu(block) => {
             let body = &block.message.body;
+
+            // Avoid computing the inclusion proof for a block without blobs.
             if body.blob_kzg_commitments.is_empty() {
                 return Ok(vec![]);
             }
