@@ -51,6 +51,7 @@ use transition_functions::{
 };
 use typenum::Unsigned as _;
 use types::{
+    bellatrix::primitives::Gas,
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, ExecutionPayloadParams,
         SignedAggregateAndProof, SignedBeaconBlock,
@@ -4584,6 +4585,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
+        // > [REJECT] The envelope's parent beacon block root matches the block's parent root
+        ensure!(
+            envelope.message().parent_root() == block.message().parent_root(),
+            Error::<P>::ExecutionPayloadParentBeaconBlockRootMismatch {
+                expected: Box::new(block.message().parent_root()),
+                actual: Box::new(envelope.message().parent_root()),
+            },
+        );
+
         // [REJECT] envelope.builder_index == bid.builder_index
         ensure!(
             builder_index == bid.builder_index,
@@ -4720,6 +4730,28 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     maximum: P::MaxWithdrawalsPerPayload::USIZE,
                 },
             );
+
+            // > [REJECT] The number of transactions is within the limit implied by the parent payload's gas limit
+            let max_gas_limit = self.max_payload_gas_limit(bid);
+            let maximum = max_gas_limit / self.chain_config.min_transaction_gas;
+            let in_payload = payload.transactions.len_u64();
+
+            ensure!(
+                in_payload <= maximum,
+                Error::<P>::ExecutionPayloadTooManyTransactions {
+                    in_payload,
+                    maximum,
+                },
+            );
+
+            // > [REJECT] The payload contains no empty transactions
+            ensure!(
+                payload
+                    .transactions
+                    .iter()
+                    .all(|transaction| !transaction.as_bytes().is_empty()),
+                Error::<P>::ExecutionPayloadEmptyTransaction,
+            );
         }
 
         let withdrawals_root = envelope.message().withdrawals_root();
@@ -4796,6 +4828,30 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
 
         Ok(ExecutionPayloadEnvelopeAction::Accept(envelope))
+    }
+
+    /// [`get_max_payload_gas_limit`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-get_max_payload_gas_limit)
+    ///
+    /// > Return the highest gas limit the EIP-1559 transition rule allows for the
+    /// > execution payload of ``block``, given the gas limit of the parent payload,
+    /// > i.e. the payload of the closest full ancestor. If no ancestor in the store
+    /// > is full, the parent payload is unknown and the bid's gas limit is the bound.
+    ///
+    /// The closest full ancestor is the one whose payload `bid.parent_block_hash` refers to.
+    /// Its gas limit is committed to by its bid, which its envelope must match.
+    /// Pre-Gloas blocks carry the payload itself.
+    fn max_payload_gas_limit(&self, bid: &ExecutionPayloadBid<P>) -> Gas {
+        let last_finalized = self.last_finalized();
+
+        self.unfinalized_chain_link_by_execution_block_hash(bid.parent_block_hash)
+            .or_else(|| {
+                (last_finalized.execution_block_hash() == Some(bid.parent_block_hash))
+                    .then_some(last_finalized)
+            })
+            .and_then(|chain_link| chain_link.block.execution_gas_limit())
+            .map_or(bid.gas_limit, |parent_gas_limit| {
+                parent_gas_limit.saturating_add((parent_gas_limit / 1024).saturating_sub(1))
+            })
     }
 
     pub fn validate_payload_attestation(
