@@ -122,7 +122,8 @@ use types::{
     },
     nonstandard::{
         BlockRewards, KzgProofs, PayloadStatus, Phase, PubkeyList, RawValidatorList, RelativeEpoch,
-        ValidationOutcome, ValidationOutcomeWithReason, WEI_IN_GWEI, WithBlobsAndMev, WithStatus,
+        SyncCommitteeEpoch, ValidationOutcome, ValidationOutcomeWithReason, WEI_IN_GWEI,
+        WithBlobsAndMev, WithStatus,
     },
     phase0::{
         consts::{DOMAIN_BEACON_ATTESTER, GENESIS_SLOT},
@@ -4408,24 +4409,26 @@ pub async fn validator_sync_committee_duties<P: Preset, W: Wait>(
             finalized: head_state.finalized,
         }
     } else {
-        // A committee is known a period ahead, so the state at the current epoch serves the next
-        // period even while fork choice is still finishing the previous one.
         let current_epoch = current_epoch_with_clock_disparity(&controller)?;
-        let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch.min(current_epoch));
+        let (state_epoch, committee_epoch) = sync_committee_source::<P>(epoch, current_epoch)?;
+        let start_slot = misc::compute_start_slot_at_epoch::<P>(state_epoch);
 
         if chain_config.phase_at_slot::<P>(start_slot) < Phase::Altair {
             return Err(Error::EpochNotInSyncCommitteePeriod);
         }
 
         let WithStatus {
-            value: (committee, _),
+            value: (current, next),
             status,
             finalized,
         } = tokio::task::block_in_place(|| controller.sync_committees_at_slot(start_slot))?
             .ok_or(Error::StateNotFound)?;
 
         WithStatus {
-            value: committee,
+            value: match committee_epoch {
+                SyncCommitteeEpoch::Current => current,
+                SyncCommitteeEpoch::Next => next,
+            },
             status,
             finalized,
         }
@@ -4470,13 +4473,39 @@ fn state_sync_committee<P: Preset>(
     let state_epoch = misc::compute_epoch_at_slot::<P>(state.slot());
     let state_period = misc::sync_committee_period::<P>(state_epoch);
 
-    if requested_period == state_period {
-        return Some(state.current_sync_committee().clone_arc());
-    } else if requested_period == state_period.saturating_add(1) {
-        return Some(state.next_sync_committee().clone_arc());
+    match sync_committee_epoch(requested_period, state_period)? {
+        SyncCommitteeEpoch::Current => Some(state.current_sync_committee().clone_arc()),
+        SyncCommitteeEpoch::Next => Some(state.next_sync_committee().clone_arc()),
     }
+}
 
-    None
+// A state carries the committees of its own period and the next one.
+const fn sync_committee_epoch(
+    requested_period: SyncCommitteePeriod,
+    state_period: SyncCommitteePeriod,
+) -> Option<SyncCommitteeEpoch> {
+    if requested_period == state_period {
+        Some(SyncCommitteeEpoch::Current)
+    } else if requested_period == state_period.saturating_add(1) {
+        Some(SyncCommitteeEpoch::Next)
+    } else {
+        None
+    }
+}
+
+// Used when the head state does not carry the requested period, e.g. while it still lags in the
+// previous period. The state at the current epoch then carries the next period's committee.
+fn sync_committee_source<P: Preset>(
+    requested_epoch: Epoch,
+    current_epoch: Epoch,
+) -> Result<(Epoch, SyncCommitteeEpoch), Error> {
+    let requested_period = misc::sync_committee_period::<P>(requested_epoch);
+    let state_epoch = requested_epoch.min(current_epoch);
+    let state_period = misc::sync_committee_period::<P>(state_epoch);
+
+    sync_committee_epoch(requested_period, state_period)
+        .map(|committee_epoch| (state_epoch, committee_epoch))
+        .ok_or(Error::EpochNotInSyncCommitteePeriod)
 }
 
 /// `GET /eth/v1/validator/aggregate_attestation`
@@ -7281,6 +7310,26 @@ mod tests {
     use types::{phase0::containers::Attestation as Phase0Attestation, preset::Mainnet};
 
     use super::*;
+
+    // Mainnet: 256 epochs per period.
+    #[test]
+    fn sync_committee_duties_are_taken_from_the_committees_of_the_requested_period() {
+        let source = |requested_epoch, current_epoch| {
+            sync_committee_source::<Mainnet>(requested_epoch, current_epoch).ok()
+        };
+
+        assert_eq!(source(100, 300), Some((100, SyncCommitteeEpoch::Current)));
+        assert_eq!(source(300, 300), Some((300, SyncCommitteeEpoch::Current)));
+        assert_eq!(source(400, 300), Some((300, SyncCommitteeEpoch::Current)));
+
+        // The head state lags in the previous period, so the next one is two periods ahead of it.
+        assert_eq!(source(512, 256), Some((256, SyncCommitteeEpoch::Next)));
+        assert_eq!(source(600, 300), Some((300, SyncCommitteeEpoch::Next)));
+
+        // Committees further ahead are not known yet.
+        assert_eq!(source(768, 256), None);
+        assert_eq!(source(768, 511), None);
+    }
 
     // `produceBlockV4` takes the boost factor in the body, not the query.
     #[tokio::test]
