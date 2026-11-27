@@ -401,12 +401,16 @@ pub const fn compute_subnet_for_data_column_sidecar(
     }
 }
 
-/// <https://github.com/ethereum/consensus-specs/blob/v1.1.0/specs/altair/validator.md#broadcast-sync-committee-message>
+/// [`compute_subnets_for_sync_committee`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/altair/validator.md#broadcast-sync-committee-message)
+///
+/// `slot` is the message slot.
+/// `state` must contain the current or next sync committee for `slot + 1`.
 pub fn compute_subnets_for_sync_committee<P: Preset>(
     state: &(impl PostAltairBeaconState<P> + ?Sized),
+    slot: Slot,
     validator_index: ValidatorIndex,
 ) -> Result<BitVector<SyncCommitteeSubnetCount>> {
-    let next_slot_epoch = compute_epoch_at_slot::<P>(state.slot().try_add(1)?);
+    let next_slot_epoch = compute_epoch_at_slot::<P>(slot.try_add(1)?);
 
     let sync_committee = if sync_committee_period::<P>(accessors::get_current_epoch(state))
         == sync_committee_period::<P>(next_slot_epoch)

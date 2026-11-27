@@ -3508,7 +3508,8 @@ pub async fn submit_pool_sync_committees<P: Preset, W: Wait>(
             let run = || {
                 let message = serde_json::from_value::<SyncCommitteeMessage>(json)?;
                 let validator_index = message.validator_index;
-                let subnets = misc::compute_subnets_for_sync_committee(state, validator_index)?;
+                let subnets =
+                    misc::compute_subnets_for_sync_committee(state, message.slot, validator_index)?;
                 Ok((index, message, subnets))
             };
 

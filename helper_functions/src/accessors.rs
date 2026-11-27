@@ -990,12 +990,16 @@ pub fn get_attestation_participation_flags<P: Preset>(
     Ok(participation_flags)
 }
 
+/// [`get_sync_subcommittee_pubkeys`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/altair/p2p-interface.md#new-get_sync_subcommittee_pubkeys)
+///
+/// > The committee assigned to `slot + 1` signs for `slot`
 pub fn get_sync_subcommittee_pubkeys<P: Preset>(
     state: &(impl PostAltairBeaconState<P> + ?Sized),
+    slot: Slot,
     subcommittee_index: SubcommitteeIndex,
 ) -> Result<&[PublicKeyBytes]> {
     let current_epoch = get_current_epoch(state);
-    let next_slot_epoch = misc::compute_epoch_at_slot::<P>(state.slot().try_add(1)?);
+    let next_slot_epoch = misc::compute_epoch_at_slot::<P>(slot.try_add(1)?);
 
     let sync_committee = if misc::sync_committee_period::<P>(current_epoch)
         == misc::sync_committee_period::<P>(next_slot_epoch)
