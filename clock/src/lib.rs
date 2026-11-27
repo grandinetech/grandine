@@ -1323,13 +1323,13 @@ mod tests {
 
     #[test_case(100 => (777_000, Tick::new(0, TickKind::Propose));         "long before genesis")]
     #[test_case(777 => (777_000, Tick::new(0, TickKind::Propose));         "at genesis")]
-    #[test_case(778 => (778_999, Tick::new(0, TickKind::ProposeThird));    "1 second after genesis")]
-    #[test_case(779 => (779_999, Tick::new(0, TickKind::ProposeFourth));   "2 seconds after genesis")]
-    #[test_case(780 => (780_999, Tick::new(0, TickKind::Attest));          "3 seconds after genesis")]
-    #[test_case(781 => (781_999, Tick::new(0, TickKind::AttestSecond));    "4 seconds after genesis")]
-    #[test_case(782 => (782_999, Tick::new(0, TickKind::AttestThird));     "5 seconds after genesis")]
-    #[test_case(783 => (783_999, Tick::new(0, TickKind::AttestFourth));    "6 seconds after genesis")]
-    #[test_case(784 => (785_000, Tick::new(0, TickKind::Aggregate));       "7 seconds after genesis")]
+    #[test_case(778 => (778_000, Tick::new(0, TickKind::ProposeSecond));   "1 second after genesis")]
+    #[test_case(779 => (779_000, Tick::new(0, TickKind::ProposeThird));    "2 seconds after genesis")]
+    #[test_case(780 => (780_000, Tick::new(0, TickKind::ProposeFourth));   "3 seconds after genesis")]
+    #[test_case(781 => (781_000, Tick::new(0, TickKind::Attest));          "4 seconds after genesis")]
+    #[test_case(782 => (782_000, Tick::new(0, TickKind::AttestSecond));    "5 seconds after genesis")]
+    #[test_case(783 => (783_000, Tick::new(0, TickKind::AttestThird));     "6 seconds after genesis")]
+    #[test_case(784 => (784_000, Tick::new(0, TickKind::AttestFourth));    "7 seconds after genesis")]
     #[test_case(785 => (785_000, Tick::new(0, TickKind::Aggregate));       "8 seconds after genesis")]
     #[test_case(786 => (786_000, Tick::new(0, TickKind::AggregateSecond)); "9 seconds after genesis")]
     #[test_case(787 => (787_000, Tick::new(0, TickKind::AggregateThird));  "10 seconds after genesis")]
@@ -1341,10 +1341,10 @@ mod tests {
 
     #[test_case(100 => (777_000, Tick::new(0, TickKind::Propose));   "long before genesis")]
     #[test_case(777 => (777_000, Tick::new(0, TickKind::Propose));   "at genesis")]
-    #[test_case(778 => (780_999, Tick::new(0, TickKind::Attest));    "1 second after genesis")]
-    #[test_case(779 => (780_999, Tick::new(0, TickKind::Attest));    "2 seconds after genesis")]
-    #[test_case(780 => (780_999, Tick::new(0, TickKind::Attest));    "3 seconds after genesis")]
-    #[test_case(781 => (785_000, Tick::new(0, TickKind::Aggregate)); "4 seconds after genesis")]
+    #[test_case(778 => (781_000, Tick::new(0, TickKind::Attest));    "1 second after genesis")]
+    #[test_case(779 => (781_000, Tick::new(0, TickKind::Attest));    "2 seconds after genesis")]
+    #[test_case(780 => (781_000, Tick::new(0, TickKind::Attest));    "3 seconds after genesis")]
+    #[test_case(781 => (781_000, Tick::new(0, TickKind::Attest));    "4 seconds after genesis")]
     #[test_case(782 => (785_000, Tick::new(0, TickKind::Aggregate)); "5 seconds after genesis")]
     #[test_case(783 => (785_000, Tick::new(0, TickKind::Aggregate)); "6 seconds after genesis")]
     #[test_case(784 => (785_000, Tick::new(0, TickKind::Aggregate)); "7 seconds after genesis")]
@@ -1385,9 +1385,9 @@ mod tests {
 
     #[test_case(100 => (777_000, Tick::new(0, TickKind::Propose));        "long before genesis")]
     #[test_case(777 => (777_000, Tick::new(0, TickKind::Propose));        "at genesis")]
-    #[test_case(778 => (778_499, Tick::new(0, TickKind::ProposeFourth));  "1 second after genesis")]
-    #[test_case(779 => (779_499, Tick::new(0, TickKind::AttestSecond));   "2 seconds after genesis")]
-    #[test_case(780 => (780_499, Tick::new(0, TickKind::AttestFourth));   "3 seconds after genesis")]
+    #[test_case(778 => (778_000, Tick::new(0, TickKind::ProposeThird));   "1 second after genesis")]
+    #[test_case(779 => (779_000, Tick::new(0, TickKind::Attest));         "2 seconds after genesis")]
+    #[test_case(780 => (780_000, Tick::new(0, TickKind::AttestThird));    "3 seconds after genesis")]
     #[test_case(781 => (781_000, Tick::new(0, TickKind::Aggregate));      "4 seconds after genesis")]
     #[test_case(782 => (782_000, Tick::new(0, TickKind::AggregateThird)); "5 seconds after genesis")]
     #[test_case(783 => (783_000, Tick::new(1, TickKind::Propose));        "6 seconds after genesis")]
@@ -1397,8 +1397,8 @@ mod tests {
 
     #[test_case(100 => (777_000, Tick::new(0, TickKind::Propose));   "long before genesis")]
     #[test_case(777 => (777_000, Tick::new(0, TickKind::Propose));   "at genesis")]
-    #[test_case(778 => (778_999, Tick::new(0, TickKind::Attest));    "1 second after genesis")]
-    #[test_case(779 => (781_000, Tick::new(0, TickKind::Aggregate)); "2 seconds after genesis")]
+    #[test_case(778 => (779_000, Tick::new(0, TickKind::Attest));    "1 second after genesis")]
+    #[test_case(779 => (779_000, Tick::new(0, TickKind::Attest));    "2 seconds after genesis")]
     #[test_case(780 => (781_000, Tick::new(0, TickKind::Aggregate)); "3 seconds after genesis")]
     #[test_case(781 => (781_000, Tick::new(0, TickKind::Aggregate)); "4 seconds after genesis")]
     #[test_case(782 => (783_000, Tick::new(1, TickKind::Propose));   "5 seconds after genesis")]
@@ -1409,10 +1409,11 @@ mod tests {
         next_tick_with_instant::<Minimal>(&Config::minimal(), time, true)
     }
 
-    // `ATTESTATION_DUE_BPS` is 3333, so the first interval is slightly shorter than a third.
-    #[test_case(Duration::from_secs(3) => Duration::from_micros(249_750))]
-    #[test_case(Config::minimal().slot_duration_ms => Duration::from_micros(499_750))]
-    #[test_case(Config::mainnet().slot_duration_ms => Duration::from_micros(999_750))]
+    // `ATTESTATION_DUE_BPS` is 3333, but durations are rounded to the nearest millisecond.
+    // The first interval is a whole third unless rounding leaves it slightly shorter.
+    #[test_case(Duration::from_secs(3) => Duration::from_millis(250))]
+    #[test_case(Config::minimal().slot_duration_ms => Duration::from_millis(500))]
+    #[test_case(Config::mainnet().slot_duration_ms => Duration::from_millis(1000))]
     #[test_case(Duration::from_secs(18) => Duration::from_micros(1_499_750))]
     fn tick_duration_with_custom_slot_duration_pre_gloas(slot_duration: Duration) -> Duration {
         let config = config_with_slot_duration(slot_duration);

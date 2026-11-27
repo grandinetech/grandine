@@ -782,9 +782,11 @@ impl RemoteBeaconNode {
 
     fn window_timeout(&self, from_bps: u64, until_bps: u64) -> Duration {
         // A due point is the tick at which a duty runs, as the spec names it, not a deadline.
-        self.chain_config
-            .slot_component_duration(until_bps.saturating_sub(from_bps))
-            .max(MIN_TIMEOUT)
+        // Due points are rounded to whole milliseconds, so the window is the gap between them.
+        let from = self.chain_config.slot_component_duration(from_bps);
+        let until = self.chain_config.slot_component_duration(until_bps);
+
+        until.saturating_sub(from).max(MIN_TIMEOUT)
     }
 
     fn endpoint(&self, path: &str) -> Result<RedactingUrl> {
@@ -2606,14 +2608,14 @@ mod tests {
         let node = test_node(ChainConfig::mainnet(), "http://localhost:5052/")?;
 
         // The pre-Gloas windows of the mainnet configuration are 3334 and 3333 basis points.
-        // Durations round down to whole milliseconds, like the spec.
+        // Durations round to the nearest millisecond, like the spec, so both are 4 seconds.
         assert_eq!(
             node.attestation_timeout(Phase::Electra),
             Duration::from_millis(4_000),
         );
         assert_eq!(
             node.aggregate_timeout(Phase::Electra),
-            Duration::from_millis(3_999),
+            Duration::from_millis(4_000),
         );
         assert_eq!(
             node.attestation_timeout(Phase::Gloas),
@@ -2656,7 +2658,7 @@ mod tests {
 
         assert_eq!(
             node.block_timeout(Phase::Electra),
-            Duration::from_millis(3_999),
+            Duration::from_millis(4_000),
         );
         assert_eq!(node.block_timeout(Phase::Gloas), Duration::from_secs(3));
         assert_eq!(
