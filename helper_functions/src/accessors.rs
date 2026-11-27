@@ -10,7 +10,7 @@ use nonzero_ext::nonzero;
 use num_integer::Roots as _;
 use pubkey_cache::PubkeyCache;
 use rc_box::ArcBox;
-use ssz::{ContiguousList, ContiguousVector, FitsInU64, Hc, SszHash as _};
+use ssz::{ContiguousList, ContiguousVector, FitsInU64, Hc, SszHash as _, SszList as _};
 use std_ext::CopyExt as _;
 use tap::{Pipe as _, TryConv as _};
 use try_from_iterator::TryFromIterator as _;
@@ -40,7 +40,7 @@ use types::{
         RelativeEpoch,
     },
     phase0::{
-        consts::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER},
+        consts::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER, ETH_TO_GWEI},
         containers::AttestationData,
         primitives::{
             CommitteeIndex, DomainType, Epoch, Gwei, H128, H256, Slot, SubnetId, ValidatorIndex,
@@ -1191,6 +1191,20 @@ pub fn get_pending_balance_to_withdraw_for_builder<P: Preset>(
         .map_err(Into::into)
 }
 
+/// [`get_builder_bid_limit`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-get_builder_bid_limit)
+///
+/// > Return the number of bids the builder may submit for each slot and parent.
+pub fn get_builder_bid_limit<P: Preset>(
+    state: &(impl PostGloasBeaconState<P> + ?Sized),
+    builder_index: BuilderIndex,
+) -> Result<u64> {
+    let balance = state.builders().get(builder_index)?.balance;
+    let pending_withdrawals_amount =
+        get_pending_balance_to_withdraw_for_builder(state, builder_index)?;
+
+    Ok(balance.saturating_sub(pending_withdrawals_amount) / ETH_TO_GWEI)
+}
+
 pub fn get_beacon_proposer_indices<P: Preset>(
     config: &Config,
     state: &impl BeaconState<P>,
@@ -1444,9 +1458,15 @@ pub fn get_upcoming_proposal_slots<'a, P: Preset>(
 
 #[cfg(test)]
 mod tests {
+    use ssz::SszListMut as _;
+    use test_case::test_case;
     use types::{
         ProposerLookahead,
         fulu::beacon_state::BeaconState as FuluBeaconState,
+        gloas::{
+            beacon_state::BeaconState as GloasBeaconState,
+            containers::{Builder, BuilderPendingPayment, BuilderPendingWithdrawal},
+        },
         phase0::{
             beacon_state::BeaconState as Phase0BeaconState,
             consts::GENESIS_EPOCH,
@@ -1674,5 +1694,48 @@ mod tests {
             get_upcoming_proposal_slots(&config, &state, &validator_indices).next(),
             None,
         );
+    }
+
+    // Each whole ETH the builder can withdraw allows one bid. Pending withdrawals and payments do
+    // not count, and the limit does not underflow once they exceed the balance.
+    #[test_case(5_500_000_000, 0, 0 => 5)]
+    #[test_case(5_500_000_000, 1_000_000_000, 500_000_000 => 4)]
+    #[test_case(1_000_000_000, 2_000_000_000, 0 => 0)]
+    #[test_case(999_999_999, 0, 0 => 0)]
+    fn test_get_builder_bid_limit(
+        balance: Gwei,
+        pending_withdrawal: Gwei,
+        pending_payment: Gwei,
+    ) -> u64 {
+        let mut state = GloasBeaconState::<Minimal>::default();
+
+        state
+            .builders
+            .push(Builder {
+                balance,
+                ..Builder::default()
+            })
+            .expect("builder registry has room");
+
+        let withdrawal = |amount| BuilderPendingWithdrawal {
+            amount,
+            builder_index: 0,
+            ..BuilderPendingWithdrawal::default()
+        };
+
+        state
+            .builder_pending_withdrawals
+            .push(withdrawal(pending_withdrawal))
+            .expect("pending withdrawal list has room");
+
+        *state
+            .builder_pending_payments
+            .get_mut(0)
+            .expect("pending payments vector is not empty") = BuilderPendingPayment {
+            withdrawal: withdrawal(pending_payment),
+            ..BuilderPendingPayment::default()
+        };
+
+        get_builder_bid_limit(&state, 0).expect("builder exists")
     }
 }

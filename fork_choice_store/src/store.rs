@@ -110,11 +110,12 @@ use crate::{
         BlockAction, BlockBalances, BlockTimeliness, BranchPoint, ChainLink,
         DataAvailabilityPolicy, DataColumnSidecarAction, DataColumnSidecarOrigin, Difference,
         DifferenceAtLocation, Differences, DissolvedDifference, ExecutionPayloadBidAction,
-        ExecutionPayloadBidOrigin, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-        LatestMessage, Location, PartialAttestationAction, PartialBlockAction, PayloadAction,
-        PayloadAttestationAction, PayloadAttestationItem, PayloadAttestationValidationError,
-        PayloadPresence, ProposerPreferencesAction, ProposerPreferencesOrigin, Score, SegmentId,
-        Storage, UnfinalizedBlock, ValidAttestation, ValidPayloadAttestation,
+        ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
+        ExecutionPayloadEnvelopeOrigin, LatestMessage, Location, PartialAttestationAction,
+        PartialBlockAction, PayloadAction, PayloadAttestationAction, PayloadAttestationItem,
+        PayloadAttestationValidationError, PayloadPresence, ProposerPreferencesAction,
+        ProposerPreferencesOrigin, Score, SegmentId, Storage, UnfinalizedBlock, ValidAttestation,
+        ValidPayloadAttestation,
     },
     segment::{Position, Segment},
     state_cache_processor::StateCacheProcessor,
@@ -125,6 +126,24 @@ use crate::{
 
 // Parent root and parent payload presence of the first block of each segment.
 type BranchChildren = StdHashSet<(H256, PayloadPresence)>;
+
+const BID_LIMIT_REACHED: &str = "the builder has reached its bid limit for this slot and parent";
+
+const BID_NOT_HIGHEST_VALUE: &str =
+    "the bid is not the highest value bid seen for the slot and parent";
+
+/// Bids accepted from one builder for a slot and parent.
+#[derive(Clone)]
+struct BuilderBids<P: Preset> {
+    /// The number of bids counted against the builder's bid limit.
+    count: u64,
+    /// The highest-value bid counted against the bid limit. Gossip validation compares new bids
+    /// with these. `None` if no bid from the builder has been counted.
+    counted: Option<Arc<SignedExecutionPayloadBid<P>>>,
+    /// The highest-value bid from the builder, including bids past its bid limit.
+    /// The proposer chooses from these.
+    best: Arc<SignedExecutionPayloadBid<P>>,
+}
 
 #[derive(Default)]
 struct SeenGossipAttestations {
@@ -295,10 +314,7 @@ pub struct Store<P: Preset, S: Storage<P>> {
         HashMap<H256, ContiguousList<KzgCommitment, P::MaxBlobCommitmentsPerBlock>>,
     >,
     accepted_gloas_data_column_sidecars: HashMap<(H256, ColumnIndex), Slot>,
-    accepted_payload_bids: HashMap<
-        Slot,
-        HashMap<(BuilderIndex, ExecutionBlockHash, H256), SignedExecutionPayloadBid<P>>,
-    >,
+    accepted_payload_bids: HashMap<Slot, BidsAtSlot<P>>,
     accepted_execution_payload_envelopes: HashSet<(Slot, H256, BuilderIndex)>,
     accepted_proposer_preferences:
         HashMap<(H256, Slot, ValidatorIndex), Arc<SignedProposerPreferences>>,
@@ -508,7 +524,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     pub fn accepted_payload_bids_at_slot(&self, slot: Slot) -> Vec<SignedExecutionPayloadBid<P>> {
         self.accepted_payload_bids
             .get(&slot)
-            .map(|bids| bids.values().cloned().collect())
+            .map(|bids| {
+                bids.values()
+                    .map(|builder_bids| builder_bids.best.as_ref().clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -518,19 +538,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.accepted_proposer_preferences.values()
     }
 
-    fn accepted_payload_bids_for_parent(
+    fn builder_bids_for_parent(
         &self,
         slot: Slot,
         parent_block_hash: ExecutionBlockHash,
         parent_block_root: H256,
-    ) -> impl Iterator<Item = &SignedExecutionPayloadBid<P>> {
+    ) -> impl Iterator<Item = &BuilderBids<P>> {
         self.accepted_payload_bids
             .get(&slot)
             .into_iter()
-            .flat_map(HashMap::values)
-            .filter(move |bid| {
-                bid.message.parent_block_hash == parent_block_hash
-                    && bid.message.parent_block_root == parent_block_root
+            .flat_map(move |bids| {
+                builder_bids_for_parent(bids, parent_block_hash, parent_block_root)
             })
     }
 
@@ -547,7 +565,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .flatten()
             .map(|envelope| &envelope.message.execution_requests);
 
-        self.accepted_payload_bids_for_parent(slot, parent_block_hash, parent_block_root)
+        self.builder_bids_for_parent(slot, parent_block_hash, parent_block_root)
+            .map(|builder_bids| builder_bids.best.as_ref())
             .filter(move |bid| {
                 // filtering out those bids whose builder is exiting or has exited, those bids may have
                 // been accepted if the bid arrived before its parent payload envelope was accepted in
@@ -2774,32 +2793,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             Error::<P>::TooManyBlobKzgCommitments { maximum, in_bid }
         );
 
-        if let Some(payload_bids) = self.accepted_payload_bids.get(&bid.slot) {
-            // > this is the first signed bid seen with a valid signature from the given builder for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)
-            if payload_bids.contains_key(&(
-                builder_index,
-                bid.parent_block_hash,
-                bid.parent_block_root,
-            )) {
-                return Ok(ExecutionPayloadBidAction::Ignore(
-                    "this is the first signed bid seen from the given builder for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)",
-                ));
-            }
-
-            // > this bid is the highest value bid seen for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)
-            if let Some(highest_bid) = self
-                .accepted_payload_bids_for_parent(
-                    bid.slot,
-                    bid.parent_block_hash,
-                    bid.parent_block_root,
-                )
-                .max_by_key(|b| b.message.value)
-                && bid.value <= highest_bid.message.value
-            {
-                return Ok(ExecutionPayloadBidAction::Ignore(
-                    "this bid is the highest value bid seen for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)",
-                ));
-            }
+        // > [IGNORE] This is the highest value bid seen for the slot and parent
+        //
+        // Repeated in `Store::apply_execution_payload_bid`.
+        if self.is_bid_value_not_highest(bid) {
+            return Ok(ExecutionPayloadBidAction::Ignore(BID_NOT_HIGHEST_VALUE));
         }
 
         let Some(parent) = self.chain_link(bid.parent_block_root) else {
@@ -2944,6 +2942,28 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         );
 
+        // > [IGNORE] The builder has not reached its bid limit for this slot and parent
+        //
+        // Repeated in `Store::apply_execution_payload_bid`, which also decides what to do with bids
+        // past the limit. Bid counts only grow, so a bid past the limit here will be past it there.
+        //
+        // > *Note*: The proposer for `bid.slot` SHOULD consider higher-value bids from a
+        // > builder for its block regardless of how many bids it has already seen from that
+        // > builder for the same slot and parent.
+        //
+        // The bid is ignored here only if it would not be kept for the proposer either.
+        // The node does not know whether it serves the proposer, so it keeps such bids regardless.
+        let builder_bids = self.builder_bids(bid);
+        let bid_limit = accessors::get_builder_bid_limit(post_gloas_state, builder_index)?;
+        let bid_count = builder_bids.map_or(0, |builder_bids| builder_bids.count);
+        let is_past_bid_limit = bid_count >= bid_limit;
+
+        if is_past_bid_limit
+            && builder_bids.is_some_and(|builder_bids| bid.value <= builder_bids.best.message.value)
+        {
+            return Ok(ExecutionPayloadBidAction::Ignore(BID_LIMIT_REACHED));
+        }
+
         // > the `bid.value` is less or equal than the builder's excess balance
         if !predicates::can_builder_cover_bid(post_gloas_state, builder_index, bid.value)? {
             return Ok(ExecutionPayloadBidAction::Ignore(
@@ -2971,13 +2991,34 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             if let Err(error) =
                 bid.verify(&self.chain_config, &state, payload_bid.signature, pubkey)
             {
+                // Deviation from the spec: a bid past the limit with an invalid signature is
+                // rejected, not ignored. `consensus-specs` checks the limit before the signature,
+                // but the signature is verified here to keep bids past the limit for the proposer.
+                // Ignoring them would let peers force signature checks without being penalized.
                 bail!(
                     error.context(Error::<P>::InvalidExecutionPayloadBidSignature { payload_bid })
                 );
             }
         }
 
-        Ok(ExecutionPayloadBidAction::Accept(payload_bid))
+        Ok(ExecutionPayloadBidAction::Accept {
+            payload_bid,
+            bid_limit,
+        })
+    }
+
+    fn builder_bids(&self, bid: &ExecutionPayloadBid<P>) -> Option<&BuilderBids<P>> {
+        self.accepted_payload_bids.get(&bid.slot)?.get(&(
+            bid.builder_index,
+            bid.parent_block_hash,
+            bid.parent_block_root,
+        ))
+    }
+
+    fn is_bid_value_not_highest(&self, bid: &ExecutionPayloadBid<P>) -> bool {
+        self.accepted_payload_bids
+            .get(&bid.slot)
+            .is_some_and(|bids| is_bid_value_not_highest(bids, bid))
     }
 
     pub fn validate_proposer_preferences(
@@ -5442,19 +5483,22 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.blob_cache.insert(blob_sidecar);
     }
 
-    pub fn apply_execution_payload_bid(&mut self, payload_bid: Arc<SignedExecutionPayloadBid<P>>) {
-        let accepted_bids = self
+    /// Applies a bid that passed [`Store::validate_execution_payload_bid`].
+    ///
+    /// Bids are validated in parallel against snapshots of the store, but applied one at a time.
+    /// Checks that depend on bids applied earlier are repeated here, so that the outcome is the
+    /// same as if the bids had been validated in the order they are applied.
+    pub fn apply_execution_payload_bid(
+        &mut self,
+        payload_bid: Arc<SignedExecutionPayloadBid<P>>,
+        bid_limit: u64,
+    ) -> ExecutionPayloadBidOutcome {
+        let bids = self
             .accepted_payload_bids
             .entry(payload_bid.message.slot)
             .or_default();
 
-        let key = (
-            payload_bid.message.builder_index,
-            payload_bid.message.parent_block_hash,
-            payload_bid.message.parent_block_root,
-        );
-
-        accepted_bids.insert(key, Arc::unwrap_or_clone(payload_bid));
+        apply_payload_bid(bids, payload_bid, bid_limit)
     }
 
     pub fn apply_proposer_preferences(
@@ -7977,4 +8021,206 @@ fn is_builder_exiting<P: Preset>(
 
         pubkey == builder.pubkey && source_address == builder.execution_address
     })
+}
+
+type BidsAtSlot<P> = HashMap<(BuilderIndex, ExecutionBlockHash, H256), BuilderBids<P>>;
+
+fn builder_bids_for_parent<P: Preset>(
+    bids: &BidsAtSlot<P>,
+    parent_block_hash: ExecutionBlockHash,
+    parent_block_root: H256,
+) -> impl Iterator<Item = &BuilderBids<P>> {
+    bids.iter()
+        .filter(
+            move |((_, bid_parent_block_hash, bid_parent_block_root), _)| {
+                *bid_parent_block_hash == parent_block_hash
+                    && *bid_parent_block_root == parent_block_root
+            },
+        )
+        .map(|(_, builder_bids)| builder_bids)
+}
+
+/// > [IGNORE] This is the highest value bid seen for the slot and parent
+///
+/// Only bids counted against a bid limit are compared, like in `consensus-specs`.
+/// Bids kept only for the proposer are not.
+fn is_bid_value_not_highest<P: Preset>(bids: &BidsAtSlot<P>, bid: &ExecutionPayloadBid<P>) -> bool {
+    builder_bids_for_parent(bids, bid.parent_block_hash, bid.parent_block_root)
+        .filter_map(|builder_bids| builder_bids.counted.as_ref())
+        .map(|counted| counted.message.value)
+        .max()
+        .is_some_and(|highest_value| bid.value <= highest_value)
+}
+
+/// See [`Store::apply_execution_payload_bid`].
+fn apply_payload_bid<P: Preset>(
+    bids: &mut BidsAtSlot<P>,
+    payload_bid: Arc<SignedExecutionPayloadBid<P>>,
+    bid_limit: u64,
+) -> ExecutionPayloadBidOutcome {
+    let bid = &payload_bid.message;
+
+    // > [IGNORE] This is the highest value bid seen for the slot and parent
+    if is_bid_value_not_highest(bids, bid) {
+        return ExecutionPayloadBidOutcome::Ignored(BID_NOT_HIGHEST_VALUE);
+    }
+
+    let key = (
+        bid.builder_index,
+        bid.parent_block_hash,
+        bid.parent_block_root,
+    );
+
+    let Some(builder_bids) = bids.get_mut(&key) else {
+        // > [IGNORE] The builder has not reached its bid limit for this slot and parent
+        let (count, counted, outcome) = if bid_limit > 0 {
+            (
+                1,
+                Some(payload_bid.clone_arc()),
+                ExecutionPayloadBidOutcome::Accepted,
+            )
+        } else {
+            (
+                0,
+                None,
+                ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED),
+            )
+        };
+
+        let builder_bids = BuilderBids {
+            count,
+            counted,
+            best: payload_bid,
+        };
+
+        bids.insert(key, builder_bids);
+
+        return outcome;
+    };
+
+    // > [IGNORE] The builder has not reached its bid limit for this slot and parent
+    //
+    // > A bid past the builder's bid limit is still ignored for gossip,
+    // > so the proposer does not forward it.
+    if builder_bids.count >= bid_limit {
+        if bid.value <= builder_bids.best.message.value {
+            return ExecutionPayloadBidOutcome::Ignored(BID_LIMIT_REACHED);
+        }
+
+        builder_bids.best = payload_bid;
+
+        return ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED);
+    }
+
+    // > Count this bid and update the highest-value bid for this slot/parent
+    //
+    // Bids are only kept for the proposer once the limit is reached, so `best` is normally the
+    // highest counted bid, which this one exceeds. Values are compared anyway to be safe.
+    builder_bids.count = builder_bids.count.saturating_add(1);
+
+    if bid.value > builder_bids.best.message.value {
+        builder_bids.best = payload_bid.clone_arc();
+    }
+
+    builder_bids.counted = Some(payload_bid);
+
+    ExecutionPayloadBidOutcome::Accepted
+}
+
+#[cfg(test)]
+mod payload_bid_tests {
+    use types::{gloas::containers::ExecutionPayloadBid, preset::Minimal};
+
+    use super::*;
+
+    const PARENT_BLOCK_HASH: ExecutionBlockHash = H256::repeat_byte(1);
+    const PARENT_BLOCK_ROOT: H256 = H256::repeat_byte(2);
+
+    fn bid(builder_index: BuilderIndex, value: Gwei) -> Arc<SignedExecutionPayloadBid<Minimal>> {
+        Arc::new(SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid {
+                builder_index,
+                parent_block_hash: PARENT_BLOCK_HASH,
+                parent_block_root: PARENT_BLOCK_ROOT,
+                value,
+                ..ExecutionPayloadBid::default()
+            },
+            ..SignedExecutionPayloadBid::default()
+        })
+    }
+
+    fn best_value(bids: &BidsAtSlot<Minimal>, builder_index: BuilderIndex) -> Option<Gwei> {
+        bids.get(&(builder_index, PARENT_BLOCK_HASH, PARENT_BLOCK_ROOT))
+            .map(|builder_bids| builder_bids.best.message.value)
+    }
+
+    // Bids validated concurrently may be applied in any order. A lower bid validated before a
+    // higher one was applied must not be counted or replace it.
+    #[test]
+    fn lower_bid_applied_after_higher_one_is_ignored() {
+        let mut bids = BidsAtSlot::default();
+
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 20), 32),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 10), 32),
+            ExecutionPayloadBidOutcome::Ignored(BID_NOT_HIGHEST_VALUE),
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(1, 15), 32),
+            ExecutionPayloadBidOutcome::Ignored(BID_NOT_HIGHEST_VALUE),
+        );
+        assert_eq!(best_value(&bids, 0), Some(20));
+        assert_eq!(best_value(&bids, 1), None);
+    }
+
+    // Bids that every validation passed against the same count must not exceed the limit.
+    #[test]
+    fn bids_past_the_limit_are_kept_for_the_proposer_but_not_counted() {
+        let mut bids = BidsAtSlot::default();
+
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 1), 2),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 2), 2),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 5), 2),
+            ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED),
+        );
+        assert_eq!(best_value(&bids, 0), Some(5));
+
+        // Lower bids past the limit do not replace the kept bid.
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 4), 2),
+            ExecutionPayloadBidOutcome::Ignored(BID_LIMIT_REACHED),
+        );
+        assert_eq!(best_value(&bids, 0), Some(5));
+
+        // The kept bid is not counted, so other builders only have to beat the counted bids.
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(1, 3), 2),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+    }
+
+    #[test]
+    fn builder_without_bid_limit_has_its_bid_kept_for_the_proposer() {
+        let mut bids = BidsAtSlot::default();
+
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 0), 0),
+            ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED),
+        );
+        assert_eq!(best_value(&bids, 0), Some(0));
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(1, 0), 1),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+    }
 }
