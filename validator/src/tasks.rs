@@ -272,6 +272,13 @@ impl<P: Preset, W: Wait + Sync> PrefetchSyncCommitteeDutiesTask<P, W> {
             return;
         }
 
+        // Skipped while an earlier slot's task is still running, so subscriptions are only sent by
+        // the task that fetched the duties they come from.
+        let Some(guard) = own_sync_committee_members.start_prefetch() else {
+            drop(wait_group);
+            return;
+        };
+
         for period in OwnSyncCommitteeMembers::periods_to_prefetch::<P>(current_epoch) {
             if let Err(error) = own_sync_committee_members
                 .init_at_period(&chain_config, &beacon_nodes, period, &validator_indices)
@@ -302,6 +309,8 @@ impl<P: Preset, W: Wait + Sync> PrefetchSyncCommitteeDutiesTask<P, W> {
             }
         }
 
+        // Released before the wait group, so a task started once it is done finds the lock free.
+        drop(guard);
         drop(wait_group);
     }
 }

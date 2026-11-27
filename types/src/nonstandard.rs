@@ -152,7 +152,7 @@ pub enum AttestationEpoch {
     Current,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SyncCommitteeEpoch {
     Current,
     Next,
