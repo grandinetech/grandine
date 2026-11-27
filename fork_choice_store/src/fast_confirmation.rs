@@ -1,4 +1,4 @@
-//! [Fast Confirmation Rule](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md)
+//! [Fast Confirmation Rule](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md)
 //!
 //! Functions in this module follow the specification closely.
 //! Function names omit the `get_` prefix as is customary elsewhere in Grandine.
@@ -10,15 +10,19 @@
 //! fork choice store, and the support of all blocks in the canonical chain under any other balances
 //! is computed in a single pass over latest messages. See [`CanonicalSupport`].
 
-use core::cell::{OnceCell, RefCell};
+use core::{
+    cell::{OnceCell, RefCell},
+    fmt::Debug,
+    slice::SliceIndex,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
 };
 
-use anyhow::{Result, anyhow};
-use arithmetic::{NonZeroExt as _, U64Ext as _};
+use anyhow::{Result, anyhow, ensure};
+use arithmetic::U64Ext as _;
 use bitvec::vec::BitVec;
 use hash_hasher::HashedMap;
 use helper_functions::{accessors, misc, predicates};
@@ -39,18 +43,16 @@ use crate::{
     store::Store,
 };
 
-/// Per mille value added to the estimate of the committee weight across a range of slots
-/// spanning an epoch boundary that does not cover a full epoch.
-const COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR: u64 = 5;
-
 /// Debug builds and builds with the `fast-confirmation-cross-check` feature (which includes all
-/// tests of `fork_choice_control`) compare attestation scores with a literal implementation of
-/// [`get_attestation_score`] when there are at most this many validators.
+/// tests of `fork_choice_control`) compare attestation scores and committee weights with literal
+/// implementations of [`get_attestation_score`] and [`compute_committee_weight_between_slots`]
+/// when there are at most this many validators.
 ///
-/// [`get_attestation_score`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fork-choice.md#get_attestation_score
+/// [`get_attestation_score`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md#get_attestation_score
+/// [`compute_committee_weight_between_slots`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_committee_weight_between_slots
 const MAX_VALIDATORS_TO_CROSS_CHECK: usize = 1 << 14;
 
-/// [`FastConfirmationStore`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#fastconfirmationstore)
+/// [`FastConfirmationStore`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#fastconfirmationstore)
 ///
 /// Unlike in `consensus-specs`, this does not contain the fork choice [`Store`].
 /// It is stored in [`Store`] instead.
@@ -65,7 +67,7 @@ pub struct FastConfirmationStore {
 }
 
 impl FastConfirmationStore {
-    /// [`get_fast_confirmation_store`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_fast_confirmation_store)
+    /// [`get_fast_confirmation_store`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_fast_confirmation_store)
     #[must_use]
     pub const fn new(finalized_checkpoint: Checkpoint) -> Self {
         Self {
@@ -78,7 +80,7 @@ impl FastConfirmationStore {
         }
     }
 
-    /// [`update_fast_confirmation_variables`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#update_fast_confirmation_variables)
+    /// [`update_fast_confirmation_variables`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#update_fast_confirmation_variables)
     pub(crate) fn update_variables<P: Preset, S: Storage<P>>(&mut self, store: &Store<P, S>) {
         let current_slot = store.slot();
 
@@ -100,7 +102,7 @@ impl FastConfirmationStore {
         }
     }
 
-    /// [`get_latest_confirmed`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_latest_confirmed)
+    /// [`get_latest_confirmed`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_latest_confirmed)
     pub(crate) fn latest_confirmed<P: Preset, S: Storage<P>>(
         &self,
         store: &Store<P, S>,
@@ -165,7 +167,7 @@ impl FastConfirmationStore {
     /// Conditions 1 and 2 of the revert step in [`get_latest_confirmed`].
     /// Unlike condition 3, these are cheap enough to check in the mutator thread.
     ///
-    /// [`get_latest_confirmed`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_latest_confirmed
+    /// [`get_latest_confirmed`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_latest_confirmed
     pub(crate) fn is_confirmed_root_outdated<P: Preset, S: Storage<P>>(
         &self,
         store: &Store<P, S>,
@@ -180,7 +182,7 @@ impl FastConfirmationStore {
             || !is_ancestor(store, store.head().block_root, self.confirmed_root)?)
     }
 
-    /// [`get_restart_resilient_confirmed_root`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_restart_resilient_confirmed_root)
+    /// [`get_restart_resilient_confirmed_root`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_restart_resilient_confirmed_root)
     ///
     /// `root_before_restart` is the result of `get_root_confirmed_before_restart`.
     pub(crate) fn restart_resilient_confirmed_root<P: Preset, S: Storage<P>>(
@@ -217,7 +219,7 @@ impl FastConfirmationStore {
         Ok(root_before_restart)
     }
 
-    /// [`find_latest_confirmed_descendant`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#find_latest_confirmed_descendant)
+    /// [`find_latest_confirmed_descendant`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#find_latest_confirmed_descendant)
     fn find_latest_confirmed_descendant<P: Preset, S: Storage<P>>(
         &self,
         context: &Context<P, S>,
@@ -327,7 +329,7 @@ impl FastConfirmationStore {
         Ok(confirmed_root)
     }
 
-    /// [`is_confirmed_chain_safe`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#is_confirmed_chain_safe)
+    /// [`is_confirmed_chain_safe`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#is_confirmed_chain_safe)
     fn is_confirmed_chain_safe<P: Preset, S: Storage<P>>(
         &self,
         context: &Context<P, S>,
@@ -455,14 +457,22 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
             })
     }
 
+    /// Whether optimized computations should be compared with literal implementations.
+    fn should_cross_check(&self) -> bool {
+        cfg!(any(
+            debug_assertions,
+            feature = "fast-confirmation-cross-check",
+        )) && self.store.latest_messages().len() <= MAX_VALIDATORS_TO_CROSS_CHECK
+    }
+
     fn is_canonical(&self, block_root: H256) -> Result<bool> {
         is_ancestor(self.store, self.head, block_root)
     }
 
     /// [`get_previous_balance_source`] and [`get_current_balance_source`].
     ///
-    /// [`get_previous_balance_source`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_previous_balance_source
-    /// [`get_current_balance_source`]:  https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_current_balance_source
+    /// [`get_previous_balance_source`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_previous_balance_source
+    /// [`get_current_balance_source`]:  https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_current_balance_source
     fn balance_source(&self, checkpoint: Checkpoint) -> Result<Rc<BalanceSource<P>>> {
         if let Some(balance_source) = self.balance_sources.borrow().get(&checkpoint) {
             return Ok(Rc::clone(balance_source));
@@ -487,7 +497,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(balance_source)
     }
 
-    /// [`get_pulled_up_head_state`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_pulled_up_head_state)
+    /// [`get_pulled_up_head_state`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_pulled_up_head_state)
     fn pulled_up_head_state(&self) -> Result<Rc<BalanceSource<P>>> {
         if let Some(balance_source) = self.pulled_up_head_state.get() {
             return Ok(Rc::clone(balance_source));
@@ -516,7 +526,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         ))
     }
 
-    /// [`get_slot_committee`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_slot_committee)
+    /// [`get_slot_committee`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_slot_committee)
     ///
     /// `consensus-specs` uses the head state as the shuffling source for all slots.
     /// The head state can only be used to compute committees for epochs adjacent to its own.
@@ -630,11 +640,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
                 .support_at(block_slot(store, block_root)?)
         };
 
-        if cfg!(any(
-            debug_assertions,
-            feature = "fast-confirmation-cross-check",
-        )) && store.latest_messages().len() <= MAX_VALIDATORS_TO_CROSS_CHECK
-        {
+        if self.should_cross_check() {
             assert_eq!(
                 attestation_score,
                 self.attestation_score_by_iteration(balance_source, block_root)?,
@@ -682,14 +688,15 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(support)
     }
 
-    /// [`get_node_support_between_slots`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_node_support_between_slots)
+    /// [`get_node_support_between_slots`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_node_support_between_slots)
     ///
-    /// `node_payload_status` is only compared after Gloas.
+    /// All `nodes` passed by the Fast Confirmation Rule share the root `node_root`.
+    /// `node_payload_statuses` are their payload statuses. They are only compared after Gloas.
     fn node_support_between_slots(
         &self,
         balance_source: &BalanceSource<P>,
         node_root: H256,
-        node_payload_status: Option<PayloadPresence>,
+        node_payload_statuses: Option<&[PayloadPresence]>,
         start_slot: Slot,
         end_slot: Slot,
     ) -> Result<Gwei> {
@@ -707,8 +714,9 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
                 continue;
             }
 
-            if let Some(node_payload_status) = node_payload_status
-                && supported_payload_status(self.store, latest_message)? != node_payload_status
+            if let Some(node_payload_statuses) = node_payload_statuses
+                && !node_payload_statuses
+                    .contains(&supported_payload_status(self.store, latest_message)?)
             {
                 continue;
             }
@@ -719,7 +727,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(support)
     }
 
-    /// [`get_equivocation_score`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_equivocation_score)
+    /// [`get_equivocation_score`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_equivocation_score)
     fn equivocation_score(
         &self,
         balance_source: &BalanceSource<P>,
@@ -746,38 +754,238 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
             );
         }
 
-        let state = &balance_source.state;
-        let epoch = accessors::get_current_epoch(state);
-        let validators = state.validators();
-        let mut equivocating_balance: Gwei = 0;
+        // Slashed validators are deliberately not excluded. See `consensus-specs`.
+        try_sum(
+            committee_equivocators
+                .into_iter()
+                .map(|validator_index| balance_source.active_effective_balance(validator_index)),
+        )
+    }
 
-        for validator_index in committee_equivocators {
+    /// [`compute_committee_weight_between_slots`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_committee_weight_between_slots)
+    ///
+    /// `consensus-specs` collects the participants of all slots in the range into a set.
+    /// This implementation sums weights of slots cached in the [`BalanceSource`] instead.
+    /// A validator is assigned to exactly one slot in each epoch it is active in, so committees in
+    /// a single epoch never overlap. A range that does not cover a full epoch spans at most two
+    /// epochs. The weight of validators assigned to slots in the range in both of them is
+    /// subtracted to count each validator once.
+    fn compute_committee_weight_between_slots(
+        &self,
+        balance_source: &BalanceSource<P>,
+        start_slot: Slot,
+        end_slot: Slot,
+    ) -> Result<Gwei> {
+        // > Sanity check
+        if start_slot > end_slot {
+            return Ok(0);
+        }
+
+        // > If an entire epoch is covered by the range, return the total active balance
+        if is_full_validator_set_covered::<P>(start_slot, end_slot)? {
+            return Ok(balance_source.total_active_balance());
+        }
+
+        let start_epoch = misc::compute_epoch_at_slot::<P>(start_slot);
+        let end_epoch = misc::compute_epoch_at_slot::<P>(end_slot);
+        let start_offset = slot_offset::<P>(start_slot)?;
+        let end_offset = slot_offset::<P>(end_slot)?;
+
+        // > Get indices of validators assigned to committees between the slots
+        //
+        // > Sort out validators not active in the view of a balance source
+        //
+        // Validators missing from the balance source are treated as inactive.
+        // Slashed validators are deliberately not excluded, like in `get_total_balance`.
+        let total_balance = if start_epoch == end_epoch {
+            let slot_weights = self.slot_weights(balance_source, start_epoch)?;
+            try_sum(
+                slot_range(&slot_weights, start_offset..=end_offset)?
+                    .iter()
+                    .copied()
+                    .map(Ok),
+            )?
+        } else {
+            // A range spanning more than two epochs covers the whole epoch between them.
+            ensure!(
+                end_epoch == start_epoch.try_add(1)?,
+                "range of slots that does not cover a full epoch spans more than two epochs \
+                 (start_slot: {start_slot}, end_slot: {end_slot})",
+            );
+
+            let start_epoch_weights = self.slot_weights(balance_source, start_epoch)?;
+            let end_epoch_weights = self.slot_weights(balance_source, end_epoch)?;
+            let overlap_weights = self.overlap_weights(balance_source, start_epoch)?;
+
+            let start_epoch_weight = try_sum(
+                slot_range(&start_epoch_weights, start_offset..)?
+                    .iter()
+                    .copied()
+                    .map(Ok),
+            )?;
+
+            let end_epoch_weight = try_sum(
+                slot_range(&end_epoch_weights, ..=end_offset)?
+                    .iter()
+                    .copied()
+                    .map(Ok),
+            )?;
+
+            let overlap_weight = try_sum(
+                slot_range(&overlap_weights, start_offset..)?
+                    .iter()
+                    .map(|row| try_sum(slot_range(row, ..=end_offset)?.iter().copied().map(Ok))),
+            )?;
+
+            start_epoch_weight
+                .try_add(end_epoch_weight)?
+                .try_sub(overlap_weight)?
+        };
+
+        // > Return total balance of the participants
+        //
+        // `get_total_balance` returns at least `EFFECTIVE_BALANCE_INCREMENT`.
+        let committee_weight = total_balance.max(P::EFFECTIVE_BALANCE_INCREMENT.get());
+
+        if self.should_cross_check() {
+            assert_eq!(
+                committee_weight,
+                self.committee_weight_by_iteration(balance_source, start_slot, end_slot)?,
+                "committee weight should match iterative computation \
+                 (start_slot: {start_slot}, end_slot: {end_slot})",
+            );
+        }
+
+        Ok(committee_weight)
+    }
+
+    /// Literal implementation of [`compute_committee_weight_between_slots`] for ranges that do not
+    /// cover a full epoch.
+    ///
+    /// [`compute_committee_weight_between_slots`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_committee_weight_between_slots
+    fn committee_weight_by_iteration(
+        &self,
+        balance_source: &BalanceSource<P>,
+        start_slot: Slot,
+        end_slot: Slot,
+    ) -> Result<Gwei> {
+        let participants = self.participants_between_slots(start_slot, end_slot)?;
+        let state = &balance_source.state;
+        let current_epoch = accessors::get_current_epoch(state);
+        let validators = state.validators();
+        let mut total_balance: Gwei = 0;
+
+        for validator_index in participants {
             let Ok(validator) = validators.partial_validator(validator_index) else {
                 continue;
             };
 
-            // Slashed validators are deliberately not excluded. See `consensus-specs`.
-            if predicates::is_active_validator(validator, epoch) {
-                equivocating_balance =
-                    equivocating_balance.try_add(validators.effective_balance(validator_index)?)?;
+            if predicates::is_active_validator(validator, current_epoch) {
+                total_balance =
+                    total_balance.try_add(validators.effective_balance(validator_index)?)?;
             }
         }
 
-        Ok(equivocating_balance)
+        Ok(total_balance.max(P::EFFECTIVE_BALANCE_INCREMENT.get()))
     }
 
-    /// [`compute_adversarial_weight`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#compute_adversarial_weight)
+    /// Weights of committees in each slot of `epoch`, weighed by `balance_source`.
+    fn slot_weights(&self, balance_source: &BalanceSource<P>, epoch: Epoch) -> Result<Rc<[Gwei]>> {
+        if let Some(slot_weights) = balance_source.slot_weights.borrow().get(&epoch) {
+            return Ok(Rc::clone(slot_weights));
+        }
+
+        let slot_weights = misc::slots_in_epoch::<P>(epoch)?
+            .map(|slot| {
+                try_sum(
+                    self.slot_committee(slot)?
+                        .into_iter()
+                        .map(|validator_index| {
+                            balance_source.active_effective_balance(validator_index)
+                        }),
+                )
+            })
+            .collect::<Result<Rc<[_]>>>()?;
+
+        balance_source
+            .slot_weights
+            .borrow_mut()
+            .insert(epoch, Rc::clone(&slot_weights));
+
+        Ok(slot_weights)
+    }
+
+    /// Weights of validators assigned to committees in both `epoch` and the next epoch,
+    /// weighed by `balance_source`.
+    ///
+    /// The weight of validators assigned to slot `i` of `epoch` and slot `j` of the next epoch
+    /// (both relative to the start of their epochs) is in row `i` and column `j`.
+    fn overlap_weights(
+        &self,
+        balance_source: &BalanceSource<P>,
+        epoch: Epoch,
+    ) -> Result<OverlapWeights> {
+        if let Some(overlap_weights) = balance_source.overlap_weights.borrow().get(&epoch) {
+            return Ok(Rc::clone(overlap_weights));
+        }
+
+        // Validators missing from the balance source are inactive, so they need no offsets.
+        let mut next_epoch_offsets = vec![None; balance_source.state.validators().len_usize()];
+
+        for (offset, slot) in misc::slots_in_epoch::<P>(epoch.try_add(1)?)?.enumerate() {
+            let offset = u16::try_from(offset)?;
+
+            for validator_index in self.slot_committee(slot)? {
+                if let Some(entry) = usize::try_from(validator_index)
+                    .ok()
+                    .and_then(|index| next_epoch_offsets.get_mut(index))
+                {
+                    *entry = Some(offset);
+                }
+            }
+        }
+
+        let overlap_weights = misc::slots_in_epoch::<P>(epoch)?
+            .map(|slot| {
+                let mut row = vec![0; P::SlotsPerEpoch::USIZE].into_boxed_slice();
+
+                for validator_index in self.slot_committee(slot)? {
+                    let Some(Some(next_epoch_offset)) = usize::try_from(validator_index)
+                        .ok()
+                        .and_then(|index| next_epoch_offsets.get(index))
+                    else {
+                        continue;
+                    };
+
+                    let weight = row
+                        .get_mut(usize::from(*next_epoch_offset))
+                        .ok_or_else(|| anyhow!("slot offset is out of range"))?;
+
+                    *weight = weight
+                        .try_add(balance_source.active_effective_balance(validator_index)?)?;
+                }
+
+                Ok(row)
+            })
+            .collect::<Result<Rc<[_]>>>()?;
+
+        balance_source
+            .overlap_weights
+            .borrow_mut()
+            .insert(epoch, Rc::clone(&overlap_weights));
+
+        Ok(overlap_weights)
+    }
+
+    /// [`compute_adversarial_weight`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_adversarial_weight)
     fn compute_adversarial_weight(
         &self,
         balance_source: &BalanceSource<P>,
         start_slot: Slot,
         end_slot: Slot,
     ) -> Result<Gwei> {
-        let maximum_weight = estimate_committee_weight_between_slots::<P>(
-            balance_source.total_active_balance(),
-            start_slot,
-            end_slot,
-        )?;
+        let maximum_weight =
+            self.compute_committee_weight_between_slots(balance_source, start_slot, end_slot)?;
 
         let max_adversarial_weight = (maximum_weight / 100)
             .try_mul(self.store.chain_config().confirmation_byzantine_threshold)?;
@@ -788,7 +996,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(max_adversarial_weight.saturating_sub(equivocation_score))
     }
 
-    /// [`get_adversarial_weight`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_adversarial_weight)
+    /// [`get_adversarial_weight`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_adversarial_weight)
     fn adversarial_weight(
         &self,
         balance_source: &BalanceSource<P>,
@@ -809,7 +1017,8 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         self.compute_adversarial_weight(balance_source, start_slot, end_slot)
     }
 
-    /// [`compute_empty_slot_support_discount`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#compute_empty_slot_support_discount)
+    /// [`compute_empty_slot_support_discount`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_empty_slot_support_discount)
+    /// and its [Gloas modification](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/fast-confirmation.md#modified-compute_empty_slot_support_discount).
     fn compute_empty_slot_support_discount(
         &self,
         balance_source: &BalanceSource<P>,
@@ -827,14 +1036,17 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         let last_empty_slot = block.slot().try_sub(1)?;
 
         // > Discount votes supporting the parent block if they are from the committees of empty slots
-        let parent_payload_status = block
-            .is_post_gloas()
-            .then_some(block.parent_payload_presence);
+        //
+        // After Gloas, direct support for the parent node (full or empty) is counted together
+        // with support for the pending node of the parent block.
+        let parent_payload_statuses = [PayloadPresence::Pending, block.parent_payload_presence];
 
         let parent_support_in_empty_slots = self.node_support_between_slots(
             balance_source,
             block.parent_root(),
-            parent_payload_status,
+            block
+                .is_post_gloas()
+                .then_some(parent_payload_statuses.as_slice()),
             first_empty_slot,
             last_empty_slot,
         )?;
@@ -846,7 +1058,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(parent_support_in_empty_slots.saturating_sub(adversarial_weight))
     }
 
-    /// [`compute_safety_threshold`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#compute_safety_threshold)
+    /// [`compute_safety_threshold`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_safety_threshold)
     fn compute_safety_threshold(
         &self,
         balance_source: &BalanceSource<P>,
@@ -857,8 +1069,8 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         let parent_slot = block_slot(store, block.parent_root())?;
         let proposer_score = balance_source.proposer_score(store);
 
-        let maximum_support = estimate_committee_weight_between_slots::<P>(
-            balance_source.total_active_balance(),
+        let maximum_support = self.compute_committee_weight_between_slots(
+            balance_source,
             parent_slot.try_add(1)?,
             store.slot().saturating_sub(1),
         )?;
@@ -867,16 +1079,25 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
             self.compute_empty_slot_support_discount(balance_source, block_root)?;
         let adversarial_weight = self.adversarial_weight(balance_source, block_root)?;
 
+        // > With precise committee weight computation
+        // > support_discount must never exceed maximum_support
+        ensure!(
+            support_discount <= maximum_support,
+            "support discount exceeds maximum support \
+             (block_root: {block_root:?}, support_discount: {support_discount}, \
+             maximum_support: {maximum_support})",
+        );
+
         // > Return (maximum_support + proposer_score - support_discount) // 2 + adversarial_weight
-        // > with an underflow guard
         let total = maximum_support
             .try_add(proposer_score)?
-            .try_add(adversarial_weight.try_mul(2)?)?;
+            .try_add(adversarial_weight.try_mul(2)?)?
+            .try_sub(support_discount)?;
 
-        Ok(total.saturating_sub(support_discount) / 2)
+        Ok(total / 2)
     }
 
-    /// [`is_one_confirmed`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#is_one_confirmed)
+    /// [`is_one_confirmed`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#is_one_confirmed)
     fn is_one_confirmed(
         &self,
         balance_source: &BalanceSource<P>,
@@ -895,7 +1116,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
 
     // FFG helpers
 
-    /// [`get_current_target_score`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_current_target_score)
+    /// [`get_current_target_score`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_current_target_score)
     fn current_target_score(&self, state: &BalanceSource<P>) -> Result<Gwei> {
         let store = self.store;
         let target = current_target(store, self.head)?;
@@ -929,7 +1150,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(target_support)
     }
 
-    /// [`compute_honest_ffg_support_for_current_target`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#compute_honest_ffg_support_for_current_target)
+    /// [`compute_honest_ffg_support_for_current_target`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#compute_honest_ffg_support_for_current_target)
     fn compute_honest_ffg_support_for_current_target(&self) -> Result<Gwei> {
         if let Some(honest_ffg_support) = self.honest_ffg_support.get() {
             return Ok(*honest_ffg_support);
@@ -947,8 +1168,8 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         let ffg_support_for_checkpoint = self.current_target_score(&balance_source)?;
 
         // > Compute the total FFG weight up to, but excluding, the current slot
-        let ffg_weight_till_now = estimate_committee_weight_between_slots::<P>(
-            total_active_balance,
+        let ffg_weight_till_now = self.compute_committee_weight_between_slots(
+            &balance_source,
             current_epoch_start_slot,
             previous_slot,
         )?;
@@ -972,7 +1193,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(*self.honest_ffg_support.get_or_init(|| honest_ffg_support))
     }
 
-    /// [`will_no_conflicting_checkpoint_be_justified`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#will_no_conflicting_checkpoint_be_justified)
+    /// [`will_no_conflicting_checkpoint_be_justified`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#will_no_conflicting_checkpoint_be_justified)
     fn will_no_conflicting_checkpoint_be_justified(&self) -> Result<bool> {
         // > If the target is unrealized justified then no conflicting checkpoint can be justified
         if current_target(self.store, self.head)? == self.store.unrealized_justified_checkpoint() {
@@ -985,7 +1206,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(honest_ffg_support.try_mul(3)? > total_active_balance)
     }
 
-    /// [`will_current_target_be_justified`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#will_current_target_be_justified)
+    /// [`will_current_target_be_justified`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#will_current_target_be_justified)
     fn will_current_target_be_justified(&self) -> Result<bool> {
         let total_active_balance = self.pulled_up_head_state()?.total_active_balance();
         let honest_ffg_support = self.compute_honest_ffg_support_for_current_target()?;
@@ -993,6 +1214,9 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         Ok(honest_ffg_support.try_mul(3)? >= total_active_balance.try_mul(2)?)
     }
 }
+
+/// See [`Context::overlap_weights`].
+type OverlapWeights = Rc<[Box<[Gwei]>]>;
 
 /// A state whose validator balances are used to weigh votes.
 struct BalanceSource<P: Preset> {
@@ -1002,6 +1226,10 @@ struct BalanceSource<P: Preset> {
     active_balances: Arc<[Gwei]>,
     proposer_score: OnceCell<Gwei>,
     canonical_support: OnceCell<CanonicalSupport>,
+    // See `Context::slot_weights`.
+    slot_weights: RefCell<BTreeMap<Epoch, Rc<[Gwei]>>>,
+    // See `Context::overlap_weights`.
+    overlap_weights: RefCell<BTreeMap<Epoch, OverlapWeights>>,
 }
 
 impl<P: Preset> BalanceSource<P> {
@@ -1011,7 +1239,33 @@ impl<P: Preset> BalanceSource<P> {
             active_balances,
             proposer_score: OnceCell::new(),
             canonical_support: OnceCell::new(),
+            slot_weights: RefCell::new(BTreeMap::new()),
+            overlap_weights: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// Returns the effective balance of a validator if it is active, including slashed validators.
+    ///
+    /// Validators missing from the state are treated as inactive.
+    fn active_effective_balance(&self, validator_index: ValidatorIndex) -> Result<Gwei> {
+        // Most validators are active and unslashed. Looking them up in the state is much slower.
+        let balance = self.balance(validator_index);
+
+        if balance > 0 {
+            return Ok(balance);
+        }
+
+        let validators = self.state.validators();
+
+        let Ok(validator) = validators.partial_validator(validator_index) else {
+            return Ok(0);
+        };
+
+        if !predicates::is_active_validator(validator, accessors::get_current_epoch(&self.state)) {
+            return Ok(0);
+        }
+
+        Ok(validators.effective_balance(validator_index)?)
     }
 
     /// Returns the balance of a validator if it is active and unslashed.
@@ -1202,7 +1456,7 @@ fn is_ancestor<P: Preset, S: Storage<P>>(
     Ok(ancestor(store, descendant_root, block_slot(store, ancestor_root)?)? == ancestor_root)
 }
 
-/// [`get_checkpoint_for_block`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_checkpoint_for_block)
+/// [`get_checkpoint_for_block`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_checkpoint_for_block)
 fn checkpoint_for_block<P: Preset, S: Storage<P>>(
     store: &Store<P, S>,
     block_root: H256,
@@ -1216,12 +1470,12 @@ fn checkpoint_for_block<P: Preset, S: Storage<P>>(
     Ok(Checkpoint { epoch, root })
 }
 
-/// [`get_current_target`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_current_target)
+/// [`get_current_target`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_current_target)
 fn current_target<P: Preset, S: Storage<P>>(store: &Store<P, S>, head: H256) -> Result<Checkpoint> {
     checkpoint_for_block(store, head, store.current_epoch())
 }
 
-/// [`get_ancestor_roots`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_ancestor_roots)
+/// [`get_ancestor_roots`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_ancestor_roots)
 fn ancestor_roots<P: Preset, S: Storage<P>>(
     store: &Store<P, S>,
     block_root: H256,
@@ -1250,7 +1504,7 @@ fn ancestor_roots<P: Preset, S: Storage<P>>(
 
 /// `block_should_be_finalized` from [`get_restart_resilient_confirmed_root`].
 ///
-/// [`get_restart_resilient_confirmed_root`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_restart_resilient_confirmed_root
+/// [`get_restart_resilient_confirmed_root`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#get_restart_resilient_confirmed_root
 fn block_should_be_finalized<P: Preset>(current_slot: Slot, block_slot: Slot) -> Result<bool> {
     let last_slot_of_block_epoch = block_slot.try_add(P::SlotsPerEpoch::U64)?.try_sub(1)?;
     let next_checkpoint_epoch = misc::compute_epoch_at_slot::<P>(last_slot_of_block_epoch);
@@ -1309,9 +1563,9 @@ fn state_at_slot<P: Preset, S: Storage<P>>(
         .state_at_slot(store.pubkey_cache(), store, block_root, slot)
 }
 
-// Committee weight estimation
+// Committee weight computation
 
-/// [`is_full_validator_set_covered`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#is_full_validator_set_covered)
+/// [`is_full_validator_set_covered`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#is_full_validator_set_covered)
 fn is_full_validator_set_covered<P: Preset>(start_slot: Slot, end_slot: Slot) -> Result<bool> {
     let last_slot_of_start_epoch = start_slot.try_add(P::SlotsPerEpoch::U64)?.try_sub(1)?;
     let start_full_epoch = misc::compute_epoch_at_slot::<P>(last_slot_of_start_epoch);
@@ -1319,59 +1573,24 @@ fn is_full_validator_set_covered<P: Preset>(start_slot: Slot, end_slot: Slot) ->
     Ok(start_full_epoch < end_full_epoch)
 }
 
-/// [`adjust_committee_weight_estimate_to_ensure_safety`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#adjust_committee_weight_estimate_to_ensure_safety)
-fn adjust_committee_weight_estimate_to_ensure_safety(estimate: Gwei) -> Result<Gwei> {
-    estimate
-        .div_ceil(1000)
-        .try_mul(1000 + COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR)
-        .map_err(Into::into)
+/// Returns the position of `slot` relative to the start of its epoch.
+fn slot_offset<P: Preset>(slot: Slot) -> Result<usize> {
+    Ok(slot.mod_typenum::<P::SlotsPerEpoch>().try_into()?)
 }
 
-/// [`estimate_committee_weight_between_slots`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#estimate_committee_weight_between_slots)
-fn estimate_committee_weight_between_slots<P: Preset>(
-    total_active_balance: Gwei,
-    start_slot: Slot,
-    end_slot: Slot,
-) -> Result<Gwei> {
-    // > Sanity check
-    if start_slot > end_slot {
-        return Ok(0);
-    }
+fn slot_range<T>(
+    values: &[T],
+    range: impl SliceIndex<[T], Output = [T]> + Clone + Debug,
+) -> Result<&[T]> {
+    values
+        .get(range.clone())
+        .ok_or_else(move || anyhow!("slot offsets are out of range: {range:?}"))
+}
 
-    // > If an entire epoch is covered by the range, return the total active balance
-    if is_full_validator_set_covered::<P>(start_slot, end_slot)? {
-        return Ok(total_active_balance);
-    }
-
-    let slots_per_epoch = P::SlotsPerEpoch::U64;
-    let start_epoch = misc::compute_epoch_at_slot::<P>(start_slot);
-    let end_epoch = misc::compute_epoch_at_slot::<P>(end_slot);
-    let committee_weight = total_active_balance / P::SlotsPerEpoch::non_zero();
-
-    if start_epoch == end_epoch {
-        let slot_count = end_slot.try_sub(start_slot)?.try_add(1)?;
-        return committee_weight.try_mul(slot_count).map_err(Into::into);
-    }
-
-    // > First, calculate the number of committees in the end epoch
-    let num_slots_in_end_epoch = misc::slots_since_epoch_start::<P>(end_slot).try_add(1)?;
-    // > Next, calculate the number of slots remaining in the end epoch
-    let remaining_slots_in_end_epoch = slots_per_epoch.try_sub(num_slots_in_end_epoch)?;
-    // > Then, calculate the number of slots in the start epoch
-    let num_slots_in_start_epoch =
-        slots_per_epoch.try_sub(misc::slots_since_epoch_start::<P>(start_slot))?;
-
-    let start_epoch_weight = committee_weight.try_mul(num_slots_in_start_epoch)?;
-    let end_epoch_weight = committee_weight.try_mul(num_slots_in_end_epoch)?;
-
-    // > A range that spans an epoch boundary, but does not span any full epoch
-    // > needs pro-rata calculation
-    let start_epoch_weight_pro_rated = (start_epoch_weight / P::SlotsPerEpoch::non_zero())
-        .try_mul(remaining_slots_in_end_epoch)?;
-
-    adjust_committee_weight_estimate_to_ensure_safety(
-        start_epoch_weight_pro_rated.try_add(end_epoch_weight)?,
-    )
+fn try_sum(balances: impl IntoIterator<Item = Result<Gwei>>) -> Result<Gwei> {
+    balances
+        .into_iter()
+        .try_fold(0, |total: Gwei, balance| Ok(total.try_add(balance?)?))
 }
 
 #[cfg(test)]
@@ -1379,46 +1598,6 @@ mod tests {
     use types::preset::Minimal;
 
     use super::*;
-
-    // Minimal has 8 slots per epoch.
-
-    #[test]
-    fn estimate_committee_weight_within_one_epoch() -> Result<()> {
-        assert_eq!(
-            estimate_committee_weight_between_slots::<Minimal>(800, 9, 11)?,
-            300,
-        );
-        assert_eq!(
-            estimate_committee_weight_between_slots::<Minimal>(800, 11, 9)?,
-            0,
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn estimate_committee_weight_covering_full_epoch() -> Result<()> {
-        assert_eq!(
-            estimate_committee_weight_between_slots::<Minimal>(800, 8, 15)?,
-            800,
-        );
-        assert_eq!(
-            estimate_committee_weight_between_slots::<Minimal>(800, 3, 20)?,
-            800,
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn estimate_committee_weight_across_epoch_boundary() -> Result<()> {
-        // Slots 6..=7 of epoch 0 and slots 8..=9 of epoch 1:
-        // start epoch weight = 200, pro-rated = 200 / 8 * 6 = 150, end epoch weight = 200,
-        // adjusted = ceil(350 / 1000) * 1005 = 1005.
-        assert_eq!(
-            estimate_committee_weight_between_slots::<Minimal>(800, 6, 9)?,
-            1005,
-        );
-        Ok(())
-    }
 
     #[test]
     fn block_should_be_finalized_after_two_checkpoints() -> Result<()> {
