@@ -286,6 +286,7 @@ pub enum ReorgSource {
     AttesterSlashing,
     Block,
     BlockAttestation,
+    ExecutionPayloadEnvelope,
     PayloadAttestation,
     PayloadResponse,
     Tick,
