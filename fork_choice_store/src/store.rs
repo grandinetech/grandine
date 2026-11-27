@@ -1220,6 +1220,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
     }
 
+    /// [`is_bid_compatible_with_head`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-is_bid_compatible_with_head)
     pub fn is_bid_compatible_with_head(&self, bid: &ExecutionPayloadBid<P>) -> bool {
         let head = self.head();
         let head_block = head.block.message();
@@ -1234,7 +1235,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let builds_on_parent_payload = bid.parent_block_hash == head_bid.parent_block_hash;
 
         if builds_on_parent_block && builds_on_parent_payload {
-            return true;
+            // > A proposer only builds on the head's parent to re-org the head
+            let bid_slot_ok = head.slot().saturating_add(1) == bid.slot;
+
+            return bid_slot_ok
+                && (self.is_head_late(head.block_root) || self.is_proposer_equivocation(head));
         }
 
         if bid.parent_block_root != head.block_root {
@@ -1729,14 +1734,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > Re-org more aggressively if there is a proposer equivocation in the previous slot.
         // The scan is only needed if the other conditions fail or the parent is not strong.
-        let is_proposer_equivocation = || {
-            self.exhibits_equivocation_on_blocks(
-                head.slot(),
-                head.block.message().proposer_index(),
-                head_root,
-                |_| true,
-            )
-        };
+        let is_proposer_equivocation = || self.is_proposer_equivocation(head);
 
         if !is_reorg_allowed && !is_proposer_equivocation() {
             return false;
@@ -1768,6 +1766,16 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 false
             }
         }
+    }
+
+    /// [`is_proposer_equivocation`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md#is_proposer_equivocation)
+    fn is_proposer_equivocation(&self, chain_link: &ChainLink<P>) -> bool {
+        self.exhibits_equivocation_on_blocks(
+            chain_link.slot(),
+            chain_link.block.message().proposer_index(),
+            chain_link.block_root,
+            |_| true,
+        )
     }
 
     // > Only re-org the head block if it arrived later than the attestation deadline.
