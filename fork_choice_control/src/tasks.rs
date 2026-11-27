@@ -707,6 +707,7 @@ pub struct ExecutionPayloadBidTask<P: Preset, W> {
     pub mutator_tx: Sender<MutatorMessage<P, W>>,
     pub payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     pub origin: ExecutionPayloadBidOrigin,
+    pub received_before_payload_attestation_deadline: bool,
 }
 
 impl<P: Preset, W> Run for ExecutionPayloadBidTask<P, W> {
@@ -717,9 +718,14 @@ impl<P: Preset, W> Run for ExecutionPayloadBidTask<P, W> {
             mutator_tx,
             payload_bid,
             origin,
+            received_before_payload_attestation_deadline,
         } = self;
 
-        let result = store_snapshot.validate_execution_payload_bid(payload_bid, &origin);
+        let result = store_snapshot.validate_execution_payload_bid(
+            payload_bid,
+            &origin,
+            received_before_payload_attestation_deadline,
+        );
 
         MutatorMessage::PayloadBid { result, origin }.send(&mutator_tx);
     }
