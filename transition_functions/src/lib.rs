@@ -42,6 +42,7 @@ pub mod unphased {
         validate_proposer_slashing, validate_voluntary_exit, validate_voluntary_exit_with_verifier,
     };
     pub use epoch_intermediates::EpochDeltas;
+    pub use error::Error;
     pub use slot_processing::{ProcessSlots, process_slot};
     pub use state_transition::StateRootPolicy;
 
@@ -58,7 +59,6 @@ pub mod unphased {
         should_process_justification_and_finalization, should_process_rewards_and_penalties,
         weigh_justification_and_finalization,
     };
-    pub(crate) use error::Error;
 
     mod block_processing;
     mod epoch_intermediates;

@@ -622,6 +622,8 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 voluntary_exits.push(exit);
                 PoolAdditionOutcome::Accept
             }
+            // Gossip ignores some of these exits instead.
+            // See `is_voluntary_exit_ignored_by_gossip`.
             Err(error) => {
                 log_with_feature(format_args!(
                     "external voluntary exit rejected (error: {error}, exit: {exit:?})"
@@ -3033,6 +3035,21 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     }
 }
 
+/// Whether gossip ignores a voluntary exit that [`BlockProducer::handle_external_voluntary_exit`]
+/// rejected with `error`, instead of rejecting it.
+///
+/// > [New in Electra:EIP7251]
+/// > [IGNORE] The validator has no pending partial withdrawals
+///
+/// The HTTP API still rejects such an exit, so that callers learn it was not pooled.
+#[must_use]
+pub fn is_voluntary_exit_ignored_by_gossip<P: Preset>(error: &AnyhowError) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(unphased::Error::<P>::VoluntaryExitWithPendingWithdrawals),
+    )
+}
+
 fn log_with_feature(message: impl Display) {
     features::log!(DebugBlockProducer, "{message}");
 }
@@ -4519,5 +4536,32 @@ mod payload_id_tests {
         assert!(fixture.ensure_without_payload_preparation().await);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod voluntary_exit_tests {
+    use anyhow::anyhow;
+    use types::preset::Minimal;
+
+    use super::*;
+
+    #[test]
+    fn only_exits_with_pending_withdrawals_are_ignored_by_gossip() {
+        let pending_withdrawals =
+            AnyhowError::new(unphased::Error::<Minimal>::VoluntaryExitWithPendingWithdrawals);
+
+        let expired = AnyhowError::new(unphased::Error::<Minimal>::VoluntaryExitIsExpired {
+            epoch: 0,
+            current_epoch: 1,
+        });
+
+        assert!(is_voluntary_exit_ignored_by_gossip::<Minimal>(
+            &pending_withdrawals
+        ));
+        assert!(!is_voluntary_exit_ignored_by_gossip::<Minimal>(&expired));
+        assert!(!is_voluntary_exit_ignored_by_gossip::<Minimal>(&anyhow!(
+            "invalid signature"
+        )));
     }
 }
