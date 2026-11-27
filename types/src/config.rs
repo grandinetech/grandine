@@ -206,6 +206,8 @@ pub struct Config {
     pub max_request_blob_sidecars_fulu: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub max_request_payloads: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub min_transaction_gas: NonZeroU64,
     pub blob_schedule: Vec<BlobScheduleEntry>,
     pub gas_limit_schedule: Vec<GasLimitScheduleEntry>,
 
@@ -348,6 +350,7 @@ impl Default for Config {
             blob_sidecar_subnet_count_electra: nonzero!(9_u64),
             max_request_blob_sidecars_fulu: 1536,
             max_request_payloads: 128,
+            min_transaction_gas: nonzero!(4096_u64),
             blob_schedule: vec![],
             gas_limit_schedule: vec![],
 
