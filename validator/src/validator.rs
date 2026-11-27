@@ -8,7 +8,9 @@ use std::{
 };
 
 use anyhow::{Error as AnyhowError, Result, anyhow, bail, ensure};
-use block_producer::{BlockBuildOptions, ValidatorBlindedBlock};
+use block_producer::{
+    BlockBuildOptions, ValidatorBlindedBlock, is_voluntary_exit_ignored_by_gossip,
+};
 use bls::{PublicKeyBytes, Signature, SignatureBytes};
 use builder_api::{
     consts::{EPOCHS_PER_VALIDATOR_REGISTRATION_SUBMISSION, MaxBuilderEntries},
@@ -715,6 +717,11 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .handle_external_voluntary_exit(voluntary_exit)
             .await
         {
+            Ok(PoolAdditionOutcome::Reject(_, error))
+                if is_voluntary_exit_ignored_by_gossip::<P>(&error) =>
+            {
+                PoolAdditionOutcome::Ignore
+            }
             Ok(outcome) => outcome,
             Err(error) => {
                 warn_with_peers!("failed to handle voluntary exit: {error}");
