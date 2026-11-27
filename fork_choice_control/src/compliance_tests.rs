@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use clock::Tick;
 use duplicate::duplicate_item;
@@ -111,6 +114,20 @@ struct ViableHeadRootAndWeight {
     weight: u64,
 }
 
+/// Checks of `proposer_boost_root` that disagree with the test format, by case and step index.
+///
+/// The test format applies the attestations in a block right after the block. The generator in
+/// `consensus-specs` (`MessageScheduler.process_block`) applies them only after the blocks the
+/// block releases from its queue. In this case block `0x9d93…` is released by `0x56b5…` and
+/// imported before the attestations in `0x56b5…` are applied. Without them the head is on another
+/// branch, so `0x9d93…` gets no proposer boost. Applied as the test format says, they keep the head
+/// on the branch of `0x9d93…`, which is then boosted. The boost is reset at the next slot, so
+/// later checks agree.
+const PROPOSER_BOOST_CHECKS_TO_SKIP: &[(&str, usize)] = &[(
+    "minimal/gloas/fork_choice_compliance/block_tree_test/pyspec_tests/block_tree_test_5_196133628_1",
+    119,
+)];
+
 #[duplicate_item(
     glob                                                                                                function_name                                  preset    phase;
     ["consensus-spec-tests/tests/minimal/altair/fork_choice_compliance/attester_slashing_test/*/*"]    [altair_minimal_compliance_attester_slashing]    [Minimal] [Altair];
@@ -199,7 +216,16 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
 
     let mut last_payload_status: Option<PayloadStatusWithBlockHash> = None;
 
-    for step in steps {
+    // Paths are compared by component, so that separators do not matter on Windows.
+    let case_path = Path::new(case.case_path_relative_to_workspace_root);
+
+    let skipped_proposer_boost_checks = PROPOSER_BOOST_CHECKS_TO_SKIP
+        .iter()
+        .filter(|(skipped_case_path, _)| case_path.ends_with(skipped_case_path))
+        .map(|(_, step_index)| *step_index)
+        .collect::<Vec<_>>();
+
+    for (step_index, step) in steps.into_iter().enumerate() {
         match step {
             Step::Tick { tick } => {
                 let tick = tick_at_time(tick);
@@ -420,7 +446,11 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     context.assert_finalized_checkpoint(finalized_checkpoint);
                 }
 
-                if let Some(proposer_boost_root) = proposer_boost_root {
+                let skip_proposer_boost_check = skipped_proposer_boost_checks.contains(&step_index);
+
+                if let Some(proposer_boost_root) = proposer_boost_root
+                    && !skip_proposer_boost_check
+                {
                     context.assert_proposer_boost_root(proposer_boost_root);
                 }
             }
