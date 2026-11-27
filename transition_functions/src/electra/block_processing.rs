@@ -22,8 +22,8 @@ use helper_functions::{
         kzg_commitment_to_versioned_hash,
     },
     mutators::{
-        balance, compute_consolidation_epoch_and_update_churn, compute_exit_epoch_and_update_churn,
-        decrease_balance, increase_balance, switch_to_compounding_validator,
+        balance, compute_exit_epoch_and_update_churn, decrease_balance, increase_balance,
+        initiate_validator_consolidation, switch_to_compounding_validator,
     },
     predicates::{
         has_compounding_withdrawal_credential, has_eth1_withdrawal_credential,
@@ -52,8 +52,7 @@ use types::{
         consts::{FULL_EXIT_REQUEST_AMOUNT, UNSET_DEPOSIT_REQUESTS_START_INDEX},
         containers::{
             Attestation, BeaconBlock, BeaconBlockBody, ConsolidationRequest, DepositRequest,
-            PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlock,
-            WithdrawalRequest,
+            PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlock, WithdrawalRequest,
         },
     },
     nonstandard::{AttestationEpoch, PartialValidator, SlashingKind, smallvec},
@@ -1286,26 +1285,7 @@ pub fn process_consolidation_request<P: Preset>(
         return Ok(());
     }
 
-    // > Initiate source validator exit and append pending consolidation
-    let source_effective_balance = state.validators().effective_balance(source_index)?;
-    let exit_epoch =
-        compute_consolidation_epoch_and_update_churn(config, state, source_effective_balance)?;
-
-    let source_validator = state.validators_mut().partial_validator_mut(source_index)?;
-
-    source_validator.exit_epoch = exit_epoch;
-    source_validator.withdrawable_epoch = source_validator
-        .exit_epoch
-        .try_add(config.min_validator_withdrawability_delay)?;
-
-    state
-        .pending_consolidations_mut()
-        .push(PendingConsolidation {
-            source_index,
-            target_index,
-        })?;
-
-    Ok(())
+    initiate_validator_consolidation(config, state, source_index, target_index)
 }
 
 fn is_valid_switch_to_compounding_request<P: Preset>(
