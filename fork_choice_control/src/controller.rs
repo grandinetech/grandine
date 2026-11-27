@@ -991,11 +991,38 @@ where
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
         origin: ExecutionPayloadBidOrigin,
     ) {
+        let store_snapshot = self.owned_store_snapshot();
+
+        // Use the arrival time, not the store tick.
+        // Pre-Gloas slots have no tick at `PAYLOAD_ATTESTATION_DUE_BPS`.
+        let received_before_payload_attestation_deadline = payload_bid
+            .message
+            .slot
+            .checked_sub(1)
+            .zip(
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok(),
+            )
+            .is_some_and(|(previous_slot, now)| {
+                clock::is_before_due_bps_in_slot(
+                    store_snapshot.chain_config(),
+                    store_snapshot
+                        .last_finalized()
+                        .state(&store_snapshot)
+                        .genesis_time(),
+                    previous_slot,
+                    store_snapshot.chain_config().payload_attestation_due_bps,
+                    now,
+                )
+            });
+
         self.spawn(ExecutionPayloadBidTask {
-            store_snapshot: self.owned_store_snapshot(),
+            store_snapshot,
             mutator_tx: self.owned_mutator_tx(),
             payload_bid,
             origin,
+            received_before_payload_attestation_deadline,
         })
     }
 

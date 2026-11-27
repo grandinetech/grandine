@@ -2720,6 +2720,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
         origin: &ExecutionPayloadBidOrigin,
+        received_before_payload_attestation_deadline: bool,
     ) -> Result<ExecutionPayloadBidAction<P>> {
         let bid = &payload_bid.message;
         let builder_index = bid.builder_index;
@@ -2748,6 +2749,16 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         if bid.slot < self.slot() || bid.slot > self.slot().saturating_add(1) {
             return Ok(ExecutionPayloadBidAction::Ignore(
                 "the `bid.slot` is the current slot or the next slot",
+            ));
+        }
+
+        // > [IGNORE] The bid is received after the payload attestation deadline of the previous slot
+        //
+        // The arrival time decides, not the store tick.
+        // Pre-Gloas slots have no tick at `PAYLOAD_ATTESTATION_DUE_BPS`.
+        if received_before_payload_attestation_deadline {
+            return Ok(ExecutionPayloadBidAction::Ignore(
+                "the bid is received before the payload attestation deadline of the previous slot",
             ));
         }
 
