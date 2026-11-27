@@ -38,10 +38,10 @@ use fork_choice_store::{
     AttestationItem, AttestationOrigin, AttestationValidationError, AttesterSlashingOrigin,
     BlobSidecarAction, BlobSidecarOrigin, BlockAction, BlockItem, BlockOrigin, ChainLink,
     DataColumnSidecarAction, DataColumnSidecarOrigin, Error, ExecutionPayloadBidAction,
-    ExecutionPayloadBidOrigin, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    PayloadAction, PayloadAttestationAction, PayloadAttestationItem, PayloadPresence,
-    ProposerPreferencesAction, ProposerPreferencesOrigin, StateCacheProcessor, Store,
-    ValidAttestation, ValidPayloadAttestation,
+    ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, PayloadAction, PayloadAttestationAction,
+    PayloadAttestationItem, PayloadPresence, ProposerPreferencesAction, ProposerPreferencesOrigin,
+    StateCacheProcessor, Store, ValidAttestation, ValidPayloadAttestation,
 };
 use futures::channel::{mpsc::Sender as MultiSender, oneshot::Sender as OneshotSender};
 use helper_functions::{accessors, misc, predicates, verifier::NullVerifier};
@@ -2912,14 +2912,43 @@ where
         result: Result<ExecutionPayloadBidAction<P>>,
         origin: ExecutionPayloadBidOrigin,
     ) {
+        // Bids are only applied here, so this decides the outcome of bids validated concurrently.
+        let result = result.map(|action| match action {
+            ExecutionPayloadBidAction::Accept {
+                payload_bid,
+                bid_limit,
+            } => {
+                let outcome = self
+                    .store_mut()
+                    .apply_execution_payload_bid(payload_bid.clone_arc(), bid_limit);
+
+                match outcome {
+                    ExecutionPayloadBidOutcome::Accepted => {
+                        self.update_store_snapshot();
+                        Ok(payload_bid)
+                    }
+                    ExecutionPayloadBidOutcome::KeptForProposer(message) => {
+                        self.update_store_snapshot();
+
+                        debug_with_peers!(
+                            "payload bid past the builder's bid limit kept for the proposer \
+                             (payload_bid: {payload_bid:?})",
+                        );
+
+                        Err(message)
+                    }
+                    ExecutionPayloadBidOutcome::Ignored(message) => Err(message),
+                }
+            }
+            ExecutionPayloadBidAction::Ignore(message) => Err(message),
+        });
+
         match result {
-            Ok(ExecutionPayloadBidAction::Accept(payload_bid)) => {
+            Ok(Ok(payload_bid)) => {
                 trace_with_peers!("payload bid accepted (payload_bid: {payload_bid:?})");
 
-                self.event_channels.send_execution_payload_bid_event(
-                    self.store.head().block.phase(),
-                    payload_bid.clone_arc(),
-                );
+                self.event_channels
+                    .send_execution_payload_bid_event(self.store.head().block.phase(), payload_bid);
 
                 let (gossip_id, sender) = origin.split();
 
@@ -2931,11 +2960,8 @@ where
                     sender,
                     Ok(ValidationOutcomeWithReason::Accept),
                 );
-
-                self.store_mut().apply_execution_payload_bid(payload_bid);
-                self.update_store_snapshot();
             }
-            Ok(ExecutionPayloadBidAction::Ignore(message)) => {
+            Ok(Err(message)) => {
                 debug_with_peers!("payload bid ignored (reason: {message})");
 
                 let (gossip_id, sender) = origin.split();

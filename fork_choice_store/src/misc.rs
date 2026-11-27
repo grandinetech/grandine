@@ -1252,8 +1252,31 @@ impl<P: Preset> DataColumnSidecarAction<P> {
 }
 
 pub enum ExecutionPayloadBidAction<P: Preset> {
-    Accept(Arc<SignedExecutionPayloadBid<P>>),
+    /// The bid passed all checks that do not depend on bids applied concurrently.
+    ///
+    /// Bids are validated in parallel against snapshots of the store.
+    /// [`Store::apply_execution_payload_bid`] repeats the checks that depend on earlier bids and
+    /// decides what to do with it.
+    ///
+    /// [`Store::apply_execution_payload_bid`]: crate::Store::apply_execution_payload_bid
+    Accept {
+        payload_bid: Arc<SignedExecutionPayloadBid<P>>,
+        bid_limit: u64,
+    },
     Ignore(&'static str),
+}
+
+/// What [`Store::apply_execution_payload_bid`] did with a bid.
+///
+/// [`Store::apply_execution_payload_bid`]: crate::Store::apply_execution_payload_bid
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExecutionPayloadBidOutcome {
+    /// The bid was counted against the builder's bid limit. It may be forwarded.
+    Accepted,
+    /// The builder has reached its bid limit, so the bid must be ignored and not forwarded.
+    /// It is the highest-value bid from the builder, so it is kept for the proposer.
+    KeptForProposer(&'static str),
+    Ignored(&'static str),
 }
 
 // a list of Tuple(attesting_index, positions_in_committee)

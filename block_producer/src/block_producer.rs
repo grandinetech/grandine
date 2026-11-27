@@ -3850,7 +3850,7 @@ mod gloas_scoring_tests {
         controller.on_api_execution_payload_bid(
             Arc::new(SignedExecutionPayloadBid {
                 signature: bid.sign(&config, &proposal_state, &keys[63]).into(),
-                message: bid,
+                message: bid.clone(),
             }),
             tx,
         );
@@ -3858,10 +3858,8 @@ mod gloas_scoring_tests {
             rx.await??,
             types::nonstandard::ValidationOutcomeWithReason::Accept
         );
-        // Bid validation replies before publishing the store snapshot and has no
-        // WaitGroup token. A subsequent tick provides a mutator-queue barrier.
-        controller.on_slot(26);
-        controller.wait_for_tasks();
+        // The mutator publishes the store snapshot before replying to bids,
+        // so the snapshot can be read as soon as the reply arrives.
         assert!(
             controller
                 .snapshot()
@@ -3869,6 +3867,64 @@ mod gloas_scoring_tests {
                 .iter()
                 .any(|bid| bid.message.builder_index == 0)
         );
+        let submit_bid = |value, signer: &SecretKey| {
+            let bid = ExecutionPayloadBid {
+                value,
+                ..bid.clone()
+            };
+            let (tx, rx) = futures::channel::oneshot::channel();
+            controller.on_api_execution_payload_bid(
+                Arc::new(SignedExecutionPayloadBid {
+                    signature: bid.sign(&config, &proposal_state, signer).into(),
+                    message: bid,
+                }),
+                tx,
+            );
+            rx
+        };
+        let stored_bid_value = || {
+            controller
+                .snapshot()
+                .accepted_payload_bids_at_slot(26)
+                .iter()
+                .find(|bid| bid.message.builder_index == 0)
+                .map(|bid| bid.message.value)
+        };
+        let accept = types::nonstandard::ValidationOutcomeWithReason::Accept;
+        // Bids validated concurrently are applied one at a time. Whichever order they are applied
+        // in, the higher bid is accepted, the lower one is accepted only if it is applied first,
+        // and the higher one is the one kept.
+        let higher = submit_bid(20, &keys[63]);
+        let lower = submit_bid(10, &keys[63]);
+        assert_eq!(higher.await??, accept);
+        let lower_accepted = lower.await?? == accept;
+        assert_eq!(stored_bid_value(), Some(20));
+        // The builder has 32 ETH, so it may submit 32 bids for the slot and parent.
+        let mut bid_count = if lower_accepted { 3 } else { 2 };
+        let mut value = 20;
+        while bid_count < 32 {
+            value += 1;
+            assert_eq!(submit_bid(value, &keys[63]).await??, accept);
+            bid_count += 1;
+        }
+        // A higher bid past the bid limit is not forwarded, but it is kept for the proposer.
+        let ignore = |outcome| {
+            matches!(
+                outcome,
+                types::nonstandard::ValidationOutcomeWithReason::Ignore(_)
+            )
+        };
+        assert!(ignore(submit_bid(1000, &keys[63]).await??));
+        assert_eq!(stored_bid_value(), Some(1000));
+        // Lower bids past the limit do not replace it.
+        assert!(ignore(submit_bid(500, &keys[63]).await??));
+        assert_eq!(stored_bid_value(), Some(1000));
+        // Signatures of bids past the limit are verified to keep them for the proposer.
+        // Invalid ones are rejected, so that peers cannot force verification without penalty.
+        submit_bid(1001, &keys[0])
+            .await?
+            .expect_err("bid with an invalid signature must be rejected");
+        assert_eq!(stored_bid_value(), Some(1000));
         let data = AttestationData {
             slot: 25,
             index: 1,
@@ -3947,6 +4003,8 @@ mod gloas_scoring_tests {
                 .builder_index,
             0
         );
+        // The proposer chooses the bid kept past the builder's bid limit.
+        assert_eq!(block.body.signed_execution_payload_bid.message.value, 1000);
         assert!(
             block
                 .body
