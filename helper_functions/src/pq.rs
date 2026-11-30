@@ -440,16 +440,33 @@ pub fn verify_single_attestation<P: Preset>(
     let domain = accessors::get_domain(config, state, DOMAIN_BEACON_ATTESTER, Some(target_epoch));
     let signing_root = misc::compute_signing_root(&attestation.data, domain);
 
-    ensure!(
-        verify_validator_signature(
-            state,
-            attestation.attester_index,
-            compute_xmss_attestation_leaf_index(target_epoch)?,
-            signing_root,
-            &attestation.signature,
-        )?,
-        Error::SignatureInvalid(SignatureKind::Attestation),
-    );
+    let leaf_index = compute_xmss_attestation_leaf_index(target_epoch)?;
+
+    #[cfg(feature = "metrics")]
+    let started_at = std::time::Instant::now();
+
+    let valid = verify_validator_signature(
+        state,
+        attestation.attester_index,
+        leaf_index,
+        signing_root,
+        &attestation.signature,
+    )?;
+
+    #[cfg(feature = "metrics")]
+    if let Some(metrics) = prometheus_metrics::METRICS.get() {
+        metrics
+            .pq_attestation_verification_time
+            .observe(started_at.elapsed().as_secs_f64());
+
+        if valid {
+            metrics.pq_attestation_signatures_valid.inc();
+        } else {
+            metrics.pq_attestation_signatures_invalid.inc();
+        }
+    }
+
+    ensure!(valid, Error::SignatureInvalid(SignatureKind::Attestation));
 
     Ok(())
 }

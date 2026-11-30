@@ -430,7 +430,7 @@ impl Signer {
         requests: Vec<(PublicKeyBytes, u64, H256)>,
         slashing_protector: &Mutex<SlashingProtector>,
     ) -> Result<Vec<Option<XmssSignature>>> {
-        self.sign_pq_streaming(requests, slashing_protector, |_, _| {})
+        self.sign_pq_streaming(requests, slashing_protector, |_, _, _| {})
             .await
     }
 
@@ -438,7 +438,7 @@ impl Signer {
         &self,
         requests: Vec<(PublicKeyBytes, u64, H256)>,
         slashing_protector: &Mutex<SlashingProtector>,
-        on_signed: impl Fn(usize, &XmssSignature) + Send + Sync + 'static,
+        on_signed: impl Fn(usize, &XmssSignature, Duration) + Send + Sync + 'static,
     ) -> Result<Vec<Option<XmssSignature>>> {
         let reservations = slashing_protector
             .lock()
@@ -473,6 +473,8 @@ impl Signer {
                 .into_par_iter()
                 .enumerate()
                 .map(|(index, request)| {
+                    let started_at = Instant::now();
+
                     let signature = request
                         .map(|(pq_key, leaf_index, signing_root)| {
                             pq_key
@@ -482,7 +484,7 @@ impl Signer {
                         .transpose()?;
 
                     if let Some(signature) = &signature {
-                        on_signed(index, signature);
+                        on_signed(index, signature, started_at.elapsed());
                     }
 
                     Ok(signature)

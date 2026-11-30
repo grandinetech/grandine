@@ -8402,6 +8402,7 @@ dependencies = [
  "validator",
  "validator_key_cache",
  "validator_statistics",
+ "xmss",
  "zeroize",
  "zstd",
 ]

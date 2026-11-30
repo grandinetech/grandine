@@ -25,6 +25,7 @@ pub mod db_stats;
 mod defaults;
 pub mod grandine_args;
 pub mod grandine_config;
+mod metered_prover;
 mod misc;
 pub mod predefined_network;
 mod runtime;
