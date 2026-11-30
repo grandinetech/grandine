@@ -2,7 +2,7 @@ use core::{cmp::Ordering, time::Duration};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use anyhow::{Result, bail};
@@ -47,7 +47,7 @@ use logging::{
 use operation_pools::{BlsToExecutionChangePool, Origin, PoolToP2pMessage, SyncCommitteeAggPool};
 use prometheus_client::registry::Registry;
 use prometheus_metrics::Metrics;
-use ssz::ContiguousList;
+use ssz::{ContiguousList, SszWrite};
 use std_ext::ArcExt as _;
 use thiserror::Error;
 use tokio_stream::wrappers::IntervalStream;
@@ -2530,6 +2530,47 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
     }
 
+    // The boundary is the first aggregator's due time, in wall-clock time rather than in the
+    // aggregate's slot. `inside` means the aggregate arrived before the end of that slot.
+    fn observe_pq_gossip_aggregate(&self, metrics: &Metrics, aggregate_and_proof: &impl SszWrite) {
+        let size = match aggregate_and_proof.to_ssz() {
+            Ok(bytes) => bytes.len(),
+            Err(error) => {
+                warn_with_peers!("unable to measure gossip aggregate size: {error:?}");
+                return;
+            }
+        };
+
+        let config = self.controller.chain_config();
+
+        let Ok(since_unix_epoch) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
+            return;
+        };
+
+        let since_genesis =
+            since_unix_epoch.saturating_sub(Duration::from_secs(self.controller.genesis_time()));
+
+        let into_slot = since_genesis
+            .as_nanos()
+            .checked_rem(config.slot_duration_ms.as_nanos())
+            .and_then(|nanos| u64::try_from(nanos).ok())
+            .map(Duration::from_nanos)
+            .unwrap_or_default();
+
+        let boundary = config.slot_component_duration(config.aggregate_due_bps_pq);
+        let inside = into_slot >= boundary;
+
+        let delay = if inside {
+            into_slot.saturating_sub(boundary)
+        } else {
+            into_slot
+                .saturating_add(config.slot_duration_ms)
+                .saturating_sub(boundary)
+        };
+
+        metrics.observe_pq_gossip_aggregate(size, delay, inside);
+    }
+
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     fn handle_pubsub_message(
@@ -2578,6 +2619,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["aggregate_and_proof_attestation"]);
+
+                    if let SignedAggregateAndProof::Pq(pq_aggregate_and_proof) =
+                        aggregate_and_proof.as_ref()
+                    {
+                        self.observe_pq_gossip_aggregate(metrics, pq_aggregate_and_proof);
+                    }
                 }
 
                 trace_with_peers!(

@@ -89,6 +89,9 @@ pub struct Metrics {
     pub pq_aggregated_signatures_valid: IntCounter,
     pub pq_aggregated_signatures_invalid: IntCounter,
     pub pq_block_building_payload_aggregation_time: Histogram,
+    pq_gossip_aggregation_size: Histogram,
+    pq_gossip_aggregation_arrival_delay: Histogram,
+    pq_gossip_aggregation_arrivals: IntCounterVec,
 
     // Extra Network stats
     gossip_block_slot_start_delay_time: Histogram,
@@ -506,6 +509,37 @@ impl Metrics {
                 "Time taken to build aggregated_payloads during block building",
                 vec![0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0],
             ))?,
+
+            pq_gossip_aggregation_size: Histogram::with_opts(histogram_opts!(
+                "lean_gossip_aggregation_size_bytes",
+                "Byte size of a gossip aggregated attestation message",
+                vec![
+                    1024.0,
+                    4096.0,
+                    16384.0,
+                    65536.0,
+                    131_072.0,
+                    262_144.0,
+                    524_288.0,
+                    1_048_576.0,
+                ],
+            ))?,
+
+            pq_gossip_aggregation_arrival_delay: Histogram::with_opts(histogram_opts!(
+                "lean_gossip_aggregation_arrival_delay_seconds",
+                "Delay between a gossip aggregate's arrival and the most recent \
+                 aggregation-interval boundary at or before it",
+                vec![0.05, 0.1, 0.2, 0.4, 0.8, 1.2, 1.6, 2.4, 4.0, 8.0, 16.0],
+            ))?,
+
+            pq_gossip_aggregation_arrivals: IntCounterVec::new(
+                opts!(
+                    "lean_gossip_aggregation_arrival_total",
+                    "Gossip aggregates by arrival position relative to the most recent \
+                     aggregation-interval boundary",
+                ),
+                &["position"],
+            )?,
 
             // Extra Network stats
             gossip_block_slot_start_delay_time: Histogram::with_opts(histogram_opts!(
@@ -1214,6 +1248,9 @@ impl Metrics {
         default_registry.register(Box::new(
             self.pq_block_building_payload_aggregation_time.clone(),
         ))?;
+        default_registry.register(Box::new(self.pq_gossip_aggregation_size.clone()))?;
+        default_registry.register(Box::new(self.pq_gossip_aggregation_arrival_delay.clone()))?;
+        default_registry.register(Box::new(self.pq_gossip_aggregation_arrivals.clone()))?;
         default_registry.register(Box::new(self.gossip_block_slot_start_delay_time.clone()))?;
         default_registry.register(Box::new(self.mutator_attestations.clone()))?;
         default_registry.register(Box::new(self.mutator_aggregate_and_proofs.clone()))?;
@@ -1545,6 +1582,22 @@ impl Metrics {
                 .gossip_block_slot_start_delay_time
                 .observe(duration.as_secs_f64()),
             Err(error) => warn_with_peers!("unable to observe block duration to slot: {error:?}"),
+        }
+    }
+
+    pub fn observe_pq_gossip_aggregate(&self, size: usize, delay: Duration, inside: bool) {
+        self.pq_gossip_aggregation_size.observe(size as f64);
+        self.pq_gossip_aggregation_arrival_delay
+            .observe(delay.as_secs_f64());
+
+        let position = if inside { "inside" } else { "after" };
+
+        match self
+            .pq_gossip_aggregation_arrivals
+            .get_metric_with_label_values(&[position])
+        {
+            Ok(counter) => counter.inc(),
+            Err(error) => warn_with_peers!("unable to count gossip aggregate arrival: {error:?}"),
         }
     }
 
