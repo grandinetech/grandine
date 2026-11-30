@@ -1047,12 +1047,10 @@ pub fn validate_voluntary_exit_with_verifier<P: Preset>(
     signed_voluntary_exit: SignedVoluntaryExit,
     verifier: impl Verifier,
 ) -> Result<()> {
-    unphased::validate_voluntary_exit_with_verifier(
+    unphased::validate_voluntary_exit_without_signature(
         config,
-        pubkey_cache,
         state,
-        signed_voluntary_exit,
-        verifier,
+        signed_voluntary_exit.message,
     )?;
 
     // > [New in Electra:EIP7251] Only exit validator if it has no pending withdrawals in the queue
@@ -1061,7 +1059,13 @@ pub fn validate_voluntary_exit_with_verifier<P: Preset>(
         Error::<P>::VoluntaryExitWithPendingWithdrawals,
     );
 
-    Ok(())
+    unphased::verify_voluntary_exit_signature(
+        config,
+        pubkey_cache,
+        state,
+        signed_voluntary_exit,
+        verifier,
+    )
 }
 
 #[cfg_attr(feature = "tracing", tracing::instrument(level = "debug", skip_all))]
@@ -1343,6 +1347,7 @@ fn compute_source_address(validator: &PartialValidator) -> ExecutionAddress {
 mod spec_tests {
     use core::fmt::Debug;
 
+    use bls::SignatureBytes;
     use execution_engine::MockExecutionEngine;
     use helper_functions::verifier::{NullVerifier, SingleVerifier};
     use serde::Deserialize;
@@ -1603,6 +1608,33 @@ mod spec_tests {
         "voluntary_exit",
         "consensus-spec-tests/tests/mainnet/electra/operations/voluntary_exit/*/*",
         "consensus-spec-tests/tests/minimal/electra/operations/voluntary_exit/*/*",
+    }
+
+    // Gossip ignores exits with pending withdrawals and rejects exits with invalid signatures.
+    // `consensus-specs` checks pending withdrawals first, so an exit failing both is ignored.
+    #[test]
+    fn pending_withdrawals_are_checked_before_signature() {
+        let case = Case {
+            case_path_relative_to_workspace_root: "consensus-spec-tests/tests/minimal/electra/operations/voluntary_exit/pyspec_tests/invalid_validator_has_pending_withdrawal",
+        };
+
+        let state = case.ssz_default::<ElectraBeaconState<Minimal>>("pre");
+        let mut voluntary_exit = case.ssz_default::<SignedVoluntaryExit>("voluntary_exit");
+
+        voluntary_exit.signature = SignatureBytes::default();
+
+        let error = validate_voluntary_exit(
+            &Minimal::default_config(),
+            &PubkeyCache::default(),
+            &state,
+            voluntary_exit,
+        )
+        .expect_err("validation should fail");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(Error::<Minimal>::VoluntaryExitWithPendingWithdrawals),
+        ));
     }
 
     // TODO(feature/electra): comment this & run missing test script
