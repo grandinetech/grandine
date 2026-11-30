@@ -99,7 +99,7 @@ use types::{
         containers::{
             Attestation, AttestationData, AttesterSlashing as Phase0AttesterSlashing,
             BeaconBlock as Phase0BeaconBlock, BeaconBlockBody as Phase0BeaconBlockBody,
-            ProposerSlashing, SignedVoluntaryExit,
+            ProposerSlashing, SignedVoluntaryExit, VoluntaryExit,
         },
         primitives::{
             CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber,
@@ -3035,19 +3035,50 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     }
 }
 
-/// Whether gossip ignores a voluntary exit that [`BlockProducer::handle_external_voluntary_exit`]
+/// Whether gossip ignores `voluntary_exit`, which [`BlockProducer::handle_external_voluntary_exit`]
 /// rejected with `error`, instead of rejecting it.
+///
+/// > [IGNORE] The voluntary exit epoch is not in the future
+///
+/// > [IGNORE] The validator has not already initiated exit
 ///
 /// > [New in Electra:EIP7251]
 /// > [IGNORE] The validator has no pending partial withdrawals
 ///
-/// The HTTP API still rejects such an exit, so that callers learn it was not pooled.
+/// `consensus-specs` checks the epoch before anything else that can make validation fail, so an exit
+/// with an epoch after `current_epoch` is ignored whatever `error` is. The epoch is compared without
+/// allowing for clock disparity.
+///
+/// `consensus-specs` also checks whether the validator has initiated exit before whether it is
+/// active, which `process_voluntary_exit` checks first. An exit failing both is ignored as well.
+///
+/// `electra::validate_voluntary_exit` checks pending withdrawals before the signature, as gossip
+/// validation does, so exits with pending withdrawals are ignored even if their signatures are
+/// invalid.
+///
+/// The HTTP API still rejects such exits, so that callers learn they were not pooled.
 #[must_use]
-pub fn is_voluntary_exit_ignored_by_gossip<P: Preset>(error: &AnyhowError) -> bool {
-    matches!(
-        error.downcast_ref(),
-        Some(unphased::Error::<P>::VoluntaryExitWithPendingWithdrawals),
-    )
+pub fn is_voluntary_exit_ignored_by_gossip<P: Preset>(
+    voluntary_exit: VoluntaryExit,
+    current_epoch: Epoch,
+    error: &AnyhowError,
+) -> bool {
+    if voluntary_exit.epoch > current_epoch {
+        return true;
+    }
+
+    // `VoluntaryExitIsExpired` is matched too in case the epoch has changed since validation.
+    match error.downcast_ref() {
+        Some(
+            unphased::Error::<P>::VoluntaryExitIsExpired { .. }
+            | unphased::Error::<P>::ValidatorAlreadyExited { .. }
+            | unphased::Error::<P>::VoluntaryExitWithPendingWithdrawals,
+        ) => true,
+        Some(unphased::Error::<P>::ValidatorNotActive { validator, .. }) => {
+            validator.exit_epoch != FAR_FUTURE_EPOCH
+        }
+        _ => false,
+    }
 }
 
 fn log_with_feature(message: impl Display) {
@@ -4600,26 +4631,86 @@ mod payload_id_tests {
 #[cfg(test)]
 mod voluntary_exit_tests {
     use anyhow::anyhow;
-    use types::preset::Minimal;
+    use types::{phase0::containers::Validator, preset::Minimal};
 
     use super::*;
 
     #[test]
-    fn only_exits_with_pending_withdrawals_are_ignored_by_gossip() {
-        let pending_withdrawals =
-            AnyhowError::new(unphased::Error::<Minimal>::VoluntaryExitWithPendingWithdrawals);
+    fn exits_are_ignored_by_gossip_where_consensus_specs_ignores_them() {
+        type Error = unphased::Error<Minimal>;
 
-        let expired = AnyhowError::new(unphased::Error::<Minimal>::VoluntaryExitIsExpired {
-            epoch: 0,
-            current_epoch: 1,
-        });
+        const CURRENT_EPOCH: Epoch = 1;
 
-        assert!(is_voluntary_exit_ignored_by_gossip::<Minimal>(
-            &pending_withdrawals
+        let exit = |epoch| VoluntaryExit {
+            epoch,
+            validator_index: 0,
+        };
+
+        let not_active = |activation_epoch, exit_epoch| {
+            AnyhowError::new(Error::ValidatorNotActive {
+                index: 0,
+                validator: Validator {
+                    activation_epoch,
+                    exit_epoch,
+                    ..Validator::default()
+                },
+                current_epoch: CURRENT_EPOCH,
+            })
+        };
+
+        let not_yet_active = || not_active(2, FAR_FUTURE_EPOCH);
+        let exited = || not_active(0, 1);
+
+        let ignored = |voluntary_exit, error| {
+            is_voluntary_exit_ignored_by_gossip::<Minimal>(voluntary_exit, CURRENT_EPOCH, &error)
+        };
+
+        // > [IGNORE] The voluntary exit epoch is not in the future
+        //
+        // This is checked before anything else, including whether the validator index is valid.
+        assert!(ignored(
+            exit(2),
+            AnyhowError::new(Error::VoluntaryExitIsExpired {
+                epoch: 2,
+                current_epoch: CURRENT_EPOCH,
+            }),
         ));
-        assert!(!is_voluntary_exit_ignored_by_gossip::<Minimal>(&expired));
-        assert!(!is_voluntary_exit_ignored_by_gossip::<Minimal>(&anyhow!(
-            "invalid signature"
-        )));
+        assert!(ignored(exit(2), not_yet_active()));
+        assert!(ignored(exit(2), anyhow!("validator index out of bounds")));
+        assert!(ignored(exit(2), anyhow!("invalid signature")));
+
+        // The exit was validated in the previous epoch, when its epoch was still in the future.
+        assert!(ignored(
+            exit(CURRENT_EPOCH),
+            AnyhowError::new(Error::VoluntaryExitIsExpired {
+                epoch: CURRENT_EPOCH,
+                current_epoch: CURRENT_EPOCH - 1,
+            }),
+        ));
+
+        // > [IGNORE] The validator has not already initiated exit
+        assert!(ignored(
+            exit(1),
+            AnyhowError::new(Error::ValidatorAlreadyExited {
+                index: 0,
+                exit_epoch: 5,
+            }),
+        ));
+        assert!(ignored(exit(1), exited()));
+
+        // > [IGNORE] The validator has no pending partial withdrawals
+        assert!(ignored(
+            exit(1),
+            AnyhowError::new(Error::VoluntaryExitWithPendingWithdrawals),
+        ));
+
+        // > [REJECT] The validator index is valid
+        assert!(!ignored(exit(1), anyhow!("validator index out of bounds")));
+
+        // > [REJECT] The validator is active
+        assert!(!ignored(exit(1), not_yet_active()));
+
+        // > [REJECT] The signature is valid
+        assert!(!ignored(exit(1), anyhow!("invalid signature")));
     }
 }
