@@ -788,8 +788,8 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
 
         let start_epoch = misc::compute_epoch_at_slot::<P>(start_slot);
         let end_epoch = misc::compute_epoch_at_slot::<P>(end_slot);
-        let start_offset = slot_offset::<P>(start_slot)?;
-        let end_offset = slot_offset::<P>(end_slot)?;
+        let start_offset = usize::try_from(misc::slots_since_epoch_start::<P>(start_slot))?;
+        let end_offset = usize::try_from(misc::slots_since_epoch_start::<P>(end_slot))?;
 
         // > Get indices of validators assigned to committees between the slots
         //
@@ -1571,11 +1571,6 @@ fn is_full_validator_set_covered<P: Preset>(start_slot: Slot, end_slot: Slot) ->
     let start_full_epoch = misc::compute_epoch_at_slot::<P>(last_slot_of_start_epoch);
     let end_full_epoch = misc::compute_epoch_at_slot::<P>(end_slot.try_add(1)?);
     Ok(start_full_epoch < end_full_epoch)
-}
-
-/// Returns the position of `slot` relative to the start of its epoch.
-fn slot_offset<P: Preset>(slot: Slot) -> Result<usize> {
-    Ok(slot.mod_typenum::<P::SlotsPerEpoch>().try_into()?)
 }
 
 fn slot_range<T>(
