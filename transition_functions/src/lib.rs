@@ -50,6 +50,7 @@ pub mod unphased {
         CombinedDeposit, process_block_header, process_block_header_for_gossip, process_eth1_data,
         process_randao, process_voluntary_exit, validate_attestation_with_verifier,
         validate_deposits, validate_proposer_slashing_with_verifier,
+        validate_voluntary_exit_without_signature, verify_voluntary_exit_signature,
     };
     pub(crate) use epoch_intermediates::ValidatorSummary;
     pub(crate) use epoch_processing::{
