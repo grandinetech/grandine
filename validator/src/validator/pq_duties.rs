@@ -109,6 +109,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
         // Each attestation is published as soon as it is signed rather than after the slowest.
         let (signed_tx, mut signed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let metrics = self.metrics.clone();
 
         let signing = self.signer.sign_pq_streaming(
             members
@@ -116,7 +117,14 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 .map(|member| (member.public_key, leaf_index, signing_root))
                 .collect(),
             &self.slashing_protector,
-            move |index, signature| {
+            move |index, signature, signing_time| {
+                if let Some(metrics) = &metrics {
+                    metrics.pq_attestation_signatures.inc();
+                    metrics
+                        .pq_attestation_signing_time
+                        .observe(signing_time.as_secs_f64());
+                }
+
                 signed_tx.send((index, signature.clone())).ok();
             },
         );
@@ -331,7 +339,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 .map(|member| (member.public_key, leaf_index, signing_root))
                 .collect(),
             &self.slashing_protector,
-            move |index, signature| {
+            move |index, signature, _| {
                 signed_tx.send((index, signature.clone())).ok();
             },
         );

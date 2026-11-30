@@ -76,6 +76,20 @@ pub struct Metrics {
     pub engine_get_blobs_v2_responses_count: IntCounter,
     pub engine_get_blobs_v2_request_time: Histogram,
 
+    // PQ signatures (leanMetrics names)
+    pub pq_attestation_signatures: IntCounter,
+    pub pq_attestation_signatures_valid: IntCounter,
+    pub pq_attestation_signatures_invalid: IntCounter,
+    pub pq_attestation_signing_time: Histogram,
+    pub pq_attestation_verification_time: Histogram,
+    pub pq_aggregated_signatures_building_time: Histogram,
+    pub pq_aggregated_signatures: IntCounter,
+    pub pq_attestations_in_aggregated_signatures: IntCounter,
+    pub pq_aggregated_signatures_verification_time: Histogram,
+    pub pq_aggregated_signatures_valid: IntCounter,
+    pub pq_aggregated_signatures_invalid: IntCounter,
+    pub pq_block_building_payload_aggregation_time: Histogram,
+
     // Extra Network stats
     gossip_block_slot_start_delay_time: Histogram,
 
@@ -425,6 +439,72 @@ impl Metrics {
             engine_get_blobs_v2_request_time: Histogram::with_opts(histogram_opts!(
                 "beacon_engine_getBlobsV2_request_duration_seconds",
                 "Duration of engine_getBlobsV2 requests",
+            ))?,
+
+            // PQ signatures (leanMetrics names)
+            pq_attestation_signatures: IntCounter::new(
+                "lean_pq_sig_attestation_signatures_total",
+                "Total number of individual attestation signatures",
+            )?,
+
+            pq_attestation_signatures_valid: IntCounter::new(
+                "lean_pq_sig_attestation_signatures_valid_total",
+                "Total number of valid individual attestation signatures",
+            )?,
+
+            pq_attestation_signatures_invalid: IntCounter::new(
+                "lean_pq_sig_attestation_signatures_invalid_total",
+                "Total number of invalid individual attestation signatures",
+            )?,
+
+            pq_attestation_signing_time: Histogram::with_opts(histogram_opts!(
+                "lean_pq_sig_attestation_signing_time_seconds",
+                "Time taken to sign an attestation",
+                vec![0.005, 0.01, 0.025, 0.05, 0.1, 1.0],
+            ))?,
+
+            pq_attestation_verification_time: Histogram::with_opts(histogram_opts!(
+                "lean_pq_sig_attestation_verification_time_seconds",
+                "Time taken to verify an attestation signature",
+                vec![0.005, 0.01, 0.025, 0.05, 0.1, 1.0],
+            ))?,
+
+            pq_aggregated_signatures_building_time: Histogram::with_opts(histogram_opts!(
+                "lean_pq_sig_aggregated_signatures_building_time_seconds",
+                "Time taken to build an aggregated attestation signature",
+                vec![0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0],
+            ))?,
+
+            pq_aggregated_signatures: IntCounter::new(
+                "lean_pq_sig_aggregated_signatures_total",
+                "Total number of aggregated signatures",
+            )?,
+
+            pq_attestations_in_aggregated_signatures: IntCounter::new(
+                "lean_pq_sig_attestations_in_aggregated_signatures_total",
+                "Total number of attestations included into aggregated signatures",
+            )?,
+
+            pq_aggregated_signatures_verification_time: Histogram::with_opts(histogram_opts!(
+                "lean_pq_sig_aggregated_signatures_verification_time_seconds",
+                "Time taken to verify an aggregated attestation signature",
+                vec![0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0],
+            ))?,
+
+            pq_aggregated_signatures_valid: IntCounter::new(
+                "lean_pq_sig_aggregated_signatures_valid_total",
+                "Total number of valid aggregated signatures",
+            )?,
+
+            pq_aggregated_signatures_invalid: IntCounter::new(
+                "lean_pq_sig_aggregated_signatures_invalid_total",
+                "Total number of invalid aggregated signatures",
+            )?,
+
+            pq_block_building_payload_aggregation_time: Histogram::with_opts(histogram_opts!(
+                "lean_block_building_payload_aggregation_time_seconds",
+                "Time taken to build aggregated_payloads during block building",
+                vec![0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0],
             ))?,
 
             // Extra Network stats
@@ -1114,6 +1194,26 @@ impl Metrics {
         default_registry.register(Box::new(self.engine_get_blobs_v2_requests_count.clone()))?;
         default_registry.register(Box::new(self.engine_get_blobs_v2_responses_count.clone()))?;
         default_registry.register(Box::new(self.engine_get_blobs_v2_request_time.clone()))?;
+        default_registry.register(Box::new(self.pq_attestation_signatures.clone()))?;
+        default_registry.register(Box::new(self.pq_attestation_signatures_valid.clone()))?;
+        default_registry.register(Box::new(self.pq_attestation_signatures_invalid.clone()))?;
+        default_registry.register(Box::new(self.pq_attestation_signing_time.clone()))?;
+        default_registry.register(Box::new(self.pq_attestation_verification_time.clone()))?;
+        default_registry.register(Box::new(
+            self.pq_aggregated_signatures_building_time.clone(),
+        ))?;
+        default_registry.register(Box::new(self.pq_aggregated_signatures.clone()))?;
+        default_registry.register(Box::new(
+            self.pq_attestations_in_aggregated_signatures.clone(),
+        ))?;
+        default_registry.register(Box::new(
+            self.pq_aggregated_signatures_verification_time.clone(),
+        ))?;
+        default_registry.register(Box::new(self.pq_aggregated_signatures_valid.clone()))?;
+        default_registry.register(Box::new(self.pq_aggregated_signatures_invalid.clone()))?;
+        default_registry.register(Box::new(
+            self.pq_block_building_payload_aggregation_time.clone(),
+        ))?;
         default_registry.register(Box::new(self.gossip_block_slot_start_delay_time.clone()))?;
         default_registry.register(Box::new(self.mutator_attestations.clone()))?;
         default_registry.register(Box::new(self.mutator_aggregate_and_proofs.clone()))?;

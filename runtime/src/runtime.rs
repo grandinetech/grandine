@@ -123,6 +123,7 @@ use crate::{
     grandine_args::GrandineArgs,
     grandine_config::{BeaconNodeConfig, GrandineConfig, Mode, ValidatorClientConfig},
     initialize_schema,
+    metered_prover::{MeteredBackend, Role},
     misc::{MetricsConfig, StorageConfig},
     predefined_network::PredefinedNetwork,
     validators::{Validators, normalize_definitions},
@@ -865,8 +866,18 @@ async fn install_pq_prover(chain_config: &ChainConfig) -> Result<()> {
         tokio::task::spawn_blocking(move || pq_prover::InProcessBackend::start(threads)).await?;
     let backend = Arc::new(backend);
 
-    if pq_prover::install_aggregate_backend(Box::new(backend.clone_arc())).is_err()
-        || pq_prover::install_block_backend(Box::new(backend)).is_err()
+    let aggregate_backend = MeteredBackend {
+        inner: backend.clone_arc(),
+        role: Role::Aggregate,
+    };
+
+    let block_backend = MeteredBackend {
+        inner: backend,
+        role: Role::Block,
+    };
+
+    if pq_prover::install_aggregate_backend(Box::new(aggregate_backend)).is_err()
+        || pq_prover::install_block_backend(Box::new(block_backend)).is_err()
     {
         bail!("PQ prover backends were already installed");
     }
