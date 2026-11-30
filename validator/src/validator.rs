@@ -709,16 +709,21 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         gossip_id: GossipId,
         _wait_group: W,
     ) {
-        let Some(block_producer) = self.chain_source.block_producer() else {
+        let Some(local) = self.chain_source.local() else {
             return;
         };
 
-        let outcome = match block_producer
+        let outcome = match local
+            .block_producer
             .handle_external_voluntary_exit(voluntary_exit)
             .await
         {
             Ok(PoolAdditionOutcome::Reject(_, error))
-                if is_voluntary_exit_ignored_by_gossip::<P>(&error) =>
+                if is_voluntary_exit_ignored_by_gossip::<P>(
+                    voluntary_exit.message,
+                    misc::compute_epoch_at_slot::<P>(local.controller.slot()),
+                    &error,
+                ) =>
             {
                 PoolAdditionOutcome::Ignore
             }
