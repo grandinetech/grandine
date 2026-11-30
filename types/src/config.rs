@@ -786,7 +786,7 @@ impl Config {
         }
     }
 
-    /// [Hoodi configuration](https://github.com/eth-clients/hoodi/blob/21a110a60e6558a2ba7c819fa4b80029d49ab205/metadata/config.yaml)
+    /// [Hoodi configuration](https://github.com/eth-clients/hoodi/blob/615af5e5c734f1515f1ee1b9f935220bb2601b50/metadata/config.yaml)
     #[must_use]
     pub fn hoodi() -> Self {
         Self {
@@ -811,6 +811,8 @@ impl Config {
             electra_fork_version: H32(hex!("60000910")),
             fulu_fork_epoch: 50_688,
             fulu_fork_version: H32(hex!("70000910")),
+            gloas_fork_epoch: 143_616,
+            gloas_fork_version: H32(hex!("80000910")),
 
             // Time parameters
             seconds_per_eth1_block: 12,
@@ -835,6 +837,10 @@ impl Config {
                     max_blobs_per_block: 21,
                 },
             ],
+            gas_limit_schedule: vec![GasLimitScheduleEntry {
+                epoch: 143_616,
+                gas_limit: 200_000_000,
+            }],
 
             // Transition
             terminal_total_difficulty: Difficulty::ZERO,
