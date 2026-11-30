@@ -1926,6 +1926,10 @@ where
             .is_gossip_aggregate_subset_known(aggregate)
     }
 
+    pub fn observe_published_aggregate(&self, aggregate: &Attestation<P>) {
+        self.store_snapshot().observe_gossip_aggregate(aggregate);
+    }
+
     #[must_use]
     pub fn is_back_synced(&self) -> bool {
         self.store_snapshot().is_back_synced()

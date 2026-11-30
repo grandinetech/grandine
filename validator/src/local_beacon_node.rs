@@ -644,6 +644,13 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
     ) -> Result<()> {
         for aggregate_and_proof in aggregates_and_proofs {
             if let Some(aggregate_and_proof) = aggregate_and_proof.pq() {
+                self.context
+                    .chain
+                    .controller
+                    .observe_published_aggregate(&Attestation::Pq(
+                        aggregate_and_proof.message.aggregate.clone(),
+                    ));
+
                 self.context.chain.attestation_agg_pool.insert_pq_aggregate(
                     aggregate_and_proof.message.aggregate.clone(),
                     aggregate_and_proof.message.proof.clone(),
