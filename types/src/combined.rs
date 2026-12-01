@@ -330,6 +330,7 @@ impl<P: Preset> BeaconState<P> {
         Ok(self)
     }
 
+    #[expect(clippy::same_name_method)]
     pub const fn phase(&self) -> Phase {
         match self {
             Self::Phase0(_) => Phase::Phase0,

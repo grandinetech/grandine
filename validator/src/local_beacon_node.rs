@@ -1251,17 +1251,18 @@ pub fn attester_duties_at_slot<P: Preset>(
     let relative_epoch = accessors::relative_epoch(state, epoch)?;
     let shuffled = accessors::active_validator_indices_shuffled(state, relative_epoch)?;
 
-    attester_duties_from_shuffling::<P>(state.validators(), shuffled, slot, indices)
+    attester_duties_from_shuffling::<P>(state.phase(), state.validators(), shuffled, slot, indices)
 }
 
 pub fn attester_duties_from_shuffling<P: Preset>(
+    phase: Phase,
     validators: &dyn SszValidatorList,
     shuffled: &PackedIndices,
     slot: Slot,
     indices: &HashSet<ValidatorIndex>,
 ) -> Result<Vec<ValidatorAttesterDutyResponse>> {
     let committees_at_slot =
-        misc::committee_count_from_active_validator_count::<P>(shuffled.len().try_into()?);
+        misc::committee_count_from_active_validator_count::<P>(phase, shuffled.len().try_into()?);
 
     (0..committees_at_slot)
         .map(|committee_index| {
