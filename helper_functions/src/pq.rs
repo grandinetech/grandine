@@ -68,13 +68,7 @@ pub fn is_legacy_pubkey(pubkey: &PublicKeyBytes) -> bool {
 }
 
 fn hash_with_domain(pubkey: &PublicKeyBytes, domain: u8) -> H256 {
-    H256(
-        Sha256::new()
-            .chain_update(pubkey.as_bytes())
-            .chain_update([domain])
-            .finalize()
-            .into(),
-    )
+    keccak256(&[pubkey.as_bytes(), &[domain]])
 }
 
 /// [`compute_legacy_xmss_pubkey`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-compute_legacy_xmss_pubkey)
@@ -111,7 +105,7 @@ pub fn vrf_root_from_signature_field(signature: &[u8]) -> H256 {
     H256::from_slice(&signature[..H256::len_bytes()])
 }
 
-/// [`keccak256`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-keccak256)
+/// [`keccak256`](https://github.com/ethereum/consensus-specs/blob/master/specs/gloas/p2p-interface.md#new-keccak256)
 pub(crate) fn keccak256(parts: &[&[u8]]) -> H256 {
     let mut hasher = Keccak::v256();
     let mut output = [0; 32];
