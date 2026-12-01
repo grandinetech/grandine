@@ -62,6 +62,8 @@ pub enum Error {
     InvalidAttestationIndexForCurrentSlot { index: u64 },
     #[error("invalid phase (error: {error:})")]
     InvalidPhase { error: AnyhowError },
+    #[error("public key of validator {validator_index} is not an XMSS public key")]
+    PublicKeyNotXmss { validator_index: ValidatorIndex },
     #[error("execution payload availability is out of range")]
     PayloadAvailabilityOutOfRange,
     #[error("parent slot is missing for a post-Gloas attestation")]

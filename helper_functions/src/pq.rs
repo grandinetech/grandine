@@ -22,8 +22,7 @@ use types::{
         consts::{
             AGGREGATORS_PER_COMMITTEE, LEAF_OFFSET_AGGREGATE_AND_PROOF, LEGACY_VRF_ROOT_DOMAIN,
             LEGACY_XMSS_PUBKEY_DOMAIN, VRF_LEAF_DOMAIN, XMSS_ATTESTATION_LEAVES,
-            XMSS_BUILDER_BID_LEAVES, XMSS_DEPOSIT_PREFIX, XMSS_LEAVES_PER_SLOT,
-            XMSS_RESERVED_LEAVES,
+            XMSS_BUILDER_BID_LEAVES, XMSS_LEAVES_PER_SLOT, XMSS_RESERVED_LEAVES,
         },
         containers::{Attestation, AttesterSlashing, SignedAggregateAndProof, SingleAttestation},
         primitives::{AggregationCommittee, AggregationCommittees, VrfProof},
@@ -65,7 +64,7 @@ pub const fn is_builder_bid_leaf_index(leaf_index: u64) -> bool {
 /// [`is_legacy_pubkey`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-is_legacy_pubkey)
 #[must_use]
 pub fn is_legacy_pubkey(pubkey: &PublicKeyBytes) -> bool {
-    pubkey.as_bytes()[..XMSS_DEPOSIT_PREFIX.len()] != XMSS_DEPOSIT_PREFIX
+    unpadded_pubkey(pubkey).is_none()
 }
 
 fn hash_with_domain(pubkey: &PublicKeyBytes, domain: u8) -> H256 {
@@ -93,11 +92,7 @@ pub fn compute_legacy_vrf_root(pubkey: &PublicKeyBytes) -> H256 {
 /// [`compute_deposit_pubkey`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-compute_deposit_pubkey)
 #[must_use]
 pub fn compute_deposit_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
-    if is_legacy_pubkey(pubkey) {
-        return compute_legacy_xmss_pubkey(pubkey);
-    }
-
-    unpadded_pubkey(pubkey)
+    unpadded_pubkey(pubkey).unwrap_or_else(|| compute_legacy_xmss_pubkey(pubkey))
 }
 
 /// [`compute_deposit_vrf_root`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-compute_deposit_vrf_root)
@@ -160,6 +155,33 @@ pub(crate) fn vrf_root_from_branch(secret: H256, index: u64, branch: &[H256]) ->
     )
 }
 
+/// The XMSS public key of the validator at `validator_index`.
+pub fn xmss_public_key<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    validator_index: ValidatorIndex,
+) -> Result<XmssPublicKey> {
+    unpadded_pubkey(accessors::public_key(state, validator_index)?)
+        .ok_or_else(|| Error::PublicKeyNotXmss { validator_index }.into())
+}
+
+/// `xmss.Verify` with a padded public key. A BLS public key never verifies.
+#[must_use]
+pub fn verify_padded_signature(
+    pubkey: &PublicKeyBytes,
+    leaf_index: u64,
+    signing_root: H256,
+    signature: &XmssSignature,
+) -> bool {
+    unpadded_pubkey(pubkey).is_some_and(|pubkey| {
+        xmss::verify_u64(
+            &pubkey,
+            leaf_index,
+            signing_root.as_fixed_bytes(),
+            signature,
+        )
+    })
+}
+
 /// `xmss.Verify` with the public key of the validator at `validator_index`.
 pub fn verify_validator_signature<P: Preset>(
     state: &impl BeaconState<P>,
@@ -168,7 +190,7 @@ pub fn verify_validator_signature<P: Preset>(
     signing_root: H256,
     signature: &XmssSignature,
 ) -> Result<bool> {
-    let pubkey = unpadded_pubkey(accessors::public_key(state, validator_index)?);
+    let pubkey = xmss_public_key(state, validator_index)?;
 
     Ok(xmss::verify_u64(
         &pubkey,
@@ -269,7 +291,7 @@ pub fn get_attestation_statements<P: Preset>(
         .map(|attesters| {
             let pubkeys = attesters
                 .into_iter()
-                .map(|index| accessors::public_key(state, index).map(unpadded_pubkey))
+                .map(|index| xmss_public_key(state, index))
                 .collect::<Result<_>>()?;
 
             Ok(Statement {

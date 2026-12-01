@@ -35,9 +35,18 @@ pub fn padded_pubkey(pubkey: XmssPublicKey) -> PublicKeyBytes {
     PublicKeyBytes(bytes)
 }
 
-/// The last 32 bytes of `pubkey`, the spec's `XMSSPubkey(pubkey[16:])`.
+/// The XMSS public key that `pubkey` pads, or `None` if `pubkey` is a BLS public key.
 #[must_use]
-pub fn unpadded_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
+pub fn unpadded_pubkey(pubkey: &PublicKeyBytes) -> Option<XmssPublicKey> {
+    pubkey
+        .as_bytes()
+        .starts_with(&XMSS_DEPOSIT_PREFIX)
+        .then(|| truncated_pubkey(pubkey))
+}
+
+/// The last 32 bytes of `pubkey`, the spec's `XMSSPubkey(pubkey[16:])`, whatever the first 16 are.
+#[must_use]
+pub fn truncated_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
     let mut bytes = [0; 32];
     bytes.copy_from_slice(&pubkey.as_bytes()[XMSS_DEPOSIT_PREFIX.len()..]);
     XmssPublicKey::from_array(bytes)
@@ -47,7 +56,7 @@ impl Validator {
     #[must_use]
     pub fn from_parts(validator: &Phase0Validator, vrf_root: H256) -> Self {
         Self {
-            pubkey: unpadded_pubkey(&validator.pubkey),
+            pubkey: truncated_pubkey(&validator.pubkey),
             vrf_root,
             withdrawal_credentials: validator.withdrawal_credentials,
             effective_balance: validator.effective_balance,
@@ -306,6 +315,17 @@ mod tests {
             effective_balance: u64::from(byte),
             ..Validator::default()
         }
+    }
+
+    #[test]
+    fn unpadded_pubkey_rejects_bls_pubkeys() {
+        let pubkey = XmssPublicKey::from_array([3; 32]);
+        let mut bls_pubkey = padded_pubkey(pubkey);
+        bls_pubkey.0[0] = 0x80;
+
+        assert_eq!(unpadded_pubkey(&padded_pubkey(pubkey)), Some(pubkey));
+        assert_eq!(unpadded_pubkey(&bls_pubkey), None);
+        assert_eq!(truncated_pubkey(&bls_pubkey), pubkey);
     }
 
     #[test]

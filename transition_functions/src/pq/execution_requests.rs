@@ -32,7 +32,7 @@ use types::{
             BuilderPreregistration, BuilderPreregistrationRequest, ExecutionRequests, Validator,
             ValidatorPreregistration, ValidatorPreregistrationRequest, VoluntaryExitRequest,
         },
-        validator_list::padded_pubkey,
+        validator_list::{padded_pubkey, truncated_pubkey},
     },
     preset::Preset,
     traits::{PostGloasBeaconState as _, SszValidatorList as _},
@@ -79,12 +79,6 @@ pub fn process_execution_requests<P: Preset>(
     }
 
     Ok(())
-}
-
-// Validators and builders keep their public keys padded with `XMSS_DEPOSIT_PREFIX` in memory.
-// For a request that is not legacy, that is the request's own `pubkey`.
-fn padded_deposit_pubkey(pubkey: &bls::PublicKeyBytes) -> bls::PublicKeyBytes {
-    padded_pubkey(compute_deposit_pubkey(pubkey))
 }
 
 /// [`process_deposit_request`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#modified-process_deposit_request)
@@ -235,9 +229,7 @@ pub(super) fn process_builder_exit_request<P: Preset>(
     exit_request: BuilderExitRequest,
 ) -> Result<()> {
     // > `XMSSPubkey(request.pubkey[16:])`, which is how builders are keyed in memory once padded.
-    let pubkey = padded_pubkey(types::pq::validator_list::unpadded_pubkey(
-        &exit_request.pubkey,
-    ));
+    let pubkey = padded_pubkey(truncated_pubkey(&exit_request.pubkey));
 
     gloas::process_builder_exit_request(
         config,
@@ -509,9 +501,9 @@ pub fn apply_pending_deposit<P: Preset>(
     state: &mut BeaconState<P>,
     deposit: &PendingDeposit,
 ) -> Result<()> {
-    let pubkey = padded_deposit_pubkey(&deposit.pubkey);
+    let pubkey = compute_deposit_pubkey(&deposit.pubkey);
 
-    if let Some(validator_index) = index_of_public_key(state, &pubkey) {
+    if let Some(validator_index) = index_of_public_key(state, &padded_pubkey(pubkey)) {
         return increase_balance(balance(state, validator_index)?, deposit.amount);
     }
 
@@ -539,7 +531,7 @@ pub fn apply_pending_deposit<P: Preset>(
 /// [`add_validator_to_registry`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#modified-add_validator_to_registry)
 fn add_validator_to_registry<P: Preset>(
     state: &mut BeaconState<P>,
-    pubkey: bls::PublicKeyBytes,
+    pubkey: XmssPublicKey,
     vrf_root: H256,
     withdrawal_credentials: H256,
     amount: Gwei,
@@ -558,7 +550,7 @@ fn add_validator_to_registry<P: Preset>(
         .min(get_max_effective_balance::<P>(&partial));
 
     state.validators.push_pq(Validator {
-        pubkey: types::pq::validator_list::unpadded_pubkey(&pubkey),
+        pubkey,
         vrf_root,
         withdrawal_credentials,
         effective_balance,
