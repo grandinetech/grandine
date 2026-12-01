@@ -31,7 +31,7 @@ use types::{
         primitives::{BlobCommitmentsInclusionProof, ColumnIndex},
     },
     gloas::{consts::BUILDER_INDEX_FLAG, primitives::BuilderIndex},
-    nonstandard::{PartialValidator, StorageMode},
+    nonstandard::{PartialValidator, Phase, StorageMode},
     phase0::{
         consts::{
             BLS_WITHDRAWAL_PREFIX, ETH1_ADDRESS_WITHDRAWAL_PREFIX, GENESIS_EPOCH, GENESIS_SLOT,
@@ -519,19 +519,20 @@ pub fn compute_timestamp_at_slot<P: Preset>(
         .map_err(Into::into)
 }
 
-#[must_use]
-pub fn committee_count_from_active_validator_count<P: Preset>(active_validator_count: u64) -> u64 {
-    (active_validator_count.div_typenum::<P::SlotsPerEpoch>() / P::TARGET_COMMITTEE_SIZE)
-        .clamp(1, P::MaxCommitteesPerSlot::U64)
-}
-
 /// [Modified in PQ] `get_committee_count_per_slot` clamps to `MAX_COMMITTEES_PER_SLOT_PQ`.
 #[must_use]
-pub fn committee_count_from_active_validator_count_pq<P: Preset>(
+pub fn committee_count_from_active_validator_count<P: Preset>(
+    phase: Phase,
     active_validator_count: u64,
 ) -> u64 {
+    let max_committees_per_slot = if phase >= Phase::Pq {
+        P::MaxCommitteesPerSlotPq::U64
+    } else {
+        P::MaxCommitteesPerSlot::U64
+    };
+
     (active_validator_count.div_typenum::<P::SlotsPerEpoch>() / P::TARGET_COMMITTEE_SIZE)
-        .clamp(1, P::MaxCommitteesPerSlotPq::U64)
+        .clamp(1, max_committees_per_slot)
 }
 
 // <https://github.com/ethereum/consensus-specs/blob/dc17b1e2b6a4ec3a2104c277a33abae75a43b0fa/specs/phase0/validator.md#bls_withdrawal_prefix>

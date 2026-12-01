@@ -209,6 +209,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     fn is_post_fulu(&self) -> bool;
     fn is_post_gloas(&self) -> bool;
     fn is_post_pq(&self) -> bool;
+    fn phase(&self) -> Phase;
 }
 
 #[duplicate_item(
@@ -226,7 +227,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     is_post_electra_body
     is_post_fulu_body
     is_post_gloas_body
-    is_post_pq_body;
+    is_post_pq_body
+    phase_body;
 
     [P: Preset, S: BeaconState<P> + Clone]
     [Arc<S>]
@@ -242,7 +244,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_electra()]
     [self.as_ref().is_post_fulu()]
     [self.as_ref().is_post_gloas()]
-    [self.as_ref().is_post_pq()];
+    [self.as_ref().is_post_pq()]
+    [self.as_ref().phase()];
 
     [P: Preset, S: BeaconState<P>]
     [Hc<S>]
@@ -258,7 +261,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_electra()]
     [self.as_ref().is_post_fulu()]
     [self.as_ref().is_post_gloas()]
-    [self.as_ref().is_post_pq()];
+    [self.as_ref().is_post_pq()]
+    [self.as_ref().phase()];
 
     [P: Preset]
     [Phase0BeaconState<P>]
@@ -274,7 +278,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [Phase::Phase0];
 
     [P: Preset]
     [AltairBeaconState<P>]
@@ -290,7 +295,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [Phase::Altair];
 
     [P: Preset]
     [BellatrixBeaconState<P>]
@@ -306,7 +312,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [Phase::Bellatrix];
 
     [P: Preset]
     [CapellaBeaconState<P>]
@@ -322,7 +329,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [Phase::Capella];
 
     [P: Preset]
     [DenebBeaconState<P>]
@@ -338,7 +346,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [Phase::Deneb];
 
     [P: Preset]
     [ElectraBeaconState<P>]
@@ -354,7 +363,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [false]
     [false]
-    [false];
+    [false]
+    [Phase::Electra];
 
     [P: Preset]
     [FuluBeaconState<P>]
@@ -370,7 +380,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [false]
-    [false];
+    [false]
+    [Phase::Fulu];
 
     [P: Preset]
     [GloasBeaconState<P>]
@@ -386,7 +397,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [true]
-    [false];
+    [false]
+    [Phase::Gloas];
 
     [P: Preset]
     [PqBeaconState<P>]
@@ -402,7 +414,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [true]
-    [true];
+    [true]
+    [Phase::Pq];
 
     [P: Preset]
     [CombinedBeaconState<P>]
@@ -488,7 +501,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     ]
     [
         self.phase() >= Phase::Pq
-    ];
+    ]
+    [Self::phase(self)];
 )]
 impl<parameters> BeaconState<P> for implementor {
     #[duplicate_item(
@@ -589,6 +603,10 @@ impl<parameters> BeaconState<P> for implementor {
 
     fn is_post_pq(&self) -> bool {
         is_post_pq_body
+    }
+
+    fn phase(&self) -> Phase {
+        phase_body
     }
 }
 

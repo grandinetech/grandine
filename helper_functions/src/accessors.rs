@@ -458,13 +458,8 @@ pub fn get_committee_count_per_slot<P: Preset>(
 ) -> Result<u64> {
     let active_validator_count = active_validator_count_u64(state, relative_epoch)?;
 
-    if state.is_post_pq() {
-        return Ok(misc::committee_count_from_active_validator_count_pq::<P>(
-            active_validator_count,
-        ));
-    }
-
     Ok(misc::committee_count_from_active_validator_count::<P>(
+        state.phase(),
         active_validator_count,
     ))
 }
@@ -1301,11 +1296,8 @@ pub fn epoch_shuffling<P: Preset>(
     let shuffled = shuffle_indices::<P>(&ordered, attester_seed);
 
     let validator_count = ValidatorIndex::try_from(shuffled.len())?;
-    let committees_per_slot = if state.is_post_pq() {
-        misc::committee_count_from_active_validator_count_pq::<P>(validator_count)
-    } else {
-        misc::committee_count_from_active_validator_count::<P>(validator_count)
-    };
+    let committees_per_slot =
+        misc::committee_count_from_active_validator_count::<P>(state.phase(), validator_count);
 
     Ok((ordered, shuffled, committees_per_slot))
 }

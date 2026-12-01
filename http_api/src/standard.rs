@@ -1090,11 +1090,14 @@ pub async fn state_committees<P: Preset, W: Wait>(
 
                 let indices = accessors::shuffle_indices::<P>(&ordered, seed);
 
-                return Ok(
-                    EthResponse::json(committees_in_epoch::<P>(&indices, epoch, &query)?)
-                        .execution_optimistic(status.is_optimistic())
-                        .finalized(finalized),
-                );
+                return Ok(EthResponse::json(committees_in_epoch::<P>(
+                    controller.chain_config(),
+                    &indices,
+                    epoch,
+                    &query,
+                )?)
+                .execution_optimistic(status.is_optimistic())
+                .finalized(finalized));
             }
         }
     }
@@ -1179,14 +1182,18 @@ pub async fn state_committees<P: Preset, W: Wait>(
         epoch,
     )?;
 
-    Ok(
-        EthResponse::json(committees_in_epoch::<P>(&indices, epoch, &query)?)
-            .execution_optimistic(status.is_optimistic())
-            .finalized(finalized),
-    )
+    Ok(EthResponse::json(committees_in_epoch::<P>(
+        controller.chain_config(),
+        &indices,
+        epoch,
+        &query,
+    )?)
+    .execution_optimistic(status.is_optimistic())
+    .finalized(finalized))
 }
 
 fn committees_in_epoch<P: Preset>(
+    config: &ChainConfig,
     indices: &PackedIndices,
     epoch: Epoch,
     query: &StateCommitteesQuery,
@@ -1196,8 +1203,11 @@ fn committees_in_epoch<P: Preset>(
         None => Either::Right(misc::slots_in_epoch::<P>(epoch).map_err(Error::InvalidEpoch)?),
     };
 
+    let active_validator_count = u64::try_from(indices.len()).map_err(AnyhowError::new)?;
+
     let committee_count_per_slot = misc::committee_count_from_active_validator_count::<P>(
-        u64::try_from(indices.len()).map_err(AnyhowError::new)?,
+        config.phase_at_epoch(epoch),
+        active_validator_count,
     );
 
     if let Some(index) = query.index
@@ -4124,9 +4134,12 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
             )?
         };
 
+        let phase = controller.chain_config().phase_at_epoch(epoch);
+
         let duties = misc::slots_in_epoch::<P>(epoch)?
             .map(|slot| {
                 attester_duties_from_shuffling::<P>(
+                    phase,
                     head_state.value.validators(),
                     &shuffled,
                     slot,
