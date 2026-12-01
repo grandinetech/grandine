@@ -84,7 +84,9 @@ impl XmssCacheSource {
         let mut by_parameter = HashMap::new();
 
         for (index, pubkey) in (0..).zip(pubkeys.iter()) {
-            let public_key = unpadded_pubkey(pubkey);
+            let Some(public_key) = unpadded_pubkey(pubkey) else {
+                continue;
+            };
 
             by_parameter
                 .entry(public_key.public_parameter())

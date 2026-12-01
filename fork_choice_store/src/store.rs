@@ -91,7 +91,7 @@ use types::{
             LEAF_OFFSET_BEACON_PROPOSER, LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE,
             LEAF_OFFSET_PROPOSER_PREFERENCES, LEAF_OFFSET_PTC_ATTESTER,
         },
-        validator_list::{padded_pubkey, unpadded_pubkey},
+        validator_list::{padded_pubkey, truncated_pubkey},
     },
     preset::{DataAvailabilityTimelyThreshold, PayloadTimelyThreshold, Preset},
     traits::{
@@ -3000,10 +3000,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                         SignForSingleFork::<P>::signing_root(bid, &self.chain_config, &state);
 
                     let valid = pq::is_builder_bid_leaf_index(leaf_index)
-                        && xmss::verify_u64(
-                            &unpadded_pubkey(&builder.pubkey),
+                        && pq::verify_padded_signature(
+                            &builder.pubkey,
                             leaf_index,
-                            signing_root.as_fixed_bytes(),
+                            signing_root,
                             signature,
                         );
 
@@ -4888,12 +4888,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     )?;
 
                     ensure!(
-                        xmss::verify_u64(
-                            &unpadded_pubkey(&pubkey),
-                            leaf_index,
-                            signing_root.as_fixed_bytes(),
-                            signature,
-                        ),
+                        pq::verify_padded_signature(&pubkey, leaf_index, signing_root, signature),
                         helper_functions::error::Error::SignatureInvalid(
                             SignatureKind::ExecutionPayloadEnvelope,
                         ),
@@ -8158,7 +8153,7 @@ fn is_builder_exiting<P: Preset>(
 
         // PQ builders are keyed by `pubkey[16:]`, and their padded keys have a zero prefix.
         if is_pq {
-            pubkey = padded_pubkey(unpadded_pubkey(&pubkey));
+            pubkey = padded_pubkey(truncated_pubkey(&pubkey));
         }
 
         pubkey == builder.pubkey && source_address == builder.execution_address

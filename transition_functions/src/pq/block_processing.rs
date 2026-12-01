@@ -16,7 +16,8 @@ use helper_functions::{
     mutators::{balance, increase_balance},
     pq::{
         compute_xmss_leaf_index, get_attestation_statements, get_attesting_indices,
-        is_builder_bid_leaf_index, is_valid_vrf_proof, verify_validator_signature,
+        is_builder_bid_leaf_index, is_valid_vrf_proof, verify_padded_signature,
+        verify_validator_signature, xmss_public_key,
     },
     predicates::{
         can_builder_cover_bid, is_active_builder, is_attestation_same_slot,
@@ -50,7 +51,6 @@ use types::{
             Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, ExecutionRequests,
             IndexedAttestation, ProposerSlashing, SignedBeaconBlock, SignedExecutionPayloadBid,
         },
-        validator_list::unpadded_pubkey,
     },
     preset::{Preset, SlotsPerHistoricalRoot},
     traits::{BeaconState as BeaconStateTrait, SszValidatorList as _},
@@ -503,13 +503,10 @@ pub fn verify_execution_payload_bid_signature<P: Preset>(
         return Ok(false);
     }
 
-    Ok(xmss::verify_u64(
-        &unpadded_pubkey(&builder.pubkey),
+    Ok(verify_padded_signature(
+        &builder.pubkey,
         leaf_index,
-        signed_bid
-            .message
-            .signing_root(config, state)
-            .as_fixed_bytes(),
+        signed_bid.message.signing_root(config, state),
         &signed_bid.signature,
     ))
 }
@@ -814,7 +811,7 @@ fn verify_indexed_attestation_proof<P: Preset>(
         pubkeys: indexed_attestation
             .attesting_indices
             .iter()
-            .map(|index| Ok(unpadded_pubkey(state.validators().pubkey(*index)?)))
+            .map(|index| xmss_public_key(state, *index))
             .collect::<Result<_>>()?,
         leaf_index: helper_functions::pq::compute_xmss_attestation_leaf_index(target_epoch)?,
         message: helper_functions::misc::compute_signing_root(&indexed_attestation.data, domain)

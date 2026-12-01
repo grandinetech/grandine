@@ -12,14 +12,14 @@ use crate::{
     gloas::containers::Builder as GloasBuilder,
     pq::{
         containers::Builder,
-        validator_list::{padded_pubkey, unpadded_pubkey},
+        validator_list::{padded_pubkey, truncated_pubkey},
     },
 };
 
 impl From<&GloasBuilder> for Builder {
     fn from(builder: &GloasBuilder) -> Self {
         Self {
-            pubkey: unpadded_pubkey(&builder.pubkey),
+            pubkey: truncated_pubkey(&builder.pubkey),
             version: builder.version,
             execution_address: builder.execution_address,
             balance: builder.balance,
