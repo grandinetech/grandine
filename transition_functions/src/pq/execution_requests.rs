@@ -4,7 +4,7 @@ use helper_functions::{
     accessors::{get_current_epoch, get_pending_balance_to_withdraw, index_of_public_key},
     electra::initiate_validator_exit,
     gloas::{add_builder_to_registry, initiate_builder_exit},
-    misc::get_max_effective_balance,
+    misc::{compute_epoch_at_slot, get_max_effective_balance},
     mutators::{balance, increase_balance},
     pq as pq_helpers,
     pq::{compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey},
@@ -96,7 +96,7 @@ pub(super) fn process_deposit_request<P: Preset>(
 
     let deposit_pubkey = compute_deposit_pubkey(&pubkey);
 
-    if let Some(preregistration) = get_active_validator_preregistration(state, deposit_pubkey) {
+    if let Some(preregistration) = get_validator_preregistration(state, deposit_pubkey) {
         if withdrawal_credentials != preregistration.withdrawal_credentials {
             return Ok(());
         }
@@ -173,7 +173,7 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
 
     let deposit_pubkey = compute_deposit_pubkey(&request_pubkey);
 
-    if let Some(preregistration) = get_active_builder_preregistration(state, deposit_pubkey) {
+    if let Some(preregistration) = get_builder_preregistration(state, deposit_pubkey) {
         if withdrawal_credentials != preregistration.withdrawal_credentials {
             return Ok(());
         }
@@ -246,51 +246,31 @@ pub(super) fn process_validator_preregistration_request<P: Preset>(
     state: &mut BeaconState<P>,
     request: ValidatorPreregistrationRequest,
 ) -> Result<()> {
-    let ValidatorPreregistrationRequest {
-        pubkey,
-        withdrawal_credentials,
-        vrf_root,
-    } = request;
-
-    // > An active binding for this pubkey makes the new request a no-op
-    if get_active_validator_preregistration(state, pubkey).is_some() {
+    if u64::try_from(state.validator_preregistrations.len_usize())? >= P::PREREGISTRATIONS_LIMIT {
         return Ok(());
     }
 
-    // > A pubkey with an existing validator cannot be preregistered
-    if index_of_public_key(state, &padded_pubkey(pubkey)).is_some() {
+    if get_validator_preregistration(state, request.pubkey).is_some() {
         return Ok(());
     }
 
-    // > A pubkey with a pending deposit cannot be preregistered
-    if is_pending_validator(state, pubkey) {
+    if index_of_public_key(state, &padded_pubkey(request.pubkey)).is_some() {
         return Ok(());
     }
 
-    let active_count = state
+    if is_pending_validator(state, request.pubkey) {
+        return Ok(());
+    }
+
+    state
         .validator_preregistrations
-        .into_iter()
-        .filter(|preregistration| is_active_preregistration(state, preregistration.expiry_slot))
-        .count();
-
-    if u64::try_from(active_count)? >= P::PREREGISTRATIONS_LIMIT {
-        return Ok(());
-    }
-
-    let preregistration = ValidatorPreregistration {
-        pubkey,
-        withdrawal_credentials,
-        vrf_root,
-        expiry_slot: state.slot.try_add(P::PREREGISTRATION_EXPIRY_SLOTS)?,
-    };
-
-    match validator_preregistration_index(state, pubkey) {
-        // > Replace the expired record in place
-        Some(index) => *state.validator_preregistrations.get_mut(index)? = preregistration,
-        None => state.validator_preregistrations.push(preregistration)?,
-    }
-
-    Ok(())
+        .push(ValidatorPreregistration {
+            pubkey: request.pubkey,
+            withdrawal_credentials: request.withdrawal_credentials,
+            vrf_root: request.vrf_root,
+            expiry_epoch: get_current_epoch(state).try_add(P::PREREGISTRATION_EXPIRY_EPOCHS)?,
+        })
+        .map_err(Into::into)
 }
 
 /// [`process_builder_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-process_builder_preregistration_request)
@@ -298,18 +278,15 @@ pub(super) fn process_builder_preregistration_request<P: Preset>(
     state: &mut BeaconState<P>,
     request: BuilderPreregistrationRequest,
 ) -> Result<()> {
-    let BuilderPreregistrationRequest {
-        pubkey,
-        withdrawal_credentials,
-    } = request;
-
-    // > An active binding for this pubkey makes the new request a no-op
-    if get_active_builder_preregistration(state, pubkey).is_some() {
+    if u64::try_from(state.builder_preregistrations.len_usize())? >= P::PREREGISTRATIONS_LIMIT {
         return Ok(());
     }
 
-    // > A pubkey with an existing builder cannot be preregistered
-    let padded = padded_pubkey(pubkey);
+    if get_builder_preregistration(state, request.pubkey).is_some() {
+        return Ok(());
+    }
+
+    let padded = padded_pubkey(request.pubkey);
 
     if state
         .builders()
@@ -319,29 +296,14 @@ pub(super) fn process_builder_preregistration_request<P: Preset>(
         return Ok(());
     }
 
-    let active_count = state
+    state
         .builder_preregistrations
-        .into_iter()
-        .filter(|preregistration| is_active_preregistration(state, preregistration.expiry_slot))
-        .count();
-
-    if u64::try_from(active_count)? >= P::PREREGISTRATIONS_LIMIT {
-        return Ok(());
-    }
-
-    let preregistration = BuilderPreregistration {
-        pubkey,
-        withdrawal_credentials,
-        expiry_slot: state.slot.try_add(P::PREREGISTRATION_EXPIRY_SLOTS)?,
-    };
-
-    match builder_preregistration_index(state, pubkey) {
-        // > Replace the expired record in place
-        Some(index) => *state.builder_preregistrations.get_mut(index)? = preregistration,
-        None => state.builder_preregistrations.push(preregistration)?,
-    }
-
-    Ok(())
+        .push(BuilderPreregistration {
+            pubkey: request.pubkey,
+            withdrawal_credentials: request.withdrawal_credentials,
+            expiry_epoch: get_current_epoch(state).try_add(P::PREREGISTRATION_EXPIRY_EPOCHS)?,
+        })
+        .map_err(Into::into)
 }
 
 /// [`process_voluntary_exit_request`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-process_voluntary_exit_request)
@@ -380,56 +342,28 @@ pub(super) fn process_voluntary_exit_request<P: Preset>(
     initiate_validator_exit(config, state, index)
 }
 
-/// [`is_active_validator_preregistration`] and [`is_active_builder_preregistration`].
-///
-/// [`is_active_validator_preregistration`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-is_active_validator_preregistration
-/// [`is_active_builder_preregistration`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-is_active_builder_preregistration
-pub const fn is_active_preregistration<P: Preset>(
-    state: &BeaconState<P>,
-    expiry_slot: u64,
-) -> bool {
-    // > Activity is evaluated against the slot of the outstanding parent payload
-    state.latest_execution_payload_bid.slot < expiry_slot
-}
-
-fn validator_preregistration_index<P: Preset>(
-    state: &BeaconState<P>,
-    pubkey: XmssPublicKey,
-) -> Option<u64> {
-    state
-        .validator_preregistrations
-        .into_iter()
-        .position(|preregistration| preregistration.pubkey == pubkey)
-        .and_then(|index| index.try_into().ok())
-}
-
-fn builder_preregistration_index<P: Preset>(
-    state: &BeaconState<P>,
-    pubkey: XmssPublicKey,
-) -> Option<u64> {
-    state
-        .builder_preregistrations
-        .into_iter()
-        .position(|preregistration| preregistration.pubkey == pubkey)
-        .and_then(|index| index.try_into().ok())
-}
-
-fn get_active_validator_preregistration<P: Preset>(
+/// [`get_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-get_validator_preregistration)
+fn get_validator_preregistration<P: Preset>(
     state: &BeaconState<P>,
     pubkey: XmssPublicKey,
 ) -> Option<ValidatorPreregistration> {
-    let index = validator_preregistration_index(state, pubkey)?;
-    let preregistration = *state.validator_preregistrations.get(index).ok()?;
-    is_active_preregistration(state, preregistration.expiry_slot).then_some(preregistration)
+    state
+        .validator_preregistrations
+        .into_iter()
+        .find(|preregistration| preregistration.pubkey == pubkey)
+        .copied()
 }
 
-fn get_active_builder_preregistration<P: Preset>(
+/// [`get_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-get_builder_preregistration)
+fn get_builder_preregistration<P: Preset>(
     state: &BeaconState<P>,
     pubkey: XmssPublicKey,
 ) -> Option<BuilderPreregistration> {
-    let index = builder_preregistration_index(state, pubkey)?;
-    let preregistration = *state.builder_preregistrations.get(index).ok()?;
-    is_active_preregistration(state, preregistration.expiry_slot).then_some(preregistration)
+    state
+        .builder_preregistrations
+        .into_iter()
+        .find(|preregistration| preregistration.pubkey == pubkey)
+        .copied()
 }
 
 // > Removal preserves the order of the remaining records, which the state root commits to.
@@ -465,18 +399,20 @@ fn remove_builder_preregistration<P: Preset>(
 
 /// [`process_preregistration_expiry`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-process_preregistration_expiry)
 pub fn process_preregistration_expiry<P: Preset>(state: &mut BeaconState<P>) -> Result<()> {
+    let latest_payload_epoch = compute_epoch_at_slot::<P>(state.latest_execution_payload_bid.slot);
+
     let validator_preregistrations = state
         .validator_preregistrations
         .into_iter()
         .copied()
-        .filter(|preregistration| is_active_preregistration(state, preregistration.expiry_slot))
+        .filter(|preregistration| latest_payload_epoch < preregistration.expiry_epoch)
         .collect::<Vec<_>>();
 
     let builder_preregistrations = state
         .builder_preregistrations
         .into_iter()
         .copied()
-        .filter(|preregistration| is_active_preregistration(state, preregistration.expiry_slot))
+        .filter(|preregistration| latest_payload_epoch < preregistration.expiry_epoch)
         .collect::<Vec<_>>();
 
     state.validator_preregistrations =

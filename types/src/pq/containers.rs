@@ -115,7 +115,7 @@ pub struct BuilderPreregistration {
     pub pubkey: XmssPublicKey,
     pub withdrawal_credentials: H256,
     #[serde(with = "serde_utils::string_or_native")]
-    pub expiry_slot: Slot,
+    pub expiry_epoch: Epoch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
@@ -266,7 +266,7 @@ pub struct ValidatorPreregistration {
     pub withdrawal_credentials: H256,
     pub vrf_root: H256,
     #[serde(with = "serde_utils::string_or_native")]
-    pub expiry_slot: Slot,
+    pub expiry_epoch: Epoch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]

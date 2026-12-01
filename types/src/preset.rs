@@ -376,7 +376,7 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
     const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 4;
     const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
     const PREREGISTRATIONS_LIMIT: u64 = 1 << 19;
-    const PREREGISTRATION_EXPIRY_SLOTS: u64 = 1 << 18;
+    const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 13;
 
     // PQ type-specific SSZ bounds
     const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: u64 = 1_055_231;
@@ -614,7 +614,7 @@ impl Preset for Minimal {
 
     // PQ
     const PREREGISTRATIONS_LIMIT: u64 = 64;
-    const PREREGISTRATION_EXPIRY_SLOTS: u64 = 64;
+    const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8;
 
     // PQ type-specific SSZ bounds
     const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: u64 = 1_052_158;
@@ -1273,7 +1273,7 @@ pub struct PqPreset {
     #[serde(with = "serde_utils::string_or_native")]
     preregistrations_limit: u64,
     #[serde(with = "serde_utils::string_or_native")]
-    preregistration_expiry_slots: u64,
+    preregistration_expiry_epochs: u64,
     #[serde(with = "serde_utils::string_or_native")]
     max_voluntary_exit_requests_per_payload: u64,
     #[serde(with = "serde_utils::string_or_native")]
@@ -1297,7 +1297,7 @@ impl PqPreset {
             max_builder_preregistration_requests_per_payload:
                 P::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
             preregistrations_limit: P::PREREGISTRATIONS_LIMIT,
-            preregistration_expiry_slots: P::PREREGISTRATION_EXPIRY_SLOTS,
+            preregistration_expiry_epochs: P::PREREGISTRATION_EXPIRY_EPOCHS,
             max_voluntary_exit_requests_per_payload: P::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
             max_signed_aggregate_and_proof_size_pq: P::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ,
             max_attester_slashing_size_pq: P::MAX_ATTESTER_SLASHING_SIZE_PQ,
