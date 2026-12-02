@@ -579,6 +579,10 @@ pub fn process_sync_aggregate<P: Preset>(
 
         let delta = if participation_bit {
             increase_balance(balance(state, participant_index)?, participant_reward)?;
+            // The proposer reward is credited seat by seat, as in the specification.
+            // If the proposer is in the committee and misses a seat, the penalty for that seat
+            // stops at 0 against the balance at that point in the loop.
+            increase_balance(balance(state, proposer_index)?, proposer_reward)?;
             participation = participation.try_add(1)?;
             Delta::Reward(participant_reward)
         } else {
@@ -594,11 +598,6 @@ pub fn process_sync_aggregate<P: Preset>(
 
         slot_report.set_sync_committee_delta(participant_index, delta)?;
     }
-
-    increase_balance(
-        balance(state, proposer_index)?,
-        proposer_reward.try_mul(participation)?,
-    )?;
 
     slot_report.set_sync_aggregate_rewards(SyncAggregateRewards {
         singular_reward: proposer_reward,
@@ -654,6 +653,104 @@ pub fn verify_sync_aggregate_signature<P: Preset, V: Verifier>(
             SignatureKind::SyncAggregate,
         )
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use bls::PublicKeyBytes;
+    use helper_functions::verifier::NullVerifier;
+    use ssz::ContiguousVector;
+    use std::sync::Arc;
+
+    use try_from_iterator::TryFromIterator;
+    use types::{
+        altair::{beacon_state::BeaconState as AltairBeaconState, containers::SyncCommittee},
+        phase0::containers::Validator,
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    #[test]
+    fn proposer_missing_its_seat_with_zero_balance_is_rewarded_seat_by_seat() -> Result<()> {
+        let config = Config::minimal();
+        let validator_count: u64 = 64;
+
+        let pubkey = |index: u64| {
+            let mut bytes = [0; 48];
+            bytes[..8].copy_from_slice(&index.to_le_bytes());
+            PublicKeyBytes::from(bytes)
+        };
+
+        let validators = (0..validator_count).map(|index| Validator {
+            pubkey: pubkey(index),
+            effective_balance: Minimal::MAX_EFFECTIVE_BALANCE,
+            exit_epoch: FAR_FUTURE_EPOCH,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+            ..Validator::default()
+        });
+
+        let mut state = AltairBeaconState::<Minimal> {
+            slot: 1,
+            validators: TryFromIterator::try_from_iter(validators)?,
+            balances: TryFromIterator::try_from_iter(core::iter::repeat_n(
+                Minimal::MAX_EFFECTIVE_BALANCE,
+                validator_count.try_into()?,
+            ))?,
+            ..AltairBeaconState::default()
+        };
+
+        let proposer_index = get_beacon_proposer_index(&config, &state)?;
+
+        // Seat 1 is the proposer's only seat. The other seats are held by other validators.
+        let committee_size = <Minimal as Preset>::SyncCommitteeSize::USIZE;
+        let pubkeys = (0..committee_size).map(|seat| {
+            if seat == 1 {
+                pubkey(proposer_index)
+            } else {
+                pubkey((proposer_index + 1 + seat as u64) % validator_count)
+            }
+        });
+
+        state.current_sync_committee = Arc::new(Hc::from(SyncCommittee {
+            pubkeys: Box::new(ContiguousVector::try_from_iter(pubkeys)?),
+            ..SyncCommittee::default()
+        }));
+
+        *balance(&mut state, proposer_index)? = 0;
+
+        // Every seat participates except the proposer's.
+        let mut sync_aggregate = SyncAggregate::<Minimal>::default();
+
+        for seat in 0..committee_size {
+            sync_aggregate.sync_committee_bits.set(seat, seat != 1);
+        }
+
+        let (participant_reward, proposer_reward) =
+            sync_committee_rewards::<Minimal>(total_active_balance(&state))?;
+
+        assert!(proposer_reward < participant_reward);
+
+        process_sync_aggregate(
+            &config,
+            &PubkeyCache::default(),
+            &mut state,
+            sync_aggregate,
+            NullVerifier,
+            NullSlotReport,
+        )?;
+
+        // Seat 0 credits one proposer reward, the penalty for seat 1 brings the balance to 0,
+        // and each of the remaining seats credits one proposer reward.
+        let remaining_seats = committee_size as u64 - 2;
+
+        assert_eq!(
+            *balance(&mut state, proposer_index)?,
+            proposer_reward * remaining_seats,
+        );
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
