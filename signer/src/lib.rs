@@ -1,4 +1,5 @@
 pub use crate::{
+    erc_8517::{PqSeeds, mnemonic_to_seed, validator_account_seed, validator_seeds},
     pq::PqKey,
     signer::{KeyOrigin, Signer, Snapshot},
     types::{ForkInfo, SigningMessage, SigningTriple},
@@ -10,6 +11,7 @@ pub use crate::{
     xmss_cache::{XmssCacheRecord, XmssCacheSource},
 };
 
+mod erc_8517;
 mod pq;
 mod signer;
 mod types;

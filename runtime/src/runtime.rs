@@ -1124,15 +1124,15 @@ async fn run_services<P: Preset>(
     let keymanager = validator_client
         .map(|validator_client| -> Result<_> {
             if in_memory {
-                Ok(Arc::new(KeyManager::new_in_memory(
+                Ok(KeyManager::new_in_memory(
                     signer.clone_arc(),
                     slashing_protector.clone_arc(),
                     genesis_validators_root,
                     proposer_configs.clone_arc(),
                     validator_config.validator_definitions.clone_arc(),
-                )))
+                ))
             } else {
-                Ok(Arc::new(KeyManager::new_persistent(
+                KeyManager::new_persistent(
                     signer.clone_arc(),
                     slashing_protector.clone_arc(),
                     genesis_validators_root,
@@ -1141,10 +1141,18 @@ async fn run_services<P: Preset>(
                     validator_client.keystore_storage_password_file.as_deref(),
                     proposer_configs.clone_arc(),
                     validator_config.validator_definitions.clone_arc(),
-                )?))
+                )
             }
         })
-        .transpose()?;
+        .transpose()?
+        .map(|keymanager| {
+            if chain_config.pq_fork_epoch == FAR_FUTURE_EPOCH {
+                keymanager
+            } else {
+                keymanager.require_pq_keystores()
+            }
+        })
+        .map(Arc::new);
 
     let doppelganger_protection =
         detect_doppelgangers.then(|| Arc::new(DoppelgangerProtection::new()));
@@ -2022,10 +2030,15 @@ fn load_validator_keys(
         info_with_peers!("started loading validator keys");
     }
 
-    let mut validator_keys = normalize_definitions(
+    let chain_config = &config.chain_config;
+    let pq_chain_id =
+        (chain_config.pq_fork_epoch != FAR_FUTURE_EPOCH).then_some(chain_config.deposit_chain_id);
+
+    let (mut validator_keys, pq_validators) = normalize_definitions(
         &validator_definitions.read(),
         directories.validator_dir.as_deref(),
         validator_key_cache.as_mut(),
+        pq_chain_id,
     )
     .context("unable to load validator keys")?;
 
@@ -2072,6 +2085,8 @@ fn load_validator_keys(
         web3signer_config,
         metrics_config.metrics.clone(),
     ));
+
+    signer.add_pq_validators(pq_validators);
 
     if let Some(cache) = validator_key_cache
         && let Err(error) = cache.save()

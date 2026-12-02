@@ -1,0 +1,28 @@
+[package]
+name = 'erc_8519'
+edition = { workspace = true }
+authors = ["Grandine <info@grandine.io>"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aes = { workspace = true }
+anyhow = { workspace = true }
+ctr = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+pbkdf2 = { workspace = true }
+rand = { workspace = true }
+scrypt = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+eip_2335 = { workspace = true }
+hex-literal = { workspace = true }
+serde_json = { workspace = true }
+test-case = { workspace = true }

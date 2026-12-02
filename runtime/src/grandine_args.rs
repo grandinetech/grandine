@@ -1382,7 +1382,8 @@ struct ValidatorOptions {
     #[clap(long)]
     report_validator_performance: bool,
 
-    /// Path to a directory containing EIP-2335 keystore files
+    /// Path to a directory containing keystore files: EIP-2335 keystores, or ERC-8519 keystores
+    /// on a PQ network
     #[clap(
         help_heading = "Validator keys",
         long,

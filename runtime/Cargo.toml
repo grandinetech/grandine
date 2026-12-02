@@ -27,6 +27,7 @@ directories = { workspace = true }
 doppelganger_protection = { workspace = true }
 enum-iterator = { workspace = true }
 eip_2335 = { workspace = true }
+erc_8519 = { workspace = true }
 eth1 = { workspace = true }
 eth1_api = { workspace = true }
 eth2_libp2p = { workspace = true }
@@ -35,7 +36,6 @@ fork_choice_control = { workspace = true }
 fork_choice_store = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
-glob = { workspace = true }
 genesis = { workspace = true }
 grandine_version = { workspace = true }
 helper_functions = { workspace = true }

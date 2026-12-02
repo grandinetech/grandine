@@ -18,8 +18,10 @@ fs-err = { workspace = true }
 futures = { workspace = true }
 helper_functions = { workspace = true }
 hex = { workspace = true }
+hmac = { workspace = true }
 itertools = { workspace = true }
 logging = { workspace = true }
+pbkdf2 = { workspace = true }
 prometheus_metrics = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
@@ -33,6 +35,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 types = { workspace = true }
+unicode-normalization = { workspace = true }
 xmss = { workspace = true }
 zeroize = { workspace = true }
 

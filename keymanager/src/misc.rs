@@ -19,6 +19,10 @@ pub enum Error {
     #[error("key is read-only")]
     ReadOnly,
     #[error(
+        "PQ validators need an ERC-8519 keystore, which cannot be imported through the API yet"
+    )]
+    PqKeystoreRequired,
+    #[error(
         "password for decrypting keystores is missing, run Grandine with --keystore-storage-password-file to provide it"
     )]
     StoragePasswordNotProvided,

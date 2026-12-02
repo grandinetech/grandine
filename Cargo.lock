@@ -2838,6 +2838,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "erc_8519"
+version = "0.0.0"
+dependencies = [
+ "aes 0.9.4",
+ "anyhow",
+ "ctr 0.10.1",
+ "eip_2335",
+ "hex",
+ "hex-literal",
+ "hmac 0.12.1",
+ "pbkdf2",
+ "rand 0.8.8",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "test-case",
+ "thiserror 2.0.21",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8354,6 +8377,7 @@ dependencies = [
  "doppelganger_protection",
  "eip_2335",
  "enum-iterator",
+ "erc_8519",
  "eth1",
  "eth1_api",
  "eth2_libp2p",
@@ -8363,7 +8387,6 @@ dependencies = [
  "fs-err",
  "futures",
  "genesis",
- "glob",
  "grandine_version",
  "helper_functions",
  "hex-literal",
@@ -9207,9 +9230,11 @@ dependencies = [
  "helper_functions",
  "hex",
  "hex-literal",
+ "hmac 0.12.1",
  "httpmock",
  "itertools 0.14.0",
  "logging",
+ "pbkdf2",
  "prometheus_metrics",
  "rayon",
  "reqwest 0.13.5",
@@ -9226,6 +9251,7 @@ dependencies = [
  "tokio",
  "tracing",
  "types",
+ "unicode-normalization",
  "xmss",
  "zeroize",
 ]

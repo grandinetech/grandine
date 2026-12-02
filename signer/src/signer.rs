@@ -5,11 +5,13 @@ use core::{
 use std::{
     collections::{HashMap, hash_map::Entry},
     path::Path,
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    },
     time::Instant,
 };
 
-use anyhow::{Error as AnyhowError, Result};
+use anyhow::{Error as AnyhowError, Result, anyhow};
 use arc_swap::{ArcSwap, Guard};
 use arithmetic::U64Ext as _;
 use bls::{PublicKeyBytes, SecretKey, Signature, traits::SecretKey as _};
@@ -44,10 +46,10 @@ use types::{
     redacting_url::RedactingUrl,
 };
 
-use xmss::{LeafIndex, PUBLIC_PARAMETER_SIZE, XmssSignature};
+use xmss::{LeafIndex, PUBLIC_PARAMETER_SIZE, XmssSecretKey, XmssSignature};
 
 use crate::{
-    VrfStateArtifact, Web3SignerConfig, XmssCacheRecord,
+    PqSeeds, VrfStateArtifact, Web3SignerConfig, XmssCacheRecord,
     pq::{self, PqKey, PqKeys},
     types::{ForkInfo, SigningMessage, SigningTriple},
     web3signer::{FetchedKeys, Web3Signer},
@@ -66,6 +68,8 @@ enum Error {
     MissingCredentials { public_key: PublicKeyBytes },
     #[error("Cannot sign with XMSS due to a missing PQ key for a public key: {public_key:?}")]
     MissingPqKey { public_key: PublicKeyBytes },
+    #[error("Cannot sign with BLS: validator {public_key:?} only has PQ keys")]
+    NoBlsKey { public_key: PublicKeyBytes },
 }
 
 #[derive(Clone, Copy)]
@@ -83,13 +87,18 @@ pub enum KeyOrigin {
 enum SignMethod {
     SecretKey(Arc<SecretKey>, KeyOrigin),
     Web3Signer(RedactingUrl),
+    /// A PQ validator from an ERC-8519 keystore, which has no BLS key. It is keyed by its padded
+    /// XMSS public key, the key a PQ state holds.
+    Xmss(KeyOrigin),
 }
 
 pub struct Signer {
     snapshot: ArcSwap<Snapshot>,
     keys_changed: Notify,
-    // Keyed by the BLS public key of the local key the PQ key was derived from.
+    // Keyed like `Snapshot::sign_methods`.
     pq_keys: RwLock<PqKeys>,
+    // The seeds of the PQ validators whose keys `load_pq_keys` has not built yet.
+    pq_seeds: StdMutex<HashMap<PublicKeyBytes, PqSeeds>>,
     precomputing_vrf_proofs: AtomicBool,
 }
 
@@ -117,12 +126,42 @@ impl Signer {
             snapshot,
             keys_changed: Notify::new(),
             pq_keys: RwLock::default(),
+            pq_seeds: StdMutex::default(),
             precomputing_vrf_proofs: AtomicBool::new(false),
         }
     }
 
-    /// Derives the PQ keys of the local keys that do not have them yet, caching their VRF trees
-    /// in `cache_directory`. Building a VRF tree takes minutes.
+    /// Adds PQ validators with the seeds of their keys, keyed by their padded XMSS public keys. Their keys are
+    /// built by [`Self::load_pq_keys`].
+    pub fn add_pq_validators(
+        &self,
+        validators: impl IntoIterator<Item = (PublicKeyBytes, PqSeeds, KeyOrigin)>,
+    ) {
+        let validators = validators.into_iter().collect::<Vec<_>>();
+
+        self.update(|snapshot| {
+            let mut snapshot = snapshot.as_ref().clone();
+
+            for (public_key, _, origin) in &validators {
+                snapshot
+                    .sign_methods
+                    .entry(*public_key)
+                    .or_insert(SignMethod::Xmss(*origin));
+            }
+
+            snapshot
+        });
+
+        self.pq_seeds_lock().extend(
+            validators
+                .into_iter()
+                .map(|(public_key, seeds, _)| (public_key, seeds)),
+        );
+    }
+
+    /// Generates the PQ keys of the local keys that do not have them yet from the seeds of
+    /// [`Self::add_pq_validators`], caching their XMSS trees in `cache_directory`. Fails if a local
+    /// key has no seeds, as a BLS key on a PQ network has none.
     ///
     /// Do not call on an async executor thread.
     pub fn load_pq_keys(
@@ -135,19 +174,28 @@ impl Signer {
             .sign_methods
             .iter()
             .filter_map(|(public_key, sign_method)| match sign_method {
-                SignMethod::SecretKey(secret_key, _) => Some((*public_key, secret_key.clone_arc())),
+                SignMethod::SecretKey(..) | SignMethod::Xmss(_) => Some(*public_key),
                 // TODO(PQ): Sign with XMSS through Web3Signer.
                 SignMethod::Web3Signer(_) => None,
             })
-            .filter(|(public_key, _)| !self.pq_keys_read().contains_key(public_key))
+            .filter(|public_key| !self.pq_keys_read().contains_key(public_key))
             .collect_vec();
+
+        let seeds = core::mem::take(&mut *self.pq_seeds_lock());
 
         let pq_keys = local_keys
             .into_par_iter()
-            .map(|(public_key, secret_key)| {
+            .map(|public_key| {
+                let seeds = seeds.get(&public_key).ok_or_else(|| {
+                    anyhow!(
+                        "validator {public_key:?} has no PQ keys: \
+                         PQ validators need ERC-8519 keystores"
+                    )
+                })?;
+
                 let pq_key = PqKey::load(
                     public_key,
-                    &secret_key,
+                    seeds,
                     cache_directory,
                     xmss_caches.get(&public_key),
                 )?;
@@ -292,26 +340,28 @@ impl Signer {
         Ok(())
     }
 
-    /// The public parameters of the XMSS keys [`Self::load_pq_keys`] would derive and has no saved
-    /// XMSS cache for in `cache_directory`, which find their XMSS cache records. Cheap.
+    /// The public parameters of the XMSS keys [`Self::load_pq_keys`] would generate and has no
+    /// saved XMSS cache for in `cache_directory`, which find their XMSS cache records. Cheap.
     #[must_use]
     pub fn pq_public_parameters(
         &self,
         cache_directory: Option<&Path>,
     ) -> Vec<(PublicKeyBytes, [u8; PUBLIC_PARAMETER_SIZE])> {
+        let seeds = self.pq_seeds_lock();
+
         self.load()
             .sign_methods
-            .iter()
-            .filter_map(|(public_key, sign_method)| match sign_method {
-                SignMethod::SecretKey(secret_key, _) => Some((*public_key, secret_key)),
-                SignMethod::Web3Signer(_) => None,
-            })
-            .filter(|(public_key, _)| !self.pq_keys_read().contains_key(public_key))
-            .filter(|(public_key, _)| {
+            .keys()
+            .copied()
+            .filter(|public_key| !self.pq_keys_read().contains_key(public_key))
+            .filter(|public_key| {
                 cache_directory
                     .is_none_or(|directory| !pq::xmss_cache_path(directory, *public_key).exists())
             })
-            .map(|(public_key, secret_key)| (public_key, pq::xmss_public_parameter(secret_key)))
+            .filter_map(|public_key| {
+                let seeds = seeds.get(&public_key)?;
+                Some((public_key, XmssSecretKey::public_parameter(&seeds.xmss)))
+            })
             .collect()
     }
 
@@ -406,7 +456,7 @@ impl Signer {
         self.precomputing_vrf_proofs.store(false, Ordering::Release);
     }
 
-    /// The BLS public key of the local key whose PQ key a PQ state holds as `state_public_key`.
+    /// The signer key of the local key whose PQ key a PQ state holds as `state_public_key`.
     #[must_use]
     pub fn bls_public_key_of(&self, state_public_key: PublicKeyBytes) -> Option<PublicKeyBytes> {
         self.pq_keys_read()
@@ -492,6 +542,10 @@ impl Signer {
                 .collect()
         })
         .await?
+    }
+
+    fn pq_seeds_lock(&self) -> MutexGuard<'_, HashMap<PublicKeyBytes, PqSeeds>> {
+        self.pq_seeds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pq_keys_read(&self) -> RwLockReadGuard<'_, PqKeys> {
@@ -627,7 +681,7 @@ impl Snapshot {
         self.sign_methods
             .iter()
             .map(|(pubkey, sign_method)| match sign_method {
-                SignMethod::SecretKey(_, origin) => (*pubkey, *origin),
+                SignMethod::SecretKey(_, origin) | SignMethod::Xmss(origin) => (*pubkey, *origin),
                 SignMethod::Web3Signer(_) => (*pubkey, KeyOrigin::Web3Signer),
             })
     }
@@ -636,7 +690,7 @@ impl Snapshot {
         self.sign_methods
             .iter()
             .filter_map(|(pubkey, sign_method)| match sign_method {
-                SignMethod::SecretKey(_, _) => None,
+                SignMethod::SecretKey(_, _) | SignMethod::Xmss(_) => None,
                 SignMethod::Web3Signer(url) => Some((*pubkey, url.clone())),
             })
     }
@@ -698,6 +752,7 @@ impl Snapshot {
     ) -> Result<Signature> {
         let signature = match self.sign_method(public_key)? {
             SignMethod::SecretKey(secret_key, _) => secret_key.sign(signing_root),
+            SignMethod::Xmss(_) => return Err(Error::NoBlsKey { public_key }.into()),
             SignMethod::Web3Signer(url) => self
                 .web3signer
                 .sign(url, message, signing_root, fork_info, public_key)
@@ -905,6 +960,7 @@ impl Snapshot {
                 SignMethod::Web3Signer(_) => {
                     sign_remotely.push((index, message, signing_root, public_key))
                 }
+                SignMethod::Xmss(_) => return Err(Error::NoBlsKey { public_key }.into()),
             }
         }
 
@@ -1014,6 +1070,73 @@ mod tests {
             Signer::pq_leaves_to_prepare::<Mainnet>(12287)?,
             Signer::pq_leaves_to_prepare::<Mainnet>(12288)?,
         );
+
+        Ok(())
+    }
+
+    // The account seed of test case 0 of ERC-8517 and its leanXMSS public key.
+    fn pq_seeds() -> (PublicKeyBytes, PqSeeds) {
+        let xmss_public_key = xmss::XmssPublicKey::from_array(hex!(
+            "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04"
+        ));
+
+        let seeds = crate::validator_seeds(
+            &hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"),
+            xmss_public_key,
+        );
+
+        (
+            types::pq::validator_list::padded_pubkey(xmss_public_key),
+            seeds,
+        )
+    }
+
+    #[tokio::test]
+    async fn pq_validators_sign_only_with_xmss() -> Result<()> {
+        let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
+        let (public_key, seeds) = pq_seeds();
+
+        signer.add_pq_validators([(public_key, seeds, KeyOrigin::External)]);
+
+        assert!(signer.keys_changed().notified().now_or_never().is_some());
+        assert_eq!(signer.load().keys().copied().collect_vec(), [public_key]);
+
+        signer.load_pq_keys(None, &HashMap::new())?;
+
+        let pq_key = signer.pq_key(public_key).expect("the PQ key is loaded");
+
+        assert_eq!(pq_key.state_public_key(), public_key);
+        assert_eq!(signer.bls_public_key_of(public_key), Some(public_key));
+
+        signer
+            .load()
+            .sign_without_slashing_protection::<types::preset::Mainnet>(
+                SigningMessage::AggregationSlot { slot: 0 },
+                H256::zero(),
+                None,
+                public_key,
+            )
+            .await
+            .map(drop)
+            .expect_err("a PQ validator has no BLS key");
+
+        Ok(())
+    }
+
+    #[test]
+    fn load_pq_keys_refuses_bls_keys_without_pq_keys() -> Result<()> {
+        let secret_key: Arc<SecretKey> = Arc::new(SecretKeyBytes::from(SECRET_KEY).try_into()?);
+
+        let signer = Signer::new(
+            [(PUBLIC_KEY, secret_key, KeyOrigin::External)],
+            Client::new(),
+            Web3SignerConfig::default(),
+            None,
+        );
+
+        signer
+            .load_pq_keys(None, &HashMap::new())
+            .expect_err("a BLS key has no PQ keys");
 
         Ok(())
     }

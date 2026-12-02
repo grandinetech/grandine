@@ -67,6 +67,7 @@ pub struct KeystoreManager {
     storage: Mutex<Option<ValidatorKeyCache>>,
     persistence_config: PersistenceConfig,
     validator_definitions: Arc<ValidatorDefinitionsWithStorage>,
+    pub(crate) pq_keystores_required: bool,
 }
 
 impl KeystoreManager {
@@ -84,6 +85,7 @@ impl KeystoreManager {
             storage: Mutex::new(None),
             persistence_config: PersistenceConfig::InMemory,
             validator_definitions,
+            pq_keystores_required: false,
         }
     }
 
@@ -113,6 +115,7 @@ impl KeystoreManager {
             storage: Mutex::new(None),
             persistence_config,
             validator_definitions,
+            pq_keystores_required: false,
         })
     }
 
@@ -238,6 +241,14 @@ impl KeystoreManager {
             keystores.len() == passwords.len(),
             Error::PasswordCountMismatch,
         );
+
+        // TODO(PQ): Import ERC-8519 keystores.
+        if self.pq_keystores_required {
+            return Ok(keystores
+                .iter()
+                .map(|_| Error::PqKeystoreRequired.into())
+                .collect());
+        }
 
         match slashing_protection {
             Some(slashing_protection) => match serde_json::from_str(&slashing_protection) {
@@ -1416,6 +1427,31 @@ mod tests {
             signer.load().keys().copied().collect_vec(),
             vec![expected_pubkey],
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_keystore_import_refused_when_pq_keystores_required() -> Result<()> {
+        let (mut manager, signer, definitions) = build_keystore_manager(None)?;
+
+        manager.pq_keystores_required = true;
+
+        let import_statuses = manager
+            .import(
+                vec![KEYSTORE_JSON.into()],
+                vec![eip_2335::normalize_password(KEYSTORE_PASSWORD)?],
+                None,
+            )
+            .await?;
+
+        assert_eq!(
+            import_statuses,
+            vec![OperationStatus::from(Error::PqKeystoreRequired)],
+        );
+
+        assert!(signer.load().keys().next().is_none());
+        assert!(definitions.read().enabled_keystores().next().is_none());
 
         Ok(())
     }

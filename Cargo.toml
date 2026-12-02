@@ -24,6 +24,7 @@ members = [
     'doppelganger_protection',
     'eip_2335',
     'eip_7594',
+    'erc_8519',
     'eth1',
     'eth1_api',
     'eth2_cache_utils',
@@ -502,6 +503,7 @@ directories = { path = 'directories' }
 doppelganger_protection = { path = 'doppelganger_protection' }
 eip_2335 = { path = 'eip_2335' }
 eip_7594 = { path = 'eip_7594' }
+erc_8519 = { path = 'erc_8519' }
 eth1 = { path = 'eth1' }
 eth1_api = { path = 'eth1_api' }
 eth2_cache_utils = { path = 'eth2_cache_utils' }

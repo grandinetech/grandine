@@ -101,6 +101,13 @@ impl KeyManager {
         })
     }
 
+    /// Refuses keystore imports, as validators of a PQ network need PQ keystores.
+    #[must_use]
+    pub const fn require_pq_keystores(mut self) -> Self {
+        self.keystores.pq_keystores_required = true;
+        self
+    }
+
     #[must_use]
     pub const fn proposer_configs(&self) -> &Arc<ProposerConfigs> {
         &self.proposer_configs

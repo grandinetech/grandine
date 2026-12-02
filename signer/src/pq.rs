@@ -1,4 +1,4 @@
-//! PQ key material derived from the BLS secret keys the signer already holds.
+//! PQ key material derived from [ERC-8517](crate::erc_8517) seeds.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -7,17 +7,15 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, ensure};
-use bls::{PublicKeyBytes, SecretKey, traits::SecretKey as _};
+use bls::PublicKeyBytes;
 use fs_err as fs;
 use helper_functions::vrf_tree::{VrfTree, compute_vrf_seed_leaf};
 use logging::warn_with_peers;
-use sha2::{Digest as _, Sha256};
 use ssz::H256;
 use types::pq::{primitives::VrfProof, validator_list::padded_pubkey};
-use xmss::{PUBLIC_KEY_SIZE, PUBLIC_PARAMETER_SIZE, XmssPublicKey, XmssSecretKey};
+use xmss::{PUBLIC_KEY_SIZE, XmssPublicKey, XmssSecretKey};
 
-use crate::{vrf_state::VrfStateArtifact, xmss_cache::XmssCacheRecord};
-use zeroize::Zeroizing;
+use crate::{erc_8517::PqSeeds, vrf_state::VrfStateArtifact, xmss_cache::XmssCacheRecord};
 
 pub type PqKeys = HashMap<PublicKeyBytes, Arc<PqKey>>;
 
@@ -34,18 +32,19 @@ pub struct PqKey {
 }
 
 impl PqKey {
-    /// Loads the XMSS key from `cache_directory` or `xmss_cache` if either matches, deriving it
-    /// from `secret_key` otherwise, and loads the VRF tree if it was saved in `cache_directory`.
+    /// Loads the XMSS key from `cache_directory` or `xmss_cache` if either matches, generating it
+    /// from `seeds` otherwise, and loads the VRF tree if it was saved in `cache_directory`.
     /// Takes about a second without a cache.
     ///
     /// Do not call on an async executor thread.
     pub fn load(
         public_key: PublicKeyBytes,
-        secret_key: &SecretKey,
+        seeds: &PqSeeds,
         cache_directory: Option<&Path>,
         xmss_cache: Option<&XmssCacheRecord>,
     ) -> Result<Self> {
-        let (xmss_seed, vrf_seed) = derive_seeds(secret_key);
+        let xmss_seed = &seeds.xmss;
+        let vrf_seed = seeds.vrf;
 
         let xmss_cache_path =
             cache_directory.map(|directory| xmss_cache_path(directory, public_key));
@@ -54,7 +53,7 @@ impl PqKey {
             .as_deref()
             .filter(|path| path.exists())
             .and_then(|path| {
-                let xmss = read_xmss_cache(path, &xmss_seed);
+                let xmss = read_xmss_cache(path, xmss_seed);
 
                 if xmss.is_none() {
                     warn_with_peers!(
@@ -71,7 +70,7 @@ impl PqKey {
         let cached_xmss = saved_xmss.or_else(|| {
             xmss_cache.and_then(|record| {
                 let xmss =
-                    XmssSecretKey::from_cache_bytes(&xmss_seed, record.public_key, &record.bytes);
+                    XmssSecretKey::from_cache_bytes(xmss_seed, record.public_key, &record.bytes);
 
                 if xmss.is_none() {
                     warn_with_peers!(
@@ -84,7 +83,7 @@ impl PqKey {
         });
 
         let pq_key = Self {
-            xmss: cached_xmss.unwrap_or_else(|| XmssSecretKey::from_seed(&xmss_seed)),
+            xmss: cached_xmss.unwrap_or_else(|| XmssSecretKey::from_seed(xmss_seed)),
             xmss_cache_path,
             vrf_seed,
             vrf_tree: OnceLock::new(),
@@ -93,6 +92,15 @@ impl PqKey {
             }),
             vrf_proofs: Mutex::default(),
         };
+
+        // ERC-8519 requires the check. A cached key is checked too: it only loads if its top tree
+        // hashes to its public key, whose public parameter comes from the seed.
+        ensure!(
+            pq_key.xmss_public_key() == seeds.xmss_public_key,
+            "the XMSS public key of validator {public_key:?} is {:?}, but its keystore declares {:?}",
+            pq_key.xmss_public_key(),
+            seeds.xmss_public_key,
+        );
 
         if !loaded_from_disk {
             pq_key.save_xmss_cache()?;
@@ -281,76 +289,34 @@ fn read_xmss_cache(path: &Path, xmss_seed: &[u8; 32]) -> Option<XmssSecretKey> {
     XmssSecretKey::from_cache_bytes(xmss_seed, public_key, cache)
 }
 
-/// The public parameter of the XMSS key derived from `secret_key`. Cheap.
-#[must_use]
-pub fn xmss_public_parameter(secret_key: &SecretKey) -> [u8; PUBLIC_PARAMETER_SIZE] {
-    let (xmss_seed, _) = derive_seeds(secret_key);
-    XmssSecretKey::public_parameter(&xmss_seed)
-}
-
-// The spec leaves the XMSS key seed and the VRF seed to the validator. These match the pq-devnet-0
-// genesis tool (`ethpandaops/eth-beacon-genesis@ff42fce`), which derives both from the BLS secret
-// key.
-fn derive_seeds(secret_key: &SecretKey) -> (Zeroizing<[u8; 32]>, H256) {
-    // Zeroized on drop.
-    let secret_key_bytes = secret_key.to_bytes();
-
-    let xmss_seed = Zeroizing::new(
-        Sha256::new()
-            .chain_update(b"leanxmss-seed")
-            .chain_update(secret_key_bytes.as_ref())
-            .finalize()
-            .into(),
-    );
-
-    let vrf_seed = H256(
-        Sha256::new()
-            .chain_update(b"vrf-seed")
-            .chain_update(secret_key_bytes.as_ref())
-            .finalize()
-            .into(),
-    );
-
-    (xmss_seed, vrf_seed)
-}
-
 #[cfg(test)]
 mod tests {
-    use bls::SecretKeyBytes;
     use hex_literal::hex;
+
+    use crate::erc_8517::validator_seeds;
 
     use super::*;
 
-    // Keys `m/12381/3600/i/0/0` of the mnemonic the pq-devnet-0 genesis tool tests with
-    // ("rare observe fox ..."), derived with EIP-2333. The tool (`ethpandaops/eth-beacon-genesis@ff42fce`,
-    // `validators/mnemonic_test.go`) pins the BLS key of index 0 and the XMSS key of index 5. It uses
-    // a separate XMSS implementation, so matching it checks the seed derivation and the key
-    // generation together.
-    const SECRET_KEY_0: [u8; 32] =
-        hex!("5eb078c8fa64fffb66e17ea3ca4a6b2d5ea55ca44423895b2b38f53ea82b36d9");
-    const SECRET_KEY_5: [u8; 32] =
-        hex!("2892f3ba475c3640a67fe730798ad9c4eed3a6d934db85f91c41cfc837ce8834");
+    // The account seed of test case 0 of ERC-8517 and the leanXMSS public key of the ERC-8519
+    // test vectors, which hold it.
+    const ACCOUNT_SEED: [u8; 32] =
+        hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1");
+
+    const XMSS_PUBLIC_KEY: [u8; 32] =
+        hex!("9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04");
 
     #[test]
-    fn keys_match_the_genesis_tool() -> Result<()> {
-        let secret_key_0 = SecretKey::try_from(SecretKeyBytes::from(SECRET_KEY_0))?;
+    fn load_checks_the_declared_public_key() -> Result<()> {
+        let seeds = validator_seeds(&ACCOUNT_SEED, XmssPublicKey::from_array(XMSS_PUBLIC_KEY));
+        let pq_key = PqKey::load(PublicKeyBytes::default(), &seeds, None, None)?;
 
-        assert_eq!(
-            PublicKeyBytes::from(secret_key_0.to_public_key()),
-            PublicKeyBytes(hex!(
-                "a72ce460a5ab6bea347e59b17ee349bebf6adfa0a240993ed70a5be0da9638b6e2dc7bbdd19e24a8292c1c7b30f23c9e"
-            )),
-        );
+        assert_eq!(pq_key.xmss_public_key(), seeds.xmss_public_key);
 
-        let secret_key_5 = SecretKey::try_from(SecretKeyBytes::from(SECRET_KEY_5))?;
-        let (xmss_seed, _) = derive_seeds(&secret_key_5);
+        let seeds = validator_seeds(&ACCOUNT_SEED, XmssPublicKey::default());
 
-        assert_eq!(
-            H256::from(XmssSecretKey::from_seed(&xmss_seed).public_key()),
-            H256(hex!(
-                "155a29b971da2b771fdf52c768af63fa03f78f25487e3e0ed03d012b7039d88b"
-            )),
-        );
+        PqKey::load(PublicKeyBytes::default(), &seeds, None, None)
+            .map(drop)
+            .expect_err("the declared public key does not match");
 
         Ok(())
     }

@@ -4110,7 +4110,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .load()
             .keys()
             .filter_map(|pubkey| {
-                // A PQ state holds the XMSS keys derived from the BLS keys the signer holds.
+                // A PQ state holds XMSS keys. A PQ validator's signer key is its padded XMSS key.
                 let state_pubkey = match self.signer.pq_key(*pubkey) {
                     Some(pq_key) if beacon_state.is_post_pq() => pq_key.state_public_key(),
                     _ => *pubkey,

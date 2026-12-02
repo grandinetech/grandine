@@ -98,10 +98,15 @@ physical core it may run on. A proof can use several GiB of memory while it runs
 build` leaves the tiers without their CPU features: proofs are then slower, and the first one prints
 a warning. x86-64 hosts need AVX2 and PCLMULQDQ.
 
-The validator keys of a PQ network are the usual EIP-2335 keystores. Grandine derives the XMSS key
-and the VRF tree of each validator from its BLS secret key, as the devnet genesis does. Both are
-slow to build: about a second per XMSS key, and minutes per VRF tree, without which a validator
-cannot propose. Two optional artifacts of the devnet save that work for genesis validators. Each is
+A validator of a PQ network has no BLS key. Its key is an ERC-8519 keystore, which holds the
+ERC-8517 account seed its XMSS key and VRF tree are generated from. Grandine reads ERC-8519
+keystores from `--keystore-dir` like EIP-2335 ones, telling them apart by their `version`, and
+records them in `validators.yml` under their padded XMSS public keys. It refuses to start if an
+ERC-8519 keystore is for another chain or a builder or the network has no PQ fork, if the XMSS
+public key generated from the seed is not the one the keystore declares, or if a BLS keystore is
+loaded on a PQ network. Keys imported through the keymanager API are refused, as it cannot import
+PQ keystores yet. Both keys are slow to build: about a
+second per XMSS key, and minutes per VRF tree, without which a validator cannot propose. Two optional artifacts of the devnet save that work for genesis validators. Each is
 a URL or a local path, and both are checked against the keys, so neither needs to be trusted:
 
 - `--xmss-cache-url`: the XMSS cache, the trees of each devnet key. It needs the built-in beacon
