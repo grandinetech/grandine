@@ -200,8 +200,75 @@ pub fn slash_validator<P: Preset>(
     increase_balance(balance(state, whistleblower_index)?, remaining_reward)?;
 
     slot_report.set_slashing_penalty(slashed_index, slashing_penalty);
-    slot_report.add_slashing_reward(kind, proposer_reward);
-    slot_report.add_whistleblowing_reward(whistleblower_index, remaining_reward);
+    // The proposer receives the whole reward when it is also the whistleblower.
+    if whistleblower_index == proposer_index {
+        slot_report.add_slashing_reward(kind, whistleblower_reward);
+    } else {
+        slot_report.add_slashing_reward(kind, proposer_reward);
+        slot_report.add_whistleblowing_reward(whistleblower_index, remaining_reward);
+    }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use enum_map::enum_map;
+    use types::{
+        electra::beacon_state::BeaconState as ElectraBeaconState,
+        nonstandard::smallvec,
+        phase0::{consts::FAR_FUTURE_EPOCH, containers::Validator},
+        preset::Mainnet,
+    };
+
+    use crate::slot_report::RealSlotReport;
+
+    use super::*;
+
+    #[test]
+    fn test_slash_validator_reports_whole_reward_of_proposer() -> Result<()> {
+        let validator = Validator {
+            effective_balance: Mainnet::MAX_EFFECTIVE_BALANCE,
+            activation_eligibility_epoch: FAR_FUTURE_EPOCH,
+            exit_epoch: FAR_FUTURE_EPOCH,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+            ..Validator::default()
+        };
+
+        let mut state = ElectraBeaconState::<Mainnet> {
+            slot: <Mainnet as Preset>::SlotsPerEpoch::U64 * 3,
+            validators: [validator].try_into()?,
+            balances: [Mainnet::MAX_EFFECTIVE_BALANCE].try_into()?,
+            ..ElectraBeaconState::default()
+        };
+
+        let mut slot_report = RealSlotReport::default();
+
+        slash_validator(
+            &Config::mainnet(),
+            &mut state,
+            0,
+            None,
+            SlashingKind::Attester,
+            &mut slot_report,
+        )?;
+
+        // The proposer is the whistleblower, so it receives
+        // `effective_balance // WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA` in full.
+        assert_eq!(
+            slot_report,
+            RealSlotReport {
+                slashing_rewards: enum_map! {
+                    SlashingKind::Proposer => smallvec![],
+                    SlashingKind::Attester => smallvec![7_812_500],
+                },
+                slashing_penalties: HashMap::from([(0, 7_812_500)]),
+                ..RealSlotReport::default()
+            },
+        );
+
+        Ok(())
+    }
 }
