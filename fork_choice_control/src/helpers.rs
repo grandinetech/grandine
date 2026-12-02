@@ -571,6 +571,20 @@ impl<P: Preset> Context<P> {
         assert!(matches!(self.on_block(block), Some(P2pMessage::Accept(_))));
     }
 
+    // Gossip forwards only the first block of a proposer in a slot.
+    // Fork choice still imports the others, which arrive by request.
+    pub fn on_acceptable_requested_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        self.controller()
+            .on_requested_block(block.clone_arc(), None);
+        self.controller().wait_for_tasks();
+        self.drain_p2p_messages();
+
+        assert!(
+            self.controller()
+                .contains_block(block.message().hash_tree_root())
+        );
+    }
+
     pub fn on_ignorable_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         assert!(matches!(
             self.on_block(block),

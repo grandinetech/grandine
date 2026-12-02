@@ -588,14 +588,14 @@ fn finalizes_and_prunes_many_segments_correctly() {
 
     context.on_acceptable_block(&block_1);
     context.on_acceptable_block(&block_2);
-    context.on_acceptable_block(&block_3);
+    context.on_acceptable_requested_block(&block_3);
     context.on_acceptable_block(&block_4);
-    context.on_acceptable_block(&block_5);
+    context.on_acceptable_requested_block(&block_5);
     context.on_acceptable_block(&block_6);
     context.on_acceptable_block(&block_7);
-    context.on_acceptable_block(&block_8);
+    context.on_acceptable_requested_block(&block_8);
     context.on_acceptable_block(&block_9);
-    context.on_acceptable_block(&block_10);
+    context.on_acceptable_requested_block(&block_10);
     context.on_acceptable_block(&block_11);
     context.on_acceptable_block(&block_12);
     context.on_acceptable_block(&block_13);
@@ -1147,7 +1147,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_lower_in_a_future_slot() {
         unfinalized_block_count_total: 1,
     });
 
-    context.on_acceptable_block(&block_2);
+    context.on_acceptable_requested_block(&block_2);
 
     context.assert_status(Status {
         head: &block_2,
@@ -1175,7 +1175,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_lower_in_a_future_slot() {
         unfinalized_block_count_total: 3,
     });
 
-    context.on_acceptable_block(&block_8);
+    context.on_acceptable_requested_block(&block_8);
 
     context.assert_status(Status {
         head: &block_7,
@@ -1203,7 +1203,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_lower_in_a_future_slot() {
         unfinalized_block_count_total: 5,
     });
 
-    context.on_acceptable_block(&block_10);
+    context.on_acceptable_requested_block(&block_10);
 
     context.assert_status(Status {
         head: &block_9,
@@ -1277,7 +1277,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_higher_in_a_future_slot() {
         unfinalized_block_count_total: 1,
     });
 
-    context.on_acceptable_block(&block_1);
+    context.on_acceptable_requested_block(&block_1);
 
     context.assert_status(Status {
         head: &block_2,
@@ -1305,7 +1305,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_higher_in_a_future_slot() {
         unfinalized_block_count_total: 3,
     });
 
-    context.on_acceptable_block(&block_7);
+    context.on_acceptable_requested_block(&block_7);
 
     context.assert_status(Status {
         head: &block_8,
@@ -1333,7 +1333,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_higher_in_a_future_slot() {
         unfinalized_block_count_total: 5,
     });
 
-    context.on_acceptable_block(&block_9);
+    context.on_acceptable_requested_block(&block_9);
 
     context.assert_status(Status {
         head: &block_10,
@@ -1407,7 +1407,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_lower_in_real_time() {
         unfinalized_block_count_total: 1,
     });
 
-    context.on_acceptable_block(&block_2);
+    context.on_acceptable_requested_block(&block_2);
 
     context.assert_status(Status {
         head: &block_1,
@@ -1437,7 +1437,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_lower_in_real_time() {
         unfinalized_block_count_total: 3,
     });
 
-    context.on_acceptable_block(&block_8);
+    context.on_acceptable_requested_block(&block_8);
 
     context.assert_status(Status {
         head: &block_7,
@@ -1467,7 +1467,7 @@ fn lighthouse_ffg_updates_two_branches_starting_with_lower_in_real_time() {
         unfinalized_block_count_total: 5,
     });
 
-    context.on_acceptable_block(&block_10);
+    context.on_acceptable_requested_block(&block_10);
 
     context.assert_status(Status {
         head: &block_9,
@@ -1835,7 +1835,7 @@ fn lighthouse_votes() {
         unfinalized_block_count_total: 6,
     });
 
-    context.on_acceptable_block(&block_7);
+    context.on_acceptable_requested_block(&block_7);
 
     context.assert_status(Status {
         head: &block_7,
@@ -1881,7 +1881,7 @@ fn lighthouse_votes() {
         unfinalized_block_count_total: 9,
     });
 
-    context.on_acceptable_block(&block_10);
+    context.on_acceptable_requested_block(&block_10);
 
     context.assert_status(Status {
         head: &block_9,
@@ -2794,6 +2794,30 @@ fn repeated_attester_slashing_removes_vote_once() {
 
     context.on_test_attester_slashing(attester_slashing.into(), BlsSetting::Ignored);
     context.assert_status(expected_status());
+}
+
+// ```text
+//   / 1a
+// 0
+//   \ 1b
+// ```
+//
+// 1a and 1b have the same proposer and slot.
+// Only the first of them received on gossip is imported and forwarded.
+#[test]
+fn gossip_ignores_second_block_of_proposer_in_slot() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1a, _) = context.empty_block(&state_0, 1, H256::repeat_byte(1));
+    let (block_1b, _) = context.empty_block(&state_0, 1, H256::repeat_byte(2));
+
+    context.on_slot(1);
+
+    context.on_acceptable_block(&block_1a);
+    context.on_ignorable_block(&block_1b);
+
+    context.assert_head(1, block_1a.message().hash_tree_root());
 }
 
 // ```text
@@ -4635,7 +4659,7 @@ fn gloas_proposal_reorgs_timely_equivocating_head() {
 
     context.on_slot(2);
     context.on_acceptable_block(&block_2a);
-    context.on_acceptable_block(&block_2b);
+    context.on_acceptable_requested_block(&block_2b);
 
     context.assert_predicted_proposer_head(root_1);
 
@@ -5128,7 +5152,7 @@ fn safe_block_is_finalized_block_if_confirmed_block_is_not_canonical() {
 
     context.on_slot(1);
     context.on_acceptable_block(&block_1);
-    context.on_acceptable_block(&block_2);
+    context.on_acceptable_requested_block(&block_2);
 
     // Which of the two competing blocks becomes the head depends on their roots.
     let (canonical_root, canonical_hash, other_root) = if context.head_root() == root_1 {
