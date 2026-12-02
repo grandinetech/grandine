@@ -63,6 +63,7 @@ struct Attempt {
     queued: Option<Point>,
     started: Option<Point>,
     verdict: Option<(Verdict, Point)>,
+    proof_verify_ns: Option<u64>,
     pool_pending: bool,
     pool: Option<(PoolOutcome, Point)>,
 }
@@ -215,6 +216,7 @@ pub fn aggregate_received<P: Preset>(
                 queued: None,
                 started: None,
                 verdict: None,
+                proof_verify_ns: None,
                 pool_pending: false,
                 pool: None,
             },
@@ -244,6 +246,13 @@ pub fn aggregate_queued(message_id: &[u8]) {
 pub fn aggregate_validation_started(message_id: &[u8]) {
     update(message_id, |attempt, now| {
         attempt.started.get_or_insert(now);
+    });
+}
+
+/// Elapsed time of the aggregate proof verification, measured around the backend call.
+pub fn aggregate_proof_verified(message_id: &[u8], verify_ns: u64) {
+    update(message_id, |attempt, _| {
+        attempt.proof_verify_ns.get_or_insert(verify_ns);
     });
 }
 
@@ -401,6 +410,7 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
         queued,
         started,
         verdict,
+        proof_verify_ns,
         pool_pending,
         pool,
         ..
@@ -439,7 +449,7 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
     let error_type =
         matches!(verdict, Verdict::Reject) || matches!(pool, Some((PoolOutcome::Error, _)));
 
-    let data = vec![
+    let mut data = vec![
         ("message", message(&topic, message_id)),
         ("attempt", telemetry.reference(&id)),
         ("receipt_attempt", telemetry.reference(&id)),
@@ -458,6 +468,11 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
         ),
         ("metadata_status", "decoded".into()),
     ];
+
+    if let Some(verify_ns) = proof_verify_ns {
+        data.push(("proof_verify_ns", verify_ns.to_string().into()));
+        data.push(("proof_verify_scope", "backend".into()));
+    }
 
     let timestamp = telemetry.now();
 

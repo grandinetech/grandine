@@ -3737,6 +3737,10 @@ fn merge_pq_proofs<P: Preset>(
                     .collect(),
                 statements.len(),
                 messages.len(),
+                pq_claims_by_slot(&attestations)
+                    .into_iter()
+                    .map(|(_, claims)| claims)
+                    .fold(0, u64::saturating_add),
             )
         });
 

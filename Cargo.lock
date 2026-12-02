@@ -7422,6 +7422,7 @@ dependencies = [
  "hex",
  "logging",
  "opentelemetry-proto",
+ "pq_prover",
  "prometheus",
  "ssz",
  "tokio",

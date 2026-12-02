@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 hex = { workspace = true }
 logging = { workspace = true }
 opentelemetry-proto = { workspace = true }
+pq_prover = { workspace = true }
 prometheus = { workspace = true }
 ssz = { workspace = true }
 tokio = { workspace = true }

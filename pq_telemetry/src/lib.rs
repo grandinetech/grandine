@@ -26,8 +26,8 @@ use crate::{
 
 pub use crate::aggregates::{
     AggregateKey, PoolOutcome, PublishFailure, Verdict, aggregate_key, aggregate_pool_result,
-    aggregate_published, aggregate_queued, aggregate_received, aggregate_sent_to_pool,
-    aggregate_validation_started, aggregate_verdict,
+    aggregate_proof_verified, aggregate_published, aggregate_queued, aggregate_received,
+    aggregate_sent_to_pool, aggregate_validation_started, aggregate_verdict,
 };
 pub use crate::{
     duties::{
@@ -35,7 +35,8 @@ pub use crate::{
         committee_duty_ended, committee_duty_scheduled, proposal_duty_scheduled, proposal_selected,
     },
     operations::{
-        Operation, OperationOutcome, ReadyKind, backend_call, committee_operation, merge_operation,
+        Operation, OperationOutcome, ReadyKind, TimedVerifier, backend_call, committee_operation,
+        merge_operation,
     },
 };
 
@@ -263,7 +264,10 @@ fn hooks() -> Value {
         ),
         (
             "proof_verify_scope",
-            "Not exposed: aggregate proof verification is not timed separately.".into(),
+            "pq_telemetry::TimedVerifier around ProverBackend::verify (leanVM proof verification) \
+             within helper_functions::pq::verify_aggregate_and_proof, in the attestation \
+             verifier's batch task; aggregates verified singly after a failed batch are not timed"
+                .into(),
         ),
         ("validation_batching", "individual".into()),
         (

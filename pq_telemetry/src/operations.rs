@@ -1,6 +1,13 @@
 //! `pq.operation_admitted` and `pq.operation_completed`: one record pair per prover backend call.
 
-use core::cell::Cell;
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use std::time::Instant;
+
+use pq_prover::{Error as ProverError, ProverBackend, Statement};
+use xmss::XmssSignature;
 
 use crate::{Point, TELEMETRY, Telemetry, duties::DutyRef, value::Value};
 
@@ -38,6 +45,7 @@ enum Workload {
         input_proofs: usize,
         input_messages: usize,
         attempt_index: u64,
+        claims: u64,
     },
 }
 
@@ -97,6 +105,7 @@ pub fn committee_operation(
 }
 
 /// Admits a merge of `input_proofs` aggregate proofs for the proposal in `proposal_slot`.
+/// `claims` is the number of attesters, which the inputs never share.
 #[must_use]
 pub fn merge_operation(
     queued: Point,
@@ -104,6 +113,7 @@ pub fn merge_operation(
     mut vote_slots: Vec<u64>,
     input_proofs: usize,
     input_messages: usize,
+    claims: u64,
 ) -> Option<Operation> {
     let telemetry = TELEMETRY.get()?;
 
@@ -128,6 +138,7 @@ pub fn merge_operation(
             input_proofs,
             input_messages,
             attempt_index,
+            claims,
         },
     )
 }
@@ -193,8 +204,6 @@ impl Operation {
             ("backend_finished", backend_finished),
         ]);
 
-        let is_merge = matches!(self.workload, Workload::Merge { .. });
-
         if let OperationOutcome::Success {
             proof_bytes,
             ready_kind,
@@ -212,9 +221,19 @@ impl Operation {
                 .into(),
             ));
 
-            // Every merge is a plan of one call.
-            if is_merge {
+            // Every merge is a plan of one call without a baseline.
+            if let Workload::Merge { claims, .. } = self.workload {
                 data.push(("plan_ready", telemetry.point(terminal)));
+                data.push((
+                    "claims",
+                    Value::Map(vec![
+                        ("input_sum", claims.into()),
+                        ("input_unique", claims.into()),
+                        ("baseline_unique", 0_u64.into()),
+                        ("output_unique", claims.into()),
+                        ("added_unique", claims.into()),
+                    ]),
+                ));
             }
         } else {
             data.push(("ready", Value::missing("not_reached")));
@@ -268,6 +287,7 @@ impl Operation {
                 input_proofs,
                 input_messages,
                 attempt_index,
+                ..
             } => {
                 let sequence = format!("merge-sequence-{proposal_slot}");
 
@@ -292,5 +312,54 @@ impl Operation {
 
         data.push(("workload", Value::Map(workload)));
         data
+    }
+}
+
+/// A [`ProverBackend`] that times its `verify` calls, for `proof_verify_ns`.
+pub struct TimedVerifier<'backend> {
+    inner: &'backend dyn ProverBackend,
+    verify_ns: AtomicU64,
+}
+
+impl<'backend> TimedVerifier<'backend> {
+    #[must_use]
+    pub const fn new(inner: &'backend dyn ProverBackend) -> Self {
+        Self {
+            inner,
+            verify_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Time spent in `verify` since the last call.
+    pub fn take_verify_ns(&self) -> u64 {
+        self.verify_ns.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl ProverBackend for TimedVerifier<'_> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn prove(
+        &self,
+        statements: &[Statement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Result<Vec<u8>, ProverError> {
+        self.inner.prove(statements, signatures)
+    }
+
+    fn merge(&self, children: &[(&[Statement], &[u8])]) -> Result<Vec<u8>, ProverError> {
+        self.inner.merge(children)
+    }
+
+    fn verify(&self, statements: &[Statement], proof: &[u8]) -> Result<bool, ProverError> {
+        let started = Instant::now();
+        let result = self.inner.verify(statements, proof);
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        self.verify_ns.fetch_add(elapsed, Ordering::Relaxed);
+
+        result
     }
 }
