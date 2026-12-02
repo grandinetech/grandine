@@ -420,19 +420,20 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     }
                 } else if valid {
                     // `fast_confirmation` test cases are generated without valid signatures.
-                    if matches!(meta.bls_setting, BlsSetting::Ignored) {
-                        if let Some(body) = block.message().body().with_execution_requests() {
-                            trust_deposit_signatures(
-                                config,
-                                &pubkey_cache,
-                                &body.execution_requests().deposits,
-                            );
-                        }
-
-                        context.on_valid_test_block(&block, meta.bls_setting);
-                    } else {
-                        context.on_valid_block(&block);
+                    if matches!(meta.bls_setting, BlsSetting::Ignored)
+                        && let Some(body) = block.message().body().with_execution_requests()
+                    {
+                        trust_deposit_signatures(
+                            config,
+                            &pubkey_cache,
+                            &body.execution_requests().deposits,
+                        );
                     }
+
+                    // Fork choice tests feed blocks to `on_block`, not to gossip validation.
+                    // Some cases give fork choice several blocks of one proposer in one slot,
+                    // which gossip would ignore after the first.
+                    context.on_valid_test_block(&block, meta.bls_setting);
 
                     if let Some(block_hash) =
                         block.execution_block_hash().filter(|_| mark_payloads_valid)

@@ -84,6 +84,7 @@ pub struct BlockTask<P: Preset, E, W> {
 }
 
 impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for BlockTask<P, E, W> {
+    #[expect(clippy::too_many_lines)]
     #[instrument(
         skip_all,
         name = "BlockTask::run",
@@ -115,6 +116,21 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for BlockTask<P, E, W> {
         let block_root = block.item.message().hash_tree_root();
 
         let result = match origin {
+            // > [IGNORE] The block is the first block with valid signature received for the proposer
+            // > for the slot, `signed_beacon_block.message.slot`.
+            //
+            // Blocks in the store passed validation, so their signatures are valid.
+            // Requested blocks are still imported, so fork choice can see every equivocation.
+            BlockOrigin::Gossip(_)
+                if store_snapshot.exhibits_equivocation_on_blocks(
+                    block.item.message().slot(),
+                    block.item.message().proposer_index(),
+                    block_root,
+                    |_| true,
+                ) =>
+            {
+                Ok(BlockAction::Ignore(false))
+            }
             BlockOrigin::Gossip(_) | BlockOrigin::Requested(_) | BlockOrigin::Api(_) => {
                 block_processor.validate_block(
                     &store_snapshot,
