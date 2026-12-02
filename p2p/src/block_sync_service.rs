@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::Result;
+use bls::SignatureBytes;
 use data_dumper::DataDumper;
 use database::{Database, PrefixableKey as _};
 use debug_info::HealthCheck;
@@ -108,7 +109,7 @@ pub struct BlockSyncService<P: Preset> {
     is_forward_synced: bool,
     is_exiting: Arc<AtomicBool>,
     received_blob_sidecars: Arc<SccHashMap<BlobIdentifier, Slot>>,
-    received_block_roots: HashMap<H256, Slot>,
+    received_block_roots: HashMap<H256, ReceivedBlock>,
     received_data_column_sidecars: Arc<SccHashMap<DataColumnIdentifier, Slot>>,
     received_envelopes: HashMap<PayloadEnvelopeIdentifier, Slot>,
     data_dumper: Arc<DataDumper>,
@@ -425,7 +426,11 @@ impl<P: Preset> BlockSyncService<P> {
                             let block_root = beacon_block.message().hash_tree_root();
                             let block_slot = beacon_block.message().slot();
 
-                            if self.register_new_received_block(block_root, block_slot) {
+                            if self.register_new_received_block(
+                                block_root,
+                                beacon_block.signature(),
+                                block_slot,
+                            ) {
                                 self.data_dumper.dump_signed_beacon_block(beacon_block.clone_arc());
 
                                 if let Some(metrics) = self.metrics.as_ref() {
@@ -468,7 +473,11 @@ impl<P: Preset> BlockSyncService<P> {
 
                             match request_direction {
                                 SyncDirection::Forward => {
-                                    if self.register_new_received_block(block_root, block.message().slot()) {
+                                    if self.register_new_received_block(
+                                        block_root,
+                                        block.signature(),
+                                        block.message().slot(),
+                                    ) {
                                         self.data_dumper.dump_signed_beacon_block(block.clone_arc());
                                         self.controller.on_requested_block(block, Some(peer_id));
                                     }
@@ -655,7 +664,7 @@ impl<P: Preset> BlockSyncService<P> {
                                 self.received_blob_sidecars.retain_async(|_, slot| *slot >= start_of_epoch).await;
                             }
 
-                            self.received_block_roots.retain(|_, slot| *slot >= start_of_epoch);
+                            self.received_block_roots.retain(|_, block| block.slot >= start_of_epoch);
 
                             if !self.controller.sidecars_pending_reconstruction().is_empty() {
                                 let availability_slot = misc::data_column_serve_range_slot::<P>(
@@ -1741,8 +1750,13 @@ impl<P: Preset> BlockSyncService<P> {
         }
     }
 
-    fn register_new_received_block(&mut self, block_root: H256, slot: Slot) -> bool {
-        self.received_block_roots.insert(block_root, slot).is_none()
+    fn register_new_received_block(
+        &mut self,
+        block_root: H256,
+        signature: SignatureBytes,
+        slot: Slot,
+    ) -> bool {
+        register_new_received_block(&mut self.received_block_roots, block_root, signature, slot)
     }
 
     async fn register_new_received_blob_sidecar(
@@ -1853,4 +1867,64 @@ pub fn print_sync_database_info(database: &Database) -> Result<()> {
     }
 
     Ok(())
+}
+
+// Signatures of the copies received for one block root.
+struct ReceivedBlock {
+    slot: Slot,
+    signatures: Vec<SignatureBytes>,
+}
+
+// A block root does not cover the signature.
+// A copy with another signature is a different message and must be validated on its own.
+// Dropping it would let a copy with an invalid signature hide the genuine block
+// until the copy fails validation.
+fn register_new_received_block(
+    received_block_roots: &mut HashMap<H256, ReceivedBlock>,
+    block_root: H256,
+    signature: SignatureBytes,
+    slot: Slot,
+) -> bool {
+    let received_block = received_block_roots
+        .entry(block_root)
+        .or_insert_with(|| ReceivedBlock {
+            slot,
+            signatures: vec![],
+        });
+
+    if received_block.signatures.contains(&signature) {
+        return false;
+    }
+
+    received_block.signatures.push(signature);
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use bls::SignatureBytes;
+    use types::phase0::primitives::H256;
+
+    use super::register_new_received_block;
+
+    #[test]
+    fn copy_with_another_signature_is_new() {
+        let mut received_block_roots = HashMap::new();
+
+        let block_root = H256::repeat_byte(1);
+        let invalid_signature = SignatureBytes::zero();
+        let valid_signature = SignatureBytes::repeat_byte(1);
+
+        let mut register = |signature| {
+            register_new_received_block(&mut received_block_roots, block_root, signature, 1)
+        };
+
+        assert!(register(invalid_signature));
+        assert!(register(valid_signature));
+        assert!(!register(invalid_signature));
+        assert!(!register(valid_signature));
+    }
 }
