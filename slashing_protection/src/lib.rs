@@ -793,8 +793,17 @@ impl SlashingProtector {
     fn prune_attestations(&mut self, epoch: Epoch) -> Result<()> {
         let transaction = self.transaction()?;
 
+        // Keep the attestation with the highest target epoch of each validator.
+        // Later checks use the remaining rows as lower bounds (EIP-3076 conditions 4 and 5),
+        // so a validator must never be left without one.
         transaction.execute(
-            "DELETE FROM attestation_proposals WHERE target_epoch < ?1",
+            "DELETE FROM attestation_proposals
+            WHERE target_epoch < ?1
+            AND target_epoch < (
+                SELECT MAX(latest.target_epoch)
+                FROM attestation_proposals AS latest
+                WHERE latest.validator_id = attestation_proposals.validator_id
+            )",
             [epoch],
         )?;
 
@@ -804,7 +813,19 @@ impl SlashingProtector {
     fn prune_blocks(&mut self, slot: Slot) -> Result<()> {
         let transaction = self.transaction()?;
 
-        transaction.execute("DELETE FROM block_proposals WHERE slot < ?1", [slot])?;
+        // Keep the block with the highest slot of each validator.
+        // Later checks use the remaining rows as a lower bound (EIP-3076 condition 2),
+        // so a validator must never be left without one.
+        transaction.execute(
+            "DELETE FROM block_proposals
+            WHERE slot < ?1
+            AND slot < (
+                SELECT MAX(latest.slot)
+                FROM block_proposals AS latest
+                WHERE latest.validator_id = block_proposals.validator_id
+            )",
+            [slot],
+        )?;
 
         transaction.commit().map_err(Into::into)
     }
@@ -1393,6 +1414,85 @@ mod tests {
 
         assert_eq!(slashing_protector.count_blocks_at_slot(32)?, 0);
         assert_eq!(slashing_protector.count_blocks_at_slot(64)?, 1);
+
+        Ok(())
+    }
+
+    #[test_case(build_persistent_slashing_protector)]
+    #[test_case(build_in_memory_slashing_protector)]
+    fn test_slashing_protection_pruning_keeps_latest_records(
+        constructor: Constructor,
+    ) -> Result<()> {
+        let (mut slashing_protector, _store_dir, _validator_dir) = constructor()?;
+
+        slashing_protector.register_validators(core::iter::once(PUBKEY))?;
+
+        let accepted_attestations = slashing_protector.validate_and_store_own_attestations(
+            0,
+            [
+                (build_own_attestation(8, 9), PUBKEY),
+                (build_own_attestation(10, 11), PUBKEY),
+            ],
+        )?;
+
+        assert_eq!(count_some(&accepted_attestations), 2);
+
+        let proposal = BlockProposal {
+            slot: 80,
+            signing_root: Some(BLOCK_SIGNING_ROOT),
+        };
+
+        assert_eq!(
+            slashing_protector.validate_and_store_proposal(proposal, PUBKEY, 10)?,
+            SlashingValidationOutcome::Accept,
+        );
+
+        // Every record is older than the history limit.
+        slashing_protector.prune::<Minimal>(1000)?;
+
+        assert_eq!(slashing_protector.count_attestations_with_target(9)?, 0);
+        assert_eq!(slashing_protector.count_attestations_with_target(11)?, 1);
+        assert_eq!(slashing_protector.count_blocks_at_slot(80)?, 1);
+
+        // Requests at or below the latest records are still refused.
+        let accepted_attestations = slashing_protector.validate_and_store_own_attestations(
+            1000,
+            [
+                (build_own_attestation(8, 9), PUBKEY),
+                (build_own_attestation(10, 11), PUBKEY),
+                (build_own_attestation(9, 12), PUBKEY),
+            ],
+        )?;
+
+        assert_eq!(count_some(&accepted_attestations), 0);
+
+        for slot in [79, 80] {
+            let proposal = BlockProposal {
+                slot,
+                signing_root: Some(H256::repeat_byte(1)),
+            };
+
+            assert!(matches!(
+                slashing_protector.validate_and_store_proposal(proposal, PUBKEY, 1000)?,
+                SlashingValidationOutcome::Reject(_),
+            ));
+        }
+
+        // Requests above them are accepted.
+        let accepted_attestations = slashing_protector
+            .validate_and_store_own_attestations(1000, [(build_own_attestation(10, 12), PUBKEY)])?;
+
+        assert_eq!(count_some(&accepted_attestations), 1);
+
+        let proposal = BlockProposal {
+            slot: 81,
+            signing_root: Some(H256::repeat_byte(1)),
+        };
+
+        assert_eq!(
+            slashing_protector.validate_and_store_proposal(proposal, PUBKEY, 1000)?,
+            SlashingValidationOutcome::Accept,
+        );
 
         Ok(())
     }
