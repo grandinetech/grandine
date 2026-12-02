@@ -1091,15 +1091,16 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let eth1_data = self.beacon_state.eth1_data();
         let deposits = ContiguousList::default();
 
-        // TODO(Grandine Team): Preparing slashings and voluntary exits independently may result
-        //                      in an invalid block because a validator can only exit or be
-        //                      slashed once. The code below can handle invalid blocks, but it may
-        //                      prevent the validator from proposing.
+        // TODO(Grandine Team): Preparing proposer and attester slashings independently may result
+        //                      in an invalid block because a validator can only be slashed once.
+        //                      The code below can handle invalid blocks, but it may prevent the
+        //                      validator from proposing.
         let proposer_slashings = self.prepare_proposer_slashings().await;
 
         info_with_peers!("block producer prepared proposer slashings");
 
-        let voluntary_exits = self.prepare_voluntary_exits().await;
+        let slashed_indices = self.slashed_validator_indices(&proposer_slashings).await;
+        let voluntary_exits = self.prepare_voluntary_exits(&slashed_indices).await;
 
         info_with_peers!("block producer prepared voluntary exits");
 
@@ -1914,8 +1915,40 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .await
     }
 
+    // The validators that the slashings of the block may slash.
+    // Attester slashings are prepared after voluntary exits, so all of those in the pool count.
+    async fn slashed_validator_indices(
+        &self,
+        proposer_slashings: &ContiguousList<ProposerSlashing, P::MaxProposerSlashings>,
+    ) -> HashSet<ValidatorIndex> {
+        let mut indices = proposer_slashings
+            .iter()
+            .map(|slashing| slashing.signed_header_1.message.proposer_index)
+            .collect::<HashSet<_>>();
+
+        for slashing in self.producer_context.attester_slashings.lock().await.iter() {
+            match slashing {
+                AttesterSlashing::Phase0(attester_slashing) => {
+                    indices.extend(accessors::slashable_indices(attester_slashing));
+                }
+                AttesterSlashing::Electra(attester_slashing) => {
+                    indices.extend(accessors::slashable_indices(attester_slashing));
+                }
+                AttesterSlashing::Gloas(attester_slashing) => {
+                    indices.extend(accessors::slashable_indices(attester_slashing));
+                }
+            }
+        }
+
+        indices
+    }
+
+    // A slashed validator is already exiting, so its voluntary exit would make the block invalid.
+    // See <https://github.com/ethereum/consensus-specs/blob/v1.6.1/specs/phase0/beacon-chain.md#voluntary-exits>.
+    // Such exits stay in the pool.
     async fn prepare_voluntary_exits(
         &self,
+        slashed_indices: &HashSet<ValidatorIndex>,
     ) -> ContiguousList<SignedVoluntaryExit, P::MaxVoluntaryExits> {
         let _timer = self
             .producer_context
@@ -1926,6 +1959,10 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let mut exits = self.producer_context.voluntary_exits.lock().await;
 
         let split_index = itertools::partition(exits.iter_mut(), |voluntary_exit| {
+            if slashed_indices.contains(&voluntary_exit.message.validator_index) {
+                return false;
+            }
+
             match self.beacon_state.as_ref() {
                 BeaconState::Phase0(_)
                 | BeaconState::Altair(_)
@@ -4146,7 +4183,14 @@ mod payload_id_tests {
     impl Fixture {
         // A build context for a proposal at slot 1 on the genesis block.
         fn new(phase: Phase, fake_execution_payloads: bool) -> Result<Self> {
-            let config = Arc::new(ChainConfig::minimal().start_and_stay_in(phase));
+            Self::with_config(
+                ChainConfig::minimal().start_and_stay_in(phase),
+                fake_execution_payloads,
+            )
+        }
+
+        fn with_config(config: ChainConfig, fake_execution_payloads: bool) -> Result<Self> {
+            let config = Arc::new(config);
             let pubkey_cache = Arc::new(PubkeyCache::default());
             let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)?;
             let genesis_block = Arc::new(genesis::beacon_block(&genesis_state));
@@ -4506,6 +4550,80 @@ mod payload_id_tests {
 
         // The proposer is checked before the execution engine is asked for a payload.
         fixture.assert_no_payload_preparation();
+
+        Ok(())
+    }
+
+    // A slashed validator is already exiting, so a voluntary exit of it would make the block invalid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voluntary_exit_of_validator_slashed_in_same_block_is_left_out() -> Result<()> {
+        use helper_functions::signing::{RandaoEpoch, SignForSingleFork as _};
+        use types::{
+            phase0::containers::{BeaconBlockHeader, SignedBeaconBlockHeader, VoluntaryExit},
+            traits::BeaconBlock as _,
+        };
+
+        // Validators can exit right after genesis.
+        let config = ChainConfig {
+            shard_committee_period: 0,
+            ..ChainConfig::minimal().start_and_stay_in(Phase::Electra)
+        };
+        let fixture = Fixture::with_config(config, true)?;
+        let context = &fixture.context;
+        let producer_context = &context.producer_context;
+        let config = &producer_context.chain_config;
+        let state = context.beacon_state.as_ref();
+        // Validator 0, or 1 if 0 proposes.
+        let validator_index = u64::from(fixture.proposer_index == 0);
+        let secret_key = interop::secret_key(validator_index);
+
+        let signed_header = |body_root| {
+            let message = BeaconBlockHeader {
+                proposer_index: validator_index,
+                body_root,
+                ..BeaconBlockHeader::default()
+            };
+            let signature = message.sign(config, state, &secret_key).into();
+            SignedBeaconBlockHeader { message, signature }
+        };
+
+        producer_context
+            .proposer_slashings
+            .lock()
+            .await
+            .push(ProposerSlashing {
+                signed_header_1: signed_header(H256::repeat_byte(1)),
+                signed_header_2: signed_header(H256::repeat_byte(2)),
+            });
+
+        let exit = VoluntaryExit {
+            epoch: 0,
+            validator_index,
+        };
+
+        producer_context
+            .voluntary_exits
+            .lock()
+            .await
+            .push(SignedVoluntaryExit {
+                message: exit,
+                signature: exit.sign(config, state, &secret_key).into(),
+            });
+
+        let randao_reveal = RandaoEpoch::from(0)
+            .sign(config, state, &interop::secret_key(fixture.proposer_index))
+            .into();
+
+        let (block, _, _) = context
+            .build_beacon_block(randao_reveal, context.get_local_execution_payload(), None)
+            .await?
+            .expect("the block should be valid");
+
+        assert_eq!(block.value.body().proposer_slashings().len_usize(), 1);
+        assert_eq!(block.value.body().voluntary_exits().len_usize(), 0);
+
+        // The exit stays in the pool.
+        assert_eq!(producer_context.voluntary_exits.lock().await.len(), 1);
 
         Ok(())
     }
