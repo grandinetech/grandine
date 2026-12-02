@@ -145,6 +145,21 @@ impl PqSignaturePool {
 
 impl CommitteeSignatures {
     #[must_use]
+    pub const fn slot(&self) -> Slot {
+        self.data.slot
+    }
+
+    #[must_use]
+    pub const fn committee_index(&self) -> CommitteeIndex {
+        self.committee_index
+    }
+
+    #[must_use]
+    pub const fn committee_length(&self) -> usize {
+        self.committee_length
+    }
+
+    #[must_use]
     pub fn signature_count(&self) -> usize {
         self.signatures.len()
     }
@@ -212,7 +227,8 @@ impl CommitteeSignatures {
         };
 
         let statements = pq::get_attestation_statements(config, state, &attestation)?;
-        let proof = backend.prove(&statements, &[attester_signatures])?;
+        let proof =
+            pq_telemetry::backend_call(|| backend.prove(&statements, &[attester_signatures]))?;
 
         Ok(PqPoolAttestation {
             aggregation_bits,

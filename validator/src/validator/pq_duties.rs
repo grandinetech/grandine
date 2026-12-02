@@ -23,8 +23,9 @@ use types::{
         Attestation, BeaconBlock, BeaconState, RandaoReveal, SignedAggregateAndProof,
         SignedBeaconBlock, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
+    config::Config,
     gloas::containers::{PayloadAttestationData, ProposerPreferences},
-    nonstandard::OwnAttestation,
+    nonstandard::{OwnAttestation, RelativeEpoch},
     phase0::{
         consts::DOMAIN_AGGREGATE_AND_PROOF,
         containers::AttestationData,
@@ -207,6 +208,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         info_with_peers!(
             "starting PQ block proposal for validator {proposer_index} at slot {slot}"
         );
+
+        pq_telemetry::proposal_duty_scheduled(slot, proposer_index);
 
         let vrf_proof = tokio::task::spawn_blocking(move || pq_key.vrf_proof(slot)).await??;
 
@@ -461,7 +464,18 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         };
 
         for (key, aggregators) in &self.own_aggregators {
-            let positions = aggregator_positions(state, *key, aggregators)
+            let aggregator_positions = aggregator_positions(state, *key, aggregators);
+
+            if pq_telemetry::enabled() {
+                schedule_committee_duties(
+                    &self.chain_source.chain_config,
+                    state,
+                    *key,
+                    &aggregator_positions,
+                );
+            }
+
+            let positions = aggregator_positions
                 .into_iter()
                 .map(|(_, position)| position)
                 .filter(|position| *position > 0)
@@ -522,6 +536,15 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 let public_key = aggregator.public_key;
 
                 tokio::spawn(async move {
+                    let end_duty = |outcome| {
+                        pq_telemetry::committee_duty_ended(
+                            key.data.slot,
+                            key.committee_index,
+                            aggregator_index,
+                            outcome,
+                        );
+                    };
+
                     tokio::time::sleep(delay).await;
 
                     let (aggregate, proof) =
@@ -535,6 +558,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                                     key.committee_index,
                                     key.data.slot,
                                 );
+                                end_duty(pq_telemetry::CommitteeDutyOutcome::NoInputs);
                                 return;
                             }
                             Ok(PqAggregateToBroadcast::Redundant) => {
@@ -545,10 +569,12 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                                     key.committee_index,
                                     key.data.slot,
                                 );
+                                end_duty(pq_telemetry::CommitteeDutyOutcome::Suppressed);
                                 return;
                             }
                             Err(error) => {
                                 warn_with_peers!("failed to obtain a PQ aggregate: {error:?}");
+                                end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
                                 return;
                             }
                         };
@@ -577,11 +603,13 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                         Ok(mut signatures) => signatures.pop().flatten(),
                         Err(error) => {
                             warn_with_peers!("failed to sign PQ aggregate: {error:?}");
+                            end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
                             return;
                         }
                     };
 
                     let Some(signature) = signature else {
+                        end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
                         return;
                     };
 
@@ -596,10 +624,47 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                         .await
                     {
                         warn_with_peers!("failed to publish PQ aggregate: {error:?}");
+                        end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
                     }
                 });
             }
         }
+    }
+}
+
+fn schedule_committee_duties<P: Preset>(
+    config: &Config,
+    state: &PqBeaconState<P>,
+    key: AttestationKey,
+    aggregator_positions: &[(&Aggregator, u32)],
+) {
+    let slot = key.data.slot;
+
+    let Ok(committee) = accessors::beacon_committee(state, slot, key.committee_index) else {
+        return;
+    };
+
+    let committees_per_slot = accessors::get_committee_count_per_slot(
+        state,
+        accessors::relative_epoch(state, misc::compute_epoch_at_slot::<P>(slot))
+            .unwrap_or(RelativeEpoch::Current),
+    )
+    .unwrap_or_default()
+    .max(1);
+
+    let committee_members = committee.into_iter().count();
+
+    for (aggregator, position) in aggregator_positions {
+        pq_telemetry::committee_duty_scheduled(pq_telemetry::CommitteeDutyInfo {
+            slot,
+            committee_index: key.committee_index,
+            aggregator_index: aggregator.aggregator_index,
+            position: *position,
+            committee_members,
+            committees_per_slot,
+            collection: config.aggregation_cutoff(*position),
+            publish: config.aggregate_due_pq(*position),
+        });
     }
 }
 

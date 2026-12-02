@@ -27,6 +27,7 @@ keymanager = { workspace = true }
 logging ={ workspace = true }
 operation_pools = { workspace = true }
 pq_prover = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true }
 pubkey_cache = { workspace = true }
 reqwest = { workspace = true }

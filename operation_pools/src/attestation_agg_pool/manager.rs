@@ -11,6 +11,7 @@ use dedicated_executor::DedicatedExecutor;
 use eth1_api::ApiController;
 use features::Feature;
 use fork_choice_control::Wait;
+use helper_functions::accessors;
 use logging::{debug_with_peers, warn_with_peers};
 use prometheus_metrics::Metrics;
 use std_ext::ArcExt as _;
@@ -20,7 +21,7 @@ use types::{
     combined::{Attestation as CombinedAttestation, BeaconState},
     config::Config,
     gloas::containers::Attestation as GloasAttestation,
-    nonstandard::Phase,
+    nonstandard::{Phase, RelativeEpoch},
     phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
     pq::{containers::Attestation as PqAttestation, primitives::AttestationProof},
     preset::Preset,
@@ -265,6 +266,8 @@ impl<P: Preset, W: Wait> Manager<P, W> {
 
             tokio::time::sleep(until(config.aggregation_cutoff_bps)).await;
 
+            pq_telemetry::committee_collection_closed(slot, key.committee_index, position);
+
             let now = Instant::now();
             let deadline = now
                 .checked_add(until(config.aggregate_due_bps_pq))
@@ -291,7 +294,7 @@ impl<P: Preset, W: Wait> Manager<P, W> {
                 return;
             };
 
-            prove_and_pool(&controller, &pool, input, slot, deadline).await;
+            prove_and_pool(&controller, &pool, input, slot, deadline, position).await;
         });
     }
 
@@ -396,6 +399,10 @@ impl<P: Preset, W: Wait> Manager<P, W> {
                 .unwrap_or(now);
             let mut inputs = pool.seal_pq_signatures(slot).await;
 
+            for input in &inputs {
+                pq_telemetry::committee_collection_closed(slot, input.committee_index(), 0);
+            }
+
             if inputs.is_empty() {
                 return;
             }
@@ -415,7 +422,7 @@ impl<P: Preset, W: Wait> Manager<P, W> {
                     break;
                 }
 
-                if !prove_and_pool(&controller, &pool, input, slot, deadline).await {
+                if !prove_and_pool(&controller, &pool, input, slot, deadline, 0).await {
                     break;
                 }
             }
@@ -443,31 +450,76 @@ async fn prove_and_pool<P: Preset, W: Wait>(
     input: CommitteeSignatures,
     slot: Slot,
     deadline: Instant,
+    position: u32,
 ) -> bool {
     let controller = controller.clone_arc();
+    let queued = pq_telemetry::now();
 
     let result = tokio::task::spawn_blocking(move || {
         let state = current_state(&controller, input.target());
 
-        input.prove(
+        let mut operation = queued.and_then(|queued| {
+            let committees_per_slot =
+                accessors::get_committee_count_per_slot(state.as_ref(), RelativeEpoch::Current)
+                    .unwrap_or_default()
+                    .max(1);
+
+            pq_telemetry::committee_operation(
+                queued,
+                input.slot(),
+                input.committee_index(),
+                committees_per_slot,
+                input.committee_length(),
+                input.signature_count(),
+                position,
+            )
+        });
+
+        let result = input.prove(
             controller.chain_config(),
             state.as_ref(),
             pq_prover::aggregate_backend(),
-        )
+        );
+
+        if let Some(operation) = &mut operation {
+            operation.take_backend_call();
+        }
+
+        (result, operation)
     })
     .await;
 
     match result {
-        Ok(Ok(aggregate)) if Instant::now() < deadline => {
+        Ok((Ok(aggregate), operation)) if Instant::now() < deadline => {
+            let proof_bytes = aggregate.proof.as_bytes().len();
+
             pool.insert_pq_aggregate(Arc::new(aggregate)).await;
+
+            if let Some(operation) = operation {
+                operation.complete(&pq_telemetry::OperationOutcome::Success {
+                    proof_bytes,
+                    ready_kind: pq_telemetry::ReadyKind::Committee,
+                });
+            }
+
             true
         }
-        Ok(Ok(_)) => {
+        Ok((Ok(_), operation)) => {
             warn_with_peers!("PQ aggregate of slot {slot} was proven too late");
+
+            if let Some(operation) = operation {
+                operation.complete(&pq_telemetry::OperationOutcome::DiscardedLate);
+            }
+
             false
         }
-        Ok(Err(error)) => {
+        Ok((Err(error), operation)) => {
             debug_with_peers!("failed to prove PQ aggregate of slot {slot}: {error:?}");
+
+            if let Some(operation) = operation {
+                operation.complete(&pq_telemetry::OperationOutcome::Failed);
+            }
+
             true
         }
         Err(error) => {

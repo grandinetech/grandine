@@ -828,6 +828,10 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             return;
         }
 
+        if beacon_state.phase() == Phase::Pq {
+            pq_telemetry::proposal_duty_scheduled(slot, proposer_index);
+        }
+
         let block_build_context = block_producer.new_build_context(
             beacon_state.clone_arc(),
             slot_head.beacon_block_root,

@@ -29,9 +29,20 @@ pub use crate::aggregates::{
     aggregate_published, aggregate_queued, aggregate_received, aggregate_sent_to_pool,
     aggregate_validation_started, aggregate_verdict,
 };
+pub use crate::{
+    duties::{
+        CommitteeDutyInfo, CommitteeDutyOutcome, block_published, committee_collection_closed,
+        committee_duty_ended, committee_duty_scheduled, proposal_duty_scheduled, proposal_selected,
+    },
+    operations::{
+        Operation, OperationOutcome, ReadyKind, backend_call, committee_operation, merge_operation,
+    },
+};
 
 mod aggregates;
+mod duties;
 mod exporter;
+mod operations;
 mod value;
 
 const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
@@ -52,10 +63,13 @@ struct Telemetry {
     next_id: AtomicU64,
     exporter: Exporter,
     aggregates: Mutex<aggregates::State>,
+    duties: Mutex<duties::State>,
+    // Genesis and slot duration in nanoseconds, known once the context is emitted.
+    schedule: OnceLock<(u128, u128)>,
 }
 
 /// A captured timing point: UTC for matching across nodes, monotonic for durations.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Point {
     unix_ns: u128,
     mono_ns: u128,
@@ -104,11 +118,18 @@ pub fn init() -> Result<()> {
         next_id: AtomicU64::new(0),
         exporter,
         aggregates: Mutex::default(),
+        duties: Mutex::default(),
+        schedule: OnceLock::new(),
     };
 
     TELEMETRY
         .set(telemetry)
         .map_err(|_| anyhow!("PQ telemetry is already running"))
+}
+
+#[must_use]
+pub fn enabled() -> bool {
+    TELEMETRY.get().is_some()
 }
 
 /// The current time, if events are enabled.
@@ -139,18 +160,17 @@ pub fn emit_context(context: Context) {
         client_commit,
     } = context;
 
+    let genesis_ns = u128::from(genesis_time).saturating_mul(1_000_000_000);
+    let _ = telemetry
+        .schedule
+        .set((genesis_ns, slot_duration.as_nanos()));
+
     let node_id = telemetry.node_id.as_str();
 
     let data = vec![
         ("network", network.into()),
         ("genesis_root", hex(genesis_validators_root).into()),
-        (
-            "genesis_unix_ns",
-            u128::from(genesis_time)
-                .saturating_mul(1_000_000_000)
-                .to_string()
-                .into(),
-        ),
+        ("genesis_unix_ns", genesis_ns.to_string().into()),
         ("slot_ns", slot_duration.as_nanos().to_string().into()),
         ("client_commit", client_commit.into()),
         ("hardware_ref", format!("deployment/{node_id}").into()),
@@ -219,19 +239,27 @@ fn hooks() -> Value {
         ),
         (
             "backend_start",
-            "Not exposed: proving operations are not instrumented yet.".into(),
+            "pq_telemetry::backend_call, immediately before ProverBackend::prove (committee \
+             proofs) or ProverBackend::merge (block proofs), on the blocking worker thread"
+                .into(),
         ),
         (
             "backend_finish",
-            "Not exposed: proving operations are not instrumented yet.".into(),
+            "pq_telemetry::backend_call, immediately after ProverBackend::prove or \
+             ProverBackend::merge returns, including failures"
+                .into(),
         ),
         (
             "backend_scope",
-            "Not exposed: proving operations are not instrumented yet.".into(),
+            "One in-process pq_prover::InProcessBackend call into leanVM (lean_vm::aggregate), \
+             including its conversion of statements and signatures; the queued point is taken \
+             before the blocking task is spawned, and committee proofs then look up the state and \
+             build statements before the backend starts"
+                .into(),
         ),
         (
             "caller_scope",
-            "Not exposed: proving operations are not instrumented yet.".into(),
+            "Not used: every operation has backend timing.".into(),
         ),
         (
             "proof_verify_scope",
@@ -287,6 +315,10 @@ impl Telemetry {
         self.aggregates
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn duties(&self) -> MutexGuard<'_, duties::State> {
+        self.duties.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn emit(

@@ -34,11 +34,15 @@ const DEFAULT_ENDPOINT: &str = "http://localhost:4317";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SERVICE_NAME: &str = "grandine-bn";
 
-pub const EVENTS: [&str; 4] = [
+pub const EVENTS: [&str; 8] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
     "pq.aggregate_published",
+    "pq.operation_admitted",
+    "pq.operation_completed",
+    "pq.duty_scheduled",
+    "pq.duty_completed",
 ];
 
 const DROP_REASONS: [&str; 4] = [
@@ -250,9 +254,9 @@ impl Health {
             health.dropped.with_label_values(&[UNKNOWN_EVENT, reason]);
         }
 
-        health
-            .summary_evictions
-            .with_label_values(&["pq.aggregate_processed"]);
+        for event in ["pq.aggregate_processed", "pq.duty_completed"] {
+            health.summary_evictions.with_label_values(&[event]);
+        }
 
         let registry = prometheus::default_registry();
         registry.register(Box::new(health.generated.clone()))?;

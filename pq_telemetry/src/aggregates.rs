@@ -15,7 +15,7 @@ use types::{
 use xmss::SIGNATURE_SIZE;
 
 use crate::{
-    Point, TELEMETRY, Telemetry,
+    Point, TELEMETRY, Telemetry, duties,
     value::{Value, hex},
 };
 
@@ -495,12 +495,30 @@ pub fn aggregate_published<P: Preset>(
         }
     };
 
-    let data = vec![
+    let publication = telemetry.new_id("publication");
+
+    let duty = metadata.committee_index.and_then(|committee_index| {
+        duties::committee_duty_published(
+            telemetry,
+            (
+                metadata.slot,
+                committee_index,
+                aggregate_and_proof.message.aggregator_index,
+            ),
+            &publication,
+            requested,
+            if outcome == "accepted" {
+                Ok(())
+            } else {
+                Err(reason)
+            },
+            metadata.signers,
+        )
+    });
+
+    let mut data = vec![
         ("message", message),
-        (
-            "publication",
-            telemetry.reference(&telemetry.new_id("publication")),
-        ),
+        ("publication", telemetry.reference(&publication)),
         ("requested", telemetry.point(requested)),
         ("returned", telemetry.point(returned)),
         ("outcome", outcome.into()),
@@ -509,6 +527,11 @@ pub fn aggregate_published<P: Preset>(
         ("sizes", metadata.sizes()),
         ("metadata_status", "decoded".into()),
     ];
+
+    if let Some(duty) = duty {
+        data.push(("duty", telemetry.reference(&duty.id)));
+        data.push(("duty_revision", 0_u64.into()));
+    }
 
     let error_type = (outcome == "failed").then_some(reason);
 
