@@ -4032,6 +4032,16 @@ where
             Some(Error::<P>::BlockWithoutValidProposerSignature { .. }),
         );
 
+        // > Blocks with execution enabled will be permitted to propagate regardless of the
+        // > validity of the execution payload. This prevents network segregation between
+        // > optimistic and non-optimistic nodes.
+        //
+        // The block cannot be imported, but the peer that sent it is not at fault.
+        let invalid_payload = matches!(
+            error.downcast_ref(),
+            Some(Error::<P>::InvalidExecutionPayload),
+        );
+
         let rejection_reason = if condemns_root {
             MutatorRejectionReason::InvalidBlock
         } else {
@@ -4040,7 +4050,11 @@ where
 
         let sender = match origin {
             BlockOrigin::Gossip(gossip_id) => {
-                self.send_to_p2p(P2pMessage::Reject(Some(gossip_id), rejection_reason));
+                if invalid_payload {
+                    self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                } else {
+                    self.send_to_p2p(P2pMessage::Reject(Some(gossip_id), rejection_reason));
+                }
 
                 None
             }
@@ -4062,7 +4076,11 @@ where
             }
         };
 
-        if condemns_root {
+        if invalid_payload {
+            self.store_mut()
+                .register_block_with_invalid_payload(block_root);
+            self.update_store_snapshot();
+        } else if condemns_root {
             self.store_mut().register_rejected_block(block_root);
             self.update_store_snapshot();
         }
