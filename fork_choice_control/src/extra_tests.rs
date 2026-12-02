@@ -3168,6 +3168,33 @@ fn gossip_ignores_second_block_of_proposer_in_slot() {
 // 0 - 1 - 2
 // ```
 //
+// The execution engine finds the payload of 1 invalid before 1 is imported.
+// Blocks propagate regardless of the validity of their payloads,
+// so neither 1 nor 2 is rejected: the peers that sent them are not at fault.
+#[test]
+fn gossip_ignores_block_with_invalid_payload_and_its_child() {
+    let mut context = Context::bellatrix_minimal();
+
+    let (block_0, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let (block_2, _) =
+        context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+
+    context.on_slot(block_2.message().slot());
+
+    context.on_notified_invalid_payload(&block_1, None);
+
+    context.on_ignorable_block(&block_1);
+    context.on_ignorable_block(&block_2);
+
+    context.assert_head(0, block_0.message().hash_tree_root());
+}
+
+// ```text
+// 0 - 1 - 2
+// ```
+//
 // A block root does not cover the signature.
 // Anyone can rewrap 1 with a bad signature and send it first.
 // That copy is rejected, but it says nothing about the genuine 1.
