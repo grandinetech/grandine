@@ -1131,16 +1131,19 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let eth1_data = self.beacon_state.eth1_data();
         let deposits = ContiguousList::default();
 
-        // TODO(Grandine Team): Preparing proposer and attester slashings independently may result
-        //                      in an invalid block because a validator can only be slashed once.
-        //                      The code below can handle invalid blocks, but it may prevent the
-        //                      validator from proposing.
         let proposer_slashings = self.prepare_proposer_slashings().await;
+
+        // Validators slashed by the proposer slashings of the block.
+        // Attester slashings run after them and must slash at least one other validator.
+        let slashed_indices = proposer_slashings
+            .iter()
+            .map(|slashing| slashing.signed_header_1.message.proposer_index)
+            .collect::<HashSet<_>>();
 
         info_with_peers!("block producer prepared proposer slashings");
 
-        let slashed_indices = self.slashed_validator_indices(&proposer_slashings).await;
-        let voluntary_exits = self.prepare_voluntary_exits(&slashed_indices).await;
+        let exit_excluded_indices = self.slashed_validator_indices(&proposer_slashings).await;
+        let voluntary_exits = self.prepare_voluntary_exits(&exit_excluded_indices).await;
 
         info_with_peers!("block producer prepared voluntary exits");
 
@@ -1182,7 +1185,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     eth1_data,
                     graffiti,
                     proposer_slashings,
-                    attester_slashings: self.prepare_attester_slashings().await,
+                    attester_slashings: self.prepare_attester_slashings(slashed_indices).await,
                     attestations: Self::phase0_attestations(&attestations)?,
                     deposits,
                     voluntary_exits,
@@ -1198,7 +1201,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     eth1_data,
                     graffiti,
                     proposer_slashings,
-                    attester_slashings: self.prepare_attester_slashings().await,
+                    attester_slashings: self.prepare_attester_slashings(slashed_indices).await,
                     attestations: Self::phase0_attestations(&attestations)?,
                     deposits,
                     voluntary_exits,
@@ -1215,7 +1218,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     eth1_data,
                     graffiti,
                     proposer_slashings,
-                    attester_slashings: self.prepare_attester_slashings().await,
+                    attester_slashings: self.prepare_attester_slashings(slashed_indices).await,
                     attestations: Self::phase0_attestations(&attestations)?,
                     deposits,
                     voluntary_exits,
@@ -1233,7 +1236,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     eth1_data,
                     graffiti,
                     proposer_slashings,
-                    attester_slashings: self.prepare_attester_slashings().await,
+                    attester_slashings: self.prepare_attester_slashings(slashed_indices).await,
                     attestations: Self::phase0_attestations(&attestations)?,
                     deposits,
                     voluntary_exits,
@@ -1252,7 +1255,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     eth1_data,
                     graffiti,
                     proposer_slashings,
-                    attester_slashings: self.prepare_attester_slashings().await,
+                    attester_slashings: self.prepare_attester_slashings(slashed_indices).await,
                     attestations: Self::phase0_attestations(&attestations)?,
                     deposits,
                     voluntary_exits,
@@ -1332,7 +1335,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                             eth1_data,
                             graffiti,
                             proposer_slashings,
-                            attester_slashings: self.prepare_attester_slashings_electra().await,
+                            attester_slashings: self
+                                .prepare_attester_slashings_electra(slashed_indices)
+                                .await,
                             attestations,
                             deposits,
                             voluntary_exits,
@@ -1353,7 +1358,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                             eth1_data,
                             graffiti,
                             proposer_slashings,
-                            attester_slashings: self.prepare_attester_slashings_electra().await,
+                            attester_slashings: self
+                                .prepare_attester_slashings_electra(slashed_indices)
+                                .await,
                             attestations,
                             deposits,
                             voluntary_exits,
@@ -1405,7 +1412,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                                 eth1_data,
                                 graffiti,
                                 proposer_slashings: proposer_slashings.into(),
-                                attester_slashings: self.prepare_attester_slashings_gloas().await,
+                                attester_slashings: self
+                                    .prepare_attester_slashings_gloas(slashed_indices)
+                                    .await,
                                 attestations: attestations.map(Into::into).into(),
                                 deposits: deposits.into(),
                                 voluntary_exits: voluntary_exits.into(),
@@ -1731,24 +1740,26 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .map(|metrics| metrics.prepare_proposer_slashings_times.start_timer());
 
         let mut slashings = self.producer_context.proposer_slashings.lock().await;
+        let mut slashed_indices = HashSet::new();
 
-        let split_index = itertools::partition(slashings.iter_mut(), |slashing| {
-            unphased::validate_proposer_slashing(
-                &self.producer_context.chain_config,
-                &self.producer_context.pubkey_cache,
-                &self.beacon_state,
-                *slashing,
-            )
-            .is_ok()
-        });
-
+        // A validator can be slashed only once.
+        // A second slashing of the same proposer would make the block invalid.
+        // Slashings left out stay in the pool.
         let slashings = ContiguousList::try_from_iter(
-            slashings.drain(0..split_index.min(P::MaxProposerSlashings::USIZE)),
+            slashings
+                .extract_if(.., |slashing| {
+                    unphased::validate_proposer_slashing(
+                        &self.producer_context.chain_config,
+                        &self.producer_context.pubkey_cache,
+                        &self.beacon_state,
+                        *slashing,
+                    )
+                    .is_ok()
+                        && slashed_indices.insert(slashing.signed_header_1.message.proposer_index)
+                })
+                .take(P::MaxProposerSlashings::USIZE),
         )
-        .expect(
-            "the call to Vec::drain above limits the \
-             iterator to P::MaxProposerSlashings::USIZE elements",
-        );
+        .expect("Iterator::take limits the iterator to P::MaxProposerSlashings::USIZE elements");
 
         log_with_feature(format_args!(
             "proposer slashings for proposal: {slashings:?}"
@@ -1757,8 +1768,70 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         slashings
     }
 
+    // Selects attester slashings in pool order, as `process_operations` applies them.
+    // Each one must slash a validator that no proposer slashing or earlier attester slashing of
+    // the block slashes, or `process_attester_slashing` rejects the block.
+    // See <https://github.com/ethereum/consensus-specs/blob/v1.6.1/specs/phase0/beacon-chain.md#attester-slashings>.
+    // Slashings left out stay in the pool.
+    fn select_attester_slashings<'slashings>(
+        &'slashings self,
+        slashings: &'slashings mut Vec<AttesterSlashing<P>>,
+        max_slashings: usize,
+        mut slashed_indices: HashSet<ValidatorIndex>,
+    ) -> impl Iterator<Item = AttesterSlashing<P>> + 'slashings {
+        slashings
+            .extract_if(.., move |slashing| {
+                let config = &self.producer_context.chain_config;
+                let pubkey_cache = &self.producer_context.pubkey_cache;
+                let state = &self.beacon_state;
+
+                let result = match slashing {
+                    AttesterSlashing::Phase0(attester_slashing) => {
+                        unphased::validate_attester_slashing(
+                            config,
+                            pubkey_cache,
+                            state,
+                            attester_slashing,
+                        )
+                    }
+                    AttesterSlashing::Electra(attester_slashing) => {
+                        unphased::validate_attester_slashing(
+                            config,
+                            pubkey_cache,
+                            state,
+                            attester_slashing,
+                        )
+                    }
+                    AttesterSlashing::Gloas(attester_slashing) => {
+                        unphased::validate_attester_slashing(
+                            config,
+                            pubkey_cache,
+                            state,
+                            attester_slashing,
+                        )
+                    }
+                };
+
+                let Ok(slashable_indices) = result else {
+                    return false;
+                };
+
+                let slashes_new_validator = slashable_indices
+                    .iter()
+                    .any(|index| !slashed_indices.contains(index));
+
+                if slashes_new_validator {
+                    slashed_indices.extend(slashable_indices);
+                }
+
+                slashes_new_validator
+            })
+            .take(max_slashings)
+    }
+
     async fn prepare_attester_slashings(
         &self,
+        slashed_indices: HashSet<ValidatorIndex>,
     ) -> ContiguousList<Phase0AttesterSlashing<P>, P::MaxAttesterSlashings> {
         let _timer = self
             .producer_context
@@ -1768,41 +1841,16 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
         let mut slashings = self.producer_context.attester_slashings.lock().await;
 
-        let split_index = itertools::partition(slashings.iter_mut(), |slashing| {
-            match slashing {
-                AttesterSlashing::Phase0(attester_slashing) => {
-                    unphased::validate_attester_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        attester_slashing,
-                    )
-                }
-                AttesterSlashing::Electra(attester_slashing) => {
-                    unphased::validate_attester_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        attester_slashing,
-                    )
-                }
-                AttesterSlashing::Gloas(attester_slashing) => unphased::validate_attester_slashing(
-                    &self.producer_context.chain_config,
-                    &self.producer_context.pubkey_cache,
-                    &self.beacon_state,
-                    attester_slashing,
-                ),
-            }
-            .is_ok()
-        });
-
         let slashings = ContiguousList::try_from_iter(
-            slashings
-                .drain(0..split_index.min(P::MaxAttesterSlashings::USIZE))
-                .filter_map(AttesterSlashing::pre_electra),
+            self.select_attester_slashings(
+                &mut slashings,
+                P::MaxAttesterSlashings::USIZE,
+                slashed_indices,
+            )
+            .filter_map(AttesterSlashing::pre_electra),
         )
         .expect(
-            "the call to Vec::drain above limits the \
+            "select_attester_slashings limits the \
              iterator to P::MaxAttesterSlashings::USIZE elements",
         );
 
@@ -1815,6 +1863,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
     async fn prepare_attester_slashings_electra(
         &self,
+        slashed_indices: HashSet<ValidatorIndex>,
     ) -> ContiguousList<ElectraAttesterSlashing<P>, P::MaxAttesterSlashingsElectra> {
         let _timer = self
             .producer_context
@@ -1824,41 +1873,16 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
         let mut slashings = self.producer_context.attester_slashings.lock().await;
 
-        let split_index = itertools::partition(slashings.iter_mut(), |slashing| {
-            match slashing {
-                AttesterSlashing::Phase0(attester_slashing) => {
-                    unphased::validate_attester_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        attester_slashing,
-                    )
-                }
-                AttesterSlashing::Electra(attester_slashing) => {
-                    unphased::validate_attester_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        attester_slashing,
-                    )
-                }
-                AttesterSlashing::Gloas(attester_slashing) => unphased::validate_attester_slashing(
-                    &self.producer_context.chain_config,
-                    &self.producer_context.pubkey_cache,
-                    &self.beacon_state,
-                    attester_slashing,
-                ),
-            }
-            .is_ok()
-        });
-
         let slashings = ContiguousList::try_from_iter(
-            slashings
-                .drain(0..split_index.min(P::MaxAttesterSlashingsElectra::USIZE))
-                .filter_map(AttesterSlashing::post_electra),
+            self.select_attester_slashings(
+                &mut slashings,
+                P::MaxAttesterSlashingsElectra::USIZE,
+                slashed_indices,
+            )
+            .filter_map(AttesterSlashing::post_electra),
         )
         .expect(
-            "the call to Vec::drain above limits the \
+            "select_attester_slashings limits the \
              iterator to P::MaxAttesterSlashingsElectra::USIZE elements",
         );
 
@@ -1869,7 +1893,10 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         slashings
     }
 
-    async fn prepare_attester_slashings_gloas(&self) -> ProgressiveList<GloasAttesterSlashing<P>> {
+    async fn prepare_attester_slashings_gloas(
+        &self,
+        slashed_indices: HashSet<ValidatorIndex>,
+    ) -> ProgressiveList<GloasAttesterSlashing<P>> {
         let _timer = self
             .producer_context
             .metrics
@@ -1878,41 +1905,16 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
         let mut slashings = self.producer_context.attester_slashings.lock().await;
 
-        let split_index = itertools::partition(slashings.iter_mut(), |slashing| {
-            match slashing {
-                AttesterSlashing::Phase0(attester_slashing) => {
-                    unphased::validate_attester_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        attester_slashing,
-                    )
-                }
-                AttesterSlashing::Electra(attester_slashing) => {
-                    unphased::validate_attester_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        attester_slashing,
-                    )
-                }
-                AttesterSlashing::Gloas(attester_slashing) => unphased::validate_attester_slashing(
-                    &self.producer_context.chain_config,
-                    &self.producer_context.pubkey_cache,
-                    &self.beacon_state,
-                    attester_slashing,
-                ),
-            }
-            .is_ok()
-        });
-
         let slashings = ProgressiveList::try_from_iter(
-            slashings
-                .drain(0..split_index.min(P::MaxAttesterSlashingsElectra::USIZE))
-                .filter_map(AttesterSlashing::post_gloas),
+            self.select_attester_slashings(
+                &mut slashings,
+                P::MaxAttesterSlashingsElectra::USIZE,
+                slashed_indices,
+            )
+            .filter_map(AttesterSlashing::post_gloas),
         )
         .expect(
-            "the call to Vec::drain above limits the \
+            "select_attester_slashings limits the \
              iterator to P::MaxAttesterSlashingsElectra::USIZE elements",
         );
 
@@ -4646,6 +4648,127 @@ mod payload_id_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn payload_id_is_not_needed_for_fake_execution_payloads() -> Result<()> {
         assert_payload_id_is_not_needed(Phase::Electra, true).await
+    }
+
+    // A validator can be slashed only once.
+    // Every slashing in the block must slash a validator that no earlier slashing slashes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slashings_that_slash_no_new_validator_are_left_out() -> Result<()> {
+        use helper_functions::signing::{RandaoEpoch, SignForSingleFork as _};
+        use types::{
+            electra::containers::IndexedAttestation,
+            phase0::containers::{BeaconBlockHeader, SignedBeaconBlockHeader},
+        };
+
+        let fixture = Fixture::new(Phase::Electra, true)?;
+        let context = &fixture.context;
+        let producer_context = &context.producer_context;
+        let config = &producer_context.chain_config;
+        let state = context.beacon_state.as_ref();
+
+        // Two validators other than the proposer.
+        let mut validators = (0..).filter(|index| *index != fixture.proposer_index);
+        let first = validators.next().expect("the range is infinite");
+        let second = validators.next().expect("the range is infinite");
+
+        let signed_header = |body_root| {
+            let message = BeaconBlockHeader {
+                proposer_index: first,
+                body_root,
+                ..BeaconBlockHeader::default()
+            };
+            let signature = message
+                .sign(config, state, &interop::secret_key(first))
+                .into();
+            SignedBeaconBlockHeader { message, signature }
+        };
+
+        let proposer_slashing = ProposerSlashing {
+            signed_header_1: signed_header(H256::repeat_byte(1)),
+            signed_header_2: signed_header(H256::repeat_byte(2)),
+        };
+
+        // A double vote of `attesters`.
+        let attester_slashing = |attesters: &[ValidatorIndex]| {
+            let indexed_attestation = |beacon_block_root| {
+                let data = AttestationData {
+                    beacon_block_root,
+                    ..AttestationData::default()
+                };
+
+                let signature = attesters
+                    .iter()
+                    .map(|index| data.sign(config, state, &interop::secret_key(*index)))
+                    .reduce(bls::traits::Signature::aggregate)
+                    .expect("attesters is not empty");
+
+                IndexedAttestation {
+                    attesting_indices: ContiguousList::try_from(attesters.to_vec())
+                        .expect("attesters fit in an indexed attestation"),
+                    data,
+                    signature: signature.into(),
+                }
+            };
+
+            AttesterSlashing::Electra(ElectraAttesterSlashing {
+                attestation_1: indexed_attestation(H256::repeat_byte(1)),
+                attestation_2: indexed_attestation(H256::repeat_byte(2)),
+            })
+        };
+
+        // `first` is proposer slashed, so the first attester slashing slashes no new validator.
+        // The second slashes `second`, which the third then slashes again.
+        let attester_slashings = [
+            attester_slashing(&[first]),
+            attester_slashing(&[first, second]),
+            attester_slashing(&[second]),
+        ];
+
+        producer_context
+            .proposer_slashings
+            .lock()
+            .await
+            .extend([proposer_slashing, proposer_slashing]);
+
+        producer_context
+            .attester_slashings
+            .lock()
+            .await
+            .extend(attester_slashings.clone());
+
+        let randao_reveal = RandaoEpoch::from(0)
+            .sign(config, state, &interop::secret_key(fixture.proposer_index))
+            .into();
+
+        let (block, _, _) = context
+            .build_beacon_block(randao_reveal, context.get_local_execution_payload(), None)
+            .await?
+            .expect("the block should be valid");
+
+        let BeaconBlock::Electra(block) = block.value else {
+            panic!("the block should be an Electra block");
+        };
+
+        assert_eq!(block.body.proposer_slashings.as_ref(), [proposer_slashing]);
+        assert_eq!(
+            block
+                .body
+                .attester_slashings
+                .iter()
+                .cloned()
+                .map(AttesterSlashing::Electra)
+                .collect::<Vec<_>>(),
+            [attester_slashings[1].clone()],
+        );
+
+        // The slashings left out stay in the pool.
+        assert_eq!(producer_context.proposer_slashings.lock().await.len(), 1);
+        assert_eq!(
+            *producer_context.attester_slashings.lock().await,
+            [attester_slashings[0].clone(), attester_slashings[2].clone()],
+        );
+
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
