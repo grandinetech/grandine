@@ -910,6 +910,7 @@ dependencies = [
  "grandine_version",
  "helper_functions",
  "hex-literal",
+ "interop",
  "itertools 0.14.0",
  "keymanager",
  "logging",
