@@ -142,6 +142,10 @@ impl<P: Preset, W: Wait> AttestationVerifier<P, W> {
                             aggregate_and_proof,
                             origin,
                         } => {
+                            if let Some(gossip_id) = origin.gossip_id_ref() {
+                                pq_telemetry::aggregate_queued(&gossip_id.message_id.0);
+                            }
+
                             self.aggregates.push(AggregateWithOrigin {
                                 aggregate: aggregate_and_proof,
                                 origin,
@@ -334,6 +338,11 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
             .into_par_iter()
             .map(|aggregate_wo| {
                 let AggregateWithOrigin { aggregate, origin } = aggregate_wo;
+
+                if let Some(gossip_id) = origin.gossip_id_ref() {
+                    pq_telemetry::aggregate_validation_started(&gossip_id.message_id.0);
+                }
+
                 snapshot.prevalidate_verifier_aggregate_and_proof(aggregate, origin)
             })
             .partition_map(|result| match result.result {

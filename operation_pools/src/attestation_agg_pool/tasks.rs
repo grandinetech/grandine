@@ -225,9 +225,26 @@ impl<P: Preset> PoolTask for InsertPqAggregateTask<P> {
             proof,
         } = self;
 
-        let aggregate = convert_pq_aggregate_for_pool(attestation, proof)?;
+        let telemetry_key = pq_telemetry::aggregate_key(&attestation);
 
-        pool.insert_pq_aggregate(Arc::new(aggregate)).await;
+        let aggregate = match convert_pq_aggregate_for_pool(attestation, proof) {
+            Ok(aggregate) => aggregate,
+            Err(error) => {
+                pq_telemetry::aggregate_pool_result(
+                    telemetry_key,
+                    pq_telemetry::PoolOutcome::Error,
+                );
+                return Err(error);
+            }
+        };
+
+        let outcome = if pool.insert_pq_aggregate(Arc::new(aggregate)).await {
+            pq_telemetry::PoolOutcome::Inserted
+        } else {
+            pq_telemetry::PoolOutcome::AlreadyAvailable
+        };
+
+        pq_telemetry::aggregate_pool_result(telemetry_key, outcome);
 
         Ok(())
     }

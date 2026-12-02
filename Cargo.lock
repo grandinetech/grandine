@@ -576,6 +576,7 @@ dependencies = [
  "itertools 0.14.0",
  "logging",
  "pq_prover",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "rayon",
@@ -2969,6 +2970,7 @@ dependencies = [
  "libp2p-mplex",
  "logging",
  "parking_lot",
+ "pq_telemetry",
  "prometheus",
  "prometheus-client",
  "proptest",
@@ -3806,6 +3808,7 @@ dependencies = [
  "once_cell",
  "panics",
  "parking_lot",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "reqwest 0.13.5",
@@ -6895,6 +6898,7 @@ dependencies = [
  "itertools 0.14.0",
  "logging",
  "pq_prover",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "serde",
@@ -6973,6 +6977,7 @@ dependencies = [
  "lru",
  "nonzero_ext",
  "operation_pools",
+ "pq_telemetry",
  "prometheus-client",
  "prometheus_metrics",
  "rand 0.8.8",
@@ -7405,6 +7410,24 @@ version = "0.0.0"
 dependencies = [
  "lean_vm",
  "thiserror 2.0.21",
+ "xmss",
+]
+
+[[package]]
+name = "pq_telemetry"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "logging",
+ "opentelemetry-proto",
+ "prometheus",
+ "ssz",
+ "tokio",
+ "tonic",
+ "tracing",
+ "types",
+ "uuid",
  "xmss",
 ]
 
@@ -8372,6 +8395,7 @@ dependencies = [
  "p2p",
  "panics",
  "pq_prover",
+ "pq_telemetry",
  "predefined_chains",
  "prometheus-client",
  "prometheus_metrics",
@@ -10226,8 +10250,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "http-body",
@@ -10237,6 +10263,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "socket2",
  "sync_wrapper",
  "tokio",
  "tokio-stream",

@@ -49,6 +49,7 @@ members = [
     'p2p',
     'panics',
     'pq_prover',
+    'pq_telemetry',
     'predefined_chains',
     'prometheus_metrics',
     'pubkey_cache',
@@ -392,6 +393,7 @@ openssl = '0.10'
 opentelemetry = '0.31'
 opentelemetry_sdk = '0.31'
 opentelemetry-otlp = { version = '0.31', features = ['grpc-tonic'] }
+opentelemetry-proto = { version = '0.31', default-features = false, features = ['gen-tonic', 'logs'] }
 parking_lot = '0.12'
 parse-display = '0.10'
 pathdiff = '0.2'
@@ -458,6 +460,7 @@ tokio-util = { version = '0.7', features = ['codec', 'compat', 'time'] }
 toml = '1'
 tower = { version = '0.5', features = ['timeout'] }
 tower-http = { version = '0.6', features = ['cors', 'trace'] }
+tonic = { version = '0.14', features = ['gzip'] }
 tracing = '0.1'
 tracing-appender = '0.2'
 tracing-opentelemetry = '0.32'
@@ -527,6 +530,7 @@ operation_pools = { path = 'operation_pools' }
 p2p = { path = 'p2p' }
 panics = { path = 'panics' }
 pq_prover = { path = 'pq_prover' }
+pq_telemetry = { path = 'pq_telemetry' }
 predefined_chains = { path = 'predefined_chains' }
 prometheus_metrics = { path = 'prometheus_metrics' }
 pubkey_cache = { path = 'pubkey_cache' }

@@ -1,0 +1,24 @@
+[package]
+name = 'pq_telemetry'
+edition = { workspace = true }
+authors = ["Grandine <info@grandine.io>"]
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+logging = { workspace = true }
+opentelemetry-proto = { workspace = true }
+prometheus = { workspace = true }
+ssz = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+types = { workspace = true }
+uuid = { workspace = true }
+xmss = { workspace = true }
+
+[dev-dependencies]
+xmss = { workspace = true, features = ['fake_crypto'] }
