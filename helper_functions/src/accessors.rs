@@ -447,7 +447,9 @@ pub fn get_subnet_for_attestation<P: Preset>(
     slot: Slot,
     committee_index: CommitteeIndex,
 ) -> Result<SubnetId> {
-    let committees_per_slot = get_committee_count_per_slot(state, RelativeEpoch::Current)?;
+    let epoch = misc::compute_epoch_at_slot::<P>(slot);
+    let relative_epoch = relative_epoch(state, epoch)?;
+    let committees_per_slot = get_committee_count_per_slot(state, relative_epoch)?;
 
     misc::compute_subnet_for_attestation::<P>(config, committees_per_slot, slot, committee_index)
 }
@@ -457,9 +459,11 @@ pub fn get_committee_count_per_slot<P: Preset>(
     relative_epoch: RelativeEpoch,
 ) -> Result<u64> {
     let active_validator_count = active_validator_count_u64(state, relative_epoch)?;
+    let epoch = absolute_epoch(state, relative_epoch)?;
 
     Ok(misc::committee_count_from_active_validator_count::<P>(
         state.phase(),
+        epoch,
         active_validator_count,
     ))
 }
@@ -1296,8 +1300,11 @@ pub fn epoch_shuffling<P: Preset>(
     let shuffled = shuffle_indices::<P>(&ordered, attester_seed);
 
     let validator_count = ValidatorIndex::try_from(shuffled.len())?;
-    let committees_per_slot =
-        misc::committee_count_from_active_validator_count::<P>(state.phase(), validator_count);
+    let committees_per_slot = misc::committee_count_from_active_validator_count::<P>(
+        state.phase(),
+        epoch,
+        validator_count,
+    );
 
     Ok((ordered, shuffled, committees_per_slot))
 }

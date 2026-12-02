@@ -1207,6 +1207,7 @@ fn committees_in_epoch<P: Preset>(
 
     let committee_count_per_slot = misc::committee_count_from_active_validator_count::<P>(
         config.phase_at_epoch(epoch),
+        epoch,
         active_validator_count,
     );
 

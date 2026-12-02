@@ -138,6 +138,10 @@ pub struct Config {
     pub aggregate_due_bps_pq: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub aggregator_delay_bps: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub x_max_committee_count_per_slot: NonZeroU64,
+    #[serde(with = "serde_utils::string_or_native_sequence")]
+    pub x_committee_counts: Vec<u64>,
 
     // Validator cycle
     #[serde(with = "serde_utils::string_or_native")]
@@ -266,6 +270,7 @@ pub struct Config {
 }
 
 impl Default for Config {
+    #[expect(clippy::too_many_lines)]
     fn default() -> Self {
         Self {
             // Meta
@@ -326,6 +331,8 @@ impl Default for Config {
             aggregation_cutoff_bps: 4000,
             aggregate_due_bps_pq: 6000,
             aggregator_delay_bps: 500,
+            x_max_committee_count_per_slot: nonzero!(16_u64),
+            x_committee_counts: vec![],
 
             // Validator cycle
             churn_limit_quotient: nonzero!(1_u64 << 16),
@@ -498,6 +505,9 @@ impl Config {
 
             // Gloas
             min_builder_withdrawability_delay: 2,
+
+            // PQ
+            x_max_committee_count_per_slot: nonzero!(4_u64),
 
             // Validator cycle
             churn_limit_quotient: nonzero!(32_u64),
@@ -1587,6 +1597,25 @@ mod tests {
             config.validate(),
             Err(Error::SyncCommitteeDueBpsOutOfOrder),
         ));
+    }
+
+    #[test]
+    fn committee_counts_are_written_as_decimal_strings() -> anyhow::Result<()> {
+        let config = Config {
+            x_committee_counts: vec![2, 1],
+            ..Config::mainnet()
+        };
+
+        let json = serde_json::to_value(&config)?;
+
+        assert_eq!(json["X_MAX_COMMITTEE_COUNT_PER_SLOT"], "16");
+        assert_eq!(json["X_COMMITTEE_COUNTS"], serde_json::json!(["2", "1"]));
+
+        let empty = serde_json::to_value(Config::mainnet())?;
+
+        assert_eq!(empty["X_COMMITTEE_COUNTS"], serde_json::json!([]));
+
+        Ok(())
     }
 
     #[test_case(Config::mainnet())]

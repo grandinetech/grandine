@@ -1,8 +1,8 @@
 use core::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     ops::{Div as _, Range, Shr as _},
 };
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use anyhow::{Result, ensure};
 use arithmetic::{NonZeroExt as _, U16Ext as _, U64Ext as _, UsizeExt as _};
@@ -519,20 +519,71 @@ pub fn compute_timestamp_at_slot<P: Preset>(
         .map_err(Into::into)
 }
 
-/// [Modified in PQ] `get_committee_count_per_slot` clamps to `MAX_COMMITTEES_PER_SLOT_PQ`.
+const COMMITTEE_COUNT_STAGE_EPOCHS: u64 = 8;
+
+// Experimental committee rotation, for PQ devnet measurements only.
+// Set once at startup. Unset, PQ uses `MAX_COMMITTEES_PER_SLOT_PQ` and no rotation.
+static COMMITTEE_ROTATION: RwLock<Option<(u64, Vec<u64>)>> = RwLock::new(None);
+
+/// Sets `X_MAX_COMMITTEE_COUNT_PER_SLOT` and `X_COMMITTEE_COUNTS`, clamped to what
+/// `committee_bits` can hold.
+pub fn set_committee_rotation<P: Preset>(config: &Config) {
+    let cap = config
+        .x_max_committee_count_per_slot
+        .get()
+        .min(P::MaxCommitteesPerSlotPq::U64);
+
+    let counts = config
+        .x_committee_counts
+        .iter()
+        .map(|count| count.clamp(&1, &cap))
+        .copied()
+        .collect();
+
+    *COMMITTEE_ROTATION
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some((cap, counts));
+}
+
+/// [Modified in PQ] `get_committee_count_per_slot` with experimental committee rotation.
 #[must_use]
 pub fn committee_count_from_active_validator_count<P: Preset>(
     phase: Phase,
+    epoch: Epoch,
     active_validator_count: u64,
 ) -> u64 {
-    let max_committees_per_slot = if phase >= Phase::Pq {
-        P::MaxCommitteesPerSlotPq::U64
-    } else {
-        P::MaxCommitteesPerSlot::U64
-    };
+    if phase < Phase::Pq {
+        return static_committee_count::<P>(P::MaxCommitteesPerSlot::U64, active_validator_count);
+    }
 
+    match COMMITTEE_ROTATION
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        Some((cap, counts)) => pq_committee_count::<P>(*cap, counts, epoch, active_validator_count),
+        None => static_committee_count::<P>(P::MaxCommitteesPerSlotPq::U64, active_validator_count),
+    }
+}
+
+fn pq_committee_count<P: Preset>(
+    cap: u64,
+    counts: &[u64],
+    epoch: Epoch,
+    active_validator_count: u64,
+) -> u64 {
+    if let Some(stage_count) = NonZeroUsize::new(counts.len())
+        && let Ok(stage) = usize::try_from(epoch / COMMITTEE_COUNT_STAGE_EPOCHS)
+    {
+        return counts[stage % stage_count];
+    }
+
+    static_committee_count::<P>(cap, active_validator_count)
+}
+
+fn static_committee_count<P: Preset>(cap: u64, active_validator_count: u64) -> u64 {
     (active_validator_count.div_typenum::<P::SlotsPerEpoch>() / P::TARGET_COMMITTEE_SIZE)
-        .clamp(1, max_committees_per_slot)
+        .clamp(1, cap)
 }
 
 // <https://github.com/ethereum/consensus-specs/blob/dc17b1e2b6a4ec3a2104c277a33abae75a43b0fa/specs/phase0/validator.md#bls_withdrawal_prefix>
@@ -1078,6 +1129,34 @@ mod tests {
     };
 
     use super::*;
+
+    #[test_case::test_case(1 << 16, 16; "65,536 validators")]
+    #[test_case::test_case(1 << 15, 8;  "32,768 validators")]
+    #[test_case::test_case(8192, 2;     "8,192 validators")]
+    #[test_case::test_case(64, 1;       "64 validators")]
+    fn static_pq_committee_count(active_validator_count: u64, expected: u64) {
+        assert_eq!(
+            pq_committee_count::<Mainnet>(16, &[], 0, active_validator_count),
+            expected,
+        );
+    }
+
+    #[test]
+    fn static_pq_committee_count_is_capped() {
+        assert_eq!(pq_committee_count::<Mainnet>(4, &[], 0, 1 << 20), 4);
+    }
+
+    #[test_case::test_case(0, 16;  "first stage")]
+    #[test_case::test_case(7, 16;  "end of first stage")]
+    #[test_case::test_case(8, 8;   "second stage")]
+    #[test_case::test_case(39, 1;  "last stage")]
+    #[test_case::test_case(40, 16; "wraps around")]
+    fn pq_committee_count_rotates_every_8_epochs(epoch: Epoch, expected: u64) {
+        assert_eq!(
+            pq_committee_count::<Mainnet>(16, &[16, 8, 4, 2, 1], epoch, 64),
+            expected,
+        );
+    }
 
     #[test]
     fn test_epoch_at_slot() {

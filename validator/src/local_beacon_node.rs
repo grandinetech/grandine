@@ -63,9 +63,7 @@ use types::{
             SignedProposerPreferences,
         },
     },
-    nonstandard::{
-        KzgProofs, OwnAttestation, PayloadStatus, Phase, RelativeEpoch, WithBlobsAndMev, WithStatus,
-    },
+    nonstandard::{KzgProofs, OwnAttestation, PayloadStatus, Phase, WithBlobsAndMev, WithStatus},
     phase0::{
         containers::{AttestationData, Checkpoint},
         primitives::{CommitteeIndex, Epoch, Gwei, H256, Slot, SubnetId, Uint256, ValidatorIndex},
@@ -1236,10 +1234,7 @@ fn subnet_id<P: Preset>(
     slot: Slot,
     committee_index: CommitteeIndex,
 ) -> Result<SubnetId> {
-    let committees_per_slot =
-        accessors::get_committee_count_per_slot(beacon_state, RelativeEpoch::Current)?;
-
-    misc::compute_subnet_for_attestation::<P>(config, committees_per_slot, slot, committee_index)
+    accessors::get_subnet_for_attestation(config, beacon_state, slot, committee_index)
 }
 
 pub fn attester_duties_at_slot<P: Preset>(
@@ -1261,8 +1256,11 @@ pub fn attester_duties_from_shuffling<P: Preset>(
     slot: Slot,
     indices: &HashSet<ValidatorIndex>,
 ) -> Result<Vec<ValidatorAttesterDutyResponse>> {
-    let committees_at_slot =
-        misc::committee_count_from_active_validator_count::<P>(phase, shuffled.len().try_into()?);
+    let committees_at_slot = misc::committee_count_from_active_validator_count::<P>(
+        phase,
+        misc::compute_epoch_at_slot::<P>(slot),
+        shuffled.len().try_into()?,
+    );
 
     (0..committees_at_slot)
         .map(|committee_index| {
