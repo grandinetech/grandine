@@ -423,13 +423,21 @@ impl<S: Sync> FromRequest<S, Body> for EthJson<Vec<ProposerData>> {
     }
 }
 
-impl<S: Sync> FromRequest<S, Body> for EthJson<Vec<SignedValidatorRegistrationV1>> {
+impl<S: Send + Sync> FromRequest<S, Body> for EthJson<Vec<SignedValidatorRegistrationV1>> {
     type Rejection = Error;
 
-    async fn from_request(request: Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
-        request
-            .extract()
+    async fn from_request(request: Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        if !has_json_content_type(request.headers()) {
+            return Err(Error::InvalidJsonBody(
+                MissingJsonContentType::default().into(),
+            ));
+        }
+
+        let bytes = Bytes::from_request(request, state)
             .await
+            .map_err(Error::InvalidBytesBody)?;
+
+        tokio::task::block_in_place(|| Json::from_bytes(&bytes))
             .map(|Json(registrations)| Self(registrations))
             .map_err(Error::InvalidJsonBody)
     }

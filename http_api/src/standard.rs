@@ -3830,7 +3830,7 @@ pub async fn beacon_state<P: Preset, W: Wait>(
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
-) -> Result<EthResponse<Arc<BeaconState<P>>, (), JsonOrSsz>, Error> {
+) -> Result<Response, Error> {
     let WithStatus {
         value: state,
         status,
@@ -3839,10 +3839,12 @@ pub async fn beacon_state<P: Preset, W: Wait>(
 
     let version = state.phase();
 
-    Ok(EthResponse::json_or_ssz(state, &headers)?
+    let response = EthResponse::json_or_ssz(state, &headers)?
         .execution_optimistic(status.is_optimistic())
         .finalized(finalized)
-        .version(version))
+        .version(version);
+
+    Ok(tokio::task::block_in_place(|| response.into_response()))
 }
 
 /// `GET /eth/v2/debug/beacon/heads`
