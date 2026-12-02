@@ -49,7 +49,6 @@ use prometheus_client::registry::Registry;
 use prometheus_metrics::Metrics;
 use ssz::ContiguousList;
 use std_ext::ArcExt as _;
-use thiserror::Error;
 use tokio_stream::wrappers::IntervalStream;
 use types::{
     altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
@@ -1399,7 +1398,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 Ok(())
             }
             RequestType::BlocksByRange(request) => {
-                self.handle_blocks_by_range_request(peer_id, inbound_request_id, request)
+                self.handle_blocks_by_range_request(peer_id, inbound_request_id, request);
+                Ok(())
             }
             RequestType::BlocksByRoot(request) => {
                 self.handle_blocks_by_root_request(peer_id, inbound_request_id, request);
@@ -1412,12 +1412,14 @@ impl<P: Preset, W: Wait> Network<P, W> {
             RequestType::DataColumnsByRange(request) => {
                 self.handle_data_columns_by_range_request(peer_id, inbound_request_id, request)
             }
-            RequestType::ExecutionPayloadEnvelopesByRange(request) => self
-                .handle_execution_payload_envelopes_by_range_request(
+            RequestType::ExecutionPayloadEnvelopesByRange(request) => {
+                self.handle_execution_payload_envelopes_by_range_request(
                     peer_id,
                     inbound_request_id,
                     request,
-                ),
+                );
+                Ok(())
+            }
             RequestType::ExecutionPayloadEnvelopesByRoot(request) => {
                 self.handle_execution_payload_envelopes_by_root_request(
                     peer_id,
@@ -1463,7 +1465,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 Ok(())
             }
             RequestType::BlobsByRange(request) => {
-                self.handle_blobs_by_range_request(peer_id, inbound_request_id, request)
+                self.handle_blobs_by_range_request(peer_id, inbound_request_id, request);
+                Ok(())
             }
             RequestType::BlobsByRoot(request) => {
                 self.handle_blobs_by_root_request(peer_id, inbound_request_id, request);
@@ -1524,7 +1527,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         request: OldBlocksByRangeRequest,
-    ) -> Result<()> {
+    ) {
         debug_with_peers!(
             "received BeaconBlocksByRange request (peer_id: {peer_id}, \
             inbound_request_id: {inbound_request_id:?}, request: {request:?})",
@@ -1538,12 +1541,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
             .min(MAX_FOR_DOS_PREVENTION);
 
         // `end_slot` is exclusive.
-        let end_slot = start_slot
-            .checked_add(difference)
-            .ok_or(Error::EndSlotOverflow {
-                start_slot,
-                difference,
-            })?;
+        let end_slot = end_slot_exclusive(start_slot, difference);
 
         let controller = self.controller.clone_arc();
         let network_to_service_tx = self.network_to_service_tx.clone();
@@ -1618,8 +1616,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 Ok::<_, anyhow::Error>(())
             })
             .detach();
-
-        Ok(())
     }
 
     fn handle_execution_payload_envelopes_by_range_request(
@@ -1627,7 +1623,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         request: ExecutionPayloadEnvelopesByRangeRequest,
-    ) -> Result<()> {
+    ) {
         debug_with_peers!(
             "received ExecutionPayloadEnvelopesByRange request (peer_id: {peer_id}, \
             inbound_request_id: {inbound_request_id:?}, request: {request:?})",
@@ -1638,12 +1634,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         let max_request_payloads = self.controller.chain_config().max_request_payloads;
         let difference = count.min(max_request_payloads).min(MAX_FOR_DOS_PREVENTION);
 
-        let end_slot = start_slot
-            .checked_add(difference)
-            .ok_or(Error::EndSlotOverflow {
-                start_slot,
-                difference,
-            })?;
+        let end_slot = end_slot_exclusive(start_slot, difference);
 
         let controller = self.controller.clone_arc();
         let network_to_service_tx = self.network_to_service_tx.clone();
@@ -1719,8 +1710,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 Ok::<_, anyhow::Error>(())
             })
             .detach();
-
-        Ok(())
     }
 
     fn handle_execution_payload_envelopes_by_root_request(
@@ -1830,7 +1819,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         request: BlobsByRangeRequest,
-    ) -> Result<()> {
+    ) {
         debug_with_peers!(
             "received BlobSidecarsByRange request (peer_id: {peer_id}, \
             inbound_request_id: {inbound_request_id:?}, request: {request:?})",
@@ -1853,19 +1842,14 @@ impl<P: Preset, W: Wait> Network<P, W> {
             )
             .send(&self.network_to_service_tx);
 
-            return Ok(());
+            return;
         }
 
         let BlobsByRangeRequest { start_slot, count } = request;
 
         let difference = count.min(MAX_FOR_DOS_PREVENTION);
 
-        let end_slot = start_slot
-            .checked_add(difference)
-            .ok_or(Error::EndSlotOverflow {
-                start_slot,
-                difference,
-            })?;
+        let end_slot = end_slot_exclusive(start_slot, difference);
 
         let controller = self.controller.clone_arc();
         let network_to_service_tx = self.network_to_service_tx.clone();
@@ -1904,11 +1888,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 Ok::<_, anyhow::Error>(())
             })
             .detach();
-
-        Ok(())
     }
 
-    #[expect(clippy::too_many_lines)]
     fn handle_data_columns_by_range_request(
         &self,
         peer_id: PeerId,
@@ -1948,12 +1929,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
         let difference = count.min(MAX_FOR_DOS_PREVENTION);
 
-        let end_slot = start_slot
-            .checked_add(difference)
-            .ok_or(Error::EndSlotOverflow {
-                start_slot,
-                difference,
-            })?;
+        let end_slot = end_slot_exclusive(start_slot, difference);
 
         let controller = self.controller.clone_arc();
         let network_to_service_tx = self.network_to_service_tx.clone();
@@ -3290,10 +3266,10 @@ fn message_debug_info(message: &(impl core::fmt::Debug + ?Sized)) -> Option<Mess
     })
 }
 
-#[derive(Debug, Error)]
-enum Error {
-    #[error("end slot overflowed ({start_slot} + {difference})")]
-    EndSlotOverflow { start_slot: u64, difference: u64 },
+// `end_slot` is exclusive.
+// Slots past `Slot::MAX` do not exist, so a range that runs past it ends there.
+const fn end_slot_exclusive(start_slot: Slot, count: u64) -> Slot {
+    start_slot.saturating_add(count)
 }
 
 #[expect(clippy::too_many_lines)]
@@ -3429,17 +3405,24 @@ mod tests {
         nonstandard::Phase,
         phase0::{
             consts::FAR_FUTURE_EPOCH,
-            primitives::{Epoch, H256},
+            primitives::{Epoch, H256, Slot},
         },
         preset::Mainnet,
     };
 
-    use crate::network::{MAX_FOR_DOS_PREVENTION, compute_enr_fork_id};
+    use crate::network::{MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, end_slot_exclusive};
 
     #[test]
     fn ensure_constant_sanity() {
         assert!(MAX_FOR_DOS_PREVENTION < Config::mainnet().max_request_blocks(Phase::Phase0));
         assert!(MAX_FOR_DOS_PREVENTION < Config::mainnet().max_request_blocks(Phase::Deneb));
+    }
+
+    #[test]
+    fn end_slot_exclusive_stops_at_last_slot() {
+        assert_eq!(end_slot_exclusive(10, 5), 15);
+        assert_eq!(end_slot_exclusive(Slot::MAX - 2, 5), Slot::MAX);
+        assert!((Slot::MAX..end_slot_exclusive(Slot::MAX, 5)).is_empty());
     }
 
     // `rapid_upgrade` puts Electra at epoch 5.
