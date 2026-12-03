@@ -932,7 +932,7 @@ fn non_viable_parent_segment_is_ignored_even_when_it_has_a_higher_score() {
 // |   |
 // |   3  block with attestations justifying block 2
 // |   |
-// 1   |  block that gets orphaned and added again
+// 1   |  block that gets orphaned and is rejected when added again
 //     |
 //     4  block with attestations finalizing block 2
 //     |
@@ -999,7 +999,7 @@ fn handles_orphan_block_that_was_previously_known() {
         unfinalized_block_count_total: 3,
     });
 
-    context.on_ignorable_block(&block_1);
+    context.on_block_not_descending_from_finalized(&block_1);
 
     context.assert_status(Status {
         head: &block_5,
@@ -1012,6 +1012,57 @@ fn handles_orphan_block_that_was_previously_known() {
         unfinalized_block_count_in_fork: 3,
         unfinalized_block_count_total: 3,
     });
+}
+
+// ```text
+//   0
+//  / \
+// |   2  block that gets finalized, before the start of the finalized epoch
+// |   |\
+// |   | 5  block built on the finalized block
+// |   |
+// |   3  block with attestations justifying block 2
+// |   |
+// 1   |  block that does not descend from block 2
+//     |
+//     4  block with attestations finalizing block 2
+// ```
+//
+// > [REJECT] The current finalized_checkpoint is an ancestor of block
+// > -- i.e. get_checkpoint_block(store, block.parent_root, store.finalized_checkpoint.epoch)
+// > == store.finalized_checkpoint.root.
+//
+// The parents of 1 and 5 are both before the start of the finalized epoch.
+// The parent of 5 is the finalized block itself, so only 1 is rejected.
+#[test]
+fn gossip_block_must_descend_from_finalized_checkpoint() {
+    let mut context = Context::minimal();
+
+    let (block_0, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, start_of_epoch(2) + 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_0, 2, H256::default());
+    let (block_3, state_3) = context.block_justifying_current_epoch(&state_2, 2, H256::default());
+    let (block_4, _) = context.block_justifying_current_epoch(&state_3, 3, H256::default());
+    let (block_5, _) = context.empty_block(&state_2, start_of_epoch(2) + 1, H256::default());
+
+    context.on_slot(start_of_epoch(4));
+
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_block(&block_3);
+    context.on_acceptable_block(&block_4);
+
+    context.assert_finalized_checkpoint(Checkpoint {
+        epoch: 2,
+        root: block_2.message().hash_tree_root(),
+    });
+
+    assert_eq!(
+        block_1.message().parent_root(),
+        block_0.message().hash_tree_root()
+    );
+
+    context.on_block_not_descending_from_finalized(&block_1);
+    context.on_acceptable_block(&block_5);
 }
 
 // Based on the test `ffg_case_01` from Lighthouse.
