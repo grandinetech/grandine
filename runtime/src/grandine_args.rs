@@ -223,7 +223,8 @@ pub struct BeaconNodeOptions {
     #[clap(help_heading = "Chain", long, value_name = "EPOCH")]
     terminal_block_hash_activation_epoch_override: Option<Epoch>,
 
-    /// Disable additional 1 second wait before attesting for late blocks that are being processed at the start of the attest duty
+    /// Disable additional 1 second wait before attesting for late blocks that are being processed at the start of the attest duty.
+    /// There is no such wait in the first slot of an epoch, where a late block is also the target.
     #[clap(help_heading = "Block production", long)]
     disable_wait_for_late_blocks: bool,
 

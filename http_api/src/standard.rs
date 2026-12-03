@@ -5131,7 +5131,7 @@ pub async fn validator_attestation_data<P: Preset, W: Wait>(
     // A late block cannot change the attested block of a past slot.
     // Late blocks are only counted for the current slot.
     let should_wait_for_late_block = slot >= controller.slot()
-        && !validator_config.disable_wait_for_late_blocks
+        && validator_config.attesting_waits_for_late_blocks::<P>(slot)
         && controller.has_current_slot_blocks_in_processing();
 
     if is_optimistic || should_wait_for_late_block {
