@@ -1908,7 +1908,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
         Ok(())
     }
 
-    #[expect(clippy::too_many_lines)]
     fn handle_data_columns_by_range_request(
         &self,
         peer_id: PeerId,
@@ -1964,13 +1963,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
             .max_request_data_column_sidecars::<P>()
             .try_into()?;
 
-        // > The following data column sidecars, where they exist, MUST be sent in (slot, column_index) order.
-        let sampling_columns = controller.sampling_columns();
-        let columns = Arc::unwrap_or_clone(columns)
-            .into_iter()
-            .filter(|column_index| sampling_columns.contains(column_index))
-            .sorted()
-            .collect::<Vec<_>>();
+        let columns = columns_to_serve(
+            Arc::unwrap_or_clone(columns),
+            &controller.sampling_columns(),
+        );
 
         self.dedicated_executor
             .spawn(async move {
@@ -3290,6 +3286,21 @@ fn message_debug_info(message: &(impl core::fmt::Debug + ?Sized)) -> Option<Mess
     })
 }
 
+// > The following data column sidecars, where they exist, MUST be sent in (slot, column_index) order.
+//
+// A column listed more than once in the request is served once.
+fn columns_to_serve(
+    requested_columns: impl IntoIterator<Item = ColumnIndex>,
+    sampling_columns: &HashSet<ColumnIndex>,
+) -> Vec<ColumnIndex> {
+    requested_columns
+        .into_iter()
+        .filter(|column_index| sampling_columns.contains(column_index))
+        .sorted()
+        .dedup()
+        .collect()
+}
+
 #[derive(Debug, Error)]
 enum Error {
     #[error("end slot overflowed ({start_slot} + {difference})")]
@@ -3434,12 +3445,22 @@ mod tests {
         preset::Mainnet,
     };
 
-    use crate::network::{MAX_FOR_DOS_PREVENTION, compute_enr_fork_id};
+    use crate::network::{MAX_FOR_DOS_PREVENTION, columns_to_serve, compute_enr_fork_id};
 
     #[test]
     fn ensure_constant_sanity() {
         assert!(MAX_FOR_DOS_PREVENTION < Config::mainnet().max_request_blocks(Phase::Phase0));
         assert!(MAX_FOR_DOS_PREVENTION < Config::mainnet().max_request_blocks(Phase::Deneb));
+    }
+
+    #[test]
+    fn columns_to_serve_are_sorted_without_repeats() {
+        let sampling_columns = [1, 3, 5, 7].into();
+
+        assert_eq!(
+            columns_to_serve([5, 3, 5, 2, 7, 3], &sampling_columns),
+            [3, 5, 7],
+        );
     }
 
     // `rapid_upgrade` puts Electra at epoch 5.
