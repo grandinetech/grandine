@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io::ErrorKind, path::Path, str, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bls::PublicKeyBytes;
 use bytesize::ByteSize;
 use database::{Database, DatabaseMode};
@@ -95,6 +95,8 @@ impl ProposerConfigs {
         pubkey: PublicKeyBytes,
         fee_recipient: ExecutionAddress,
     ) -> Result<()> {
+        ensure!(!fee_recipient.is_zero(), Error::ZeroFeeRecipient);
+
         self.validator_definitions.update(|validator_definitions| {
             let definition = validator_definitions
                 .get_mut(pubkey)
@@ -617,6 +619,25 @@ mod tests {
 
         proposer_configs.set_fee_recipient(PUBKEY, TEST_FEE_RECIPIENT)?;
 
+        assert_eq!(proposer_configs.fee_recipient(PUBKEY), TEST_FEE_RECIPIENT);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_zero_fee_recipient_is_refused() -> Result<()> {
+        let proposer_configs = in_memory()?;
+
+        proposer_configs.set_fee_recipient(PUBKEY, TEST_FEE_RECIPIENT)?;
+
+        let error = proposer_configs
+            .set_fee_recipient(PUBKEY, ExecutionAddress::zero())
+            .expect_err("the zero fee recipient should be refused");
+
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::ZeroFeeRecipient),
+        ));
         assert_eq!(proposer_configs.fee_recipient(PUBKEY), TEST_FEE_RECIPIENT);
 
         Ok(())

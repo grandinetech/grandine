@@ -14,6 +14,8 @@ pub enum Error {
     NotFound,
     #[error("key already exists as a remote signer validator")]
     RemoteKeyPresent,
+    #[error("the zero fee recipient address cannot be set")]
+    ZeroFeeRecipient,
     #[error("number of passwords does not match number of keystores")]
     PasswordCountMismatch,
     #[error("key is read-only")]
