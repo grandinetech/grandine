@@ -49,6 +49,7 @@ crossbeam-utils = { workspace = true }
 eth1_api = { workspace = true, features = ['test-utils'] }
 factory = { workspace = true }
 genesis = { workspace = true }
+interop = { workspace = true }
 
 [features]
 stub-grandine-version = ['grandine_version/stub-grandine-version', 'hex-literal', 'test-case']
