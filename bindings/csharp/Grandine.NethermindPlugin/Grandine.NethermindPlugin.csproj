@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>Grandine</RootNamespace>
@@ -35,12 +35,22 @@
   <ItemGroup>
     <PackageReference Include="Autofac" Version="9.3.4" />
     <PackageReference Include="Nethermind.Numerics.Int256" Version="1.11.0" />
-    <PackageReference Include="Nethermind.ReferenceAssemblies" Version="2.2.0" />
+    <PackageReference Include="Nethermind.ReferenceAssemblies" Version="2.3.0" />
     <PackageReference Include="StyleCop.Analyzers" Version="1.1.118">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
   </ItemGroup>
+
+  <!--
+    Nethermind.Stateless.Executor duplicates some types of Nethermind.Merge.Plugin (e.g. ExecutionPayload) under the same
+    full names, which makes them ambiguous. The plugin does not use this assembly, so do not pass it to the compiler.
+  -->
+  <Target Name="ExcludeStatelessExecutor" AfterTargets="FindReferenceAssembliesForReferences">
+    <ItemGroup>
+      <ReferencePathWithRefAssemblies Remove="@(ReferencePathWithRefAssemblies)" Condition="'%(Filename)' == 'Nethermind.Stateless.Executor'" />
+    </ItemGroup>
+  </Target>
 
   <Target Name="GenerateBindings" BeforeTargets="BeforeBuild;BeforeRebuild">
     <Exec Command="cargo build" EnvironmentVariables="MAKEFLAGS=" Outputs="../generated/*.cs">
