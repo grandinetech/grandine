@@ -3225,6 +3225,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 ));
             };
 
+            let Some(state) = self.advance_target_state(state, target) else {
+                return Ok(AggregateAndProofAction::Ignore);
+            };
+
             state
         };
 
@@ -3427,6 +3431,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 return Ok(AttestationAction::DelayUntilBlock(attestation, target.root));
             };
 
+            let Some(state) = self.advance_target_state(state, target) else {
+                return Ok(AttestationAction::Ignore(attestation));
+            };
+
             state
         };
 
@@ -3510,6 +3518,34 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     /// This is not part of [`Store::validate_attestation_internal`] because the Fork Choice
     /// specification does not limit the number of committees. `fast_confirmation` test cases in
     /// `consensus-spec-tests` contain bare aggregates spanning multiple committees.
+    /// Advances a state of the target block to the start of the target epoch when it is too old
+    /// to compute committees for that epoch.
+    ///
+    /// This is what [`store_target_checkpoint_state`] does. The advance is bounded like other
+    /// state lookups for attestations. Returns `None` if the state cannot be advanced.
+    ///
+    /// [`store_target_checkpoint_state`]: https://github.com/ethereum/consensus-specs/blob/v1.6.1/specs/phase0/fork-choice.md#store_target_checkpoint_state
+    fn advance_target_state(
+        &self,
+        state: Arc<BeaconState<P>>,
+        target: Checkpoint,
+    ) -> Option<Arc<BeaconState<P>>> {
+        if accessors::relative_epoch(&state, target.epoch).is_ok() {
+            return Some(state);
+        }
+
+        self.state_cache
+            .try_state_at_slot(
+                &self.pubkey_cache,
+                self,
+                target.root,
+                misc::compute_start_slot_at_epoch::<P>(target.epoch),
+                self.is_forward_synced(),
+            )
+            .ok()
+            .flatten()
+    }
+
     fn ensure_single_committee(&self, attestation: &Arc<Attestation<P>>) -> Result<()> {
         if (Phase::Electra..Phase::Gloas).contains(&self.phase())
             && let Attestation::Electra(electra_attestation) = attestation.as_ref()
