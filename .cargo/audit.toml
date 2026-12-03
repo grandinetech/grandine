@@ -1,5 +1,3 @@
 [advisories]
 ignore = [
-    'RUSTSEC-2023-0071',
-    'RUSTSEC-2024-0388',
 ]
