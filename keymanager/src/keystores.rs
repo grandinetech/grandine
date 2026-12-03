@@ -203,13 +203,21 @@ impl KeystoreManager {
             }
         }
 
+        // Slashing protection data is returned only for deleted or not active keys.
+        // A key that could not be deleted keeps signing, so its data is not exported.
+        let exported_pubkeys = pubkeys
+            .iter()
+            .zip(&delete_results)
+            .filter(|(_, result)| matches!(result.status, Status::Deleted | Status::NotFound))
+            .map(|(pubkey, _)| *pubkey);
+
         let slashing_protection = self
             .slashing_protector
             .lock()
             .await
             .build_interchange_data_for_validators(
                 self.genesis_validators_root,
-                pubkeys.iter().copied(),
+                exported_pubkeys,
             )?;
 
         // A key we don't hold but with slashing-protection history reports not_active rather than not_found.
@@ -1187,7 +1195,11 @@ mod tests {
             }],
         );
 
-        let (delete_statuses, _) = manager.delete(vec![expected_pubkey]).await?;
+        manager
+            .import_slashing_protection_data(serde_json::from_str(IMPORT_INTERCHANGE_DATA)?)
+            .await?;
+
+        let (delete_statuses, exported_interchange) = manager.delete(vec![expected_pubkey]).await?;
 
         assert_eq!(
             delete_statuses,
@@ -1196,6 +1208,12 @@ mod tests {
                 message: Some("key is read-only".into()),
             }],
         );
+
+        // The key keeps signing, so its slashing protection data is not exported.
+        let exported_interchange =
+            serde_json::from_str::<InterchangeFormat>(&exported_interchange)?;
+
+        assert!(exported_interchange.data.is_empty());
 
         // The key stays loaded and the entry stays enabled.
         assert!(signer.load().keys().copied().contains(&expected_pubkey));
