@@ -984,11 +984,11 @@ struct TelemetryOptions {
     #[clap(long, requires("telemetry_metrics_url"), default_value_t = APPLICATION_NAME.to_string())]
     telemetry_service_name: String,
 
-    /// Telemetry event families to export as OTLP logs. Only `pq` is supported.
+    /// Telemetry event families to export as OTLP logs: `pq`, `cl` or both.
     /// Configured with the standard `OTEL_EXPORTER_OTLP_LOGS_*` and `OTEL_RESOURCE_ATTRIBUTES`
     /// variables, which must contain `eth.node.id`.
     #[clap(long, value_parser = pq_telemetry::parse_selectors)]
-    telemetry_events: Option<bool>,
+    telemetry_events: Option<pq_telemetry::Families>,
 }
 
 impl TelemetryOptions {
@@ -2055,7 +2055,7 @@ impl GrandineArgs {
             default_gas_limit,
             disable_wait_for_late_blocks,
             telemetry_config: telemetry_options.telemetry_config(),
-            pq_telemetry_events: telemetry_options.telemetry_events.unwrap_or_default(),
+            telemetry_events: telemetry_options.telemetry_events,
             mode,
         };
 
@@ -3346,15 +3346,32 @@ mod tests {
     fn telemetry_config_disabled_by_default() {
         let config = config_from_args([]);
         assert!(config.telemetry_config.is_none());
-        assert!(!config.pq_telemetry_events);
+        assert!(config.telemetry_events.is_none());
     }
 
     #[test]
     fn telemetry_events() {
-        assert!(config_from_args(["--telemetry-events", "pq"]).pq_telemetry_events);
-        assert!(config_from_args(["--telemetry-events=pq,pq"]).pq_telemetry_events);
+        let pq = pq_telemetry::Families {
+            pq: true,
+            cl: false,
+        };
+        let both = pq_telemetry::Families { pq: true, cl: true };
 
-        try_config_from_args(["--telemetry-events", "pq,cl"]).expect_err("cl is not supported");
+        assert_eq!(
+            config_from_args(["--telemetry-events", "pq"]).telemetry_events,
+            Some(pq)
+        );
+        assert_eq!(
+            config_from_args(["--telemetry-events=pq,pq"]).telemetry_events,
+            Some(pq)
+        );
+        assert_eq!(
+            config_from_args(["--telemetry-events=pq,cl"]).telemetry_events,
+            Some(both)
+        );
+
+        try_config_from_args(["--telemetry-events", "pq,bandwidth"])
+            .expect_err("bandwidth is not supported");
         try_config_from_args(["--telemetry-events", ""]).expect_err("selects nothing");
     }
 

@@ -82,7 +82,7 @@ pub struct GrandineConfig {
     pub payload_builder_urls: Vec<BuilderUrl>,
     pub disable_wait_for_late_blocks: bool,
     pub telemetry_config: Option<TelemetryConfig>,
-    pub pq_telemetry_events: bool,
+    pub telemetry_events: Option<pq_telemetry::Families>,
     pub mode: Mode,
 }
 

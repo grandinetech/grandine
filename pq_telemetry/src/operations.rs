@@ -9,7 +9,7 @@ use std::time::Instant;
 use pq_prover::{Error as ProverError, ProverBackend, Statement};
 use xmss::XmssSignature;
 
-use crate::{Point, TELEMETRY, Telemetry, duties::DutyRef, value::Value};
+use crate::{Point, Telemetry, duties::DutyRef, value::Value};
 
 thread_local! {
     static BACKEND_CALL: Cell<Option<(Point, Point)>> = const { Cell::new(None) };
@@ -18,7 +18,7 @@ thread_local! {
 /// Runs a prover backend call, recording its boundaries for [`Operation::take_backend_call`] on
 /// the same thread.
 pub fn backend_call<T>(call: impl FnOnce() -> T) -> T {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return call();
     };
 
@@ -84,7 +84,7 @@ pub fn committee_operation(
     signatures: usize,
     position: u32,
 ) -> Option<Operation> {
-    let telemetry = TELEMETRY.get()?;
+    let telemetry = crate::pq()?;
 
     let duty = telemetry
         .duties()
@@ -115,7 +115,7 @@ pub fn merge_operation(
     input_messages: usize,
     claims: u64,
 ) -> Option<Operation> {
-    let telemetry = TELEMETRY.get()?;
+    let telemetry = crate::pq()?;
 
     vote_slots.sort_unstable();
     vote_slots.dedup();
@@ -178,7 +178,7 @@ impl Operation {
 
     /// Ends the operation. A success is ready now: call this right after installing the result.
     pub fn complete(self, result: &OperationOutcome) {
-        let Some(telemetry) = TELEMETRY.get() else {
+        let Some(telemetry) = crate::pq() else {
             return;
         };
 

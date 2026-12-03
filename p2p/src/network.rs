@@ -379,7 +379,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                     let success = match message {
                         ApiToP2p::PublishBeaconBlock(beacon_block) => {
-                            self.publish_beacon_block(beacon_block);
+                            self.publish_beacon_block(
+                                beacon_block,
+                                pq_telemetry::PublicationRole::ApiSubmission,
+                            );
                             true
                         },
                         ApiToP2p::PublishDataColumnSidecar(data_column_sidecar) => {
@@ -407,7 +410,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
                             true
                         }
                         ApiToP2p::PublishExecutionPayloadEnvelope(envelope) => {
-                            self.publish_execution_payload_envelope(envelope);
+                            self.publish_execution_payload_envelope(
+                                envelope,
+                                pq_telemetry::PublicationRole::ApiSubmission,
+                            );
                             true
                         }
                         ApiToP2p::PublishProposerSlashing(proposer_slashing) => {
@@ -605,13 +611,19 @@ impl<P: Preset, W: Wait> Network<P, W> {
                             );
                         }
                         ValidatorToP2p::PublishBeaconBlock(beacon_block) => {
-                            self.publish_beacon_block(beacon_block);
+                            self.publish_beacon_block(
+                                beacon_block,
+                                pq_telemetry::PublicationRole::LocalDuty,
+                            );
                         }
                         ValidatorToP2p::PublishDataColumnSidecar(data_column_sidecar) => {
                             self.publish_data_column_sidecar(data_column_sidecar);
                         }
                         ValidatorToP2p::PublishExecutionPayloadEnvelope(envelope) => {
-                            self.publish_execution_payload_envelope(envelope);
+                            self.publish_execution_payload_envelope(
+                                envelope,
+                                pq_telemetry::PublicationRole::LocalDuty,
+                            );
                         }
                         ValidatorToP2p::PublishSingularAttestation(attestation, subnet_id) => {
                             self.publish_singular_attestation(attestation, subnet_id);
@@ -822,7 +834,13 @@ impl<P: Preset, W: Wait> Network<P, W> {
         NodeId::from_be_bytes(self.network_globals.local_enr().node_id().raw())
     }
 
-    fn publish_beacon_block(&self, beacon_block: Arc<SignedBeaconBlock<P>>) {
+    fn publish_beacon_block(
+        &self,
+        beacon_block: Arc<SignedBeaconBlock<P>>,
+        role: pq_telemetry::PublicationRole,
+    ) {
+        pq_telemetry::object_handoff(Arc::as_ptr(&beacon_block) as usize, role);
+
         debug_with_peers!(
             "publishing beacon block slot: {}, root: {:?}",
             beacon_block.message().slot(),
@@ -861,7 +879,13 @@ impl<P: Preset, W: Wait> Network<P, W> {
         ))));
     }
 
-    fn publish_execution_payload_envelope(&self, envelope: Arc<SignedExecutionPayloadEnvelope<P>>) {
+    fn publish_execution_payload_envelope(
+        &self,
+        envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        role: pq_telemetry::PublicationRole,
+    ) {
+        pq_telemetry::object_handoff(Arc::as_ptr(&envelope) as usize, role);
+
         debug_with_peers!(
             "publishing execution payload envelope (block_root: {:?}, slot: {}, builder_index: {})",
             envelope.block_root(),
@@ -2582,6 +2606,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
     ) {
         match message {
             PubsubMessage::BeaconBlock(beacon_block) => {
+                pq_telemetry::object_received(
+                    pq_telemetry::ObjectKind::Block,
+                    topic.as_str(),
+                    &message_id.0,
+                );
+
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["beacon_block"]);
                 }
@@ -2796,6 +2826,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     );
             }
             PubsubMessage::ExecutionPayload(execution_payload_envelope) => {
+                pq_telemetry::object_received(
+                    pq_telemetry::ObjectKind::Envelope,
+                    topic.as_str(),
+                    &message_id.0,
+                );
+
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["execution_payload_envelope"]);
                 }
