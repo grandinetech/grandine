@@ -102,6 +102,8 @@ pub enum Error<P: Preset> {
     BlockWithoutValidProposerSignature { block_root: H256 },
     #[error("block parent rejected (block: {block:?}")]
     BlockParentRejectedBlock { block: Arc<SignedBeaconBlock<P>> },
+    #[error("the current finalized_checkpoint is not an ancestor of the block: {block:?}")]
+    BlockNotADescendantOfFinalized { block: Arc<SignedBeaconBlock<P>> },
     #[error("delayed until slot block queue is full (slot: {slot})")]
     BlockSlotQueueFull { slot: Slot },
     #[error(

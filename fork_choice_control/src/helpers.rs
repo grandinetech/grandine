@@ -602,6 +602,13 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    pub fn on_block_not_descending_from_finalized(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::Reject(_, MutatorRejectionReason::InvalidBlock)),
+        ));
+    }
+
     pub fn on_block_with_unknown_parent(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         let parent_root = block.message().parent_root();
 
