@@ -119,7 +119,8 @@ impl<P: Preset> Targets<P> {
             epoch = epoch.saturating_sub(1);
             let index = usize::try_from(epoch % TARGETS_LENGTH)?;
 
-            if target_epoch < min_targets[index].into() {
+            // The array holds distances from `epoch`, so compare with the target they stand for.
+            if target_epoch < epoch.saturating_add(min_targets[index].into()) {
                 min_targets[index] = u16::try_from(target_epoch.saturating_sub(epoch))?;
             } else {
                 break;
@@ -145,7 +146,8 @@ impl<P: Preset> Targets<P> {
 
         while epoch <= current_epoch {
             let index = usize::try_from(epoch % TARGETS_LENGTH)?;
-            if target_epoch > max_targets[index].into() {
+            // The array holds distances from `epoch`, so compare with the target they stand for.
+            if target_epoch > epoch.saturating_add(max_targets[index].into()) {
                 max_targets[index] = u16::try_from(target_epoch.saturating_sub(epoch))?;
                 epoch = epoch.saturating_add(1);
             } else {

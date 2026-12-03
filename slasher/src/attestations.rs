@@ -74,9 +74,10 @@ impl<P: Preset> Attestations<P> {
             .check_for_surrounding_entry(validator_index, attestation)?
             && let Some(existing) = self.find_indexed_attestation(validator_index, target_epoch)?
         {
+            // `is_slashable_attestation_data` expects the surrounding vote first.
             let slashing = AttesterSlashing {
-                attestation_1: existing,
-                attestation_2: attestation.clone(),
+                attestation_1: attestation.clone(),
+                attestation_2: existing,
             };
 
             return Ok(Some(ExplainedAttesterSlashing {
@@ -320,8 +321,8 @@ mod tests {
             explained_slashing.reason,
             AttesterSlashingReason::Surrounding,
         );
-        assert_eq!(explained_slashing.slashing.attestation_1, at_1);
-        assert_eq!(explained_slashing.slashing.attestation_2, at_4);
+        assert_eq!(explained_slashing.slashing.attestation_1, at_4);
+        assert_eq!(explained_slashing.slashing.attestation_2, at_1);
 
         // double vote
         let explained_slashing = attestations
@@ -346,6 +347,51 @@ mod tests {
         );
         assert_eq!(explained_slashing.slashing.attestation_1, at_3);
         assert_eq!(explained_slashing.slashing.attestation_2, at_6);
+
+        Ok(())
+    }
+
+    #[test]
+    fn slasher_surround_votes_at_mainnet_epochs_test() -> Result<()> {
+        let attestations = build_attestations::<Mainnet>();
+        let base = 400_000;
+        let current_epoch = base + 20;
+
+        let long = build_attestation(base, base + 10);
+        let older = build_attestation(base - 2, base - 1);
+
+        attestations.find_slashing(1, &long)?.unwrap_none();
+        attestations.update(1, &long, current_epoch)?;
+        attestations.find_slashing(1, &older)?.unwrap_none();
+        attestations.update(1, &older, current_epoch)?;
+
+        // `long` surrounds this vote; `older` must not have erased the span of `long`.
+        let inner = build_attestation(base + 5, base + 7);
+
+        let explained_slashing = attestations
+            .find_slashing(1, &inner)?
+            .expect("Surrounded attestation violation should be found");
+
+        assert_eq!(
+            explained_slashing.reason,
+            AttesterSlashingReason::Surrounded,
+        );
+        assert_eq!(explained_slashing.slashing.attestation_1, long);
+        assert_eq!(explained_slashing.slashing.attestation_2, inner);
+
+        // This vote surrounds `long`.
+        let outer = build_attestation(base - 1, base + 12);
+
+        let explained_slashing = attestations
+            .find_slashing(1, &outer)?
+            .expect("Surrounding slashing must be found");
+
+        assert_eq!(
+            explained_slashing.reason,
+            AttesterSlashingReason::Surrounding,
+        );
+        assert_eq!(explained_slashing.slashing.attestation_1, outer);
+        assert_eq!(explained_slashing.slashing.attestation_2, long);
 
         Ok(())
     }
@@ -389,8 +435,8 @@ mod tests {
             explained_slashing.reason,
             AttesterSlashingReason::Surrounding,
         );
-        assert_eq!(explained_slashing.slashing.attestation_1, at_1);
-        assert_eq!(explained_slashing.slashing.attestation_2, at_4);
+        assert_eq!(explained_slashing.slashing.attestation_1, at_4);
+        assert_eq!(explained_slashing.slashing.attestation_2, at_1);
 
         // double vote
         let explained_slashing = attestations

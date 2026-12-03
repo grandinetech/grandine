@@ -167,7 +167,8 @@ impl<P: Preset> Slasher<P> {
         };
 
         if let Some(target_state) = target_state {
-            let current_epoch = self.controller.finalized_epoch();
+            // The spans cover epochs up to the current one, not up to the finalized one.
+            let current_epoch = misc::compute_epoch_at_slot::<P>(self.controller.slot());
             // TODO(feature/electra): use electra::get_indexed_attestation for electra attestations
             let indexed_attestation = phase0::get_indexed_attestation(&target_state, attestation)?;
 
