@@ -6,7 +6,7 @@ use aes::Aes128;
 use anyhow::{Result, ensure};
 use bls::{PublicKeyBytes, SecretKeyBytes};
 use ctr::{
-    Ctr32BE,
+    Ctr128BE,
     cipher::{KeyIvInit as _, StreamCipher as _},
 };
 use derive_more::AsRef;
@@ -99,7 +99,7 @@ impl<T> Crypto<T> {
         // Borrow the `Cipher` to avoid copying `iv` out of it.
         match &crypto.cipher.function {
             Cipher::Aes128Ctr { iv } => {
-                let mut cipher = Ctr32BE::<Aes128>::new_from_slices(first_half, iv.as_ref())
+                let mut cipher = Ctr128BE::<Aes128>::new_from_slices(first_half, iv.as_ref())
                     .expect("AES-128-CTR key and IV lengths are fixed");
                 cipher.apply_keystream(crypto.cipher.message.as_mut());
             }
@@ -140,7 +140,7 @@ impl<T> Crypto<T> {
         // Borrow the `Cipher` to avoid copying `iv` out of it.
         match &self.cipher.function {
             Cipher::Aes128Ctr { iv } => {
-                let mut cipher = Ctr32BE::<Aes128>::new_from_slices(first_half, iv.as_ref())
+                let mut cipher = Ctr128BE::<Aes128>::new_from_slices(first_half, iv.as_ref())
                     .expect("AES-128-CTR key and IV lengths are fixed");
                 cipher.apply_keystream(self.cipher.message.as_mut());
             }
@@ -537,6 +537,41 @@ mod tests {
             }
         "#;
         "PBKDF2 test vector from EIP-2335"
+    )]
+    #[test_case(
+        r#"
+            {
+                "crypto": {
+                    "kdf": {
+                        "function": "pbkdf2",
+                        "params": {
+                            "dklen": 32,
+                            "c": 262144,
+                            "prf": "hmac-sha256",
+                            "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                        },
+                        "message": ""
+                    },
+                    "checksum": {
+                        "function": "sha256",
+                        "params": {},
+                        "message": "dbe97fb147c1fc6ee153c19214820e2d0ced245269c5ff917632f5f9461d5ee4"
+                    },
+                    "cipher": {
+                        "function": "aes-128-ctr",
+                        "params": {
+                            "iv": "264daa3f303d7259501c93d9ffffffff"
+                        },
+                        "message": "5cd9c74c978030ccde328302a1707928109edbcc13556982fd107729cd83353c"
+                    }
+                },
+                "pubkey": "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07",
+                "path": "m/12381/60/0/0",
+                "uuid": "64625def-3331-4eea-ab6f-782f3ed16a83",
+                "version": 4
+            }
+        "#;
+        "PBKDF2 keystore whose AES-128-CTR counter carries past the low 32 bits"
     )]
     #[test_case(
         r#"
