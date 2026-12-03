@@ -38,12 +38,17 @@ pub use crate::{
         Operation, OperationOutcome, ReadyKind, TimedVerifier, backend_call, committee_operation,
         merge_operation,
     },
+    traffic::{
+        TrafficDirection, aggregate_traffic_observed, aggregate_traffic_start,
+        aggregate_traffic_tick,
+    },
 };
 
 mod aggregates;
 mod duties;
 mod exporter;
 mod operations;
+mod traffic;
 mod value;
 
 const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
@@ -65,6 +70,7 @@ struct Telemetry {
     exporter: Exporter,
     aggregates: Mutex<aggregates::State>,
     duties: Mutex<duties::State>,
+    traffic: OnceLock<Mutex<traffic::State>>,
     // Genesis and slot duration in nanoseconds, known once the context is emitted.
     schedule: OnceLock<(u128, u128)>,
 }
@@ -120,6 +126,7 @@ pub fn init() -> Result<()> {
         exporter,
         aggregates: Mutex::default(),
         duties: Mutex::default(),
+        traffic: OnceLock::new(),
         schedule: OnceLock::new(),
     };
 
