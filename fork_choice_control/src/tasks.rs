@@ -81,6 +81,7 @@ pub struct BlockTask<P: Preset, E, W> {
 }
 
 impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for BlockTask<P, E, W> {
+    #[expect(clippy::too_many_lines)]
     #[instrument(
         skip_all,
         name = "BlockTask::run",
@@ -110,6 +111,7 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for BlockTask<P, E, W> {
 
         let started_at = Instant::now();
         let block_root = block.item.message().hash_tree_root();
+        let telemetry_started = pq_telemetry::now();
 
         let result = match origin {
             BlockOrigin::Gossip(_) | BlockOrigin::Requested(_) | BlockOrigin::Api(_) => {
@@ -170,6 +172,14 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for BlockTask<P, E, W> {
                 ),
             },
         };
+
+        if let Some(gossip_id) = origin.gossip_id_ref() {
+            pq_telemetry::object_validated(
+                &gossip_id.message_id.0,
+                telemetry_started,
+                Some(block_root),
+            );
+        }
 
         features::log!(
             LogBlockProcessingTime,
@@ -679,6 +689,7 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for ExecutionPayloadEnvelop
         });
 
         let payload_envelope_identifier = execution_payload_envelope.as_ref().into();
+        let telemetry_started = pq_telemetry::now();
 
         let result = store_snapshot.validate_execution_payload_envelope(
             &execution_payload_envelope,
@@ -686,6 +697,10 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for ExecutionPayloadEnvelop
             &execution_engine,
             MultiVerifier::default(),
         );
+
+        if let Some(gossip_id) = origin.gossip_id_ref() {
+            pq_telemetry::object_validated(&gossip_id.message_id.0, telemetry_started, None);
+        }
 
         MutatorMessage::ExecutionPayloadEnvelope {
             wait_group,

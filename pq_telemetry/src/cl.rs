@@ -1,13 +1,19 @@
-//! `eth.cl.context`, `eth.cl.object_received` and `eth.cl.object_published` for beacon blocks and
-//! execution payload envelopes.
+//! `eth.cl.*` lifecycle events for beacon blocks and execution payload envelopes.
 //!
 //! A publication's handoff is captured where the network service takes the request and is joined
-//! to the gossipsub call by the address of the shared object.
+//! to the gossipsub call by the address of the shared object. Gossip receipts and validation
+//! attempts are keyed by gossip message ID; an attempt runs from task spawn to the mutator's
+//! handling of its result.
 
 use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 
 use ssz::H256;
+use types::{
+    combined::{SignedBeaconBlock, SignedExecutionPayloadEnvelope},
+    preset::Preset,
+    traits::{BeaconBlock as _, SignedBeaconBlock as _},
+};
 
 use crate::{
     GOSSIP_ID_RULE, INSTRUMENTATION_REVISION, Point, Telemetry,
@@ -16,6 +22,7 @@ use crate::{
 
 const RECEIVED: &str = "eth.cl.object_received";
 const PUBLISHED: &str = "eth.cl.object_published";
+const PROCESSED: &str = "eth.cl.object_processed";
 
 const DEDUP_SLOTS: u64 = 64;
 const MAX_TRACKED_RECEIPTS: usize = 4096;
@@ -66,6 +73,10 @@ impl ClObject {
     }
 
     fn value(&self) -> Value {
+        self.value_with_root(None)
+    }
+
+    fn value_with_root(&self, block_root: Option<H256>) -> Value {
         match self {
             Self::Block {
                 slot,
@@ -73,7 +84,11 @@ impl ClObject {
             } => Value::Map(vec![
                 ("kind", "beacon_block".into()),
                 ("slot", (*slot).into()),
-                ("beacon_block_root", Value::missing("not_exposed")),
+                (
+                    "beacon_block_root",
+                    block_root
+                        .map_or_else(|| Value::missing("not_exposed"), |root| hex(root).into()),
+                ),
                 ("proposer_index", (*proposer_index).into()),
             ]),
             Self::Envelope {
@@ -93,6 +108,41 @@ impl ClObject {
     }
 }
 
+impl<P: Preset> From<&SignedBeaconBlock<P>> for ClObject {
+    fn from(block: &SignedBeaconBlock<P>) -> Self {
+        Self::Block {
+            slot: block.message().slot(),
+            proposer_index: block.message().proposer_index(),
+        }
+    }
+}
+
+impl<P: Preset> From<&SignedExecutionPayloadEnvelope<P>> for ClObject {
+    fn from(envelope: &SignedExecutionPayloadEnvelope<P>) -> Self {
+        Self::Envelope {
+            slot: envelope.slot(),
+            beacon_block_root: envelope.block_root(),
+            builder_index: envelope.builder_index(),
+            execution_block_hash: envelope.execution_payload().block_hash,
+        }
+    }
+}
+
+/// How the mutator disposed of a validation attempt's result.
+#[derive(Clone, Copy)]
+pub enum Disposition {
+    Accepted,
+    Ignored {
+        duplicate: bool,
+    },
+    Deferred {
+        unknown_parent: bool,
+    },
+    /// Not deferred because the delay queue was full.
+    Dropped,
+    Rejected,
+}
+
 #[derive(Clone, Copy)]
 pub enum PublicationRole {
     /// Produced by this node's validators.
@@ -110,10 +160,29 @@ pub enum PublishResult<'id> {
     Other,
 }
 
+struct Receipt {
+    id: String,
+    kind: ObjectKind,
+    topic: String,
+}
+
+struct Attempt {
+    id: String,
+    receipt: String,
+    kind: ObjectKind,
+    topic: String,
+    object: ClObject,
+    block_root: Option<H256>,
+    admitted: Point,
+    started: Option<Point>,
+    finished: Option<Point>,
+}
+
 #[derive(Default)]
 pub struct State {
-    receipts: HashMap<Vec<u8>, String>,
+    receipts: HashMap<Vec<u8>, Receipt>,
     receipt_order: VecDeque<(Vec<u8>, u64)>,
+    attempts: HashMap<Vec<u8>, Attempt>,
     handoffs: VecDeque<(usize, Point, PublicationRole)>,
 }
 
@@ -138,6 +207,26 @@ impl State {
         }
 
         evicted
+    }
+
+    // Removes attempts admitted at least `timeout_ns` before `now_mono_ns`.
+    fn take_expired(&mut self, now_mono_ns: u128, timeout_ns: u128) -> Vec<(Vec<u8>, Attempt)> {
+        let expired = self
+            .attempts
+            .iter()
+            .filter(|(_, attempt)| {
+                now_mono_ns.saturating_sub(attempt.admitted.mono_ns) >= timeout_ns
+            })
+            .map(|(message_id, _)| message_id.clone())
+            .collect::<Vec<_>>();
+
+        expired
+            .into_iter()
+            .filter_map(|message_id| {
+                let attempt = self.attempts.remove(&message_id)?;
+                Some((message_id, attempt))
+            })
+            .collect()
     }
 }
 
@@ -272,8 +361,14 @@ fn coverage(kind: ObjectKind) -> Value {
                 (
                     "validation",
                     hook(
-                        "not_exposed",
-                        "Validation attempts are not instrumented yet.",
+                        "available",
+                        "fork_choice_control: admitted when the controller spawns BlockTask or \
+                         ExecutionPayloadEnvelopeTask for a gossip object, or the mutator \
+                         retries a deferred one; validation around \
+                         BlockProcessor::validate_block (state transition and data \
+                         availability policy) or Store::validate_execution_payload_envelope in \
+                         that task; terminal when the mutator handles the result. Only gossip \
+                         deliveries are tracked.",
                     ),
                 ),
                 (
@@ -324,7 +419,14 @@ pub fn object_received(kind: ObjectKind, topic: &str, message_id: &[u8]) {
         let evicted = state.retire_receipts(slot);
         let id = telemetry.new_id("receipt");
 
-        state.receipts.insert(message_id.to_vec(), id.clone());
+        state.receipts.insert(
+            message_id.to_vec(),
+            Receipt {
+                id: id.clone(),
+                kind,
+                topic: topic.to_owned(),
+            },
+        );
         state.receipt_order.push_back((message_id.to_vec(), slot));
 
         (id, evicted)
@@ -455,6 +557,204 @@ pub fn object_published(
     telemetry.emit(PUBLISHED, returned, data, error_type);
 }
 
+/// Opens a validation attempt when a gossip block or envelope is handed to its task, including
+/// retries of a deferred object.
+pub fn object_admitted(message_id: &[u8], object: ClObject) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let admitted = telemetry.now();
+    let mut expired = expire_attempts(telemetry, admitted);
+
+    {
+        let mut state = telemetry.cl_state();
+
+        // Attempts without a tracked receipt cannot be joined to one.
+        let Some(receipt) = state.receipts.get(message_id) else {
+            drop(state);
+            emit_expired(telemetry, expired);
+            return;
+        };
+
+        let attempt = Attempt {
+            id: telemetry.new_id("attempt"),
+            receipt: receipt.id.clone(),
+            kind: receipt.kind,
+            topic: receipt.topic.clone(),
+            object,
+            block_root: None,
+            admitted,
+            started: None,
+            finished: None,
+        };
+
+        let full = state.attempts.len() >= MAX_TRACKED_RECEIPTS;
+
+        if let Some(previous) = state.attempts.insert(message_id.to_vec(), attempt) {
+            expired.push((message_id.to_vec(), previous));
+        } else if full {
+            let oldest = state
+                .attempts
+                .iter()
+                .min_by_key(|(_, attempt)| attempt.admitted.mono_ns)
+                .map(|(message_id, _)| message_id.clone());
+
+            if let Some(oldest) = oldest {
+                state.attempts.remove(&oldest);
+
+                telemetry
+                    .exporter
+                    .health
+                    .summary_evictions
+                    .with_label_values(&[PROCESSED])
+                    .inc();
+            }
+        }
+    }
+
+    emit_expired(telemetry, expired);
+}
+
+/// Records the validation call of an open attempt. `started` is taken just before it.
+pub fn object_validated(message_id: &[u8], started: Option<Point>, block_root: Option<H256>) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let finished = telemetry.now();
+
+    if let Some(attempt) = telemetry.cl_state().attempts.get_mut(message_id) {
+        attempt.started = started;
+        attempt.finished = Some(finished);
+        attempt.block_root = block_root;
+    }
+}
+
+/// Closes an open attempt when the mutator handles its result.
+pub fn object_processed(message_id: &[u8], disposition: Disposition) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let terminal = telemetry.now();
+    let expired = expire_attempts(telemetry, terminal);
+    let attempt = telemetry.cl_state().attempts.remove(message_id);
+
+    emit_expired(telemetry, expired);
+
+    let Some(attempt) = attempt else {
+        return;
+    };
+
+    let (outcome, reason) = match disposition {
+        Disposition::Accepted => ("accepted", "none"),
+        Disposition::Ignored { duplicate: true } => ("ignored", "duplicate"),
+        Disposition::Ignored { duplicate: false } => ("ignored", "other"),
+        Disposition::Deferred {
+            unknown_parent: true,
+        } => ("deferred", "unknown_parent"),
+        Disposition::Deferred {
+            unknown_parent: false,
+        } => ("deferred", "other"),
+        Disposition::Dropped => ("dropped", "queue_full"),
+        Disposition::Rejected => ("rejected", "invalid"),
+    };
+
+    emit_processed(telemetry, message_id, attempt, terminal, outcome, reason);
+}
+
+fn summary_timeout_ns(telemetry: &Telemetry) -> Option<u128> {
+    let (_, slot_ns) = telemetry.schedule.get()?;
+    Some(slot_ns.saturating_mul(u128::from(SUMMARY_TIMEOUT_SLOTS)))
+}
+
+fn expire_attempts(telemetry: &Telemetry, now: Point) -> Vec<(Vec<u8>, Attempt)> {
+    let Some(timeout_ns) = summary_timeout_ns(telemetry) else {
+        return vec![];
+    };
+
+    telemetry.cl_state().take_expired(now.mono_ns, timeout_ns)
+}
+
+// Expired attempts are swept by later hook calls, so they are stamped with their deadline, or
+// with the current time if an attempt is replaced before it.
+fn emit_expired(telemetry: &Telemetry, expired: Vec<(Vec<u8>, Attempt)>) {
+    let timeout_ns = summary_timeout_ns(telemetry).unwrap_or_default();
+    let now = telemetry.now();
+
+    for (message_id, attempt) in expired {
+        let offset = now
+            .mono_ns
+            .saturating_sub(attempt.admitted.mono_ns)
+            .min(timeout_ns);
+
+        let terminal = Point {
+            unix_ns: attempt.admitted.unix_ns.saturating_add(offset),
+            mono_ns: attempt.admitted.mono_ns.saturating_add(offset),
+        };
+        emit_processed(
+            telemetry,
+            &message_id,
+            attempt,
+            terminal,
+            "expired",
+            "timeout",
+        );
+    }
+}
+
+fn emit_processed(
+    telemetry: &Telemetry,
+    message_id: &[u8],
+    attempt: Attempt,
+    terminal: Point,
+    outcome: &'static str,
+    reason: &'static str,
+) {
+    let readiness = match attempt.kind {
+        ObjectKind::Block => Value::Map(vec![
+            ("imported", Value::missing("not_exposed")),
+            ("payload_available", Value::missing("not_applicable")),
+            ("execution_validated", Value::missing("not_applicable")),
+            ("execution_status", "not_applicable".into()),
+        ]),
+        ObjectKind::Envelope => Value::Map(vec![
+            ("imported", Value::missing("not_exposed")),
+            ("payload_available", Value::missing("not_exposed")),
+            ("execution_validated", Value::missing("not_exposed")),
+            ("execution_status", "not_observed".into()),
+        ]),
+    };
+
+    let data = vec![
+        ("attempt", telemetry.reference(&attempt.id)),
+        ("receipt", telemetry.reference(&attempt.receipt)),
+        ("object_kind", attempt.kind.name().into()),
+        ("object", attempt.object.value_with_root(attempt.block_root)),
+        ("message", message(&attempt.topic, message_id)),
+        ("admitted", telemetry.point(attempt.admitted)),
+        ("decode_started", Value::missing("not_exposed")),
+        ("decode_finished", Value::missing("not_exposed")),
+        (
+            "validation_started",
+            telemetry.point_or(attempt.started, "not_reached"),
+        ),
+        (
+            "validation_finished",
+            telemetry.point_or(attempt.finished, "not_reached"),
+        ),
+        ("terminal", telemetry.point(terminal)),
+        ("outcome", outcome.into()),
+        ("reason", reason.into()),
+        ("readiness", readiness),
+    ];
+
+    let error_type = matches!(outcome, "rejected" | "expired" | "dropped").then_some(reason);
+
+    telemetry.emit(PROCESSED, terminal, data, error_type);
+}
+
 fn current_slot(telemetry: &Telemetry, point: Point) -> u64 {
     telemetry
         .schedule
@@ -470,12 +770,20 @@ fn current_slot(telemetry: &Telemetry, point: Point) -> u64 {
 mod tests {
     use super::*;
 
+    fn receipt() -> Receipt {
+        Receipt {
+            id: String::new(),
+            kind: ObjectKind::Block,
+            topic: String::new(),
+        }
+    }
+
     #[test]
     fn receipts_retire_after_the_window_and_count_early_evictions() {
         let mut state = State::default();
 
         for (index, slot) in [(0_u8, 1), (1, 2)] {
-            state.receipts.insert(vec![index], String::new());
+            state.receipts.insert(vec![index], receipt());
             state.receipt_order.push_back((vec![index], slot));
         }
 
@@ -488,7 +796,7 @@ mod tests {
 
         for index in 0..MAX_TRACKED_RECEIPTS {
             let key = index.to_le_bytes().to_vec();
-            state.receipts.insert(key.clone(), String::new());
+            state.receipts.insert(key.clone(), receipt());
             state.receipt_order.push_back((key, 65));
         }
 
