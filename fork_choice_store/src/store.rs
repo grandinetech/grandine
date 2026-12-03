@@ -2516,10 +2516,19 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > Check block is a descendant of the finalized block at the checkpoint finalized slot
         //
-        // Checking the slot is sufficient because orphans are pruned as soon as possible.
-        if parent.slot() < self.finalized_slot() {
-            return Ok(Either::Right(BlockAction::Ignore(false)));
-        }
+        // # [REJECT] The current finalized_checkpoint is an ancestor of block
+        // -- i.e. get_checkpoint_block(store, block.parent_root, store.finalized_checkpoint.epoch) == store.finalized_checkpoint.root.
+        //
+        // A parent at or after the finalized slot descends from the finalized block,
+        // because orphans are pruned as soon as possible.
+        // A parent before the finalized slot is its own ancestor at that slot,
+        // so it must be the finalized block itself.
+        ensure!(
+            parent.slot() >= self.finalized_slot() || parent_root == self.finalized_checkpoint.root,
+            Error::<P>::BlockNotADescendantOfFinalized {
+                block: block.item.clone_arc(),
+            },
+        );
 
         Ok(Either::Left(block))
     }
