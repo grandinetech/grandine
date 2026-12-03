@@ -4114,7 +4114,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .node_payload_status(checked_root, full)
             .is_some_and(PayloadStatus::is_optimistic);
 
-        if !is_optimistic && !self.should_wait_for_late_block(tick) {
+        if !is_optimistic && !self.should_wait_for_late_block(tick, duty) {
             return Some(BeaconNodes::Local(node.with_full(full)));
         }
 
@@ -4221,11 +4221,18 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         }
     }
 
-    fn should_wait_for_late_block(&self, tick: Tick) -> bool {
+    fn should_wait_for_late_block(&self, tick: Tick, duty: HeadDuty) -> bool {
+        let duty_waits = match duty {
+            HeadDuty::Propose => !self.validator_config.disable_wait_for_late_blocks,
+            HeadDuty::Attest => self
+                .validator_config
+                .attesting_waits_for_late_blocks::<P>(tick.slot),
+        };
+
         // From the aggregate on, the slot's attestations are already signed, which a late
         // block cannot change.
         tick.is_before_aggregating_interval()
-            && !self.validator_config.disable_wait_for_late_blocks
+            && duty_waits
             && self
                 .chain_source
                 .controller()
