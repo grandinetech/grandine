@@ -556,9 +556,19 @@ impl<P: Preset> Batch<P> {
             let actual = message.hash_tree_root();
 
             if block.message().slot() == GENESIS_SLOT {
-                // if it's a genesis block, return it as is.
-                // It will be validated against our own genesis_block during
-                // final checkpoint validation
+                // The genesis block has no signature to verify, but it must still be
+                // the parent of the next block.
+                // The final checkpoint validation does not cover it when the
+                // back-sync terminus has no known block root.
+                ensure!(
+                    actual == next_parent_root,
+                    Error::BlockRootMismatch::<P> {
+                        actual,
+                        expected: next_parent_root,
+                        slot: message.slot(),
+                    },
+                );
+
                 verified_blocks.push(block.clone_arc());
             } else if let Some(parent) = blocks.peek() {
                 debug_with_peers!("back-sync batch block: {} {:?}", message.slot(), actual);
