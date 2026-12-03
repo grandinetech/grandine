@@ -118,8 +118,13 @@ pub fn slash_validator<P: Preset>(
     increase_balance(balance(state, whistleblower_index)?, remaining_reward)?;
 
     slot_report.set_slashing_penalty(slashed_index, slashing_penalty);
-    slot_report.add_slashing_reward(kind, proposer_reward);
-    slot_report.add_whistleblowing_reward(whistleblower_index, remaining_reward);
+    // The proposer receives the whole reward when it is also the whistleblower.
+    if whistleblower_index == proposer_index {
+        slot_report.add_slashing_reward(kind, whistleblower_reward);
+    } else {
+        slot_report.add_slashing_reward(kind, proposer_reward);
+        slot_report.add_whistleblowing_reward(whistleblower_index, remaining_reward);
+    }
 
     Ok(())
 }
@@ -175,11 +180,10 @@ mod tests {
             slot_report,
             RealSlotReport {
                 slashing_rewards: enum_map! {
-                    SlashingKind::Proposer => smallvec![7_812_500],
+                    SlashingKind::Proposer => smallvec![62_500_000],
                     SlashingKind::Attester => smallvec![],
                 },
                 slashing_penalties: HashMap::from([(0, 250_000_000)]),
-                whistleblowing_rewards: HashMap::from([(0, smallvec![54_687_500])]),
                 ..RealSlotReport::default()
             },
         );
