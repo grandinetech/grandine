@@ -107,6 +107,8 @@ enum Error {
     InvalidBuilderConfig(#[source] AnyhowError),
     #[error("invalid JSON body")]
     InvalidJsonBody(#[source] JsonRejection),
+    #[error("invalid fee recipient")]
+    InvalidFeeRecipient(#[source] AnyhowError),
     #[error("invalid graffiti")]
     InvalidGraffiti(#[source] AnyhowError),
     #[error("invalid public key")]
@@ -159,6 +161,7 @@ impl Error {
         match self {
             Self::InvalidJsonBody(json_rejection) => json_rejection.status(),
             Self::InvalidBuilderConfig(_)
+            | Self::InvalidFeeRecipient(_)
             | Self::InvalidGraffiti(_)
             | Self::InvalidPublicKey(_)
             | Self::InvalidQuery(_) => StatusCode::BAD_REQUEST,
@@ -459,6 +462,13 @@ fn proposer_config_error(pubkey: PublicKeyBytes, error: AnyhowError) -> Error {
         Some(KeymanagerError::NotFound)
     ) {
         return Error::ValidatorNotFound { pubkey };
+    }
+
+    if matches!(
+        error.downcast_ref::<KeymanagerError>(),
+        Some(KeymanagerError::ZeroFeeRecipient)
+    ) {
+        return Error::InvalidFeeRecipient(error);
     }
 
     if matches!(
@@ -1074,6 +1084,16 @@ mod tests {
         let actual_json = serde_json::to_value(error.body())?;
         assert_eq!(actual_json, expected_json);
         Ok(())
+    }
+
+    #[test]
+    fn zero_fee_recipient_is_a_bad_request() {
+        let error = proposer_config_error(
+            PublicKeyBytes::default(),
+            KeymanagerError::ZeroFeeRecipient.into(),
+        );
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
