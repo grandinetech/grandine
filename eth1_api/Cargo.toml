@@ -30,6 +30,7 @@ jwt-simple = { workspace = true }
 logging = { workspace = true }
 memoffset = { workspace = true }
 panics = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true }
 reqwest = { workspace = true }
 scc = { workspace = true }

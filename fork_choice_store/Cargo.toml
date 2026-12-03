@@ -27,6 +27,7 @@ kzg_utils = { workspace = true }
 logging = { workspace = true }
 parking_lot = { workspace = true }
 pq_prover = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true }
 pubkey_cache = { workspace = true }
 scc = { workspace = true }

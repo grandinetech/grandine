@@ -12,7 +12,7 @@ use ssz::H256;
 use types::{
     combined::{SignedBeaconBlock, SignedExecutionPayloadEnvelope},
     preset::Preset,
-    traits::{BeaconBlock as _, SignedBeaconBlock as _},
+    traits::{BeaconBlock as _, ExecutionPayloadEnvelope, SignedBeaconBlock as _},
 };
 
 use crate::{
@@ -23,6 +23,7 @@ use crate::{
 const RECEIVED: &str = "eth.cl.object_received";
 const PUBLISHED: &str = "eth.cl.object_published";
 const PROCESSED: &str = "eth.cl.object_processed";
+const STAGE: &str = "eth.cl.object_stage";
 
 const DEDUP_SLOTS: u64 = 64;
 const MAX_TRACKED_RECEIPTS: usize = 4096;
@@ -119,13 +120,43 @@ impl<P: Preset> From<&SignedBeaconBlock<P>> for ClObject {
 
 impl<P: Preset> From<&SignedExecutionPayloadEnvelope<P>> for ClObject {
     fn from(envelope: &SignedExecutionPayloadEnvelope<P>) -> Self {
+        Self::from(envelope.message())
+    }
+}
+
+impl<P: Preset> From<&dyn ExecutionPayloadEnvelope<P>> for ClObject {
+    fn from(envelope: &dyn ExecutionPayloadEnvelope<P>) -> Self {
         Self::Envelope {
             slot: envelope.slot(),
             beacon_block_root: envelope.block_root(),
             builder_index: envelope.builder_index(),
-            execution_block_hash: envelope.execution_payload().block_hash,
+            execution_block_hash: envelope.block_hash(),
         }
     }
+}
+
+/// The work that owns a native stage result.
+pub enum StageSource {
+    /// A gossip delivery, by message ID.
+    Gossip(Vec<u8>),
+    /// A network or API path without receipts.
+    Remote,
+    /// Produced by this node.
+    Local,
+    /// Loaded from storage. Its original timing is unknown, so no result is emitted.
+    Replay,
+}
+
+/// The logical `engine_newPayload` result, before it is mapped to a fork-choice status.
+#[derive(Clone, Copy)]
+pub enum ExecutionResult {
+    Valid,
+    Invalid,
+    InvalidBlockHash,
+    Syncing,
+    Accepted,
+    RpcError,
+    Timeout,
 }
 
 /// How the mutator disposed of a validation attempt's result.
@@ -164,6 +195,21 @@ struct Receipt {
     id: String,
     kind: ObjectKind,
     topic: String,
+    attempt: Option<String>,
+}
+
+// References of a stage result to the gossip message, receipt and attempt that own it.
+struct Refs {
+    message: Result<(String, Vec<u8>), &'static str>,
+    receipt: Result<String, &'static str>,
+    attempt: Result<String, &'static str>,
+}
+
+struct PendingExecution {
+    object: ClObject,
+    refs: Refs,
+    // Slot of the request.
+    slot: u64,
 }
 
 struct Attempt {
@@ -184,6 +230,8 @@ pub struct State {
     receipt_order: VecDeque<(Vec<u8>, u64)>,
     attempts: HashMap<Vec<u8>, Attempt>,
     handoffs: VecDeque<(usize, Point, PublicationRole)>,
+    executions: HashMap<(H256, H256), PendingExecution>,
+    available: VecDeque<(H256, H256, u64)>,
 }
 
 impl State {
@@ -207,6 +255,87 @@ impl State {
         }
 
         evicted
+    }
+
+    fn refs(&self, source: &StageSource) -> Option<Refs> {
+        let refs = match source {
+            StageSource::Gossip(message_id) => match self.receipts.get(message_id) {
+                Some(receipt) => Refs {
+                    message: Ok((receipt.topic.clone(), message_id.clone())),
+                    receipt: Ok(receipt.id.clone()),
+                    attempt: receipt.attempt.clone().ok_or("not_exposed"),
+                },
+                None => Refs {
+                    message: Err("not_exposed"),
+                    receipt: Err("not_exposed"),
+                    attempt: Err("not_exposed"),
+                },
+            },
+            StageSource::Remote => Refs {
+                message: Err("not_applicable"),
+                receipt: Err("not_exposed"),
+                attempt: Err("not_exposed"),
+            },
+            StageSource::Local => Refs {
+                message: Err("not_applicable"),
+                receipt: Err("not_applicable"),
+                attempt: Err("not_applicable"),
+            },
+            StageSource::Replay => return None,
+        };
+
+        Some(refs)
+    }
+
+    // Retires pending newPayload correlations older than the deduplication window or beyond the
+    // cap shared with receipts.
+    fn retire_executions(&mut self, slot: u64) -> u64 {
+        self.executions
+            .retain(|_, pending| slot.saturating_sub(pending.slot) < DEDUP_SLOTS);
+
+        let mut evicted = 0;
+
+        while self.executions.len() >= MAX_TRACKED_RECEIPTS {
+            let oldest = self
+                .executions
+                .iter()
+                .min_by_key(|(_, pending)| pending.slot)
+                .map(|(key, _)| *key);
+
+            let Some(oldest) = oldest else {
+                break;
+            };
+
+            self.executions.remove(&oldest);
+            evicted += 1;
+        }
+
+        evicted
+    }
+
+    // Returns whether availability of this envelope was already reported.
+    fn note_available(&mut self, root: H256, hash: H256, now: u64) -> bool {
+        while let Some((_, _, available_slot)) = self.available.front() {
+            if now.saturating_sub(*available_slot) < DEDUP_SLOTS
+                && self.available.len() < MAX_TRACKED_RECEIPTS
+            {
+                break;
+            }
+
+            self.available.pop_front();
+        }
+
+        if self
+            .available
+            .iter()
+            .any(|(known_root, known_hash, _)| *known_root == root && *known_hash == hash)
+        {
+            return true;
+        }
+
+        self.available.push_back((root, hash, now));
+
+        false
     }
 
     // Removes attempts admitted at least `timeout_ns` before `now_mono_ns`.
@@ -314,7 +443,22 @@ fn coverage(kind: ObjectKind) -> Value {
             "not_applicable",
             "Envelope-only stage: blocks carry no execution payload after Gloas.",
         ),
-        ObjectKind::Envelope => hook("not_exposed", description),
+        ObjectKind::Envelope => hook("available", description),
+    };
+
+    let import = match kind {
+        ObjectKind::Block => {
+            "fork_choice_control::Mutator::accept_block, after Store::apply_block and the store \
+             snapshot update that makes the block visible to other components, before events and \
+             retries of delayed objects; an apply_block error is reported as error. All sources \
+             except blocks loaded from storage at startup and back-synced blocks, which are \
+             stored without a fork choice import."
+        }
+        ObjectKind::Envelope => {
+            "fork_choice_control::Mutator::accept_execution_payload_envelope, after \
+             Store::apply_execution_payload_envelope and the store snapshot update, before \
+             forkchoiceUpdated and retries of delayed objects. All sources."
+        }
     };
 
     Value::Map(vec![
@@ -371,17 +515,29 @@ fn coverage(kind: ObjectKind) -> Value {
                          deliveries are tracked.",
                     ),
                 ),
-                (
-                    "import",
-                    hook("not_exposed", "Import is not instrumented yet."),
-                ),
+                ("import", hook("available", import)),
                 (
                     "payload_available",
-                    envelope_stage("Data availability is not instrumented yet."),
+                    envelope_stage(
+                        "fork_choice_store::Store::validate_execution_payload_envelope_with_state, \
+                         after the custody data column check and every CL check of the envelope \
+                         (state, signature, block hash) pass, just before engine_newPayload is \
+                         requested; the interval includes signature verification. Runs on every \
+                         validation attempt, including the retry after the last column arrives; \
+                         the first success per envelope is reported. Not gated by the execution \
+                         layer. Missing data never fails: the envelope waits, and one pruned while \
+                         waiting has no result. No result outside the data availability window or \
+                         for envelopes loaded from storage.",
+                    ),
                 ),
                 (
                     "execution_validation",
-                    envelope_stage("Execution layer results are not instrumented yet."),
+                    envelope_stage(
+                        "eth1_api::ExecutionService, when engine_newPayload returns, before the \
+                         status is passed to fork choice. Requests are issued during envelope \
+                         validation and joined to the envelope by beacon block root; transport \
+                         errors are rpc_error. Every request yields a result.",
+                    ),
                 ),
             ]),
         ),
@@ -425,6 +581,7 @@ pub fn object_received(kind: ObjectKind, topic: &str, message_id: &[u8]) {
                 id: id.clone(),
                 kind,
                 topic: topic.to_owned(),
+                attempt: None,
             },
         );
         state.receipt_order.push_back((message_id.to_vec(), slot));
@@ -571,14 +728,18 @@ pub fn object_admitted(message_id: &[u8], object: ClObject) {
         let mut state = telemetry.cl_state();
 
         // Attempts without a tracked receipt cannot be joined to one.
-        let Some(receipt) = state.receipts.get(message_id) else {
+        let Some(receipt) = state.receipts.get_mut(message_id) else {
             drop(state);
             emit_expired(telemetry, expired);
             return;
         };
 
+        let id = telemetry.new_id("attempt");
+
+        receipt.attempt = Some(id.clone());
+
         let attempt = Attempt {
-            id: telemetry.new_id("attempt"),
+            id,
             receipt: receipt.id.clone(),
             kind: receipt.kind,
             topic: receipt.topic.clone(),
@@ -693,6 +854,7 @@ fn emit_expired(telemetry: &Telemetry, expired: Vec<(Vec<u8>, Attempt)>) {
             unix_ns: attempt.admitted.unix_ns.saturating_add(offset),
             mono_ns: attempt.admitted.mono_ns.saturating_add(offset),
         };
+
         emit_processed(
             telemetry,
             &message_id,
@@ -755,6 +917,210 @@ fn emit_processed(
     telemetry.emit(PROCESSED, terminal, data, error_type);
 }
 
+/// Records the result of importing a block or envelope into the fork choice store.
+pub fn object_imported(
+    object: ClObject,
+    block_root: Option<H256>,
+    source: &StageSource,
+    imported: bool,
+) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let observed = telemetry.now();
+
+    let Some(refs) = telemetry.cl_state().refs(source) else {
+        return;
+    };
+
+    let (outcome, reason) = if imported {
+        ("success", "none")
+    } else {
+        ("error", "other")
+    };
+
+    emit_stage(
+        telemetry,
+        (&object, block_root),
+        refs,
+        "import",
+        observed,
+        (outcome, reason),
+    );
+}
+
+/// Records that an envelope's required data columns are available.
+pub fn object_data_available(object: ClObject, source: &StageSource) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let ClObject::Envelope {
+        beacon_block_root,
+        execution_block_hash,
+        ..
+    } = object
+    else {
+        return;
+    };
+
+    let observed = telemetry.now();
+    let now = current_slot(telemetry, observed);
+
+    let refs = {
+        let mut state = telemetry.cl_state();
+
+        if state.note_available(beacon_block_root, execution_block_hash, now) {
+            return;
+        }
+
+        state.refs(source)
+    };
+
+    let Some(refs) = refs else {
+        return;
+    };
+
+    emit_stage(
+        telemetry,
+        (&object, None),
+        refs,
+        "data_availability",
+        observed,
+        ("success", "none"),
+    );
+}
+
+/// Remembers an envelope whose payload is being sent to the execution layer, so that
+/// [`object_execution_result`] can identify it.
+pub fn object_execution_requested(object: ClObject, source: &StageSource) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let ClObject::Envelope {
+        beacon_block_root,
+        execution_block_hash,
+        ..
+    } = object
+    else {
+        return;
+    };
+
+    let slot = current_slot(telemetry, telemetry.now());
+
+    let evicted = {
+        let mut state = telemetry.cl_state();
+
+        let Some(refs) = state.refs(source) else {
+            return;
+        };
+
+        let evicted = state.retire_executions(slot);
+
+        state.executions.insert(
+            (beacon_block_root, execution_block_hash),
+            PendingExecution { object, refs, slot },
+        );
+
+        evicted
+    };
+
+    if evicted > 0 {
+        telemetry
+            .exporter
+            .health
+            .summary_evictions
+            .with_label_values(&[STAGE])
+            .inc_by(evicted);
+    }
+}
+
+/// Records the `engine_newPayload` result for a payload sent by [`object_execution_requested`].
+/// Payloads of blocks and of untracked envelopes are ignored.
+pub fn object_execution_result(
+    beacon_block_root: H256,
+    execution_block_hash: H256,
+    result: ExecutionResult,
+) {
+    let Some(telemetry) = crate::cl() else {
+        return;
+    };
+
+    let observed = telemetry.now();
+
+    let Some(PendingExecution { object, refs, .. }) = telemetry
+        .cl_state()
+        .executions
+        .remove(&(beacon_block_root, execution_block_hash))
+    else {
+        return;
+    };
+
+    let outcome = match result {
+        ExecutionResult::Valid => ("valid", "none"),
+        ExecutionResult::Invalid => ("invalid", "invalid_object"),
+        ExecutionResult::InvalidBlockHash => ("invalid", "invalid_block_hash"),
+        ExecutionResult::Syncing => ("syncing", "none"),
+        ExecutionResult::Accepted => ("accepted", "none"),
+        ExecutionResult::RpcError => ("error", "rpc_error"),
+        ExecutionResult::Timeout => ("error", "timeout"),
+    };
+
+    emit_stage(
+        telemetry,
+        (&object, None),
+        refs,
+        "execution",
+        observed,
+        outcome,
+    );
+}
+
+fn emit_stage(
+    telemetry: &Telemetry,
+    (object, block_root): (&ClObject, Option<H256>),
+    refs: Refs,
+    stage: &'static str,
+    observed: Point,
+    (outcome, reason): (&'static str, &'static str),
+) {
+    let Refs {
+        message: message_ref,
+        receipt,
+        attempt,
+    } = refs;
+
+    let reference = |link: Result<String, &'static str>| match link {
+        Ok(id) => telemetry.reference(&id),
+        Err(missing) => Value::missing(missing),
+    };
+
+    let data = vec![
+        ("stage_id", telemetry.reference(&telemetry.new_id("stage"))),
+        ("object_kind", object.kind().name().into()),
+        ("object", object.value_with_root(block_root)),
+        (
+            "message",
+            match message_ref {
+                Ok((topic, message_id)) => message(&topic, &message_id),
+                Err(missing) => Value::missing(missing),
+            },
+        ),
+        ("related_receipt", reference(receipt)),
+        ("related_attempt", reference(attempt)),
+        ("stage", stage.into()),
+        ("observed", telemetry.point(observed)),
+        ("outcome", outcome.into()),
+        ("reason", reason.into()),
+    ];
+
+    let error_type = matches!(outcome, "invalid" | "error" | "cancelled").then_some(reason);
+
+    telemetry.emit(STAGE, observed, data, error_type);
+}
+
 fn current_slot(telemetry: &Telemetry, point: Point) -> u64 {
     telemetry
         .schedule
@@ -775,6 +1141,7 @@ mod tests {
             id: String::new(),
             kind: ObjectKind::Block,
             topic: String::new(),
+            attempt: None,
         }
     }
 

@@ -59,7 +59,7 @@ const ENGINE_FORKCHOICE_UPDATED_TIMEOUT: Duration = Duration::from_secs(8);
 const ENGINE_GET_BLOBS_TIMEOUT: Duration = Duration::from_secs(2);
 const ENGINE_GET_PAYLOAD_BODIES_TIMEOUT: Duration = Duration::from_secs(10);
 const ENGINE_GET_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(1);
-const ENGINE_NEW_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(8);
+pub const ENGINE_NEW_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[expect(clippy::struct_field_names)]
 pub struct Eth1Api {

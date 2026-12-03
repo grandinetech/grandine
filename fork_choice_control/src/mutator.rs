@@ -2587,6 +2587,7 @@ where
                     );
                 }
 
+                let stage_source = origin.stage_source();
                 let (gossip_id, sender) = origin.split();
 
                 if let Some(gossip_id) = gossip_id {
@@ -2598,7 +2599,12 @@ where
                     Ok(ValidationOutcome::Accept),
                 );
 
-                self.accept_execution_payload_envelope(&wait_group, envelope, seen_before_deadline);
+                self.accept_execution_payload_envelope(
+                    &wait_group,
+                    envelope,
+                    seen_before_deadline,
+                    &stage_source,
+                );
 
                 if should_generate_event
                     && let Some(chain_link) = self.store.chain_link(beacon_block_root)
@@ -3748,7 +3754,16 @@ where
         let is_post_gloas = chain_link.is_post_gloas();
         let is_valid = chain_link.is_valid();
         let post_state = chain_link.state.clone();
-        let changes = self.store_mut().apply_block(chain_link)?;
+        let stage_source = origin.stage_source();
+
+        let changes = self.store_mut().apply_block(chain_link).inspect_err(|_| {
+            pq_telemetry::object_imported(
+                block.as_ref().into(),
+                Some(block_root),
+                &stage_source,
+                false,
+            );
+        })?;
 
         // Verify the deposit signatures now, a block at a time.
         // The Gloas fork transition would otherwise verify the whole queue at once.
@@ -3977,6 +3992,8 @@ where
         // inconsistent state.
         self.update_store_snapshot();
 
+        pq_telemetry::object_imported(block.as_ref().into(), Some(block_root), &stage_source, true);
+
         // Pre-Gloas, do not send API events about optimistic blocks.
         // Clients treat all head events as non-optimistic.
         // Post-Gloas they go out regardless, flagged like head events.
@@ -4120,14 +4137,18 @@ where
         wait_group: &W,
         envelope: Arc<impl traits::SignedExecutionPayloadEnvelope<P>>,
         is_before_deadline: bool,
+        stage_source: &pq_telemetry::StageSource,
     ) {
         let beacon_block_root = envelope.message().block_root();
         let execution_block_hash = envelope.message().block_hash();
+        let stage_object = envelope.message().into();
 
         self.store_mut()
             .apply_execution_payload_envelope(envelope, is_before_deadline);
 
         self.update_store_snapshot();
+
+        pq_telemetry::object_imported(stage_object, None, stage_source, true);
 
         // `notify_new_payload` is called during the envelope validation, so the payload status
         // may arrive before the payload is even handled in the mutator

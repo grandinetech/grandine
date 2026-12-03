@@ -31,8 +31,10 @@ pub use crate::aggregates::{
 };
 pub use crate::{
     cl::{
-        ClObject, Disposition, ObjectKind, PublicationRole, PublishResult, object_admitted,
-        object_handoff, object_processed, object_published, object_received, object_validated,
+        ClObject, Disposition, ExecutionResult, ObjectKind, PublicationRole, PublishResult,
+        StageSource, object_admitted, object_data_available, object_execution_requested,
+        object_execution_result, object_handoff, object_imported, object_processed,
+        object_published, object_received, object_validated,
     },
     duties::{
         CommitteeDutyInfo, CommitteeDutyOutcome, block_published, committee_collection_closed,

@@ -372,6 +372,18 @@ impl BlockOrigin {
     }
 
     #[must_use]
+    pub fn stage_source(&self) -> pq_telemetry::StageSource {
+        match self {
+            Self::Gossip(gossip_id) => {
+                pq_telemetry::StageSource::Gossip(gossip_id.message_id.0.clone())
+            }
+            Self::Requested(_) | Self::Api(_) => pq_telemetry::StageSource::Remote,
+            Self::Own | Self::Test(_) => pq_telemetry::StageSource::Local,
+            Self::Persisted => pq_telemetry::StageSource::Replay,
+        }
+    }
+
+    #[must_use]
     pub const fn peer_id(&self) -> Option<PeerId> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id.source),
@@ -1340,6 +1352,17 @@ impl ExecutionPayloadEnvelopeOrigin {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id),
             Self::BackSync | Self::Requested(_) | Self::Own | Self::Api(_) | Self::Test(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn stage_source(&self) -> pq_telemetry::StageSource {
+        match self {
+            Self::Gossip(gossip_id) => {
+                pq_telemetry::StageSource::Gossip(gossip_id.message_id.0.clone())
+            }
+            Self::BackSync | Self::Requested(_) | Self::Api(_) => pq_telemetry::StageSource::Remote,
+            Self::Own | Self::Test(_) => pq_telemetry::StageSource::Local,
         }
     }
 

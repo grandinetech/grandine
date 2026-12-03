@@ -4762,9 +4762,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > Check if blob data is available
         // > If not, this payload MAY be queued and subsequently considered when blob data becomes available
-        if self.should_check_data_availability_at_slot(slot)
-            && !self.indices_of_missing_data_columns(&block).is_empty()
-        {
+        let data_checked = self.should_check_data_availability_at_slot(slot);
+
+        if data_checked && !self.indices_of_missing_data_columns(&block).is_empty() {
             return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
                 envelope,
                 block.clone_arc(),
@@ -4931,6 +4931,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     .execution_requests()
                     .payload_params(versioned_hashes, parent_beacon_block_root),
             );
+
+            let stage_source = origin.stage_source();
+
+            if data_checked {
+                pq_telemetry::object_data_available(envelope.message().into(), &stage_source);
+            }
+
+            pq_telemetry::object_execution_requested(envelope.message().into(), &stage_source);
 
             // TODO(Gloas): review envelope validation for HTTP API
             execution_engine.notify_new_payload(

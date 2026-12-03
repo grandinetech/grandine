@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use anyhow::Result;
 use dedicated_executor::DedicatedExecutor;
@@ -6,6 +6,7 @@ use derive_more::Constructor;
 use either::Either;
 use execution_engine::{
     ExecutionServiceMessage, ForkChoiceUpdatedResponse, PayloadAttributes, PayloadStatusV1,
+    PayloadValidationStatus,
 };
 use fork_choice_control::Wait;
 use futures::{
@@ -22,7 +23,9 @@ use types::{
 };
 
 use crate::{
-    eth1_api::Eth1Api, messages::Eth1ApiToBlobFetcher, misc::ApiController,
+    eth1_api::{ENGINE_NEW_PAYLOAD_TIMEOUT, Eth1Api},
+    messages::Eth1ApiToBlobFetcher,
+    misc::ApiController,
     spawn_exchange_capabilities_and_versions_task,
 };
 
@@ -117,9 +120,40 @@ impl<P: Preset, W: Wait> ExecutionService<P, W> {
                     params,
                     sender,
                 } => {
+                    let requested_at = Instant::now();
+
                     let response = self
                         .notify_new_payload(beacon_block_root, *payload.clone(), params)
                         .await;
+
+                    pq_telemetry::object_execution_result(
+                        beacon_block_root,
+                        payload.block_hash(),
+                        match &response {
+                            Ok(payload_status) => match payload_status.status {
+                                PayloadValidationStatus::Valid => {
+                                    pq_telemetry::ExecutionResult::Valid
+                                }
+                                PayloadValidationStatus::Invalid => {
+                                    pq_telemetry::ExecutionResult::Invalid
+                                }
+                                PayloadValidationStatus::InvalidBlockHash => {
+                                    pq_telemetry::ExecutionResult::InvalidBlockHash
+                                }
+                                PayloadValidationStatus::Syncing => {
+                                    pq_telemetry::ExecutionResult::Syncing
+                                }
+                                PayloadValidationStatus::Accepted => {
+                                    pq_telemetry::ExecutionResult::Accepted
+                                }
+                            },
+                            // The transport error is not kept, so a timeout is told by duration.
+                            Err(_) if requested_at.elapsed() >= ENGINE_NEW_PAYLOAD_TIMEOUT => {
+                                pq_telemetry::ExecutionResult::Timeout
+                            }
+                            Err(_) => pq_telemetry::ExecutionResult::RpcError,
+                        },
+                    );
 
                     match &response {
                         Ok(payload_status) => {

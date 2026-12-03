@@ -265,6 +265,8 @@ impl Health {
             "pq.duty_completed",
             "pq.aggregate_traffic",
             "eth.cl.object_received",
+            "eth.cl.object_processed",
+            "eth.cl.object_stage",
         ] {
             health.summary_evictions.with_label_values(&[event]);
         }
