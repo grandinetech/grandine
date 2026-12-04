@@ -35,6 +35,7 @@ lru = { workspace = true }
 memoffset = { workspace = true }
 nonzero_ext = { workspace = true }
 panics = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true }
 pubkey_cache = { workspace = true, optional = true }
 reqwest = { workspace = true }

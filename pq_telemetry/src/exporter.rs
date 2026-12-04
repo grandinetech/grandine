@@ -34,7 +34,7 @@ const DEFAULT_ENDPOINT: &str = "http://localhost:4317";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SERVICE_NAME: &str = "grandine-bn";
 
-pub const EVENTS: [&str; 9] = [
+pub const EVENTS: [&str; 14] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
@@ -44,6 +44,11 @@ pub const EVENTS: [&str; 9] = [
     "pq.duty_scheduled",
     "pq.duty_completed",
     "pq.aggregate_traffic",
+    "eth.cl.context",
+    "eth.cl.object_received",
+    "eth.cl.object_published",
+    "eth.cl.object_processed",
+    "eth.cl.object_stage",
 ];
 
 const DROP_REASONS: [&str; 4] = [
@@ -259,6 +264,9 @@ impl Health {
             "pq.aggregate_processed",
             "pq.duty_completed",
             "pq.aggregate_traffic",
+            "eth.cl.object_received",
+            "eth.cl.object_processed",
+            "eth.cl.object_stage",
         ] {
             health.summary_evictions.with_label_values(&[event]);
         }

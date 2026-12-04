@@ -2158,8 +2158,8 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
 
     config.report();
 
-    if config.pq_telemetry_events {
-        pq_telemetry::init()?;
+    if let Some(families) = config.telemetry_events {
+        pq_telemetry::init(families)?;
     }
 
     if let Some(node) = config.beacon_node_config() {

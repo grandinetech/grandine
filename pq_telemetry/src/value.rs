@@ -78,3 +78,11 @@ pub fn key_value(key: String, value: Value) -> KeyValue {
 pub fn hex(bytes: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(bytes))
 }
+
+/// The gossip message identity: full topic and message ID.
+pub fn message(topic: &str, message_id: &[u8]) -> Value {
+    Value::Map(vec![
+        ("topic", topic.into()),
+        ("gossip_id", hex(message_id).into()),
+    ])
+}

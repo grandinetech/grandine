@@ -15,8 +15,8 @@ use types::{
 use xmss::SIGNATURE_SIZE;
 
 use crate::{
-    Point, TELEMETRY, Telemetry, duties,
-    value::{Value, hex},
+    Point, Telemetry, duties,
+    value::{Value, hex, message},
 };
 
 const OFFSET: usize = BYTES_PER_LENGTH_OFFSET.get();
@@ -168,19 +168,12 @@ impl Metadata {
     }
 }
 
-fn message(topic: &str, message_id: &[u8]) -> Value {
-    Value::Map(vec![
-        ("topic", topic.into()),
-        ("gossip_id", hex(message_id).into()),
-    ])
-}
-
 pub fn aggregate_received<P: Preset>(
     message_id: &[u8],
     topic: &str,
     aggregate_and_proof: &SignedAggregateAndProof<P>,
 ) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -258,7 +251,7 @@ pub fn aggregate_proof_verified(message_id: &[u8], verify_ns: u64) {
 
 /// Called before the verdict, so the summary waits for the pool.
 pub fn aggregate_sent_to_pool(message_id: &[u8]) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -291,12 +284,12 @@ pub fn aggregate_verdict(message_id: &[u8], verdict: Verdict) {
 pub struct AggregateKey(ContentKey);
 
 pub fn aggregate_key<P: Preset>(attestation: &Attestation<P>) -> Option<AggregateKey> {
-    TELEMETRY.get()?;
+    crate::pq()?;
     Some(AggregateKey(Metadata::from_attestation(attestation).key()))
 }
 
 pub fn aggregate_pool_result(key: Option<AggregateKey>, outcome: PoolOutcome) {
-    let (Some(telemetry), Some(AggregateKey(key))) = (TELEMETRY.get(), key) else {
+    let (Some(telemetry), Some(AggregateKey(key))) = (crate::pq(), key) else {
         return;
     };
 
@@ -312,7 +305,7 @@ pub fn aggregate_pool_result(key: Option<AggregateKey>, outcome: PoolOutcome) {
 }
 
 fn update(message_id: &[u8], change: impl FnOnce(&mut Attempt, Point)) {
-    if let Some(telemetry) = TELEMETRY.get() {
+    if let Some(telemetry) = crate::pq() {
         update_with(telemetry, message_id, telemetry.now(), change);
     }
 }
@@ -485,7 +478,7 @@ pub fn aggregate_published<P: Preset>(
     requested: Point,
     result: Result<&[u8], PublishFailure>,
 ) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 

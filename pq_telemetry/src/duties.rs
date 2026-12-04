@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use ssz::H256;
 
 use crate::{
-    Point, TELEMETRY, Telemetry,
+    Point, Telemetry,
     value::{Value, hex},
 };
 
@@ -127,7 +127,7 @@ pub struct CommitteeDutyInfo {
 }
 
 pub fn committee_duty_scheduled(info: CommitteeDutyInfo) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -197,7 +197,7 @@ pub fn committee_duty_scheduled(info: CommitteeDutyInfo) {
 
 /// Signatures for the aggregator at `position` stopped being collected.
 pub fn committee_collection_closed(slot: u64, committee_index: u64, position: u32) {
-    if let Some(telemetry) = TELEMETRY.get() {
+    if let Some(telemetry) = crate::pq() {
         let now = telemetry.now();
 
         telemetry
@@ -224,7 +224,7 @@ pub fn committee_duty_ended(
     aggregator_index: u64,
     outcome: CommitteeDutyOutcome,
 ) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -314,7 +314,7 @@ fn complete_committee_duty(
 }
 
 pub fn proposal_duty_scheduled(slot: u64, proposer_index: u64) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -369,7 +369,7 @@ pub fn proposal_selected(
     attestation_records: usize,
     claims_by_slot: Vec<(u64, u64)>,
 ) {
-    let (Some(telemetry), Some(time)) = (TELEMETRY.get(), selection_time) else {
+    let (Some(telemetry), Some(time)) = (crate::pq(), selection_time) else {
         return;
     };
 
@@ -386,7 +386,7 @@ pub fn proposal_selected(
 
 /// Ends a proposal duty at the libp2p publication of its block.
 pub fn block_published(slot: u64, proposer_index: u64, requested: Point, accepted: bool) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 

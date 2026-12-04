@@ -1034,6 +1034,10 @@ where
         block: Arc<SignedBeaconBlock<P>>,
         origin: BlockOrigin,
     ) {
+        if let Some(gossip_id) = origin.gossip_id_ref() {
+            pq_telemetry::object_admitted(&gossip_id.message_id.0, block.as_ref().into());
+        }
+
         self.spawn(BlockTask {
             store_snapshot: self.owned_store_snapshot(),
             block_processor: self.block_processor.clone_arc(),
@@ -1053,6 +1057,13 @@ where
         execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
         origin: ExecutionPayloadEnvelopeOrigin,
     ) {
+        if let Some(gossip_id) = origin.gossip_id_ref() {
+            pq_telemetry::object_admitted(
+                &gossip_id.message_id.0,
+                execution_payload_envelope.as_ref().into(),
+            );
+        }
+
         let store_snapshot = self.owned_store_snapshot();
 
         // Use the arrival time, not the store tick.

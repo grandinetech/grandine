@@ -1,6 +1,6 @@
-//! PQ measurement events (<https://github.com/ethDreamer/pq-measurement-spec>), exported as OTLP
-//! logs in the `eth.telemetry/0.4` envelope. `--telemetry-events=pq` turns them on; until
-//! [`init`] runs, every hook returns at once.
+//! PQ and CL measurement events (<https://github.com/ethDreamer/pq-measurement-spec>), exported as
+//! OTLP logs in the `eth.telemetry/0.4` envelope. `--telemetry-events=pq,cl` turns them on; hooks
+//! of an unselected family return at once.
 //!
 //! Measurement-only, for PQ devnets.
 
@@ -30,6 +30,12 @@ pub use crate::aggregates::{
     aggregate_sent_to_pool, aggregate_validation_started, aggregate_verdict,
 };
 pub use crate::{
+    cl::{
+        ClObject, Disposition, ExecutionResult, ObjectKind, PublicationRole, PublishResult,
+        StageSource, object_admitted, object_data_available, object_execution_requested,
+        object_execution_result, object_handoff, object_imported, object_processed,
+        object_published, object_received, object_validated,
+    },
     duties::{
         CommitteeDutyInfo, CommitteeDutyOutcome, block_published, committee_collection_closed,
         committee_duty_ended, committee_duty_scheduled, proposal_duty_scheduled, proposal_selected,
@@ -45,6 +51,7 @@ pub use crate::{
 };
 
 mod aggregates;
+mod cl;
 mod duties;
 mod exporter;
 mod operations;
@@ -56,13 +63,19 @@ const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
 /// The measurement spec revision these events follow.
 const INSTRUMENTATION_REVISION: &str = "grandine pq_telemetry, pq-measurement-spec@3b9eb6b";
 
+const GOSSIP_ID_RULE: &str = "eth2 altair: sha256(MESSAGE_DOMAIN_VALID_SNAPPY || \
+                              uint64_le(len(topic)) || topic || snappy-decompressed data)[:20]";
+
 const SEVERITY_INFO: i32 = 9;
 
 static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
 
 struct Telemetry {
+    pq: bool,
+    cl: bool,
     process_id: String,
     context_id: String,
+    cl_context_id: String,
     origin: Instant,
     node_id: String,
     next_seq: AtomicU64,
@@ -71,6 +84,7 @@ struct Telemetry {
     aggregates: Mutex<aggregates::State>,
     duties: Mutex<duties::State>,
     traffic: OnceLock<Mutex<traffic::State>>,
+    cl_state: Mutex<cl::State>,
     // Genesis and slot duration in nanoseconds, known once the context is emitted.
     schedule: OnceLock<(u128, u128)>,
 }
@@ -82,14 +96,22 @@ pub struct Point {
     mono_ns: u128,
 }
 
-/// Parses `--telemetry-events`, returning whether it selects `pq`.
-pub fn parse_selectors(selectors: &str) -> Result<bool> {
-    let mut pq = false;
+/// Event families selected with `--telemetry-events`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Families {
+    pub pq: bool,
+    pub cl: bool,
+}
+
+/// Parses `--telemetry-events`.
+pub fn parse_selectors(selectors: &str) -> Result<Families> {
+    let mut families = Families::default();
 
     for selector in selectors.split(',') {
         match selector {
-            "pq" => pq = true,
-            "cl" | "bandwidth" => {
+            "pq" => families.pq = true,
+            "cl" => families.cl = true,
+            "bandwidth" => {
                 bail!("telemetry event family {selector:?} is not supported by Grandine")
             }
             "" => bail!("--telemetry-events has an empty selector"),
@@ -97,27 +119,33 @@ pub fn parse_selectors(selectors: &str) -> Result<bool> {
         }
     }
 
-    ensure!(pq, "--telemetry-events selects no event family");
+    ensure!(
+        families != Families::default(),
+        "--telemetry-events selects no event family",
+    );
 
-    Ok(pq)
+    Ok(families)
 }
 
-/// Starts exporting PQ measurement events with the standard `OTEL_*` configuration.
-pub fn init() -> Result<()> {
+/// Starts exporting the selected events with the standard `OTEL_*` configuration.
+pub fn init(families: Families) -> Result<()> {
     let config = Config::from_env()?;
     let process_id = Uuid::new_v4().to_string();
     let node_id = config.node_id.clone();
 
     info_with_peers!(
-        "exporting PQ telemetry events as {} (eth.node.id: {node_id}, service.instance.id: \
-         {process_id})",
+        "exporting telemetry events {families:?} as {} (eth.node.id: {node_id}, \
+         service.instance.id: {process_id})",
         config.service_name,
     );
 
     let exporter = Exporter::start(config, &process_id, INSTRUMENTATION_REVISION)?;
 
     let telemetry = Telemetry {
+        pq: families.pq,
+        cl: families.cl,
         context_id: format!("pq-{process_id}"),
+        cl_context_id: format!("cl-{process_id}"),
         process_id,
         origin: Instant::now(),
         node_id,
@@ -127,6 +155,7 @@ pub fn init() -> Result<()> {
         aggregates: Mutex::default(),
         duties: Mutex::default(),
         traffic: OnceLock::new(),
+        cl_state: Mutex::default(),
         schedule: OnceLock::new(),
     };
 
@@ -135,12 +164,21 @@ pub fn init() -> Result<()> {
         .map_err(|_| anyhow!("PQ telemetry is already running"))
 }
 
+/// Whether PQ events are selected.
 #[must_use]
 pub fn enabled() -> bool {
-    TELEMETRY.get().is_some()
+    pq().is_some()
 }
 
-/// The current time, if events are enabled.
+fn pq() -> Option<&'static Telemetry> {
+    TELEMETRY.get().filter(|telemetry| telemetry.pq)
+}
+
+fn cl() -> Option<&'static Telemetry> {
+    TELEMETRY.get().filter(|telemetry| telemetry.cl)
+}
+
+/// The current time, if any family is selected.
 #[must_use]
 pub fn now() -> Option<Point> {
     TELEMETRY.get().map(Telemetry::now)
@@ -173,6 +211,20 @@ pub fn emit_context(context: Context) {
         .schedule
         .set((genesis_ns, slot_duration.as_nanos()));
 
+    if telemetry.cl {
+        cl::emit_context(
+            telemetry,
+            genesis_validators_root,
+            genesis_time,
+            slot_duration,
+            client_commit,
+        );
+    }
+
+    if !telemetry.pq {
+        return;
+    }
+
     let node_id = telemetry.node_id.as_str();
 
     let data = vec![
@@ -184,12 +236,7 @@ pub fn emit_context(context: Context) {
         ("hardware_ref", format!("deployment/{node_id}").into()),
         ("metrics_node_ref", node_id.into()),
         ("schedule_ref", "grandine/pq-duty-schedule".into()),
-        (
-            "gossip_id_algorithm",
-            "eth2 altair: sha256(MESSAGE_DOMAIN_VALID_SNAPPY || uint64_le(len(topic)) || topic \
-             || snappy-decompressed data)[:20]"
-                .into(),
-        ),
+        ("gossip_id_algorithm", GOSSIP_ID_RULE.into()),
         ("instrumentation_revision", INSTRUMENTATION_REVISION.into()),
         ("hooks", hooks()),
         (
@@ -332,6 +379,10 @@ impl Telemetry {
         self.duties.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn cl_state(&self) -> MutexGuard<'_, cl::State> {
+        self.cl_state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn emit(
         &self,
         event: &'static str,
@@ -341,22 +392,25 @@ impl Telemetry {
     ) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
 
+        let (prefix, context_id) = if event.starts_with("eth.cl.") {
+            ("eth.cl.", self.cl_context_id.as_str())
+        } else {
+            ("pq.", self.context_id.as_str())
+        };
+
         let mut attributes = vec![
             key_value(
                 "eth.telemetry.schema_version".to_owned(),
                 SCHEMA_VERSION.into(),
             ),
             key_value("eth.telemetry.event_seq".to_owned(), seq.into()),
-            key_value(
-                "eth.telemetry.context_id".to_owned(),
-                self.context_id.as_str().into(),
-            ),
+            key_value("eth.telemetry.context_id".to_owned(), context_id.into()),
             key_value("eth.telemetry.mode".to_owned(), "production".into()),
         ];
 
         attributes.extend(
             data.into_iter()
-                .map(|(field, value)| key_value(format!("pq.{field}"), value)),
+                .map(|(field, value)| key_value(format!("{prefix}{field}"), value)),
         );
 
         if let Some(error_type) = error_type {
@@ -381,13 +435,27 @@ mod tests {
 
     #[test]
     fn selectors() -> Result<()> {
-        assert!(parse_selectors("pq")?);
-        assert!(parse_selectors("pq,pq")?);
+        let pq = Families {
+            pq: true,
+            cl: false,
+        };
+        let both = Families { pq: true, cl: true };
+
+        assert_eq!(parse_selectors("pq")?, pq);
+        assert_eq!(parse_selectors("pq,pq")?, pq);
+        assert_eq!(parse_selectors("cl,pq")?, both);
+        assert_eq!(
+            parse_selectors("cl")?,
+            Families {
+                pq: false,
+                cl: true
+            }
+        );
 
         parse_selectors("").expect_err("empty");
         parse_selectors("pq,").expect_err("empty item");
         parse_selectors("PQ").expect_err("case-sensitive");
-        parse_selectors("pq,cl").expect_err("unsupported family");
+        parse_selectors("pq,bandwidth").expect_err("unsupported family");
         parse_selectors("*").expect_err("wildcard");
 
         Ok(())

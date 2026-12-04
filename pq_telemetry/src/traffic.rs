@@ -7,7 +7,7 @@
 use core::mem;
 use std::sync::{Mutex, PoisonError};
 
-use crate::{Point, TELEMETRY, Telemetry, value::Value};
+use crate::{Point, Telemetry, value::Value};
 
 const EVENT: &str = "pq.aggregate_traffic";
 const BUCKETS: usize = 10;
@@ -161,7 +161,7 @@ impl State {
 /// Starts counting copies on `topics`, the aggregate topics of every PQ fork digest. Copies on
 /// other topics are ignored.
 pub fn aggregate_traffic_start(topics: Vec<String>) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -177,7 +177,7 @@ pub fn aggregate_traffic_start(topics: Vec<String>) {
 
 /// Counts one complete compressed payload copy, as reported by the gossipsub payload observer.
 pub fn aggregate_traffic_observed(direction: TrafficDirection, topic: &str, bytes: usize) {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
@@ -207,7 +207,7 @@ pub fn aggregate_traffic_observed(direction: TrafficDirection, topic: &str, byte
 
 /// Emits the windows that have closed. The network task calls this once a second.
 pub fn aggregate_traffic_tick() {
-    let Some(telemetry) = TELEMETRY.get() else {
+    let Some(telemetry) = crate::pq() else {
         return;
     };
 
