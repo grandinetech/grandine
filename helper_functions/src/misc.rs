@@ -34,7 +34,8 @@ use types::{
     nonstandard::{PartialValidator, Phase, StorageMode},
     phase0::{
         consts::{
-            BLS_WITHDRAWAL_PREFIX, ETH1_ADDRESS_WITHDRAWAL_PREFIX, GENESIS_EPOCH, GENESIS_SLOT,
+            BLS_WITHDRAWAL_PREFIX, ETH1_ADDRESS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH, GENESIS_EPOCH,
+            GENESIS_SLOT,
         },
         containers::{ForkData, SignedBeaconBlockHeader, SigningData},
         primitives::{
@@ -525,24 +526,44 @@ const COMMITTEE_COUNT_STAGE_EPOCHS: u64 = 8;
 // Set once at startup. Unset, PQ uses `MAX_COMMITTEES_PER_SLOT_PQ` and no rotation.
 static COMMITTEE_ROTATION: RwLock<Option<(u64, Vec<u64>)>> = RwLock::new(None);
 
-/// Sets `X_MAX_COMMITTEE_COUNT_PER_SLOT` and `X_COMMITTEE_COUNTS`, clamped to what
-/// `committee_bits` can hold.
-pub fn set_committee_rotation<P: Preset>(config: &Config) {
-    let cap = config
-        .x_max_committee_count_per_slot
-        .get()
-        .min(P::MaxCommitteesPerSlotPq::U64);
-
-    let counts = config
-        .x_committee_counts
-        .iter()
-        .map(|count| count.clamp(&1, &cap))
-        .copied()
-        .collect();
+/// Sets `X_MAX_COMMITTEE_COUNT_PER_SLOT` and `X_COMMITTEE_COUNTS`, rejecting values the spec
+/// forbids instead of repairing them.
+pub fn set_committee_rotation<P: Preset>(config: &Config) -> Result<()> {
+    let cap = validate_committee_rotation::<P>(config)?;
 
     *COMMITTEE_ROTATION
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = Some((cap, counts));
+        .unwrap_or_else(PoisonError::into_inner) = Some((cap, config.x_committee_counts.clone()));
+
+    Ok(())
+}
+
+fn validate_committee_rotation<P: Preset>(config: &Config) -> Result<u64> {
+    let max_count = config.x_max_committee_count_per_slot.get();
+    let counts = &config.x_committee_counts;
+
+    // Only PQ reads the cap, so configs that never reach PQ may keep the mainnet default.
+    ensure!(
+        config.pq_fork_epoch == FAR_FUTURE_EPOCH || max_count <= P::MaxCommitteesPerSlotPq::U64,
+        "X_MAX_COMMITTEE_COUNT_PER_SLOT {max_count} exceeds MAX_COMMITTEES_PER_SLOT_PQ {}",
+        P::MaxCommitteesPerSlotPq::U64,
+    );
+
+    let cap = max_count.min(P::MaxCommitteesPerSlotPq::U64);
+
+    ensure!(
+        counts
+            .iter()
+            .all(|count| count.is_power_of_two() && *count <= cap),
+        "X_COMMITTEE_COUNTS {counts:?} must hold powers of two no greater than {cap}",
+    );
+
+    ensure!(
+        counts.iter().all_unique(),
+        "X_COMMITTEE_COUNTS {counts:?} has duplicate entries",
+    );
+
+    Ok(cap)
 }
 
 /// [Modified in PQ] `get_committee_count_per_slot` with experimental committee rotation.
@@ -1155,6 +1176,41 @@ mod tests {
         assert_eq!(
             pq_committee_count::<Mainnet>(16, &[16, 8, 4, 2, 1], epoch, 64),
             expected,
+        );
+    }
+
+    #[test_case::test_case(16, &[16, 8, 4, 2, 1] => Some(16); "devnet schedule")]
+    #[test_case::test_case(16, &[] => Some(16);              "rotation disabled")]
+    #[test_case::test_case(4, &[2, 4] => Some(4);            "custom order")]
+    #[test_case::test_case(4, &[8] => None;                  "count above cap")]
+    #[test_case::test_case(16, &[3, 1] => None;              "not a power of two")]
+    #[test_case::test_case(16, &[0] => None;                 "zero")]
+    #[test_case::test_case(16, &[2, 2] => None;              "duplicate")]
+    fn committee_rotation_validation(max_count: u64, counts: &[u64]) -> Option<u64> {
+        let config = Config {
+            pq_fork_epoch: GENESIS_EPOCH,
+            x_max_committee_count_per_slot: NonZeroU64::new(max_count)
+                .expect("test cap is nonzero"),
+            x_committee_counts: counts.to_vec(),
+            ..Config::mainnet()
+        };
+
+        validate_committee_rotation::<Mainnet>(&config).ok()
+    }
+
+    #[test]
+    fn committee_rotation_rejects_cap_above_preset() {
+        let config = Config {
+            pq_fork_epoch: GENESIS_EPOCH,
+            x_committee_counts: vec![4, 2, 1],
+            ..Config::mainnet()
+        };
+
+        validate_committee_rotation::<Minimal>(&config).expect_err("cap 16 exceeds minimal");
+
+        assert_eq!(
+            validate_committee_rotation::<Minimal>(&Config::minimal()).ok(),
+            Some(4),
         );
     }
 

@@ -1655,7 +1655,7 @@ async fn run_beacon_node<P: Preset>(
     let validator_client = config.validator_client_config();
 
     install_pq_prover(&config.chain_config).await?;
-    misc::set_committee_rotation::<P>(&config.chain_config);
+    misc::set_committee_rotation::<P>(&config.chain_config)?;
 
     let (eth1_api_to_metrics_tx, eth1_api_to_metrics_rx) = config
         .metrics_config
