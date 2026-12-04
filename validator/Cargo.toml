@@ -44,6 +44,7 @@ mime = { workspace = true }
 once_cell = { workspace = true }
 operation_pools = { workspace = true }
 p2p = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }

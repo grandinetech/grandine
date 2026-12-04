@@ -954,6 +954,14 @@ fn shared_config(
     tracing_handle: Option<TracingHandle>,
     client: &Client,
 ) -> SharedConfig {
+    pq_telemetry::emit_context(pq_telemetry::Context {
+        network: config.chain_config.config_name.to_string(),
+        genesis_validators_root: genesis.genesis_validators_root,
+        genesis_time: genesis.genesis_time,
+        slot_duration: config.chain_config.slot_duration_ms,
+        client_commit: grandine_version::APPLICATION_COMMIT,
+    });
+
     let metrics_config = config.metrics_config.clone();
     let metrics = &metrics_config.metrics;
 
@@ -2149,6 +2157,10 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
     );
 
     config.report();
+
+    if config.pq_telemetry_events {
+        pq_telemetry::init()?;
+    }
 
     if let Some(node) = config.beacon_node_config() {
         PEER_LOG_METRICS.set_target_peer_count(node.network_config.target_peers);

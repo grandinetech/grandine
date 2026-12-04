@@ -142,6 +142,10 @@ impl<P: Preset, W: Wait> AttestationVerifier<P, W> {
                             aggregate_and_proof,
                             origin,
                         } => {
+                            if let Some(gossip_id) = origin.gossip_id_ref() {
+                                pq_telemetry::aggregate_queued(&gossip_id.message_id.0);
+                            }
+
                             self.aggregates.push(AggregateWithOrigin {
                                 aggregate: aggregate_and_proof,
                                 origin,
@@ -334,6 +338,11 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
             .into_par_iter()
             .map(|aggregate_wo| {
                 let AggregateWithOrigin { aggregate, origin } = aggregate_wo;
+
+                if let Some(gossip_id) = origin.gossip_id_ref() {
+                    pq_telemetry::aggregate_validation_started(&gossip_id.message_id.0);
+                }
+
                 snapshot.prevalidate_verifier_aggregate_and_proof(aggregate, origin)
             })
             .partition_map(|result| match result.result {
@@ -410,8 +419,10 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
 
         let mut messages = vec![];
 
+        let pq_backend = pq_telemetry::TimedVerifier::new(pq_prover::aggregate_backend());
+
         for aggregate in aggregates {
-            let VerifyAggregateAndProofResult { result, origin: _ } = aggregate;
+            let VerifyAggregateAndProofResult { result, origin } = aggregate;
 
             if let Ok(AggregateAndProofAction::Accept {
                 aggregate_and_proof,
@@ -419,12 +430,22 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
             }) = result
             {
                 if let Some(pq_aggregate_and_proof) = aggregate_and_proof.pq() {
-                    pq::verify_aggregate_and_proof(
+                    let verification = pq::verify_aggregate_and_proof(
                         config,
                         state,
                         pq_aggregate_and_proof,
-                        pq_prover::aggregate_backend(),
-                    )?;
+                        &pq_backend,
+                    );
+
+                    let verify_ns = pq_backend.take_verify_ns();
+
+                    if verify_ns > 0
+                        && let Some(gossip_id) = origin.gossip_id_ref()
+                    {
+                        pq_telemetry::aggregate_proof_verified(&gossip_id.message_id.0, verify_ns);
+                    }
+
+                    verification?;
 
                     continue;
                 }

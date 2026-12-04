@@ -983,6 +983,12 @@ struct TelemetryOptions {
     /// Optional OTLP service name.
     #[clap(long, requires("telemetry_metrics_url"), default_value_t = APPLICATION_NAME.to_string())]
     telemetry_service_name: String,
+
+    /// Telemetry event families to export as OTLP logs. Only `pq` is supported.
+    /// Configured with the standard `OTEL_EXPORTER_OTLP_LOGS_*` and `OTEL_RESOURCE_ATTRIBUTES`
+    /// variables, which must contain `eth.node.id`.
+    #[clap(long, value_parser = pq_telemetry::parse_selectors)]
+    telemetry_events: Option<bool>,
 }
 
 impl TelemetryOptions {
@@ -2050,6 +2056,7 @@ impl GrandineArgs {
             default_gas_limit,
             disable_wait_for_late_blocks,
             telemetry_config: telemetry_options.telemetry_config(),
+            pq_telemetry_events: telemetry_options.telemetry_events.unwrap_or_default(),
             mode,
         };
 
@@ -3340,6 +3347,16 @@ mod tests {
     fn telemetry_config_disabled_by_default() {
         let config = config_from_args([]);
         assert!(config.telemetry_config.is_none());
+        assert!(!config.pq_telemetry_events);
+    }
+
+    #[test]
+    fn telemetry_events() {
+        assert!(config_from_args(["--telemetry-events", "pq"]).pq_telemetry_events);
+        assert!(config_from_args(["--telemetry-events=pq,pq"]).pq_telemetry_events);
+
+        try_config_from_args(["--telemetry-events", "pq,cl"]).expect_err("cl is not supported");
+        try_config_from_args(["--telemetry-events", ""]).expect_err("selects nothing");
     }
 
     #[test]

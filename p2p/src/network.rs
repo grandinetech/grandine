@@ -15,7 +15,7 @@ use eth1_api::{BlobFetcherToP2p, RealController};
 use eth2_libp2p::{
     Context, GossipId, GossipTopic, MessageAcceptance, MessageId, NetworkConfig, NetworkEvent,
     NetworkGlobals, PeerAction, PeerId, PubsubMessage, ReportSource, Response, ShutdownReason,
-    Subnet, SubnetDiscovery, SyncInfo, SyncStatus, TaskExecutor,
+    Subnet, SubnetDiscovery, SyncInfo, SyncStatus, TaskExecutor, TopicHash,
     rpc::{
         GoodbyeReason, InboundRequestId, RequestType, StatusMessage, StatusMessageV2,
         methods::{
@@ -1381,9 +1381,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
             NetworkEvent::PubsubMessage {
                 id,
                 source,
+                topic,
                 message,
-                ..
-            } => self.handle_pubsub_message(id, source, message),
+            } => self.handle_pubsub_message(id, source, &topic, message),
             NetworkEvent::StatusPeer(peer_id) => self.init_status_peer_request(peer_id),
             NetworkEvent::NewListenAddr(multiaddr) => {
                 // These come from `libp2p`. We don't use them anywhere. `eth2_libp2p` outputs them
@@ -2577,6 +2577,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         &self,
         message_id: MessageId,
         source: PeerId,
+        topic: &TopicHash,
         message: PubsubMessage<P>,
     ) {
         match message {
@@ -2614,6 +2615,16 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 .send(&self.channels.p2p_to_sync_tx);
             }
             PubsubMessage::AggregateAndProofAttestation(aggregate_and_proof) => {
+                if let SignedAggregateAndProof::Pq(aggregate_and_proof) =
+                    aggregate_and_proof.as_ref()
+                {
+                    pq_telemetry::aggregate_received(
+                        &message_id.0,
+                        topic.as_str(),
+                        aggregate_and_proof,
+                    );
+                }
+
                 self.data_dumper
                     .dump_signed_aggregate_and_proof(aggregate_and_proof.clone_arc());
 
@@ -3215,6 +3226,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
     }
 
     fn report_outcome(&self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
+        pq_telemetry::aggregate_verdict(
+            &gossip_id.message_id.0,
+            match message_acceptance {
+                MessageAcceptance::Accept => pq_telemetry::Verdict::Accept,
+                MessageAcceptance::Ignore => pq_telemetry::Verdict::Ignore,
+                MessageAcceptance::Reject => pq_telemetry::Verdict::Reject,
+            },
+        );
+
         ServiceInboundMessage::ReportMessageValidationResult(gossip_id, message_acceptance)
             .send(&self.network_to_service_tx);
     }

@@ -1411,6 +1411,10 @@ where
                             aggregate, proof, ..
                         } = &aggregate_and_proof.message;
 
+                        if let Some(gossip_id) = origin.gossip_id_ref() {
+                            pq_telemetry::aggregate_sent_to_pool(&gossip_id.message_id.0);
+                        }
+
                         self.send_to_validator(ValidatorMessage::ValidPqAggregate(
                             wait_group.clone(),
                             Arc::new(aggregate.clone()),

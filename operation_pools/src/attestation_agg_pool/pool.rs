@@ -88,7 +88,8 @@ impl<P: Preset> Pool<P> {
 
     /// Keeps `aggregate` unless an aggregate already pooled has all of its attesters, and drops
     /// the pooled aggregates whose attesters it has.
-    pub async fn insert_pq_aggregate(&self, aggregate: Arc<PqPoolAttestation<P>>) {
+    /// Returns whether the aggregate was stored rather than already covered.
+    pub async fn insert_pq_aggregate(&self, aggregate: Arc<PqPoolAttestation<P>>) -> bool {
         let mut pq_aggregates = self.pq_aggregates.write().await;
 
         let aggregates = pq_aggregates
@@ -108,11 +109,13 @@ impl<P: Preset> Pool<P> {
             .iter()
             .any(|pooled| is_covered(pooled, &aggregate))
         {
-            return;
+            return false;
         }
 
         aggregates.retain(|pooled| !is_covered(&aggregate, pooled));
         aggregates.push(aggregate);
+
+        true
     }
 
     /// Whether to prove the signatures of PQ single attestations in a committee.
