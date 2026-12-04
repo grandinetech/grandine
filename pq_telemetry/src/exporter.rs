@@ -38,7 +38,7 @@ pub const EVENTS: [&str; 14] = [
     "pq.context",
     "pq.aggregate_received",
     "pq.aggregate_processed",
-    "pq.aggregate_published",
+    "pq.aggregate_publication",
     "pq.operation_admitted",
     "pq.operation_completed",
     "pq.duty_scheduled",
@@ -46,7 +46,7 @@ pub const EVENTS: [&str; 14] = [
     "pq.aggregate_traffic",
     "eth.cl.context",
     "eth.cl.object_received",
-    "eth.cl.object_published",
+    "eth.cl.object_publication",
     "eth.cl.object_processed",
     "eth.cl.object_stage",
 ];
