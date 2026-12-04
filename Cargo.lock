@@ -6261,6 +6261,7 @@ dependencies = [
  "eth1_api",
  "eth2_cache_utils",
  "eth2_libp2p",
+ "factory",
  "features",
  "fork_choice_control",
  "fork_choice_store",
