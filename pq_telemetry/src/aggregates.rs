@@ -1,4 +1,4 @@
-//! `pq.aggregate_received`, `pq.aggregate_processed` and `pq.aggregate_published`.
+//! `pq.aggregate_received`, `pq.aggregate_processed` and `pq.aggregate_publication`.
 //!
 //! An attempt is keyed by gossip message ID from receipt to verdict. The pool sees only the
 //! attestation, so its result is joined back by data root and aggregation bits. Aggregators can
@@ -24,6 +24,7 @@ const MAX_ATTEMPTS: usize = 8192;
 const MAX_ATTEMPT_AGE: Duration = Duration::from_secs(120);
 const MAX_EXPORTED_BITS: usize = 2048;
 const PROCESSED: &str = "pq.aggregate_processed";
+const PUBLICATION: &str = "pq.aggregate_publication";
 
 #[derive(Clone, Copy)]
 pub enum Verdict {
@@ -42,6 +43,7 @@ pub enum PoolOutcome {
 #[derive(Clone, Copy)]
 pub enum PublishFailure {
     Duplicate,
+    NoPeers,
     QueueFull,
     Other,
 }
@@ -404,7 +406,6 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
         started,
         verdict,
         proof_verify_ns,
-        pool_pending,
         pool,
         ..
     } = attempt;
@@ -413,34 +414,45 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
         return;
     };
 
-    let validation_outcome = match verdict {
-        Verdict::Accept => "accepted",
-        Verdict::Ignore => "ignored",
-        Verdict::Reject => "rejected",
+    let (outcome, reason) = match verdict {
+        Verdict::Accept => ("accepted", "none"),
+        Verdict::Ignore => ("ignored", "other"),
+        Verdict::Reject => ("rejected", "invalid"),
     };
 
-    let (pool_outcome, usable) = match (pool, verdict) {
-        (Some((PoolOutcome::Inserted, usable)), _) => ("inserted", telemetry.point(usable)),
-        (Some((PoolOutcome::AlreadyAvailable, _)), _) => {
-            ("already_available", Value::missing("not_applicable"))
+    // Only accepted aggregates are sent to the pool.
+    let (pool_outcome, usable, pool_reason) = match (verdict, pool) {
+        (Verdict::Ignore | Verdict::Reject, _) => {
+            ("not_applicable", Value::missing("not_applicable"), None)
         }
-        (Some((PoolOutcome::Error, _)), _) => ("error", Value::missing("not_reached")),
-        (None, Verdict::Accept) => ("not_inserted", Value::missing("not_reached")),
-        (None, Verdict::Ignore | Verdict::Reject) => {
-            ("not_applicable", Value::missing("not_applicable"))
+        (Verdict::Accept, Some((PoolOutcome::Inserted, usable))) => {
+            ("inserted", telemetry.point(usable), None)
         }
+        (Verdict::Accept, Some((PoolOutcome::AlreadyAvailable, _))) => {
+            ("already_available", Value::missing("not_applicable"), None)
+        }
+        (Verdict::Accept, Some((PoolOutcome::Error, _))) => {
+            ("error", Value::missing("not_reached"), Some("pool_error"))
+        }
+        (Verdict::Accept, None) => ("not_inserted", Value::missing("not_reached"), None),
     };
 
-    let reason = match (pool, verdict) {
-        (Some((PoolOutcome::Error, _)), _) => "pool_error",
-        (_, Verdict::Reject) => "invalid",
-        (Some((PoolOutcome::AlreadyAvailable, _)), Verdict::Ignore) => "already_covered",
-        (_, Verdict::Ignore) => "other",
-        (_, Verdict::Accept) => "none",
+    // The verifier queue is unbounded, so pushing onto it is admission.
+    let (submitted, admission) = match queued {
+        Some(queued) => (
+            telemetry.point(queued),
+            Value::Map(vec![
+                ("outcome", "accepted".into()),
+                ("at", telemetry.point(queued)),
+            ]),
+        ),
+        None => (
+            Value::missing("not_exposed"),
+            Value::Map(vec![("outcome", "unknown".into())]),
+        ),
     };
 
-    let error_type =
-        matches!(verdict, Verdict::Reject) || matches!(pool, Some((PoolOutcome::Error, _)));
+    let closed_at = telemetry.now();
 
     let mut data = vec![
         ("message", message(&topic, message_id)),
@@ -448,34 +460,39 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
         ("receipt_attempt", telemetry.reference(&id)),
         ("vote", metadata.vote()),
         ("sizes", metadata.sizes()),
-        ("queued", telemetry.point_or(queued, "not_exposed")),
+        ("submitted", submitted),
+        ("admission", admission),
         ("started", telemetry.point_or(started, "not_exposed")),
         ("finished", telemetry.point(finished)),
         ("usable", usable),
-        ("validation_outcome", validation_outcome.into()),
+        ("outcome", outcome.into()),
+        ("decision_stage", "validation".into()),
         ("pool_outcome", pool_outcome.into()),
         ("reason", reason.into()),
-        (
-            "terminal_stage",
-            if pool_pending { "pool" } else { "validation" }.into(),
-        ),
         ("metadata_status", "decoded".into()),
+        ("closed", closed(telemetry, closed_at)),
     ];
+
+    if let Some(pool_reason) = pool_reason {
+        data.push(("pool_reason", pool_reason.into()));
+    }
 
     if let Some(verify_ns) = proof_verify_ns {
         data.push(("proof_verify_ns", verify_ns.to_string().into()));
         data.push(("proof_verify_scope", "backend".into()));
     }
 
-    let timestamp = telemetry.now();
+    let error_type = pool_reason.or_else(|| (outcome == "rejected").then_some(reason));
 
-    telemetry.emit(PROCESSED, timestamp, data, error_type.then_some(reason));
+    telemetry.emit(PROCESSED, closed_at, data, error_type);
 }
 
+/// Records one gossipsub publication. A duplicate is reported without the message ID it was
+/// suppressed under, so it gets no record.
 pub fn aggregate_published<P: Preset>(
     topic: &str,
     aggregate_and_proof: &SignedAggregateAndProof<P>,
-    requested: Point,
+    invoked: Point,
     result: Result<&[u8], PublishFailure>,
 ) {
     let Some(telemetry) = crate::pq() else {
@@ -490,6 +507,7 @@ pub fn aggregate_published<P: Preset>(
         Err(failure) => {
             let reason = match failure {
                 PublishFailure::Duplicate => "duplicate_suppressed",
+                PublishFailure::NoPeers => "no_peers",
                 PublishFailure::QueueFull => "queue_full",
                 PublishFailure::Other => "other",
             };
@@ -514,7 +532,7 @@ pub fn aggregate_published<P: Preset>(
                 aggregate_and_proof.message.aggregator_index,
             ),
             &publication,
-            requested,
+            invoked,
             if outcome == "accepted" {
                 Ok(())
             } else {
@@ -524,13 +542,24 @@ pub fn aggregate_published<P: Preset>(
         )
     });
 
+    if matches!(result, Err(PublishFailure::Duplicate)) {
+        return;
+    }
+
     let mut data = vec![
         ("message", message),
         ("publication", telemetry.reference(&publication)),
-        ("requested", telemetry.point(requested)),
-        ("returned", telemetry.point(returned)),
-        ("outcome", outcome.into()),
-        ("reason", reason.into()),
+        ("invoked", telemetry.point(invoked)),
+        (
+            "result",
+            Value::Map(vec![
+                ("outcome", outcome.into()),
+                ("stage", "network".into()),
+                ("at", telemetry.point(returned)),
+                ("reason", reason.into()),
+            ]),
+        ),
+        ("closed", closed(telemetry, returned)),
         ("vote", metadata.vote()),
         ("sizes", metadata.sizes()),
         ("metadata_status", "decoded".into()),
@@ -543,7 +572,14 @@ pub fn aggregate_published<P: Preset>(
 
     let error_type = (outcome == "failed").then_some(reason);
 
-    telemetry.emit("pq.aggregate_published", returned, data, error_type);
+    telemetry.emit(PUBLICATION, returned, data, error_type);
+}
+
+fn closed(telemetry: &Telemetry, at: Point) -> Value {
+    Value::Map(vec![
+        ("at", telemetry.point(at)),
+        ("cause", "resolved".into()),
+    ])
 }
 
 #[cfg(test)]

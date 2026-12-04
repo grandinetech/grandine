@@ -21,7 +21,7 @@ use crate::{
 };
 
 const RECEIVED: &str = "eth.cl.object_received";
-const PUBLISHED: &str = "eth.cl.object_published";
+const PUBLICATION: &str = "eth.cl.object_publication";
 const PROCESSED: &str = "eth.cl.object_processed";
 const STAGE: &str = "eth.cl.object_stage";
 
@@ -338,7 +338,7 @@ impl State {
         false
     }
 
-    // Removes attempts admitted at least `timeout_ns` before `now_mono_ns`.
+    // Removes attempts submitted at least `timeout_ns` before `now_mono_ns`.
     fn take_expired(&mut self, now_mono_ns: u128, timeout_ns: u128) -> Vec<(Vec<u8>, Attempt)> {
         let expired = self
             .attempts
@@ -506,12 +506,15 @@ fn coverage(kind: ObjectKind) -> Value {
                     "validation",
                     hook(
                         "available",
-                        "fork_choice_control: admitted when the controller spawns BlockTask or \
+                        "fork_choice_control: submitted when the controller spawns BlockTask or \
                          ExecutionPayloadEnvelopeTask for a gossip object, or the mutator \
-                         retries a deferred one; validation around \
+                         retries a deferred one; spawning always enqueues, so admission is \
+                         accepted at the same point. Validation around \
                          BlockProcessor::validate_block (state transition and data \
                          availability policy) or Store::validate_execution_payload_envelope in \
-                         that task; terminal when the mutator handles the result. Only gossip \
+                         that task; closed when the mutator handles the result. An attempt open \
+                         after two slots closes at the next hook call as pending, or unknown \
+                         with its finish hidden if validation had finished. Only gossip \
                          deliveries are tracked.",
                     ),
                 ),
@@ -627,7 +630,7 @@ pub fn object_handoff(key: usize, role: PublicationRole) {
 }
 
 /// Records one gossipsub publication of a block or envelope. `invoked` is `None` when encoding
-/// failed before the call.
+/// failed before the call. The call is synchronous, so the record closes when it returns.
 pub fn object_published(
     key: usize,
     topic: &str,
@@ -687,10 +690,18 @@ pub fn object_published(
         _ => Value::missing("not_exposed"),
     };
 
-    let (invoked, returned_value) = match invoked {
-        Some(invoked) => (telemetry.point(invoked), telemetry.point(returned)),
-        None => (Value::missing("not_reached"), Value::missing("not_reached")),
+    // Encoding runs before the call, so its failure is local.
+    let (invoked, stage) = match invoked {
+        Some(invoked) => (telemetry.point(invoked), "network"),
+        None => (Value::missing("not_reached"), "local"),
     };
+
+    let result = Value::Map(vec![
+        ("outcome", outcome.into()),
+        ("stage", stage.into()),
+        ("at", telemetry.point(returned)),
+        ("reason", reason.into()),
+    ]);
 
     let id = telemetry.new_id("publication");
 
@@ -703,18 +714,16 @@ pub fn object_published(
         ("origin", origin),
         ("handoff", telemetry.point(handoff)),
         ("invoked", invoked),
-        ("returned", returned_value),
-        ("terminal", telemetry.point(returned)),
-        ("outcome", outcome.into()),
-        ("reason", reason.into()),
+        ("result", result),
+        ("closed", closed(telemetry, returned, "resolved")),
     ];
 
     let error_type = (outcome == "failed").then_some(reason);
 
-    telemetry.emit(PUBLISHED, returned, data, error_type);
+    telemetry.emit(PUBLICATION, returned, data, error_type);
 }
 
-/// Opens a validation attempt when a gossip block or envelope is handed to its task, including
+/// Opens a validation attempt when a gossip block or envelope is submitted to its task, including
 /// retries of a deferred object.
 pub fn object_admitted(message_id: &[u8], object: ClObject) {
     let Some(telemetry) = crate::cl() else {
@@ -752,8 +761,9 @@ pub fn object_admitted(message_id: &[u8], object: ClObject) {
 
         let full = state.attempts.len() >= MAX_TRACKED_RECEIPTS;
 
+        // A retry replacing an attempt that is still open interrupts its observation.
         if let Some(previous) = state.attempts.insert(message_id.to_vec(), attempt) {
-            expired.push((message_id.to_vec(), previous));
+            expired.push((message_id.to_vec(), previous, "interrupted"));
         } else if full {
             let oldest = state
                 .attempts
@@ -822,7 +832,18 @@ pub fn object_processed(message_id: &[u8], disposition: Disposition) {
         Disposition::Rejected => ("rejected", "invalid"),
     };
 
-    emit_processed(telemetry, message_id, attempt, terminal, outcome, reason);
+    emit_processed(
+        telemetry,
+        message_id,
+        attempt,
+        (terminal, "resolved"),
+        outcome,
+        reason,
+    );
+}
+
+fn closed(telemetry: &Telemetry, at: Point, cause: &'static str) -> Value {
+    Value::Map(vec![("at", telemetry.point(at)), ("cause", cause.into())])
 }
 
 fn summary_timeout_ns(telemetry: &Telemetry) -> Option<u128> {
@@ -830,38 +851,38 @@ fn summary_timeout_ns(telemetry: &Telemetry) -> Option<u128> {
     Some(slot_ns.saturating_mul(u128::from(SUMMARY_TIMEOUT_SLOTS)))
 }
 
-fn expire_attempts(telemetry: &Telemetry, now: Point) -> Vec<(Vec<u8>, Attempt)> {
+fn expire_attempts(telemetry: &Telemetry, now: Point) -> Vec<(Vec<u8>, Attempt, &'static str)> {
     let Some(timeout_ns) = summary_timeout_ns(telemetry) else {
         return vec![];
     };
 
-    telemetry.cl_state().take_expired(now.mono_ns, timeout_ns)
+    telemetry
+        .cl_state()
+        .take_expired(now.mono_ns, timeout_ns)
+        .into_iter()
+        .map(|(message_id, attempt)| (message_id, attempt, "expired"))
+        .collect()
 }
 
-// Expired attempts are swept by later hook calls, so they are stamped with their deadline, or
-// with the current time if an attempt is replaced before it.
-fn emit_expired(telemetry: &Telemetry, expired: Vec<(Vec<u8>, Attempt)>) {
-    let timeout_ns = summary_timeout_ns(telemetry).unwrap_or_default();
+// Closes attempts whose result was not handled in time, at the sweep that notices them. An
+// attempt that finished validation has a fixed but unobserved disposition.
+fn emit_expired(telemetry: &Telemetry, expired: Vec<(Vec<u8>, Attempt, &'static str)>) {
     let now = telemetry.now();
 
-    for (message_id, attempt) in expired {
-        let offset = now
-            .mono_ns
-            .saturating_sub(attempt.admitted.mono_ns)
-            .min(timeout_ns);
-
-        let terminal = Point {
-            unix_ns: attempt.admitted.unix_ns.saturating_add(offset),
-            mono_ns: attempt.admitted.mono_ns.saturating_add(offset),
+    for (message_id, mut attempt, cause) in expired {
+        let outcome = if attempt.finished.take().is_some() {
+            "unknown"
+        } else {
+            "pending"
         };
 
         emit_processed(
             telemetry,
             &message_id,
             attempt,
-            terminal,
-            "expired",
-            "timeout",
+            (now, cause),
+            outcome,
+            "none",
         );
     }
 }
@@ -870,24 +891,23 @@ fn emit_processed(
     telemetry: &Telemetry,
     message_id: &[u8],
     attempt: Attempt,
-    terminal: Point,
+    (closed_at, cause): (Point, &'static str),
     outcome: &'static str,
     reason: &'static str,
 ) {
-    let readiness = match attempt.kind {
-        ObjectKind::Block => Value::Map(vec![
-            ("imported", Value::missing("not_exposed")),
-            ("payload_available", Value::missing("not_applicable")),
-            ("execution_validated", Value::missing("not_applicable")),
-            ("execution_status", "not_applicable".into()),
-        ]),
-        ObjectKind::Envelope => Value::Map(vec![
-            ("imported", Value::missing("not_exposed")),
-            ("payload_available", Value::missing("not_exposed")),
-            ("execution_validated", Value::missing("not_exposed")),
-            ("execution_status", "not_observed".into()),
-        ]),
+    // An open attempt whose validation finished has its finish hidden by `emit_expired`.
+    let finished_missing = if outcome == "unknown" {
+        "not_exposed"
+    } else {
+        "not_reached"
     };
+
+    // Spawning the task always enqueues it.
+    let submitted = telemetry.point(attempt.admitted);
+    let admission = Value::Map(vec![
+        ("outcome", "accepted".into()),
+        ("at", telemetry.point(attempt.admitted)),
+    ]);
 
     let data = vec![
         ("attempt", telemetry.reference(&attempt.id)),
@@ -895,7 +915,8 @@ fn emit_processed(
         ("object_kind", attempt.kind.name().into()),
         ("object", attempt.object.value_with_root(attempt.block_root)),
         ("message", message(&attempt.topic, message_id)),
-        ("admitted", telemetry.point(attempt.admitted)),
+        ("submitted", submitted),
+        ("admission", admission),
         ("decode_started", Value::missing("not_exposed")),
         ("decode_finished", Value::missing("not_exposed")),
         (
@@ -904,17 +925,16 @@ fn emit_processed(
         ),
         (
             "validation_finished",
-            telemetry.point_or(attempt.finished, "not_reached"),
+            telemetry.point_or(attempt.finished, finished_missing),
         ),
-        ("terminal", telemetry.point(terminal)),
         ("outcome", outcome.into()),
         ("reason", reason.into()),
-        ("readiness", readiness),
+        ("closed", closed(telemetry, closed_at, cause)),
     ];
 
-    let error_type = matches!(outcome, "rejected" | "expired" | "dropped").then_some(reason);
+    let error_type = matches!(outcome, "rejected" | "dropped").then_some(reason);
 
-    telemetry.emit(PROCESSED, terminal, data, error_type);
+    telemetry.emit(PROCESSED, closed_at, data, error_type);
 }
 
 /// Records the result of importing a block or envelope into the fork choice store.
@@ -1116,7 +1136,7 @@ fn emit_stage(
         ("reason", reason.into()),
     ];
 
-    let error_type = matches!(outcome, "invalid" | "error" | "cancelled").then_some(reason);
+    let error_type = matches!(outcome, "invalid" | "error").then_some(reason);
 
     telemetry.emit(STAGE, observed, data, error_type);
 }

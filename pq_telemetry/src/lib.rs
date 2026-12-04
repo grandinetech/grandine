@@ -1,5 +1,5 @@
 //! PQ and CL measurement events (<https://github.com/ethDreamer/pq-measurement-spec>), exported as
-//! OTLP logs in the `eth.telemetry/0.4` envelope. `--telemetry-events=pq,cl` turns them on; hooks
+//! OTLP logs in the `eth.telemetry/0.5` envelope. `--telemetry-events=pq,cl` turns them on; hooks
 //! of an unselected family return at once.
 //!
 //! Measurement-only, for PQ devnets.
@@ -58,7 +58,7 @@ mod operations;
 mod traffic;
 mod value;
 
-const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
+const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
 
 /// The measurement spec revision these events follow.
 const INSTRUMENTATION_REVISION: &str = "grandine pq_telemetry, pq-measurement-spec@3b9eb6b";
@@ -290,7 +290,11 @@ fn hooks() -> Value {
         ),
         (
             "publish",
-            "eth2_libp2p::Network::publish_with_digest, around Gossipsub::publish".into(),
+            "eth2_libp2p::Network::publish_with_digest, around Gossipsub::publish. Invocation \
+             only: no handoff point is captured. Gossipsub returns the message ID only on \
+             success, so a failed publication carries message not_created, and a duplicate \
+             (PublishError::Duplicate) gets no record."
+                .into(),
         ),
         (
             "backend_start",
