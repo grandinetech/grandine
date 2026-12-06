@@ -564,7 +564,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
                 gossip_message = p2p_to_validator_rx.select_next_some() => match gossip_message {
                     P2pToValidator::AttesterSlashing(slashing, gossip_id, wait_group) => {
-                        self.handle_attester_slashing(slashing, gossip_id, wait_group).await
+                        self.spawn_attester_slashing_task(slashing, gossip_id, wait_group)
                     }
                     P2pToValidator::ProposerSlashing(slashing, gossip_id, wait_group) => {
                         self.handle_proposer_slashing(*slashing, gossip_id, wait_group).await
@@ -698,35 +698,23 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         self.handle_pool_addition_outcome_for_p2p(outcome, gossip_id);
     }
 
-    #[instrument(parent = None, level = "debug", fields(service = "validator"), skip_all)]
-    async fn handle_attester_slashing(
+    // Verifying a slashing can take long, so it runs off the main loop.
+    fn spawn_attester_slashing_task(
         &self,
         slashing: Box<AttesterSlashing<P>>,
         gossip_id: GossipId,
-        _wait_group: W,
+        wait_group: W,
     ) {
-        let Some(block_producer) = self.chain_source.block_producer() else {
-            return;
-        };
+        let chain_source = self.chain_source.clone_arc();
+        let p2p_tx = self.channels.p2p_tx().cloned();
 
-        let outcome = match block_producer
-            .handle_external_attester_slashing(*slashing.clone())
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                warn_with_peers!("failed to handle attester slashing: {error}");
-                return;
-            }
-        };
+        self.dedicated_executor_low_priority
+            .spawn(async move {
+                handle_attester_slashing(&chain_source, p2p_tx.as_ref(), slashing, gossip_id).await;
 
-        if matches!(outcome, PoolAdditionOutcome::Accept)
-            && let Some(event_channels) = self.chain_source.event_channels()
-        {
-            event_channels.send_attester_slashing_event(slashing);
-        }
-
-        self.handle_pool_addition_outcome_for_p2p(outcome, gossip_id);
+                drop(wait_group);
+            })
+            .detach()
     }
 
     #[instrument(parent = None, level = "debug", fields(service = "validator"), skip_all)]
@@ -907,15 +895,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         outcome: PoolAdditionOutcome,
         gossip_id: GossipId,
     ) {
-        let message = match outcome {
-            PoolAdditionOutcome::Accept => ValidatorToP2p::Accept(gossip_id),
-            PoolAdditionOutcome::Ignore => ValidatorToP2p::Ignore(gossip_id),
-            PoolAdditionOutcome::Reject(rejection_error, _) => {
-                ValidatorToP2p::Reject(gossip_id, rejection_error)
-            }
-        };
-
-        self.publish(message);
+        self.publish(pool_addition_outcome_for_p2p(outcome, gossip_id));
     }
 
     fn publish(&self, message: ValidatorToP2p<P>) {
@@ -4471,6 +4451,52 @@ fn doppelganger_protection_permits<P: Preset>(
     );
 
     false
+}
+
+#[instrument(parent = None, level = "debug", fields(service = "validator"), skip_all)]
+async fn handle_attester_slashing<P: Preset, W: Wait>(
+    chain_source: &ChainSource<P, W>,
+    p2p_tx: Option<&UnboundedSender<ValidatorToP2p<P>>>,
+    slashing: Box<AttesterSlashing<P>>,
+    gossip_id: GossipId,
+) {
+    let Some(block_producer) = chain_source.block_producer() else {
+        return;
+    };
+
+    let outcome = match block_producer
+        .handle_external_attester_slashing(*slashing.clone())
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            warn_with_peers!("failed to handle attester slashing: {error}");
+            return;
+        }
+    };
+
+    if matches!(outcome, PoolAdditionOutcome::Accept)
+        && let Some(event_channels) = chain_source.event_channels()
+    {
+        event_channels.send_attester_slashing_event(slashing);
+    }
+
+    if let Some(p2p_tx) = p2p_tx {
+        pool_addition_outcome_for_p2p(outcome, gossip_id).send(p2p_tx);
+    }
+}
+
+fn pool_addition_outcome_for_p2p<P: Preset>(
+    outcome: PoolAdditionOutcome,
+    gossip_id: GossipId,
+) -> ValidatorToP2p<P> {
+    match outcome {
+        PoolAdditionOutcome::Accept => ValidatorToP2p::Accept(gossip_id),
+        PoolAdditionOutcome::Ignore => ValidatorToP2p::Ignore(gossip_id),
+        PoolAdditionOutcome::Reject(rejection_error, _) => {
+            ValidatorToP2p::Reject(gossip_id, rejection_error)
+        }
+    }
 }
 
 /// Feeds an attestation accepted by the built-in node to the pool and the liveness tracker,

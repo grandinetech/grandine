@@ -188,6 +188,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             prepared_proposers: Mutex::new(HashMap::new()),
             proposer_slashings: Mutex::new(vec![]),
             attester_slashings: Mutex::new(vec![]),
+            attester_slashing_verification: Mutex::new(()),
             voluntary_exits: Mutex::new(vec![]),
             payload_cache: Mutex::new(SizedCache::with_size(PAYLOAD_CACHE_SIZE)),
             payload_id_cache: Mutex::new(SizedCache::with_size(PAYLOAD_ID_CACHE_SIZE)),
@@ -471,45 +472,18 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
         &self,
         slashing: AttesterSlashing<P>,
     ) -> Result<PoolAdditionOutcome> {
-        let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
+        let _verification = self
+            .producer_context
+            .attester_slashing_verification
+            .lock()
+            .await;
 
-        let seen_indices = attester_slashings
-            .iter()
-            .flat_map(|attester_slashing| match attester_slashing {
-                AttesterSlashing::Phase0(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).collect::<HashSet<_>>()
-                }
-                AttesterSlashing::Electra(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).collect::<HashSet<_>>()
-                }
-                AttesterSlashing::Gloas(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).collect::<HashSet<_>>()
-                }
-                AttesterSlashing::Pq(attester_slashing) => {
-                    pq::slashable_indices(attester_slashing).collect::<HashSet<_>>()
-                }
-            })
-            .collect::<HashSet<_>>();
-
-        let all_seen = match slashing {
-            AttesterSlashing::Phase0(ref attester_slashing) => {
-                accessors::slashable_indices(attester_slashing)
-                    .all(|index| seen_indices.contains(&index))
-            }
-            AttesterSlashing::Electra(ref attester_slashing) => {
-                accessors::slashable_indices(attester_slashing)
-                    .all(|index| seen_indices.contains(&index))
-            }
-            AttesterSlashing::Gloas(ref attester_slashing) => {
-                accessors::slashable_indices(attester_slashing)
-                    .all(|index| seen_indices.contains(&index))
-            }
-            AttesterSlashing::Pq(ref attester_slashing) => {
-                pq::slashable_indices(attester_slashing).all(|index| seen_indices.contains(&index))
-            }
-        };
-
-        if all_seen {
+        // Verification can take long, so the pool is locked only to check and to insert.
+        // Block production reads the pool and must not wait for a verification.
+        if indices_seen(
+            &self.producer_context.attester_slashings.lock().await,
+            &slashing,
+        ) {
             return Ok(PoolAdditionOutcome::Ignore);
         }
 
@@ -519,42 +493,60 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             .preprocessed_state_at_current_slot()
             .await?;
 
-        // TODO(feature/electra): implement trait for types::combined::AttesterSlashing
-        let result = match slashing {
-            AttesterSlashing::Phase0(ref attester_slashing) => {
-                unphased::validate_attester_slashing(
-                    &self.producer_context.chain_config,
-                    &self.producer_context.pubkey_cache,
-                    &state,
-                    attester_slashing,
-                )
-            }
-            AttesterSlashing::Electra(ref attester_slashing) => {
-                unphased::validate_attester_slashing(
-                    &self.producer_context.chain_config,
-                    &self.producer_context.pubkey_cache,
-                    &state,
-                    attester_slashing,
-                )
-            }
-            AttesterSlashing::Gloas(ref attester_slashing) => unphased::validate_attester_slashing(
-                &self.producer_context.chain_config,
-                &self.producer_context.pubkey_cache,
-                &state,
-                attester_slashing,
-            ),
-            AttesterSlashing::Pq(ref attester_slashing) => {
-                transition_functions::pq::validate_attester_slashing(
-                    &self.producer_context.chain_config,
-                    &state,
-                    attester_slashing,
-                    true,
-                )
-            }
-        };
+        let config = self.producer_context.chain_config.clone_arc();
+        let pubkey_cache = self.producer_context.pubkey_cache.clone_arc();
+
+        // Verification is CPU-bound, so it runs on the blocking pool and not on an executor thread.
+        let (slashing, result) = tokio::task::spawn_blocking(move || {
+            // TODO(feature/electra): implement trait for types::combined::AttesterSlashing
+            let result = match slashing {
+                AttesterSlashing::Phase0(ref attester_slashing) => {
+                    unphased::validate_attester_slashing(
+                        &config,
+                        &pubkey_cache,
+                        &state,
+                        attester_slashing,
+                    )
+                }
+                AttesterSlashing::Electra(ref attester_slashing) => {
+                    unphased::validate_attester_slashing(
+                        &config,
+                        &pubkey_cache,
+                        &state,
+                        attester_slashing,
+                    )
+                }
+                AttesterSlashing::Gloas(ref attester_slashing) => {
+                    unphased::validate_attester_slashing(
+                        &config,
+                        &pubkey_cache,
+                        &state,
+                        attester_slashing,
+                    )
+                }
+                AttesterSlashing::Pq(ref attester_slashing) => {
+                    transition_functions::pq::validate_attester_slashing(
+                        &config,
+                        &state,
+                        attester_slashing,
+                        true,
+                    )
+                }
+            };
+
+            (slashing, result)
+        })
+        .await?;
 
         let outcome = match result {
             Ok(_) => {
+                let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
+
+                // The slasher may have added a slashing of the same validators meanwhile.
+                if indices_seen(&attester_slashings, &slashing) {
+                    return Ok(PoolAdditionOutcome::Ignore);
+                }
+
                 attester_slashings.push(slashing);
                 PoolAdditionOutcome::Accept
             }
@@ -997,6 +989,8 @@ struct ProducerContext<P: Preset, W: Wait> {
     prepared_proposers: Mutex<HashMap<ValidatorIndex, ExecutionAddress>>,
     proposer_slashings: Mutex<Vec<ProposerSlashing>>,
     attester_slashings: Mutex<Vec<AttesterSlashing<P>>>,
+    // Verifies one attester slashing at a time, so a copy of one being verified is ignored cheaply.
+    attester_slashing_verification: Mutex<()>,
     voluntary_exits: Mutex<Vec<SignedVoluntaryExit>>,
     payload_cache: PayloadCache<P>,
     payload_id_cache: Mutex<SizedCache<PayloadIdCacheKey, PayloadId>>,
@@ -3689,6 +3683,27 @@ pub fn is_voluntary_exit_ignored_by_gossip<P: Preset>(
     }
 }
 
+// Whether the slashings in the pool already slash every validator this slashing would slash.
+fn indices_seen<P: Preset>(pool: &[AttesterSlashing<P>], slashing: &AttesterSlashing<P>) -> bool {
+    let seen_indices = pool
+        .iter()
+        .flat_map(slashable_indices)
+        .collect::<HashSet<_>>();
+
+    slashable_indices(slashing)
+        .into_iter()
+        .all(|index| seen_indices.contains(&index))
+}
+
+fn slashable_indices<P: Preset>(slashing: &AttesterSlashing<P>) -> Vec<ValidatorIndex> {
+    match slashing {
+        AttesterSlashing::Phase0(slashing) => accessors::slashable_indices(slashing).collect(),
+        AttesterSlashing::Electra(slashing) => accessors::slashable_indices(slashing).collect(),
+        AttesterSlashing::Gloas(slashing) => accessors::slashable_indices(slashing).collect(),
+        AttesterSlashing::Pq(slashing) => pq::slashable_indices(slashing).collect(),
+    }
+}
+
 fn log_with_feature(message: impl Display) {
     features::log!(DebugBlockProducer, "{message}");
 }
@@ -5145,6 +5160,58 @@ mod payload_id_tests {
                 .cache_get(&self.context.payload_id_cache_key())
                 .copied()
         }
+    }
+
+    // Two copies of one slashing are handled together.
+    // Exactly one enters the pool, and the other is ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_copies_of_attester_slashing_enter_pool_once() -> Result<()> {
+        use helper_functions::signing::SignForSingleFork as _;
+        use types::phase0::containers::IndexedAttestation;
+
+        let fixture = Fixture::new(Phase::Phase0, true)?;
+        let config = &fixture.producer.producer_context.chain_config;
+        let state = &fixture.genesis_state;
+
+        let indexed_attestation = |beacon_block_root| {
+            let data = AttestationData {
+                beacon_block_root,
+                ..AttestationData::default()
+            };
+
+            IndexedAttestation {
+                attesting_indices: [0].try_into().expect("length is under maximum"),
+                data,
+                signature: data.sign(config, state, &interop::secret_key(0)).into(),
+            }
+        };
+
+        let slashing = AttesterSlashing::Phase0(Phase0AttesterSlashing {
+            attestation_1: indexed_attestation(H256::repeat_byte(1)),
+            attestation_2: indexed_attestation(H256::repeat_byte(2)),
+        });
+
+        let (outcome_1, outcome_2) = tokio::join!(
+            fixture
+                .producer
+                .handle_external_attester_slashing(slashing.clone()),
+            fixture
+                .producer
+                .handle_external_attester_slashing(slashing.clone()),
+        );
+
+        let mut outcomes = [outcome_1?, outcome_2?].map(|outcome| match outcome {
+            PoolAdditionOutcome::Accept => "accept",
+            PoolAdditionOutcome::Ignore => "ignore",
+            PoolAdditionOutcome::Reject(_, error) => panic!("slashing is valid: {error}"),
+        });
+
+        outcomes.sort_unstable();
+
+        assert_eq!(outcomes, ["accept", "ignore"]);
+        assert_eq!(fixture.producer.get_attester_slashings().await, [slashing]);
+
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
