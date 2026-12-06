@@ -241,3 +241,123 @@ pub fn initialize_aggregation_committee_window<P: Preset>(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use bls::{PublicKeyBytes, SignatureBytes};
+    use helper_functions::accessors::get_activation_churn_limit;
+    use ssz::SszList as _;
+    use types::{
+        electra::containers::PendingDeposit,
+        nonstandard::Phase,
+        phase0::primitives::{Gwei, H256},
+        preset::Minimal,
+    };
+    use xmss::XmssPublicKey;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config::minimal().start_and_stay_in(Phase::Pq)
+    }
+
+    // A padded XMSS public key, the form a regular post-PQ deposit carries.
+    fn xmss_pubkey() -> PublicKeyBytes {
+        padded_pubkey(XmssPublicKey::from_array([0x33; 32]))
+    }
+
+    // Credentials with the given one-byte prefix, then the given byte everywhere else.
+    fn credentials(prefix: u8, byte: u8) -> H256 {
+        let mut credentials = H256::repeat_byte(byte);
+        credentials.as_bytes_mut()[0] = prefix;
+        credentials
+    }
+
+    fn pending_deposit(
+        pubkey: PublicKeyBytes,
+        withdrawal_credentials: H256,
+        amount: Gwei,
+    ) -> PendingDeposit {
+        PendingDeposit {
+            pubkey,
+            withdrawal_credentials,
+            amount,
+            signature: SignatureBytes::default(),
+            slot: 0,
+        }
+    }
+
+    #[test]
+    fn new_validator_with_bls_withdrawal_credentials_is_not_created() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // A deposit for an unknown key with 0x00 (BLS) withdrawal credentials.
+        // Such credentials cannot be changed to an execution address after PQ.
+        let deposit = pending_deposit(xmss_pubkey(), credentials(0x00, 0x22), 32_000_000_000);
+        state
+            .pending_deposits
+            .push(deposit)
+            .expect("queue has room");
+
+        // The deposit fits in the churn, so the queue reaches it.
+        let churn = get_activation_churn_limit(&config, &state);
+        assert!(deposit.amount <= churn);
+
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+
+        // The deposit leaves the queue without creating a validator.
+        assert_eq!(state.validators.len_u64(), 0);
+        assert_eq!(state.pending_deposits.len_u64(), 0);
+    }
+
+    #[test]
+    fn new_legacy_validator_with_bls_withdrawal_credentials_is_not_created() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // A legacy deposit (first 16 bytes not zero, so a BLS key) with 0x00 credentials.
+        // The credentials are checked before a legacy validator would be created and exited.
+        let legacy = PublicKeyBytes([0x11; 48]);
+        let deposit = pending_deposit(legacy, credentials(0x00, 0x22), 32_000_000_000);
+        state
+            .pending_deposits
+            .push(deposit)
+            .expect("queue has room");
+
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+
+        // The deposit leaves the queue without creating an exited validator.
+        assert_eq!(state.validators.len_u64(), 0);
+        assert_eq!(state.pending_deposits.len_u64(), 0);
+    }
+
+    #[test]
+    fn bls_withdrawal_credentials_top_up_existing_validator() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // Fixture state: a validator created by a deposit with 0x01 credentials.
+        let first = pending_deposit(xmss_pubkey(), credentials(0x01, 0x22), 32_000_000_000);
+        state.pending_deposits.push(first).expect("queue has room");
+        state.deposit_balance_to_consume = first.amount;
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+        assert_eq!(state.validators.len_u64(), 1);
+
+        // A top-up of that validator with 0x00 credentials still applies.
+        let top_up = pending_deposit(
+            xmss_pubkey(),
+            credentials(0x00, 0x44),
+            Minimal::EFFECTIVE_BALANCE_INCREMENT.get(),
+        );
+        state.pending_deposits.push(top_up).expect("queue has room");
+
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+
+        assert_eq!(
+            *state.balances.get(0).expect("balance exists"),
+            first.amount + top_up.amount,
+        );
+        assert_eq!(state.pending_deposits.len_u64(), 0);
+    }
+}

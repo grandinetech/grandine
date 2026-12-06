@@ -23,7 +23,7 @@ use types::{
     },
     nonstandard::PartialValidator,
     phase0::{
-        consts::FAR_FUTURE_EPOCH,
+        consts::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH},
         primitives::{ExecutionAddress, Gwei, H256},
     },
     pq::{
@@ -441,6 +441,15 @@ pub fn apply_pending_deposit<P: Preset>(
 
     if let Some(validator_index) = index_of_public_key(state, &padded_pubkey(pubkey)) {
         return increase_balance(balance(state, validator_index)?, deposit.amount);
+    }
+
+    // > Do not create validators with BLS withdrawal credentials
+    if deposit
+        .withdrawal_credentials
+        .as_bytes()
+        .starts_with(BLS_WITHDRAWAL_PREFIX)
+    {
+        return Ok(());
     }
 
     add_validator_to_registry(
