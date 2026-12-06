@@ -31,7 +31,7 @@ use std_ext::ArcExt as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, DataColumnSidecar},
+    combined::{Attestation, AttesterSlashing, DataColumnSidecar},
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -50,7 +50,7 @@ use types::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
             IndexedAttestation,
         },
-        primitives::{H256, Slot},
+        primitives::{H256, Slot, ValidatorIndex},
     },
     preset::Minimal,
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -2794,6 +2794,52 @@ fn repeated_attester_slashing_removes_vote_once() {
 
     context.on_test_attester_slashing(attester_slashing.into(), BlsSetting::Ignored);
     context.assert_status(expected_status());
+}
+
+// Gossip can repeat a slashing that fork choice already applied.
+// Fork choice must recognize it before verifying it again.
+// A slashing that would also slash a validator not yet slashed still needs verification.
+#[test]
+fn applied_attester_slashing_is_recognized_before_verification() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    let indexed_attestation =
+        |attesting_indices: &[ValidatorIndex], beacon_block_root| IndexedAttestation {
+            attesting_indices: attesting_indices
+                .to_vec()
+                .try_into()
+                .expect("length is under maximum"),
+            data: AttestationData {
+                beacon_block_root,
+                target: Checkpoint {
+                    epoch: 1,
+                    ..Checkpoint::default()
+                },
+                ..AttestationData::default()
+            },
+            ..IndexedAttestation::default()
+        };
+
+    let attester_slashing = |attesting_indices: &[ValidatorIndex]| -> AttesterSlashing<Minimal> {
+        Phase0AttesterSlashing {
+            attestation_1: indexed_attestation(attesting_indices, H256::repeat_byte(1)),
+            attestation_2: indexed_attestation(attesting_indices, H256::repeat_byte(2)),
+        }
+        .into()
+    };
+
+    assert!(!context.attester_slashing_applied(&attester_slashing(&[0])));
+
+    context.on_test_attester_slashing(attester_slashing(&[0]), BlsSetting::Ignored);
+
+    assert!(context.attester_slashing_applied(&attester_slashing(&[0])));
+    assert!(!context.attester_slashing_applied(&attester_slashing(&[0, 1])));
 }
 
 // ```text
