@@ -265,6 +265,22 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             return Ok(());
         };
 
+        // The signer refuses an uncleared key anyway; checking here skips building the block.
+        // The check takes the signer key, which differs from the state key for PQ.
+        if let Some(doppelganger_protection) = self
+            .doppelganger_protection
+            .as_deref()
+            .map(DoppelgangerProtection::load)
+            && !doppelganger_protection_permits::<P>(
+                &doppelganger_protection,
+                "proposer",
+                slot,
+                public_key,
+            )
+        {
+            return Ok(());
+        }
+
         let Some(pq_key) = self.signer.pq_key(public_key) else {
             return Ok(());
         };
