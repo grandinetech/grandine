@@ -46,6 +46,18 @@ pub fn process_execution_requests<P: Preset>(
     state: &mut BeaconState<P>,
     execution_requests: &ExecutionRequests<P>,
 ) -> Result<()> {
+    // > Preregistrations are processed before deposits.
+    // > A deposit for the same key in the same payload then has to match the binding.
+    // > Otherwise, anyone who sees a preregistration request could void it
+    // > with a deposit in the same block.
+    for request in &execution_requests.validator_preregistrations {
+        process_validator_preregistration_request::<P>(state, *request)?;
+    }
+
+    for request in &execution_requests.builder_preregistrations {
+        process_builder_preregistration_request::<P>(state, *request)?;
+    }
+
     for deposit_request in &execution_requests.deposits {
         process_deposit_request(state, *deposit_request)?;
     }
@@ -64,14 +76,6 @@ pub fn process_execution_requests<P: Preset>(
 
     for exit_request in &execution_requests.builder_exits {
         process_builder_exit_request(config, state, *exit_request)?;
-    }
-
-    for request in &execution_requests.validator_preregistrations {
-        process_validator_preregistration_request::<P>(state, *request)?;
-    }
-
-    for request in &execution_requests.builder_preregistrations {
-        process_builder_preregistration_request::<P>(state, *request)?;
     }
 
     for request in &execution_requests.voluntary_exits {
@@ -503,4 +507,116 @@ fn add_validator_to_registry<P: Preset>(
     state.inactivity_scores.push(0)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bls::SignatureBytes;
+    use ssz::ProgressiveList;
+    use types::{gloas::consts::BUILDER_WITHDRAWAL_PREFIX, nonstandard::Phase, preset::Minimal};
+
+    use super::*;
+
+    fn config() -> Config {
+        Config::minimal().start_and_stay_in(Phase::Pq)
+    }
+
+    fn xmss_pubkey() -> XmssPublicKey {
+        XmssPublicKey::from_array([0x33; 32])
+    }
+
+    // Credentials with the given prefix, 11 zero bytes, then a 20-byte execution address.
+    fn credentials(prefix: u8, address_byte: u8) -> H256 {
+        let mut credentials = H256::zero();
+        credentials.as_bytes_mut()[0] = prefix;
+        credentials.as_bytes_mut()[12..].fill(address_byte);
+        credentials
+    }
+
+    #[test]
+    fn preregistration_before_deposit_for_same_pubkey() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // The owner of the key binds it to its own credentials.
+        let preregistration = ValidatorPreregistrationRequest {
+            pubkey: xmss_pubkey(),
+            withdrawal_credentials: credentials(0x01, 0x22),
+            vrf_root: H256::repeat_byte(0x44),
+        };
+
+        // Someone who saw the preregistration deposits for the same key with other credentials.
+        let deposit = DepositRequest {
+            pubkey: padded_pubkey(xmss_pubkey()),
+            withdrawal_credentials: credentials(0x01, 0x77),
+            amount: 1_000_000_000,
+            signature: SignatureBytes::default(),
+            index: 0,
+        };
+
+        // Both requests arrive in the same payload.
+        //
+        //     deposits                  : [key, credentials 0x77..77]
+        //     validator preregistrations: [key, credentials 0x22..22]
+        //     preregistration first -> binding stored -> deposit with other credentials dropped
+        let requests = ExecutionRequests::<Minimal> {
+            deposits: ProgressiveList::try_from_iter([deposit]).expect("list has room"),
+            validator_preregistrations: ProgressiveList::try_from_iter([preregistration])
+                .expect("list has room"),
+            ..ExecutionRequests::default()
+        };
+
+        process_execution_requests(&config, &mut state, &requests).expect("requests apply");
+
+        // The binding is stored and the deposit that does not match it is dropped.
+        assert_eq!(state.pending_deposits.len_u64(), 0);
+        assert_eq!(state.validator_preregistrations.len_usize(), 1);
+        assert_eq!(
+            state
+                .validator_preregistrations
+                .into_iter()
+                .map(|stored| stored.pubkey)
+                .collect::<Vec<_>>(),
+            [xmss_pubkey()],
+        );
+    }
+
+    #[test]
+    fn builder_preregistration_before_builder_deposit_for_same_pubkey() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+        let builder_prefix = BUILDER_WITHDRAWAL_PREFIX[0];
+
+        // The owner of the key binds it to its own execution address.
+        let preregistration = BuilderPreregistrationRequest {
+            pubkey: xmss_pubkey(),
+            withdrawal_credentials: credentials(builder_prefix, 0x22),
+        };
+
+        // Someone who saw the preregistration deposits for the same key with another address.
+        let deposit = BuilderDepositRequest {
+            pubkey: padded_pubkey(xmss_pubkey()),
+            withdrawal_credentials: credentials(builder_prefix, 0x77),
+            amount: 1_000_000_000,
+            signature: SignatureBytes::default(),
+        };
+
+        // Both requests arrive in the same payload.
+        //
+        //     builder deposits        : [key, address 0x77..77]
+        //     builder preregistrations: [key, address 0x22..22]
+        //     preregistration first -> binding stored -> deposit with another address dropped
+        let requests = ExecutionRequests::<Minimal> {
+            builder_deposits: ProgressiveList::try_from_iter([deposit]).expect("list has room"),
+            builder_preregistrations: ProgressiveList::try_from_iter([preregistration])
+                .expect("list has room"),
+            ..ExecutionRequests::default()
+        };
+
+        process_execution_requests(&config, &mut state, &requests).expect("requests apply");
+
+        // The binding is stored and no builder is created by the deposit that does not match it.
+        assert_eq!(state.builders().len_usize(), 0);
+        assert_eq!(state.builder_preregistrations.len_usize(), 1);
+    }
 }
