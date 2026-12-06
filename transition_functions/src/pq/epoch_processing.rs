@@ -7,7 +7,7 @@ use helper_functions::{
         get_activation_churn_limit, get_current_epoch, get_next_epoch, index_of_public_key,
     },
     misc,
-    pq::{compute_aggregation_committees_for_epoch, compute_deposit_pubkey, is_legacy_pubkey},
+    pq::{compute_aggregation_committees_for_epoch, compute_deposit_pubkey},
 };
 use pubkey_cache::PubkeyCache;
 use ssz::{ContiguousVector, Hc, SszHash as _, SszListMut as _};
@@ -143,8 +143,8 @@ pub(super) fn process_pending_deposits<P: Preset>(
             is_validator_withdrawn = validator.withdrawable_epoch < next_epoch;
         }
 
-        // > [Modified in PQ]
-        if is_validator_withdrawn || is_legacy_pubkey(&deposit.pubkey) {
+        // > A legacy deposit consumes churn like any other deposit.
+        if is_validator_withdrawn {
             // > Deposited balance will never become active. Increase balance but do not consume churn
             apply_pending_deposit(config, state, deposit)?;
         } else if is_validator_exited {
@@ -240,4 +240,154 @@ pub fn initialize_aggregation_committee_window<P: Preset>(
         Arc::new(Hc::from(ContiguousVector::try_from_iter(window)?));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bls::{PublicKeyBytes, SignatureBytes};
+    use helper_functions::{accessors::get_activation_churn_limit, pq::compute_legacy_xmss_pubkey};
+    use ssz::SszList as _;
+    use types::{
+        electra::containers::PendingDeposit,
+        nonstandard::Phase,
+        phase0::primitives::{Gwei, H256},
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    fn config() -> Config {
+        Config::minimal().start_and_stay_in(Phase::Pq)
+    }
+
+    // A 48-byte public key whose first 16 bytes are not zero, so it names a BLS key.
+    const fn legacy_pubkey() -> PublicKeyBytes {
+        PublicKeyBytes([0x11; 48])
+    }
+
+    // Execution-address credentials: the 0x01 prefix, then the given byte everywhere else.
+    fn credentials(byte: u8) -> H256 {
+        let mut credentials = H256::repeat_byte(byte);
+        credentials.as_bytes_mut()[0] = 0x01;
+        credentials
+    }
+
+    fn pending_deposit(
+        pubkey: PublicKeyBytes,
+        withdrawal_credentials: H256,
+        amount: Gwei,
+    ) -> PendingDeposit {
+        PendingDeposit {
+            pubkey,
+            withdrawal_credentials,
+            amount,
+            signature: SignatureBytes::default(),
+            slot: 0,
+        }
+    }
+
+    #[test]
+    fn legacy_deposit_does_not_top_up_validator_with_other_credentials() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // A legacy deposit is keyed by an XMSS key derived from its BLS key.
+        // Anyone can make a regular deposit for that derived key first, with their own credentials.
+        //
+        //     queue: [regular(derived key, creds 0x77, 1 ETH), legacy(BLS key, creds 0x22, 32 ETH)]
+        //     both deposits name the same validator once the first one creates it
+        let derived = padded_pubkey(compute_legacy_xmss_pubkey(&legacy_pubkey()));
+        let regular = pending_deposit(
+            derived,
+            credentials(0x77),
+            Minimal::EFFECTIVE_BALANCE_INCREMENT.get(),
+        );
+        let legacy = pending_deposit(legacy_pubkey(), credentials(0x22), 32_000_000_000);
+
+        state
+            .pending_deposits
+            .push(regular)
+            .expect("queue has room");
+        state.pending_deposits.push(legacy).expect("queue has room");
+
+        // Both deposits fit in the churn, so the queue is fully processed.
+        state.deposit_balance_to_consume = regular.amount + legacy.amount;
+
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+
+        // The legacy deposit names other credentials, so it is discarded.
+        // The validator keeps the first depositor's credentials and only its 1 ETH.
+        assert_eq!(state.validators.len_u64(), 1);
+        assert_eq!(
+            state
+                .validators
+                .partial_validator(0)
+                .expect("validator exists")
+                .withdrawal_credentials,
+            regular.withdrawal_credentials,
+        );
+        assert_eq!(
+            *state.balances.get(0).expect("balance exists"),
+            regular.amount
+        );
+        assert_eq!(state.pending_deposits.len_u64(), 0);
+    }
+
+    #[test]
+    fn legacy_top_up_withdrawn_validator_with_same_credentials() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // A validator created by a legacy deposit is exited at once and withdrawable later.
+        let first = pending_deposit(legacy_pubkey(), credentials(0x22), 32_000_000_000);
+        state.pending_deposits.push(first).expect("queue has room");
+        state.deposit_balance_to_consume = first.amount;
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+        assert_eq!(state.validators.len_u64(), 1);
+
+        // Make the validator withdrawable now, so a top-up skips the churn.
+        state
+            .validators
+            .partial_validator_mut(0)
+            .expect("validator exists")
+            .withdrawable_epoch = 0;
+
+        // A second legacy deposit with the same credentials tops it up.
+        let second = pending_deposit(
+            legacy_pubkey(),
+            credentials(0x22),
+            Minimal::EFFECTIVE_BALANCE_INCREMENT.get(),
+        );
+        state.pending_deposits.push(second).expect("queue has room");
+        state.deposit_balance_to_consume = 0;
+
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+
+        // Matching credentials: the balance grows by the second deposit.
+        assert_eq!(
+            *state.balances.get(0).expect("balance exists"),
+            first.amount + second.amount,
+        );
+        assert_eq!(state.pending_deposits.len_u64(), 0);
+    }
+
+    #[test]
+    fn legacy_deposit_consumes_churn() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // Nothing is carried over, so the epoch offers exactly the activation churn.
+        // A legacy deposit one Gwei above it does not fit.
+        let churn = get_activation_churn_limit(&config, &state);
+        let legacy = pending_deposit(legacy_pubkey(), credentials(0x22), churn + 1);
+        state.pending_deposits.push(legacy).expect("queue has room");
+
+        process_pending_deposits(&config, &mut state).expect("deposits are processed");
+
+        // It waits in the queue like any other deposit instead of creating a validator.
+        // The unused churn is carried over to the next epoch.
+        assert_eq!(state.validators.len_u64(), 0);
+        assert_eq!(state.pending_deposits.len_u64(), 1);
+        assert_eq!(state.deposit_balance_to_consume, churn);
+    }
 }

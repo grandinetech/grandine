@@ -191,6 +191,13 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
         let current_epoch = get_current_epoch(state);
         let builder = state.builders_mut().get_mut(builder_index.try_into()?)?;
 
+        // > [New in PQ] Do not top up a builder with another execution address
+        if is_legacy_pubkey(&request_pubkey)
+            && withdrawal_credentials[12..] != *builder.execution_address.as_bytes()
+        {
+            return Ok(());
+        }
+
         // > If exited and swept, reset the withdrawable epoch
         if builder.withdrawable_epoch != FAR_FUTURE_EPOCH && builder.balance == 0 {
             builder.withdrawable_epoch =
@@ -440,6 +447,15 @@ pub fn apply_pending_deposit<P: Preset>(
     let pubkey = compute_deposit_pubkey(&deposit.pubkey);
 
     if let Some(validator_index) = index_of_public_key(state, &padded_pubkey(pubkey)) {
+        // > [New in PQ] Do not top up a validator with other withdrawal credentials
+        if is_legacy_pubkey(&deposit.pubkey) {
+            let validator = state.validators.partial_validator(validator_index)?;
+
+            if deposit.withdrawal_credentials != validator.withdrawal_credentials {
+                return Ok(());
+            }
+        }
+
         return increase_balance(balance(state, validator_index)?, deposit.amount);
     }
 
@@ -503,4 +519,101 @@ fn add_validator_to_registry<P: Preset>(
     state.inactivity_scores.push(0)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bls::{PublicKeyBytes, SignatureBytes};
+    use helper_functions::pq::compute_legacy_xmss_pubkey;
+    use types::{gloas::consts::BUILDER_WITHDRAWAL_PREFIX, nonstandard::Phase, preset::Minimal};
+
+    use super::*;
+
+    fn config() -> Config {
+        Config::minimal().start_and_stay_in(Phase::Pq)
+    }
+
+    // A 48-byte public key whose first 16 bytes are not zero, so it names a BLS key.
+    const fn legacy_pubkey() -> PublicKeyBytes {
+        PublicKeyBytes([0x11; 48])
+    }
+
+    // Builder credentials: the builder prefix, 11 zero bytes, then a 20-byte execution address.
+    fn builder_credentials(address_byte: u8) -> H256 {
+        let mut credentials = H256::zero();
+        credentials.as_bytes_mut()[..1].copy_from_slice(BUILDER_WITHDRAWAL_PREFIX);
+        credentials.as_bytes_mut()[12..].fill(address_byte);
+        credentials
+    }
+
+    fn builder_deposit(
+        pubkey: PublicKeyBytes,
+        withdrawal_credentials: H256,
+        amount: Gwei,
+    ) -> BuilderDepositRequest {
+        BuilderDepositRequest {
+            pubkey,
+            withdrawal_credentials,
+            amount,
+            signature: SignatureBytes::default(),
+        }
+    }
+
+    // The execution address and balance of the builder with this public key.
+    fn builder_with_pubkey(
+        state: &BeaconState<Minimal>,
+        pubkey: PublicKeyBytes,
+    ) -> (ExecutionAddress, Gwei) {
+        state
+            .builders()
+            .into_iter()
+            .find(|builder| builder.pubkey == pubkey)
+            .map(|builder| (builder.execution_address, builder.balance))
+            .expect("builder exists")
+    }
+
+    #[test]
+    fn legacy_builder_deposit_does_not_top_up_builder_with_other_address() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // A legacy deposit is keyed by an XMSS key derived from its BLS key.
+        // Anyone can make a regular deposit for that derived key first, naming their own address.
+        //
+        //     regular: derived key, address 0x77..77, 1 ETH -> creates the builder
+        //     legacy : BLS key,     address 0x22..22, 1 ETH -> names the same builder
+        let derived = padded_pubkey(compute_legacy_xmss_pubkey(&legacy_pubkey()));
+        let regular = builder_deposit(derived, builder_credentials(0x77), 1_000_000_000);
+        process_builder_deposit_request(&config, &mut state, regular).expect("deposit applies");
+
+        let legacy = builder_deposit(legacy_pubkey(), builder_credentials(0x22), 1_000_000_000);
+        process_builder_deposit_request(&config, &mut state, legacy).expect("deposit applies");
+
+        // The legacy deposit names another address, so it is discarded.
+        // The builder keeps the first depositor's address and only its 1 ETH.
+        let (address, balance) = builder_with_pubkey(&state, derived);
+        assert_eq!(state.builders().len_usize(), 1);
+        assert_eq!(address, ExecutionAddress::repeat_byte(0x77));
+        assert_eq!(balance, regular.amount);
+    }
+
+    #[test]
+    fn legacy_builder_deposit_tops_up_builder_with_same_address() {
+        let config = config();
+        let mut state = BeaconState::<Minimal>::default();
+
+        // A first legacy deposit creates the builder of the derived key.
+        let first = builder_deposit(legacy_pubkey(), builder_credentials(0x22), 1_000_000_000);
+        process_builder_deposit_request(&config, &mut state, first).expect("deposit applies");
+
+        // A second one naming the same execution address tops it up.
+        let second = builder_deposit(legacy_pubkey(), builder_credentials(0x22), 2_000_000_000);
+        process_builder_deposit_request(&config, &mut state, second).expect("deposit applies");
+
+        // Matching address: the balance grows by the second deposit.
+        let derived = padded_pubkey(compute_legacy_xmss_pubkey(&legacy_pubkey()));
+        let (_, balance) = builder_with_pubkey(&state, derived);
+        assert_eq!(state.builders().len_usize(), 1);
+        assert_eq!(balance, first.amount + second.amount);
+    }
 }
