@@ -1194,6 +1194,12 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message().unwrap_none();
     }
 
+    pub fn attester_slashing_applied(&self, attester_slashing: &AttesterSlashing<P>) -> bool {
+        self.controller()
+            .store_snapshot()
+            .attester_slashing_applied(attester_slashing)
+    }
+
     pub fn on_test_attester_slashing(
         &mut self,
         attester_slashing: AttesterSlashing<P>,

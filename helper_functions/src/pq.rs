@@ -1,5 +1,7 @@
 //! Helpers added or modified by the PQ upgrade (`specs/_features/pq/beacon-chain.md`).
 
+use std::collections::HashSet;
+
 use anyhow::{Result, ensure};
 use arithmetic::U64Ext as _;
 use bls::PublicKeyBytes;
@@ -624,12 +626,53 @@ pub fn verify_aggregate_and_proof<P: Preset>(
 pub fn slashable_indices<P: Preset>(
     attester_slashing: &AttesterSlashing<P>,
 ) -> impl Iterator<Item = ValidatorIndex> + '_ {
-    let indices_2 = &attester_slashing.attestation_2.attesting_indices;
+    // The lists are only bounded by the message size until they are validated.
+    // A set keeps this linear in their length.
+    let indices_2 = attester_slashing
+        .attestation_2
+        .attesting_indices
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
 
     attester_slashing
         .attestation_1
         .attesting_indices
         .iter()
         .copied()
-        .filter(move |index| indices_2.iter().any(|other| other == index))
+        .filter(move |index| indices_2.contains(index))
+}
+
+#[cfg(test)]
+mod tests {
+    use itertools::Itertools as _;
+    use types::pq::containers::IndexedAttestation;
+
+    use super::*;
+
+    fn attester_slashing(
+        indices_1: Vec<ValidatorIndex>,
+        indices_2: Vec<ValidatorIndex>,
+    ) -> AttesterSlashing<types::preset::Minimal> {
+        let indexed_attestation = |attesting_indices: Vec<ValidatorIndex>| IndexedAttestation {
+            attesting_indices: attesting_indices.try_into().expect("list is unbounded"),
+            ..IndexedAttestation::default()
+        };
+
+        AttesterSlashing {
+            attestation_1: indexed_attestation(indices_1),
+            attestation_2: indexed_attestation(indices_2),
+        }
+    }
+
+    #[test]
+    fn slashable_indices_are_the_indices_in_both_attestations() {
+        let slashable_indices = |indices_1, indices_2| {
+            slashable_indices(&attester_slashing(indices_1, indices_2)).collect_vec()
+        };
+
+        assert_eq!(slashable_indices(vec![1, 3, 5], vec![2, 3, 5, 7]), [3, 5]);
+        assert_eq!(slashable_indices(vec![1, 3], vec![2, 4]), [0; 0]);
+        assert_eq!(slashable_indices(vec![5, 1, 3], vec![3, 5]), [5, 3]);
+    }
 }
