@@ -3988,6 +3988,32 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
     }
 
+    /// Whether every validator the slashing would slash is already an equivocator.
+    ///
+    /// Applying such a slashing changes nothing, so it needs no verification.
+    #[must_use]
+    pub fn attester_slashing_applied(&self, attester_slashing: &AttesterSlashing<P>) -> bool {
+        let slashable_indices = match attester_slashing {
+            AttesterSlashing::Phase0(attester_slashing) => {
+                accessors::slashable_indices(attester_slashing).collect_vec()
+            }
+            AttesterSlashing::Electra(attester_slashing) => {
+                accessors::slashable_indices(attester_slashing).collect_vec()
+            }
+            AttesterSlashing::Pq(attester_slashing) => {
+                pq::slashable_indices(attester_slashing).collect_vec()
+            }
+            AttesterSlashing::Gloas(attester_slashing) => {
+                accessors::slashable_indices(attester_slashing).collect_vec()
+            }
+        };
+
+        !slashable_indices.is_empty()
+            && slashable_indices
+                .iter()
+                .all(|index| self.equivocating_indices.contains(index))
+    }
+
     pub fn validate_attester_slashing(
         &self,
         attester_slashing: &AttesterSlashing<P>,

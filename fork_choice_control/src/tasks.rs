@@ -498,6 +498,13 @@ impl<P: Preset, W> Run for AttesterSlashingTask<P, W> {
             .as_ref()
             .map(|metrics| metrics.fc_attester_slashing_task_times.start_timer());
 
+        // Gossip has no seen check before this task, and verification is costly.
+        if matches!(origin, AttesterSlashingOrigin::Gossip)
+            && store_snapshot.attester_slashing_applied(&attester_slashing)
+        {
+            return;
+        }
+
         let result = store_snapshot.validate_attester_slashing(&*attester_slashing, origin);
 
         MutatorMessage::AttesterSlashing {
