@@ -242,6 +242,12 @@ pub enum MutatorIgnoreReason {
     DataColumnQueueFull {
         data_column_identifier: DataColumnIdentifier,
     },
+    // Fork choice dropped the envelope without delaying it (e.g. slot too far ahead of the store).
+    // Sync must forget it, or it will never fetch the envelope again.
+    #[strum(serialize = "execution_payload_envelope_ignored")]
+    ExecutionPayloadEnvelopeIgnored {
+        payload_envelope_identifier: PayloadEnvelopeIdentifier,
+    },
     #[strum(serialize = "execution_payload_envelope_queue_full")]
     ExecutionPayloadEnvelopeQueueFull {
         payload_envelope_identifier: PayloadEnvelopeIdentifier,

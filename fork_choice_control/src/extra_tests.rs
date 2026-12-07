@@ -43,7 +43,7 @@ use types::{
     },
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
-        containers::DataColumnSidecar as GloasDataColumnSidecar,
+        containers::{DataColumnSidecar as GloasDataColumnSidecar, PayloadEnvelopeIdentifier},
     },
     nonstandard::{PayloadStatus, Phase},
     phase0::{
@@ -3963,6 +3963,21 @@ fn gloas_envelope_from_far_future_is_ignored_before_looking_up_its_block() {
 
     context.on_slot(block_1.message().slot());
 
+    // Sync records a requested envelope before fork choice sees it.
+    // If p2p is not told to forget it, sync never fetches an envelope for the block again.
+    let expected_identifier = PayloadEnvelopeIdentifier::from(envelope_10.as_ref());
+
+    assert!(matches!(
+        context.on_requested_execution_payload(&envelope_10, PeerId::random()),
+        Some(P2pMessage::IgnoreWithReason(
+            None,
+            MutatorIgnoreReason::ExecutionPayloadEnvelopeIgnored {
+                payload_envelope_identifier,
+            },
+        )) if payload_envelope_identifier == expected_identifier,
+    ));
+
+    // Gossipsub still needs the validation outcome.
     context.on_ignorable_execution_payload(&envelope_10, BlsSetting::Required);
 }
 
