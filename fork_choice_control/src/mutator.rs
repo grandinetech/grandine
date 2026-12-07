@@ -2634,8 +2634,23 @@ where
                 let (gossip_id, sender) = origin.split();
                 let gossip_id = gossip_id.filter(|_| !gossip_outcome_reported);
 
-                if let Some(gossip_id) = gossip_id {
-                    self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                // `publishable` means a valid envelope is already known. Nothing to refetch.
+                if publishable {
+                    if let Some(gossip_id) = gossip_id {
+                        self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                    }
+                } else {
+                    debug_with_peers!(
+                        "execution payload envelope ignored \
+                         (identifier: {payload_envelope_identifier:?})"
+                    );
+
+                    self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                        gossip_id,
+                        MutatorIgnoreReason::ExecutionPayloadEnvelopeIgnored {
+                            payload_envelope_identifier,
+                        },
+                    ));
                 }
 
                 reply_payload_envelope_validation_result_to_http_api(

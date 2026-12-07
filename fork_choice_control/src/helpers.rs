@@ -882,7 +882,14 @@ impl<P: Preset> Context<P> {
     ) {
         assert!(matches!(
             self.on_execution_payload(envelope, bls_setting),
-            Some(P2pMessage::Accept(_) | P2pMessage::Ignore(_)),
+            Some(
+                P2pMessage::Accept(_)
+                    | P2pMessage::Ignore(_)
+                    | P2pMessage::IgnoreWithReason(
+                        _,
+                        MutatorIgnoreReason::ExecutionPayloadEnvelopeIgnored { .. }
+                    )
+            ),
         ));
     }
 
@@ -934,6 +941,18 @@ impl<P: Preset> Context<P> {
         assert_execution_payload_rejected(message.as_ref(), envelope);
     }
 
+    pub fn on_requested_execution_payload(
+        &mut self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        peer_id: PeerId,
+    ) -> Option<P2pMessage<P>> {
+        self.controller()
+            .on_requested_execution_payload_envelope(envelope.clone_arc(), peer_id);
+
+        self.controller().wait_for_tasks();
+        self.next_p2p_message()
+    }
+
     // Unlike envelopes from tests, own envelopes generate events.
     // Gossip would too, but it checks block hashes, and the factory's are placeholders.
     pub fn on_own_execution_payload(&self, envelope: &Arc<SignedExecutionPayloadEnvelope<P>>) {
@@ -973,7 +992,13 @@ impl<P: Preset> Context<P> {
     ) {
         assert!(matches!(
             self.on_execution_payload(envelope, bls_setting),
-            Some(P2pMessage::Ignore(_)),
+            Some(
+                P2pMessage::Ignore(_)
+                    | P2pMessage::IgnoreWithReason(
+                        Some(_),
+                        MutatorIgnoreReason::ExecutionPayloadEnvelopeIgnored { .. }
+                    )
+            ),
         ));
     }
 
@@ -1039,7 +1064,14 @@ impl<P: Preset> Context<P> {
             message => {
                 assert!(matches!(
                     message,
-                    Some(P2pMessage::Ignore(_) | P2pMessage::Reject(_, _)),
+                    Some(
+                        P2pMessage::Ignore(_)
+                            | P2pMessage::IgnoreWithReason(
+                                _,
+                                MutatorIgnoreReason::ExecutionPayloadEnvelopeIgnored { .. }
+                            )
+                            | P2pMessage::Reject(_, _)
+                    ),
                 ));
             }
         }
