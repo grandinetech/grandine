@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::Result;
 use arithmetic::NonZeroExt as _;
-use cached::{Cached as _, TimedSizedCache};
+use cached::{Cached as _, SizedCache, TimedSizedCache};
 use eth1_api::RealController;
 use eth2_libp2p::{NetworkGlobals, PeerId, rpc::StatusMessage, service::api_types::AppRequestId};
 use helper_functions::misc;
@@ -79,6 +79,7 @@ const MAX_SYNC_DISTANCE_IN_SLOTS: u64 = 10000;
 const NOT_ENOUGH_PEERS_MESSAGE_COOLDOWN: Duration = Duration::from_secs(10);
 const PEER_UPDATE_COOLDOWN: Duration = Duration::from_secs(12);
 const SEQUENTIAL_REDOWNLOADS_TILL_RESET: usize = 10;
+const MAX_EXECUTION_PAYLOAD_ENVELOPE_ROOT_REQUESTS: usize = 1000;
 const MAX_COLUMNS_ASSIGNED_PER_PEER: usize = 32;
 // half of `DEFAULT_DATA_COLUMNS_BY_ROOT_QUOTA`
 const MAX_COLUMNS_BY_ROOT: u64 = 8192;
@@ -110,6 +111,9 @@ pub struct SyncManager<P: Preset> {
     block_requests: RangeAndRootRequests<H256, P>,
     data_column_requests: RangeAndRootRequests<DataColumnIdentifier, P>,
     execution_payload_envelope_requests: RangeAndRootRequests<H256, P>,
+    // Unlike `execution_payload_envelope_requests`, this outlives the request timeout.
+    // A slow response is not an unrequested one.
+    execution_payload_envelope_roots_by_request: SizedCache<AppRequestId, H256>,
     last_sync_head: Slot,
     last_sync_range: Range<Slot>,
     sequential_redownloads: usize,
@@ -138,6 +142,9 @@ impl<P: Preset> SyncManager<P> {
             block_requests: RangeAndRootRequests::<H256, P>::default(),
             data_column_requests: RangeAndRootRequests::<DataColumnIdentifier, P>::default(),
             execution_payload_envelope_requests: RangeAndRootRequests::<H256, P>::default(),
+            execution_payload_envelope_roots_by_request: SizedCache::with_size(
+                MAX_EXECUTION_PAYLOAD_ENVELOPE_ROOT_REQUESTS,
+            ),
             last_sync_range: 0..0,
             last_sync_head: 0,
             sequential_redownloads: 0,
@@ -994,6 +1001,7 @@ impl<P: Preset> SyncManager<P> {
 
     pub fn add_execution_payload_envelope_request_by_root(
         &mut self,
+        app_request_id: AppRequestId,
         block_root: H256,
         peer_id: PeerId,
     ) -> bool {
@@ -1005,8 +1013,25 @@ impl<P: Preset> SyncManager<P> {
             ),
         );
 
-        self.execution_payload_envelope_requests
-            .add_request_by_root(block_root, peer_id)
+        let added = self
+            .execution_payload_envelope_requests
+            .add_request_by_root(block_root, peer_id);
+
+        if added {
+            self.execution_payload_envelope_roots_by_request
+                .cache_set(app_request_id, block_root);
+        }
+
+        added
+    }
+
+    // Returns the block root the request was for. Requests by root are for 1 envelope each.
+    pub fn take_execution_payload_envelope_request_by_root(
+        &mut self,
+        app_request_id: AppRequestId,
+    ) -> Option<H256> {
+        self.execution_payload_envelope_roots_by_request
+            .cache_remove(&app_request_id)
     }
 
     pub fn add_execution_payload_envelope_request_by_range(
@@ -1581,6 +1606,14 @@ impl<P: Preset> SyncManager<P> {
             &type_name,
             "status_updates_cache",
             self.status_updates_cache.cache_size(),
+        );
+
+        metrics.set_collection_length(
+            module_path!(),
+            &type_name,
+            "execution_payload_envelope_roots_by_request",
+            self.execution_payload_envelope_roots_by_request
+                .cache_size(),
         );
 
         // TODO: Differentiate
@@ -2595,5 +2628,47 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[&peer1], HashSet::from([0, 1, 2]));
         assert!(peers_to_request.is_empty()); // Peer should be removed from request list
+    }
+
+    #[test]
+    fn test_execution_payload_envelope_request_by_root_is_taken_once() {
+        let mut sync_manager = build_sync_manager::<Minimal>(Arc::new(Config::minimal()));
+
+        let peer_id = PeerId::random();
+        let request_id = AppRequestId::Application(1);
+        let duplicate_request_id = AppRequestId::Application(2);
+        let block_root = H256::repeat_byte(1);
+
+        assert!(
+            sync_manager
+                .add_execution_payload_envelope_request_by_root(request_id, block_root, peer_id,)
+        );
+
+        // The same peer is not asked for the same envelope again, so no response is expected.
+        assert!(
+            !sync_manager.add_execution_payload_envelope_request_by_root(
+                duplicate_request_id,
+                block_root,
+                peer_id,
+            )
+        );
+
+        assert_eq!(
+            sync_manager.take_execution_payload_envelope_request_by_root(duplicate_request_id),
+            None,
+        );
+
+        // Responses to requests sent before changing the sync direction are still expected.
+        sync_manager.cache_clear();
+
+        assert_eq!(
+            sync_manager.take_execution_payload_envelope_request_by_root(request_id),
+            Some(block_root),
+        );
+
+        assert_eq!(
+            sync_manager.take_execution_payload_envelope_request_by_root(request_id),
+            None,
+        );
     }
 }

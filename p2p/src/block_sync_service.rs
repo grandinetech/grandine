@@ -592,6 +592,17 @@ impl<P: Preset> BlockSyncService<P> {
                         P2pToSync::RequestedExecutionPayloadEnvelope(envelope, peer_id, request_id, request_type) => {
                             let block_root = envelope.block_root();
 
+                            // A peer must not be able to register envelopes for other blocks.
+                            if request_type == RPCRequestType::Root
+                                && !self.check_execution_payload_envelope_response(
+                                    block_root,
+                                    peer_id,
+                                    request_id,
+                                )
+                            {
+                                continue;
+                            }
+
                             self.sync_manager.record_received_execution_payload_envelope_response(
                                 block_root,
                                 peer_id,
@@ -1439,7 +1450,7 @@ impl<P: Preset> BlockSyncService<P> {
 
         if self
             .sync_manager
-            .add_execution_payload_envelope_request_by_root(block_root, peer_id)
+            .add_execution_payload_envelope_request_by_root(request_id, block_root, peer_id)
         {
             SyncToP2p::RequestExecutionPayloadEnvelopesByRoot(
                 request_id,
@@ -1450,6 +1461,46 @@ impl<P: Preset> BlockSyncService<P> {
         }
 
         Ok(())
+    }
+
+    fn check_execution_payload_envelope_response(
+        &mut self,
+        block_root: H256,
+        peer_id: PeerId,
+        request_id: AppRequestId,
+    ) -> bool {
+        let Some(requested_block_root) = self
+            .sync_manager
+            .take_execution_payload_envelope_request_by_root(request_id)
+        else {
+            // The request may have been forgotten, so the peer is not necessarily at fault.
+            debug_with_peers!(
+                "ignoring execution payload envelope for unknown request \
+                 (block_root: {block_root:?}, peer_id: {peer_id}, request_id: {request_id:?})"
+            );
+
+            return false;
+        };
+
+        if block_root == requested_block_root {
+            return true;
+        }
+
+        debug_with_peers!(
+            "ignoring unrequested execution payload envelope \
+             (block_root: {block_root:?}, requested: {requested_block_root:?}, \
+             peer_id: {peer_id}, request_id: {request_id:?})"
+        );
+
+        SyncToP2p::ReportPeer(
+            peer_id,
+            PeerAction::LowToleranceError,
+            ReportSource::SyncService,
+            PeerReportReason::UnrequestedExecutionPayloadEnvelope,
+        )
+        .send(&self.sync_to_p2p_tx);
+
+        false
     }
 
     async fn request_needed_data_columns(
