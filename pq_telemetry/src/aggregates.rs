@@ -16,7 +16,7 @@ use xmss::SIGNATURE_SIZE;
 
 use crate::{
     Point, Telemetry, duties,
-    value::{Value, hex, message},
+    value::{Value, aggregate_message, hex},
 };
 
 const OFFSET: usize = BYTES_PER_LENGTH_OFFSET.get();
@@ -184,7 +184,7 @@ pub fn aggregate_received<P: Preset>(
     let id = telemetry.new_id("aggregate");
 
     let data = vec![
-        ("message", message(topic, message_id)),
+        ("message", aggregate_message(topic, message_id)),
         ("attempt", telemetry.reference(&id)),
         ("received", telemetry.point(received)),
     ];
@@ -455,7 +455,7 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
     let closed_at = telemetry.now();
 
     let mut data = vec![
-        ("message", message(&topic, message_id)),
+        ("message", aggregate_message(&topic, message_id)),
         ("attempt", telemetry.reference(&id)),
         ("receipt_attempt", telemetry.reference(&id)),
         ("vote", metadata.vote()),
@@ -503,7 +503,7 @@ pub fn aggregate_published<P: Preset>(
     let metadata = Metadata::new(aggregate_and_proof);
 
     let (message, outcome, reason) = match result {
-        Ok(message_id) => (message(topic, message_id), "accepted", "none"),
+        Ok(message_id) => (aggregate_message(topic, message_id), "accepted", "none"),
         Err(failure) => {
             let reason = match failure {
                 PublishFailure::Duplicate => "duplicate_suppressed",
@@ -514,6 +514,7 @@ pub fn aggregate_published<P: Preset>(
 
             let message = Value::Map(vec![
                 ("topic", topic.into()),
+                ("transport", "gossipsub".into()),
                 ("missing", "not_created".into()),
             ]);
 
@@ -550,6 +551,7 @@ pub fn aggregate_published<P: Preset>(
         ("message", message),
         ("publication", telemetry.reference(&publication)),
         ("invoked", telemetry.point(invoked)),
+        ("origin_dispatch", Value::missing("not_exposed")),
         (
             "result",
             Value::Map(vec![

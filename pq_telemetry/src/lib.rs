@@ -1,5 +1,5 @@
 //! PQ and CL measurement events (<https://github.com/ethDreamer/pq-measurement-spec>), exported as
-//! OTLP logs in the `eth.telemetry/0.5` envelope. `--telemetry-events=pq,cl` turns them on; hooks
+//! OTLP logs in the `eth.telemetry/0.6` envelope. `--telemetry-events=pq,cl` turns them on; hooks
 //! of an unselected family return at once.
 //!
 //! Measurement-only, for PQ devnets.
@@ -58,10 +58,10 @@ mod operations;
 mod traffic;
 mod value;
 
-const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
+const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 
 /// The measurement spec revision these events follow.
-const INSTRUMENTATION_REVISION: &str = "grandine pq_telemetry, pq-measurement-spec@3b9eb6b";
+const INSTRUMENTATION_REVISION: &str = "grandine pq_telemetry, pq-measurement-spec@2644078";
 
 const GOSSIP_ID_RULE: &str = "eth2 altair: sha256(MESSAGE_DOMAIN_VALID_SNAPPY || \
                               uint64_le(len(topic)) || topic || snappy-decompressed data)[:20]";
@@ -236,7 +236,7 @@ pub fn emit_context(context: Context) {
         ("hardware_ref", format!("deployment/{node_id}").into()),
         ("metrics_node_ref", node_id.into()),
         ("schedule_ref", "grandine/pq-duty-schedule".into()),
-        ("gossip_id_algorithm", GOSSIP_ID_RULE.into()),
+        ("aggregate_transports", aggregate_transports()),
         ("instrumentation_revision", INSTRUMENTATION_REVISION.into()),
         ("hooks", hooks()),
         (
@@ -254,8 +254,9 @@ pub fn emit_context(context: Context) {
     telemetry.emit("pq.context", timestamp, data, None);
 }
 
-fn hooks() -> Value {
-    Value::Map(vec![
+fn aggregate_transports() -> Value {
+    let gossipsub = Value::Map(vec![
+        ("identity_rule", GOSSIP_ID_RULE.into()),
         (
             "receipt",
             Value::Map(vec![
@@ -269,6 +270,44 @@ fn hooks() -> Value {
                 ("deduplication", "before".into()),
             ]),
         ),
+        (
+            "incomplete_receive",
+            Value::Map(vec![
+                ("coverage", "not_applicable".into()),
+                (
+                    "code_location",
+                    "Not applicable: gossipsub delivers whole messages, with no partial tracking."
+                        .into(),
+                ),
+            ]),
+        ),
+        (
+            "publish",
+            Value::Map(vec![
+                (
+                    "code_location",
+                    "eth2_libp2p::Network::publish_with_digest, around Gossipsub::publish. \
+                     Invocation only: no handoff point is captured. Gossipsub returns the message \
+                     ID only on success, so a failed publication carries message not_created, and \
+                     a duplicate (PublishError::Duplicate) gets no record."
+                        .into(),
+                ),
+                ("acceptance", "peer_queue".into()),
+                (
+                    "origin_dispatch",
+                    "Not exposed: Gossipsub::publish queues to peers internally without reporting \
+                     per-peer queue acceptance."
+                        .into(),
+                ),
+            ]),
+        ),
+    ]);
+
+    Value::Map(vec![("gossipsub", gossipsub)])
+}
+
+fn hooks() -> Value {
+    Value::Map(vec![
         (
             "validation_start",
             "attestation_verifier VerifyAggregateBatchTask, before prevalidating the aggregate \
@@ -286,14 +325,6 @@ fn hooks() -> Value {
             "usable",
             "operation_pools::AttestationAggPool InsertPqAggregateTask, after \
              Pool::insert_pq_aggregate stores the aggregate"
-                .into(),
-        ),
-        (
-            "publish",
-            "eth2_libp2p::Network::publish_with_digest, around Gossipsub::publish. Invocation \
-             only: no handoff point is captured. Gossipsub returns the message ID only on \
-             success, so a failed publication carries message not_created, and a duplicate \
-             (PublishError::Duplicate) gets no record."
                 .into(),
         ),
         (
