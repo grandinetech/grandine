@@ -473,8 +473,15 @@ async fn candidates_for_packing<P: Preset, W: Wait>(
     let current_epoch = accessors::get_current_epoch(state);
     let dependent_root = controller.dependent_root(state, previous_epoch)?;
 
-    let previous_epoch_attestations = pool.aggregate_attestations_by_epoch(previous_epoch).await;
-    let current_epoch_attestations = pool.aggregate_attestations_by_epoch(current_epoch).await;
+    let export = |epoch| async move {
+        if state.is_post_gloas() {
+            pool.aggregates_for_gloas_proposal(epoch).await
+        } else {
+            pool.aggregate_attestations_by_epoch(epoch).await
+        }
+    };
+    let previous_epoch_attestations = export(previous_epoch).await;
+    let current_epoch_attestations = export(current_epoch).await;
 
     let acceptable_targets = acceptable_attestation_targets_for_packing(
         controller,

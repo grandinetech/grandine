@@ -111,6 +111,20 @@ impl<P: Preset> Pool<P> {
     }
 
     pub async fn aggregate_attestations_by_epoch(&self, epoch: Epoch) -> Vec<PoolAttestation<P>> {
+        self.export_aggregates_by_epoch::<false>(epoch).await
+    }
+
+    pub(super) async fn aggregates_for_gloas_proposal(
+        &self,
+        epoch: Epoch,
+    ) -> Vec<PoolAttestation<P>> {
+        self.export_aggregates_by_epoch::<true>(epoch).await
+    }
+
+    async fn export_aggregates_by_epoch<const DEDUP: bool>(
+        &self,
+        epoch: Epoch,
+    ) -> Vec<PoolAttestation<P>> {
         self.aggregates
             .read()
             .await
@@ -118,29 +132,44 @@ impl<P: Preset> Pool<P> {
             .into_iter()
             .flatten()
             .map(|(key, aggregates)| async {
-                aggregates
-                    .lock()
-                    .await
-                    .iter()
-                    .cloned()
-                    .map(|aggregate| {
-                        let AttestationKey {
-                            data,
-                            committee_index,
-                        } = *key;
-                        let Aggregate {
-                            aggregation_bits,
-                            signature,
-                        } = aggregate;
+                let aggregates = aggregates.lock().await;
+                let export = |aggregate: Aggregate<P>| {
+                    let AttestationKey {
+                        data,
+                        committee_index,
+                    } = *key;
+                    let Aggregate {
+                        aggregation_bits,
+                        signature,
+                    } = aggregate;
 
-                        PoolAttestation {
-                            aggregation_bits,
-                            data,
-                            committee_index,
-                            signature: signature.into(),
-                        }
-                    })
-                    .collect_vec()
+                    PoolAttestation {
+                        aggregation_bits,
+                        data,
+                        committee_index,
+                        signature: signature.into(),
+                    }
+                };
+                if !DEDUP || aggregates.len() < 2 {
+                    return aggregates.iter().cloned().map(export).collect_vec();
+                }
+
+                let mut previous: Option<&Aggregate<P>> = None;
+                let mut output = Vec::with_capacity(aggregates.len());
+                output.extend(
+                    aggregates
+                        .iter()
+                        .filter(|&aggregate| {
+                            // Compare within the locked group, before cloning or compressing.
+                            !previous.replace(aggregate).is_some_and(|last| {
+                                last.aggregation_bits == aggregate.aggregation_bits
+                                    && last.signature == aggregate.signature
+                            })
+                        })
+                        .cloned()
+                        .map(export),
+                );
+                output
             })
             .collect::<FuturesOrdered<_>>()
             .collect::<Vec<_>>()
@@ -441,11 +470,61 @@ impl<P: Preset> Pool<P> {
 
 #[cfg(test)]
 mod tests {
-    use bls::AggregateSignatureBytes;
+    use core::pin::pin;
+
+    use bls::traits::{SecretKey as _, Signature as _};
+    use bls::{AggregateSignature, AggregateSignatureBytes, SecretKey, SecretKeyBytes};
     use ssz::BitList;
     use types::{phase0::containers::AttestationData, preset::Minimal};
 
     use super::*;
+
+    #[tokio::test]
+    async fn gloas_proposal_export_skips_only_identical_adjacent_rows() -> Result<()> {
+        let pool = Pool::<Minimal>::new(Arc::new(ChainConfig::minimal()));
+        let first = pool.aggregates(AttestationKey::default()).await;
+        let later = pool
+            .aggregates(AttestationKey {
+                committee_index: 1,
+                ..AttestationKey::default()
+            })
+            .await;
+        let mut key_bytes = SecretKeyBytes::default();
+        key_bytes.as_mut()[31] = 1;
+        let secret: SecretKey = key_bytes.try_into()?;
+        let signed_row = |bit, message| {
+            let mut aggregation_bits = BitList::new(false, 4);
+            aggregation_bits.set(bit, true);
+            let mut signature = AggregateSignature::default();
+            signature.aggregate_in_place(secret.sign(message));
+            Aggregate {
+                aggregation_bits,
+                signature,
+            }
+        };
+        let row = signed_row(0, H256::repeat_byte(1));
+        *first.lock().await = vec![
+            row.clone(),
+            row.clone(),
+            signed_row(1, H256::repeat_byte(1)),
+            signed_row(0, H256::repeat_byte(2)),
+            row.clone(),
+        ];
+        later.lock().await.push(row);
+        let all = pool.aggregate_attestations_by_epoch(0).await;
+        assert_eq!(all.len(), 6);
+        let expected = [0, 2, 3, 4, 5].map(|index| all[index].clone());
+        assert_eq!(pool.aggregates_for_gloas_proposal(0).await, expected);
+
+        // Export must still read a ready group while the first group is locked.
+        let guard = first.lock().await;
+        let mut export = pin!(pool.aggregates_for_gloas_proposal(0));
+        assert!(futures::poll!(&mut export).is_pending());
+        later.lock().await.clear();
+        drop(guard);
+        assert_eq!(export.await, expected);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn best_proposable_attestations_are_only_reused_for_the_parent_they_were_packed_for() {
