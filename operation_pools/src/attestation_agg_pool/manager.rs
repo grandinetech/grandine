@@ -1,4 +1,7 @@
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
@@ -60,6 +63,7 @@ pub struct Manager<P: Preset, W: Wait> {
     pool: Arc<Pool<P>>,
     // One proof at a time. A slot whose first proofs would wait for the previous slot's is skipped.
     pq_proving: Arc<Semaphore>,
+    pq_proving_rate: Arc<ProvingRate>,
     validator_statistics: Option<Arc<ValidatorStatistics>>,
 }
 
@@ -79,6 +83,7 @@ impl<P: Preset, W: Wait> Manager<P, W> {
             metrics,
             pool: Arc::new(Pool::new(chain_config)),
             pq_proving: Arc::new(Semaphore::new(1)),
+            pq_proving_rate: Arc::default(),
             validator_statistics,
         })
     }
@@ -242,6 +247,7 @@ impl<P: Preset, W: Wait> Manager<P, W> {
         let controller = self.controller.clone_arc();
         let pool = self.pool.clone_arc();
         let pq_proving = self.pq_proving.clone_arc();
+        let pq_proving_rate = self.pq_proving_rate.clone_arc();
 
         tokio::spawn(async move {
             let config = controller.chain_config().clone_arc();
@@ -304,7 +310,17 @@ impl<P: Preset, W: Wait> Manager<P, W> {
                 return;
             }
 
-            prove_and_pool(&controller, &pool, input, slot, deadline, position).await;
+            prove_and_pool(
+                &controller,
+                &pool,
+                &pq_proving_rate,
+                input,
+                slot,
+                deadline,
+                deadline.saturating_duration_since(Instant::now()),
+                position,
+            )
+            .await;
         });
     }
 
@@ -391,6 +407,7 @@ impl<P: Preset, W: Wait> Manager<P, W> {
         let controller = self.controller.clone_arc();
         let pool = self.pool.clone_arc();
         let pq_proving = self.pq_proving.clone_arc();
+        let pq_proving_rate = self.pq_proving_rate.clone_arc();
 
         tokio::spawn(async move {
             let config = controller.chain_config().clone_arc();
@@ -421,8 +438,20 @@ impl<P: Preset, W: Wait> Manager<P, W> {
             let cutoff = now
                 .checked_add(until(config.aggregation_cutoff_bps))
                 .unwrap_or(now);
+            let deadline = now
+                .checked_add(until(config.aggregate_due_bps_pq))
+                .unwrap_or(now);
 
-            prove_pq_bases(&controller, &pool, &pq_proving, slot, cutoff).await;
+            prove_pq_bases(
+                &controller,
+                &pool,
+                &pq_proving,
+                &pq_proving_rate,
+                slot,
+                cutoff,
+                deadline,
+            )
+            .await;
 
             tokio::time::sleep(until(config.aggregation_cutoff_bps)).await;
 
@@ -449,13 +478,36 @@ impl<P: Preset, W: Wait> Manager<P, W> {
 
             inputs.sort_by_key(|input| core::cmp::Reverse(input.signature_count()));
 
+            let mut committees_left = inputs.len();
+
             for input in inputs {
-                if Instant::now() >= deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+
+                if left.is_zero() {
                     warn_with_peers!("ran out of time proving PQ aggregates of slot {slot}");
                     break;
                 }
 
-                if !prove_and_pool(&controller, &pool, input, slot, deadline, 0).await {
+                // An even share of the time left, so that every committee gets an aggregate.
+                let share = u32::try_from(committees_left)
+                    .ok()
+                    .and_then(|committees| left.checked_div(committees))
+                    .unwrap_or(left);
+
+                committees_left = committees_left.saturating_sub(1);
+
+                if !prove_and_pool(
+                    &controller,
+                    &pool,
+                    &pq_proving_rate,
+                    input,
+                    slot,
+                    deadline,
+                    share,
+                    0,
+                )
+                .await
+                {
                     break;
                 }
             }
@@ -475,19 +527,81 @@ impl<P: Preset, W: Wait> Manager<P, W> {
     }
 }
 
-// Fewer signatures prove in about half a second at the cutoff, so proving them earlier gains little.
-const MIN_SIGNATURES_FOR_BASE_PROOF: usize = 256;
+// A proof of fewer signatures takes about as long as one of this many, about half a second, as the
+// fixed cost of a proof outweighs the cost per signature. Proving them before the cutoff gains
+// little, and their time says little about the time per signature.
+const MIN_SIGNATURES_PER_PROOF: usize = 256;
+
+// The time per signature of the last proof of at least `MIN_SIGNATURES_PER_PROOF` signatures, kept
+// apart for proofs that extend a base, which take longer per signature.
+#[derive(Default)]
+struct ProvingRate {
+    // Zero until a proof is timed.
+    prove_nanos_per_signature: AtomicU64,
+    extend_nanos_per_signature: AtomicU64,
+}
+
+impl ProvingRate {
+    const fn nanos_per_signature(&self, extends: bool) -> &AtomicU64 {
+        if extends {
+            &self.extend_nanos_per_signature
+        } else {
+            &self.prove_nanos_per_signature
+        }
+    }
+
+    fn record(&self, elapsed: Duration, signatures: usize, extends: bool) {
+        if signatures < MIN_SIGNATURES_PER_PROOF {
+            return;
+        }
+
+        let nanos = u128::try_from(signatures)
+            .ok()
+            .and_then(|signatures| elapsed.as_nanos().checked_div(signatures))
+            .and_then(|nanos| u64::try_from(nanos).ok())
+            .unwrap_or(u64::MAX)
+            .max(1);
+
+        self.nanos_per_signature(extends)
+            .store(nanos, Ordering::Relaxed);
+    }
+
+    // How many signatures prove in a fifth less than `time`, as proofs sometimes take longer than
+    // the last one says. Until a proof of the kind is timed, the other kind's rate stands in.
+    fn signatures_within(&self, time: Duration, extends: bool) -> Option<usize> {
+        let nanos = [extends, !extends]
+            .into_iter()
+            .map(|extends| self.nanos_per_signature(extends).load(Ordering::Relaxed))
+            .find(|nanos| *nanos != 0)?;
+
+        let signatures = time
+            .as_nanos()
+            .saturating_mul(4)
+            .checked_div(5)
+            .and_then(|usable| usable.checked_div(u128::from(nanos)))
+            .and_then(|signatures| usize::try_from(signatures).ok())
+            .unwrap_or(usize::MAX);
+
+        if signatures < MIN_SIGNATURES_PER_PROOF {
+            return Some(0);
+        }
+
+        Some(signatures)
+    }
+}
 
 // Proves bases for the aggregates of `slot` until `cutoff`, one committee at a time: whichever has
-// the most signatures that its base lacks, if it has a base or enough signatures for one. A proof
-// is not started if, at the rate of the one before, it would end past the cutoff, because the
-// aggregates are proven after it.
+// the most signatures that its base lacks, if it has a base or enough signatures for one. Only the
+// first proof may end past the cutoff, because the aggregates are proven after it, and if it would
+// end past `deadline`, when the first aggregates are due, it proves only what ends by the cutoff.
 async fn prove_pq_bases<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
     pool: &Arc<Pool<P>>,
     pq_proving: &Arc<Semaphore>,
+    rate: &ProvingRate,
     slot: Slot,
     cutoff: Instant,
+    deadline: Instant,
 ) {
     if !pq_prover::aggregate_backend().ignores_statement_order() {
         return;
@@ -497,34 +611,49 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
         return;
     };
 
-    let mut time_per_signature = None::<Duration>;
     let mut previous = None;
 
     loop {
-        let Some(input) = pool
-            .pq_base_candidate(slot, MIN_SIGNATURES_FOR_BASE_PROOF)
-            .await
-        else {
+        let Some(mut input) = pool.pq_base_candidate(slot, MIN_SIGNATURES_PER_PROOF).await else {
             return;
         };
 
         // Signatures of attesters outside the committee are never proven.
         let current = (input.committee_index(), input.unproven_signature_count());
+        let first = previous.is_none();
 
         if previous.replace(current) == Some(current) {
             return;
         }
 
-        let signatures = u32::try_from(current.1).unwrap_or(u32::MAX);
         let started = Instant::now();
-        let estimate = time_per_signature
-            .unwrap_or_default()
-            .saturating_mul(signatures);
+        let extends = input.has_base();
+        let within =
+            |end: Instant| rate.signatures_within(end.saturating_duration_since(started), extends);
+        let mut signatures = current.1;
 
-        if started
-            .checked_add(estimate)
-            .is_none_or(|end| end >= cutoff)
-        {
+        // The signatures of the whole committee, not only those collected so far, need time.
+        let unproven_in_committee = input
+            .committee_length()
+            .saturating_sub(input.signature_count())
+            .saturating_add(signatures);
+
+        if within(deadline).is_some_and(|limit| unproven_in_committee > limit) {
+            let limit = within(cutoff).unwrap_or_default();
+
+            if limit == 0 {
+                return;
+            }
+
+            debug_with_peers!(
+                "proving {limit} of the {signatures} unproven PQ signatures of committee {} \
+                 in slot {slot} as a base, to leave time for the aggregate",
+                current.0,
+            );
+
+            input.keep_unproven(limit);
+            signatures = limit;
+        } else if !first && within(cutoff).is_some_and(|limit| signatures > limit) {
             return;
         }
 
@@ -533,18 +662,21 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
         let result = tokio::task::spawn_blocking(move || {
             let state = current_state(&controller, input.target());
 
-            input.prove(
-                controller.chain_config(),
-                state.as_ref(),
-                pq_prover::aggregate_backend(),
-            )
+            prometheus_metrics::building_pq_base_proof(|| {
+                input.prove(
+                    controller.chain_config(),
+                    state.as_ref(),
+                    pq_prover::aggregate_backend(),
+                )
+            })
         })
         .await;
 
-        time_per_signature = started.elapsed().checked_div(signatures);
-
         match result {
-            Ok(Ok(aggregate)) => pool.set_pq_base_proof(&aggregate).await,
+            Ok(Ok(aggregate)) => {
+                rate.record(started.elapsed(), signatures, extends);
+                pool.set_pq_base_proof(&aggregate).await;
+            }
             Ok(Err(error)) => {
                 debug_with_peers!("failed to prove a PQ base proof of slot {slot}: {error:?}");
                 return;
@@ -558,17 +690,51 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
 }
 
 // Proves `input` and pools the aggregate if it is proven before `deadline`. Returns whether there
-// may be time to prove more.
+// may be time to prove more. If fewer signatures prove in `budget` than lack a base proof, or in
+// the time left if no proof fits in `budget`, the aggregate has only the first that do.
+#[expect(clippy::too_many_arguments)]
 async fn prove_and_pool<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
     pool: &Pool<P>,
-    input: CommitteeSignatures,
+    rate: &ProvingRate,
+    mut input: CommitteeSignatures,
     slot: Slot,
     deadline: Instant,
+    budget: Duration,
     position: u32,
 ) -> bool {
+    let unproven = input.unproven_signature_count();
+    let extends = input.has_base();
+    let limit = match rate.signatures_within(budget, extends) {
+        Some(0) => {
+            rate.signatures_within(deadline.saturating_duration_since(Instant::now()), extends)
+        }
+        limit => limit,
+    };
+
+    if let Some(limit) = limit.filter(|limit| *limit < unproven) {
+        if limit == 0 && !input.has_base() {
+            warn_with_peers!(
+                "no time to prove the PQ aggregate of committee {} in slot {slot} \
+                 for aggregator position {position}",
+                input.committee_index(),
+            );
+            return false;
+        }
+
+        debug_with_peers!(
+            "proving {limit} of the {unproven} unproven PQ signatures of committee {} \
+             in slot {slot} for aggregator position {position}, to prove the aggregate in time",
+            input.committee_index(),
+        );
+
+        input.keep_unproven(limit);
+    }
+
+    let signatures = limit.map_or(unproven, |limit| limit.min(unproven));
     let controller = controller.clone_arc();
     let queued = pq_telemetry::now();
+    let started = Instant::now();
 
     let result = tokio::task::spawn_blocking(move || {
         let state = current_state(&controller, input.target());
@@ -603,6 +769,10 @@ async fn prove_and_pool<P: Preset, W: Wait>(
         (result, operation)
     })
     .await;
+
+    if let Ok((Ok(_), _)) = &result {
+        rate.record(started.elapsed(), signatures, extends);
+    }
 
     match result {
         Ok((Ok(aggregate), operation)) if Instant::now() < deadline => {
@@ -641,5 +811,53 @@ async fn prove_and_pool<P: Preset, W: Wait>(
             warn_with_peers!("PQ proving task of slot {slot} failed: {error:?}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_proving_rate_fits_signatures_in_four_fifths_of_the_time() {
+        let rate = ProvingRate::default();
+
+        assert_eq!(rate.signatures_within(Duration::from_secs(10), false), None);
+
+        // Too few signatures to time the rate by.
+        rate.record(Duration::from_secs(1), 100, false);
+        assert_eq!(rate.signatures_within(Duration::from_secs(10), false), None);
+
+        // 2 ms per signature, which extensions also take until one is timed.
+        rate.record(Duration::from_millis(1024), 512, false);
+
+        for extends in [false, true] {
+            assert_eq!(
+                rate.signatures_within(Duration::from_millis(2500), extends),
+                Some(1000),
+            );
+        }
+
+        // 2.5 ms per signature for extensions only.
+        rate.record(Duration::from_millis(1280), 512, true);
+
+        assert_eq!(
+            rate.signatures_within(Duration::from_millis(2500), true),
+            Some(800),
+        );
+        assert_eq!(
+            rate.signatures_within(Duration::from_millis(2500), false),
+            Some(1000),
+        );
+
+        // Too little time for any proof.
+        assert_eq!(
+            rate.signatures_within(Duration::from_millis(600), false),
+            Some(0),
+        );
+        assert_eq!(
+            rate.signatures_within(Duration::from_millis(640), false),
+            Some(256),
+        );
     }
 }

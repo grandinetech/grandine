@@ -1,5 +1,7 @@
 use pq_prover::{Error, ProverBackend, Statement};
-use prometheus_metrics::METRICS;
+use prometheus_metrics::{
+    METRICS, is_building_pq_base_proof, start_timer_vec, stop_and_discard, stop_and_record,
+};
 use xmss::XmssSignature;
 
 #[derive(Clone, Copy)]
@@ -24,7 +26,9 @@ impl<B: ProverBackend> ProverBackend for MeteredBackend<B> {
         statements: &[Statement],
         signatures: &[Vec<XmssSignature>],
     ) -> Result<Vec<u8>, Error> {
-        observe_building(&[statements], || self.inner.prove(statements, signatures))
+        observe_building("prove", &[statements], || {
+            self.inner.prove(statements, signatures)
+        })
     }
 
     fn extend(
@@ -33,7 +37,7 @@ impl<B: ProverBackend> ProverBackend for MeteredBackend<B> {
         statements: &[Statement],
         signatures: &[Vec<XmssSignature>],
     ) -> Result<Vec<u8>, Error> {
-        observe_building(&[child.0, statements], || {
+        observe_building("extend", &[child.0, statements], || {
             self.inner.extend(child, statements, signatures)
         })
     }
@@ -73,6 +77,7 @@ impl<B: ProverBackend> ProverBackend for MeteredBackend<B> {
 
 // Records building an aggregated signature of `statements` if `build` succeeds.
 fn observe_building(
+    kind: &str,
     statements: &[&[Statement]],
     build: impl FnOnce() -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
@@ -80,11 +85,17 @@ fn observe_building(
         return build();
     };
 
-    let timer = metrics.pq_aggregated_signatures_building_time.start_timer();
+    let kind = if is_building_pq_base_proof() {
+        "base"
+    } else {
+        kind
+    };
+
+    let timer = start_timer_vec(&metrics.pq_aggregated_signatures_building_time, kind);
     let result = build();
 
     if result.is_ok() {
-        timer.observe_duration();
+        stop_and_record(timer);
 
         let attestations = statements
             .iter()
@@ -98,7 +109,7 @@ fn observe_building(
             .pq_attestations_in_aggregated_signatures
             .inc_by(attestations);
     } else {
-        timer.stop_and_discard();
+        stop_and_discard(timer);
     }
 
     result

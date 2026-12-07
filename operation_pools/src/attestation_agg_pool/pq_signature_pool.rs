@@ -228,14 +228,30 @@ impl CommitteeSignatures {
             .count()
     }
 
-    /// Whether there is a base proof to extend.
-    #[must_use]
-    pub const fn has_base(&self) -> bool {
-        self.base.is_some()
+    /// Drops the signatures the base proof lacks after the first `limit` of them, in committee
+    /// order, so that proving them takes less time.
+    pub fn keep_unproven(&mut self, limit: usize) {
+        let base = self.base.as_ref();
+        let mut kept = 0_usize;
+
+        self.signatures.retain(|position, _| {
+            if !lacks(base, *position) {
+                return true;
+            }
+
+            kept = kept.saturating_add(1);
+            kept <= limit
+        });
     }
 
     fn base_attesters(&self) -> Option<usize> {
         self.base.as_ref().map(|base| base.positions.len())
+    }
+
+    /// Whether there is a base proof to extend.
+    #[must_use]
+    pub const fn has_base(&self) -> bool {
+        self.base.is_some()
     }
 
     /// The committee positions of the attesters whose signatures were collected.
@@ -565,6 +581,45 @@ mod tests {
         older.base = None;
         newer.take_newer_base(older);
         assert_eq!(attesters(&newer), Some(3));
+    }
+
+    #[test]
+    fn only_the_first_unproven_signatures_are_kept() {
+        let mut pool = PqSignaturePool::default();
+
+        for position in 0..6_usize {
+            let attester_index = 100 + u64::try_from(position).expect("small position fits");
+            let single = attestation(3, attester_index, H256::zero());
+            pool.insert::<Minimal>(3, &single, position, 8);
+        }
+
+        let data = attestation(3, 100, H256::zero()).data;
+        let mut aggregation_bits = BitList::with_length(8);
+        aggregation_bits.set(1, true);
+        aggregation_bits.set(2, true);
+
+        pool.set_base(&PqPoolAttestation::<Minimal> {
+            aggregation_bits,
+            data,
+            committee_index: 0,
+            proof: AttestationProof::<Minimal>::try_from(vec![0])
+                .expect("one byte fits in a proof"),
+        });
+
+        let mut signatures = pool
+            .committee_signatures(data, 0)
+            .expect("signatures were inserted");
+
+        signatures.keep_unproven(2);
+
+        // The base proves positions 1 and 2, so their signatures stay.
+        assert_eq!(signatures.positions().collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(signatures.unproven_signature_count(), 2);
+
+        signatures.keep_unproven(0);
+
+        assert_eq!(signatures.positions().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(signatures.unproven_signature_count(), 0);
     }
 
     #[test]

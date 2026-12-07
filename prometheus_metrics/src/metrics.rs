@@ -82,7 +82,7 @@ pub struct Metrics {
     pub pq_attestation_signatures_invalid: IntCounter,
     pub pq_attestation_signing_time: Histogram,
     pub pq_attestation_verification_time: Histogram,
-    pub pq_aggregated_signatures_building_time: Histogram,
+    pub pq_aggregated_signatures_building_time: HistogramVec,
     pub pq_aggregated_signatures: IntCounter,
     pub pq_attestations_in_aggregated_signatures: IntCounter,
     pub pq_aggregated_signatures_verification_time: Histogram,
@@ -472,11 +472,14 @@ impl Metrics {
                 vec![0.005, 0.01, 0.025, 0.05, 0.1, 1.0],
             ))?,
 
-            pq_aggregated_signatures_building_time: Histogram::with_opts(histogram_opts!(
-                "lean_pq_sig_aggregated_signatures_building_time_seconds",
-                "Time taken to build an aggregated attestation signature",
-                vec![0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0],
-            ))?,
+            pq_aggregated_signatures_building_time: HistogramVec::new(
+                histogram_opts!(
+                    "lean_pq_sig_aggregated_signatures_building_time_seconds",
+                    "Time taken to build an aggregated attestation signature",
+                    vec![0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0],
+                ),
+                &["kind"],
+            )?,
 
             pq_aggregated_signatures: IntCounter::new(
                 "lean_pq_sig_aggregated_signatures_total",
