@@ -124,6 +124,8 @@ impl<P: Preset, W: Wait> PoolTask for ReconstructDataColumnSidecarsTask<P, W> {
                     .mark_sidecar_construction_failed(&block_root)
                     .await;
 
+                controller.on_failed_reconstruction(wait_group, block_root);
+
                 warn_with_peers!(
                     "failed to reconstruct missing data column sidecars for \
                     block_root: {block_root:?}: {error:?}",

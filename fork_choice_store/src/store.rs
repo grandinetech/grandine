@@ -112,11 +112,11 @@ use crate::{
         DataAvailabilityPolicy, DataColumnSidecarAction, DataColumnSidecarOrigin, Difference,
         DifferenceAtLocation, Differences, DissolvedDifference, ExecutionPayloadBidAction,
         ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
-        ExecutionPayloadEnvelopeOrigin, LatestMessage, Location, PartialAttestationAction,
-        PartialBlockAction, PayloadAction, PayloadAttestationAction, PayloadAttestationItem,
-        PayloadAttestationValidationError, PayloadPresence, ProposerPreferencesAction,
-        ProposerPreferencesOrigin, Score, SegmentId, Storage, UnfinalizedBlock, ValidAttestation,
-        ValidPayloadAttestation,
+        ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, LatestMessage,
+        Location, PartialAttestationAction, PartialBlockAction, PayloadAction,
+        PayloadAttestationAction, PayloadAttestationItem, PayloadAttestationValidationError,
+        PayloadPresence, ProposerPreferencesAction, ProposerPreferencesOrigin, Score, SegmentId,
+        Storage, UnfinalizedBlock, ValidAttestation, ValidPayloadAttestation,
     },
     segment::{Position, Segment},
     state_cache_processor::StateCacheProcessor,
@@ -4443,6 +4443,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         envelope: &Arc<E>,
         origin: &ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
         execution_engine: &(impl ExecutionEngine<P> + Send),
         _verifier: impl Verifier + Send,
     ) -> Result<ExecutionPayloadEnvelopeAction<P, E>>
@@ -4479,6 +4480,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.validate_execution_payload_envelope_with_state(
             envelope.clone_arc(),
             origin,
+            verification_status,
             block_info,
             state_fn,
             execution_engine,
@@ -4529,6 +4531,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         envelope: Arc<E>,
         origin: &ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
         block_info: impl FnOnce() -> Option<Arc<SignedBeaconBlock<P>>>,
         state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         execution_engine: &(impl ExecutionEngine<P> + Send),
@@ -4641,17 +4644,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 actual: Box::new(execution_requests_root),
             },
         );
-
-        // > Check if blob data is available
-        // > If not, this payload MAY be queued and subsequently considered when blob data becomes available
-        if self.should_check_data_availability_at_slot(slot)
-            && !self.indices_of_missing_data_columns(&block).is_empty()
-        {
-            return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
-                envelope,
-                block.clone_arc(),
-            ));
-        }
 
         let Some(state) = state_fn() else {
             return Ok(ExecutionPayloadEnvelopeAction::DelayUntilState(
@@ -4767,7 +4759,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
-        if origin.verify_signatures() {
+        if origin.verify_signatures() && !verification_status.is_verified() {
             // Verify signature with proposer key if proposer choose to self-build
             let pubkey = if builder_index == BUILDER_INDEX_SELF_BUILD {
                 *accessors::public_key(&state, block.message().proposer_index())?
@@ -4784,27 +4776,44 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             )?;
         }
 
+        if origin.verify_block_hash()
+            && !verification_status.is_verified()
+            && let Some(payload) = envelope.message().execution_payload()
+        {
+            // > assert execution_engine.verify_and_notify_new_payload(...)
+            // That includes `is_valid_block_hash`. It is checked here, without the execution layer.
+            // It runs after the signature check, so unsigned junk payloads are not hashed.
+            let computed_block_hash = compute_block_hash(
+                payload,
+                envelope.message().parent_root(),
+                envelope.message().execution_requests(),
+            )?;
+
+            ensure!(
+                computed_block_hash == envelope.message().block_hash(),
+                Error::<P>::ExecutionPayloadBlockHashInvalid {
+                    in_envelope: Box::new(envelope.message().block_hash()),
+                    computed: Box::new(computed_block_hash),
+                },
+            );
+        }
+
+        // > Check if blob data is available
+        // > If not, this payload MAY be queued and subsequently considered when blob data becomes available
+        //
+        // This must come after the checks above. Delayed envelopes are forwarded to other peers and
+        // only one is kept for each block, so an unsigned one must never be delayed.
+        if self.should_check_data_availability_at_slot(slot)
+            && !self.indices_of_missing_data_columns(&block).is_empty()
+        {
+            return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
+                envelope,
+                block.clone_arc(),
+            ));
+        }
+
         // A blinded envelope comes from storage, so its payload was already sent to the EL.
         if let Some(payload) = envelope.message().execution_payload() {
-            if origin.verify_block_hash() {
-                // > assert execution_engine.verify_and_notify_new_payload(...)
-                // That includes `is_valid_block_hash`. It is checked here, without the execution layer.
-                // It runs after the signature check, so unsigned junk payloads are not hashed.
-                let computed_block_hash = compute_block_hash(
-                    payload,
-                    envelope.message().parent_root(),
-                    envelope.message().execution_requests(),
-                )?;
-
-                ensure!(
-                    computed_block_hash == envelope.message().block_hash(),
-                    Error::<P>::ExecutionPayloadBlockHashInvalid {
-                        in_envelope: Box::new(envelope.message().block_hash()),
-                        computed: Box::new(computed_block_hash),
-                    },
-                );
-            }
-
             let versioned_hashes = bid
                 .blob_kzg_commitments
                 .iter()

@@ -9,8 +9,9 @@ use execution_engine::PayloadStatusV1;
 use fork_choice_store::{
     AggregateAndProofAction, AggregateAndProofOrigin, AttestationAction, AttestationItem,
     AttestationValidationError, BlobSidecarOrigin, BlockItem, BlockOrigin, ChainLink,
-    DataColumnSidecarOrigin, ExecutionPayloadEnvelopeOrigin, PayloadAttestationAction,
-    PayloadAttestationItem, PayloadAttestationValidationError, ProposerPreferencesOrigin,
+    DataColumnSidecarOrigin, ExecutionPayloadEnvelopeOrigin,
+    ExecutionPayloadEnvelopeVerificationStatus, PayloadAttestationAction, PayloadAttestationItem,
+    PayloadAttestationValidationError, ProposerPreferencesOrigin,
 };
 use scc::HashMap as SccHashMap;
 use serde::Serialize;
@@ -194,6 +195,10 @@ pub struct PendingDataColumnSidecar<P: Preset> {
 pub struct PendingExecutionPayloadEnvelope<P: Preset> {
     pub execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
     pub origin: ExecutionPayloadEnvelopeOrigin,
+    pub verification_status: ExecutionPayloadEnvelopeVerificationStatus,
+    // Set once `Accept` is reported for an envelope delayed until data.
+    // Gossipsub must get one outcome per message, so none is reported on retry or pruning.
+    pub gossip_outcome_reported: bool,
     pub seen_before_deadline: bool,
     pub processing_timings: ProcessingTimings,
     pub tracing_span: Span,

@@ -12,8 +12,9 @@ use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
     BlobSidecarOrigin, BlockAction, BlockItem, BlockOrigin, DataColumnSidecarAction,
     DataColumnSidecarOrigin, ExecutionPayloadBidOrigin, ExecutionPayloadEnvelopeAction,
-    ExecutionPayloadEnvelopeOrigin, PayloadAttestationItem, PayloadAttestationOrigin,
-    ProposerPreferencesOrigin, StateCacheProcessor, Store,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus,
+    PayloadAttestationItem, PayloadAttestationOrigin, ProposerPreferencesOrigin,
+    StateCacheProcessor, Store,
 };
 use futures::channel::mpsc::Sender as MultiSender;
 use helper_functions::{
@@ -644,6 +645,8 @@ pub struct ExecutionPayloadEnvelopeTask<P: Preset, E, W> {
     pub wait_group: W,
     pub execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
     pub origin: ExecutionPayloadEnvelopeOrigin,
+    pub verification_status: ExecutionPayloadEnvelopeVerificationStatus,
+    pub gossip_outcome_reported: bool,
     pub seen_before_deadline: bool,
     pub processing_timings: ProcessingTimings,
     pub metrics: Option<Arc<Metrics>>,
@@ -668,6 +671,8 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for ExecutionPayloadEnvelop
             wait_group,
             execution_payload_envelope,
             origin,
+            verification_status,
+            gossip_outcome_reported,
             seen_before_deadline,
             processing_timings,
             metrics,
@@ -685,6 +690,7 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for ExecutionPayloadEnvelop
         let result = store_snapshot.validate_execution_payload_envelope(
             &execution_payload_envelope,
             &origin,
+            verification_status,
             &execution_engine,
             MultiVerifier::default(),
         );
@@ -693,6 +699,7 @@ impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for ExecutionPayloadEnvelop
             wait_group,
             result,
             origin,
+            gossip_outcome_reported,
             payload_envelope_identifier,
             seen_before_deadline,
             processing_timings,

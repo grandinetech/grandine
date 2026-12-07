@@ -16,7 +16,8 @@ use fork_choice_store::FastConfirmationStore;
 use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, BlobSidecarAction, BlobSidecarOrigin, ChainLink,
     DataColumnSidecarAction, DataColumnSidecarOrigin, ExecutionPayloadEnvelopeAction,
-    ExecutionPayloadEnvelopeOrigin, PayloadPresence, StateCacheProcessor, Store,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
+    StateCacheProcessor, Store,
 };
 use futures::{Future, StreamExt, channel::oneshot};
 use helper_functions::{accessors, misc};
@@ -2832,6 +2833,7 @@ where
             .validate_execution_payload_envelope_with_state(
                 envelope,
                 origin,
+                ExecutionPayloadEnvelopeVerificationStatus::Unverified,
                 block_info,
                 state_fn,
                 execution_engine,
