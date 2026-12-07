@@ -478,10 +478,10 @@ impl<P: Preset, W: Wait> Manager<P, W> {
 // Fewer signatures prove in about half a second at the cutoff, so proving them earlier gains little.
 const MIN_SIGNATURES_FOR_BASE_PROOF: usize = 256;
 
-// Proves, largest first until `cutoff`, the committees of `slot` with enough signatures so far, and
-// keeps the proofs as bases for the aggregates proven at the cutoff. Aggregates are proven after
-// the bases, so a base is not started if, at the rate of the one before, it would end past the
-// cutoff.
+// Proves bases for the aggregates of `slot` until `cutoff`, one committee at a time: whichever has
+// the most signatures that its base lacks, if it has a base or enough signatures for one. A proof
+// is not started if, at the rate of the one before, it would end past the cutoff, because the
+// aggregates are proven after it.
 async fn prove_pq_bases<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
     pool: &Arc<Pool<P>>,
@@ -493,24 +493,29 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
         return;
     }
 
-    let mut inputs = pool.pq_signatures_so_far(slot).await;
-
-    inputs.retain(|input| input.signature_count() >= MIN_SIGNATURES_FOR_BASE_PROOF);
-
-    if inputs.is_empty() {
-        return;
-    }
-
     let Ok(_permit) = pq_proving.clone_arc().try_acquire_owned() else {
         return;
     };
 
-    inputs.sort_by_key(|input| core::cmp::Reverse(input.signature_count()));
-
     let mut time_per_signature = None::<Duration>;
+    let mut previous = None;
 
-    for input in inputs {
-        let signatures = u32::try_from(input.signature_count()).unwrap_or(u32::MAX);
+    loop {
+        let Some(input) = pool
+            .pq_base_candidate(slot, MIN_SIGNATURES_FOR_BASE_PROOF)
+            .await
+        else {
+            return;
+        };
+
+        // Signatures of attesters outside the committee are never proven.
+        let current = (input.committee_index(), input.unproven_signature_count());
+
+        if previous.replace(current) == Some(current) {
+            return;
+        }
+
+        let signatures = u32::try_from(current.1).unwrap_or(u32::MAX);
         let started = Instant::now();
         let estimate = time_per_signature
             .unwrap_or_default()
@@ -520,7 +525,7 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
             .checked_add(estimate)
             .is_none_or(|end| end >= cutoff)
         {
-            continue;
+            return;
         }
 
         let controller = controller.clone_arc();
@@ -542,8 +547,12 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
             Ok(Ok(aggregate)) => pool.set_pq_base_proof(&aggregate).await,
             Ok(Err(error)) => {
                 debug_with_peers!("failed to prove a PQ base proof of slot {slot}: {error:?}");
+                return;
             }
-            Err(error) => warn_with_peers!("PQ base proving task of slot {slot} failed: {error:?}"),
+            Err(error) => {
+                warn_with_peers!("PQ base proving task of slot {slot} failed: {error:?}");
+                return;
+            }
         }
     }
 }
@@ -599,7 +608,6 @@ async fn prove_and_pool<P: Preset, W: Wait>(
         Ok((Ok(aggregate), operation)) if Instant::now() < deadline => {
             let proof_bytes = aggregate.proof.as_bytes().len();
 
-            pool.set_pq_base_proof(&aggregate).await;
             pool.insert_pq_aggregate(Arc::new(aggregate)).await;
 
             if let Some(operation) = operation {

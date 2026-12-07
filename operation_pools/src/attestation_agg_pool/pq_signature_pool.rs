@@ -2,8 +2,8 @@
 //! data: all of a slot at the aggregation cutoff of its first aggregators, and a committee again at
 //! the later cutoff of each own aggregator after the first.
 //!
-//! The latest proof of a committee's signatures is kept as its base, so that the next proof only
-//! proves the signatures that arrived since and extends the base with them.
+//! The largest proof of a committee's signatures, proven here or received through gossip, is kept
+//! as its base, so that the next proof only proves the signatures the base lacks and extends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,18 +130,30 @@ impl PqSignaturePool {
 
         self.sealed_slot = Some(slot);
 
-        self.signatures
-            .range((slot, H256::zero(), 0)..(slot.saturating_add(1), H256::zero(), 0))
-            .map(|(_, committee_signatures)| committee_signatures.clone())
-            .collect()
+        self.of_slot(slot).cloned().collect()
     }
 
-    /// The signatures of `slot` collected so far, without sealing it.
-    pub fn snapshot(&self, slot: Slot) -> Vec<CommitteeSignatures> {
+    /// The signatures of `slot` collected so far in the committee whose base proof lacks the most of
+    /// them, if its base lacks any and it has a base or `min_without_base` signatures. Does not seal
+    /// the slot.
+    pub fn base_candidate(
+        &self,
+        slot: Slot,
+        min_without_base: usize,
+    ) -> Option<CommitteeSignatures> {
+        self.of_slot(slot)
+            .map(|signatures| (signatures.unproven_signature_count(), signatures))
+            .filter(|(unproven, signatures)| {
+                *unproven > 0 && (signatures.has_base() || *unproven >= min_without_base)
+            })
+            .max_by_key(|(unproven, _)| *unproven)
+            .map(|(_, signatures)| signatures.clone())
+    }
+
+    fn of_slot(&self, slot: Slot) -> impl Iterator<Item = &CommitteeSignatures> {
         self.signatures
             .range((slot, H256::zero(), 0)..(slot.saturating_add(1), H256::zero(), 0))
-            .map(|(_, committee_signatures)| committee_signatures.clone())
-            .collect()
+            .map(|(_, committee_signatures)| committee_signatures)
     }
 
     /// Keeps `aggregate` as the base of its committee's next proof, unless the base has as many
@@ -207,6 +219,21 @@ impl CommitteeSignatures {
         self.signatures.len()
     }
 
+    /// How many of the collected signatures the base proof lacks.
+    #[must_use]
+    pub fn unproven_signature_count(&self) -> usize {
+        self.signatures
+            .keys()
+            .filter(|position| lacks(self.base.as_ref(), **position))
+            .count()
+    }
+
+    /// Whether there is a base proof to extend.
+    #[must_use]
+    pub const fn has_base(&self) -> bool {
+        self.base.is_some()
+    }
+
     fn base_attesters(&self) -> Option<usize> {
         self.base.as_ref().map(|base| base.positions.len())
     }
@@ -224,15 +251,14 @@ impl CommitteeSignatures {
     /// Takes the base proof of `latest`, the same committee's signatures collected since, if it
     /// proves more attesters than the base of these.
     pub fn take_newer_base(&mut self, latest: Self) {
-        let attesters = |base: &Option<BaseProof>| base.as_ref().map(|base| base.positions.len());
-
-        if attesters(&latest.base) > attesters(&self.base) {
+        if latest.base_attesters() > self.base_attesters() {
             self.base = latest.base;
         }
     }
 
-    /// [`get_aggregate_stark`] of the attesters whose signatures were collected. A base proof of
-    /// some of them is extended with the rest instead of proving them all again.
+    /// [`get_aggregate_stark`] of the attesters whose signatures were collected. A base proof, of
+    /// this node or from gossip, is extended with the signatures it lacks instead of proving them
+    /// all again, and the aggregate covers its attesters as well.
     ///
     /// [`get_aggregate_stark`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/validator.md#aggregate-stark
     pub fn prove<P: Preset>(
@@ -276,23 +302,30 @@ impl CommitteeSignatures {
             Ok::<_, anyhow::Error>((aggregation_bits, statements))
         };
 
-        let (aggregation_bits, statements) = statements_of(&mut members.keys().copied())?;
-
         let base = base.filter(|base| {
             backend.ignores_statement_order()
                 && base
                     .positions
                     .iter()
-                    .all(|position| members.contains_key(position))
+                    .all(|position| *position < committee_length)
         });
 
-        let proof = if let Some(base) = base {
+        // The aggregate covers the attesters of the base too, whether or not their signatures
+        // were collected here.
+        let (aggregation_bits, proof) = if let Some(base) = base {
             let (late_positions, late_signatures): (Vec<_>, Vec<_>) = members
                 .into_iter()
                 .filter(|(position, _)| !base.positions.contains(position))
                 .unzip();
 
-            if late_positions.is_empty() {
+            let (aggregation_bits, _) = attestation::<P>(
+                data,
+                committee_index,
+                committee_length,
+                base.positions.iter().chain(&late_positions).copied(),
+            )?;
+
+            let proof = if late_positions.is_empty() {
                 base.proof
             } else {
                 let (_, base_statements) = statements_of(&mut base.positions.iter().copied())?;
@@ -305,11 +338,15 @@ impl CommitteeSignatures {
                         &[late_signatures],
                     )
                 })?
-            }
-        } else {
-            let signatures = members.into_values().collect();
+            };
 
-            pq_telemetry::backend_call(|| backend.prove(&statements, &[signatures]))?
+            (aggregation_bits, proof)
+        } else {
+            let (aggregation_bits, statements) = statements_of(&mut members.keys().copied())?;
+            let signatures = members.into_values().collect();
+            let proof = pq_telemetry::backend_call(|| backend.prove(&statements, &[signatures]))?;
+
+            (aggregation_bits, proof)
         };
 
         Ok(PqPoolAttestation {
@@ -323,6 +360,11 @@ impl CommitteeSignatures {
 
 fn key(data: AttestationData, committee_index: CommitteeIndex) -> Key {
     (data.slot, data.hash_tree_root(), committee_index)
+}
+
+// Whether `base` lacks the signature at `position`.
+fn lacks(base: Option<&BaseProof>, position: usize) -> bool {
+    base.is_none_or(|base| !base.positions.contains(&position))
 }
 
 // The aggregate of the attesters at `positions` in the committee, and its aggregation bits.
@@ -408,12 +450,13 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_does_not_seal_the_slot() {
+    fn a_base_candidate_needs_enough_signatures_and_does_not_seal_the_slot() {
         let mut pool = PqSignaturePool::default();
 
         pool.insert::<Minimal>(3, &attestation(3, 123, H256::zero()), 0, 2);
 
-        assert_eq!(pool.snapshot(3).len(), 1);
+        assert!(pool.base_candidate(3, 2).is_none());
+        assert!(pool.base_candidate(3, 1).is_some());
         assert_eq!(pool.seal(3).len(), 1);
     }
 
@@ -446,8 +489,20 @@ mod tests {
                 .map(|base| (base.positions.into_iter().collect::<Vec<_>>(), base.proof))
         };
 
+        let unproven = |pool: &PqSignaturePool| {
+            let signatures = pool
+                .committee_signatures(single.data, 0)
+                .expect("signatures were inserted");
+            (signatures.has_base(), signatures.unproven_signature_count())
+        };
+
+        assert_eq!(unproven(&pool), (false, 1));
+
         pool.set_base(&aggregate(&[0, 2], 1));
         assert_eq!(base(&pool), Some((vec![0, 2], vec![1])));
+
+        // The one signature collected is at position 0, which the base proves.
+        assert_eq!(unproven(&pool), (true, 0));
 
         pool.set_base(&aggregate(&[1], 2));
         assert_eq!(base(&pool), Some((vec![0, 2], vec![1])));

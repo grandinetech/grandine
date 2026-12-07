@@ -88,8 +88,11 @@ impl<P: Preset> Pool<P> {
 
     /// Keeps `aggregate` unless an aggregate already pooled has all of its attesters, and drops
     /// the pooled aggregates whose attesters it has.
-    /// Returns whether the aggregate was stored rather than already covered.
+    /// Returns whether the aggregate was stored rather than already covered. Either way, it becomes
+    /// the base of its committee's next proof if it has more attesters than the base.
     pub async fn insert_pq_aggregate(&self, aggregate: Arc<PqPoolAttestation<P>>) -> bool {
+        self.set_pq_base_proof(&aggregate).await;
+
         let mut pq_aggregates = self.pq_aggregates.write().await;
 
         let aggregates = pq_aggregates
@@ -155,8 +158,15 @@ impl<P: Preset> Pool<P> {
         self.pq_signatures.lock().await.seal(slot)
     }
 
-    pub async fn pq_signatures_so_far(&self, slot: Slot) -> Vec<CommitteeSignatures> {
-        self.pq_signatures.lock().await.snapshot(slot)
+    pub async fn pq_base_candidate(
+        &self,
+        slot: Slot,
+        min_without_base: usize,
+    ) -> Option<CommitteeSignatures> {
+        self.pq_signatures
+            .lock()
+            .await
+            .base_candidate(slot, min_without_base)
     }
 
     pub async fn set_pq_base_proof(&self, aggregate: &PqPoolAttestation<P>) {
