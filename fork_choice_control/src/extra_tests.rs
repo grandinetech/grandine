@@ -4383,6 +4383,33 @@ fn gloas_head_v2_events_are_sent_again_when_the_head_is_validated() {
 }
 
 // ```text
+// 0 --- 7
+// ```
+//
+// 7 is the last pre-Gloas block. It arrives once the clock is already in the first Gloas slot.
+// Its head events go out once its payload is validated.
+// A pre-Gloas block embeds its payload, so its `head_v2` event reports it as full.
+#[test]
+fn gloas_head_v2_event_for_pre_gloas_head_reports_full_payload() {
+    let mut context = Context::gloas_at_epoch_1_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_7, state_7) = context.empty_block(&state_0, 7, H256::default());
+    let (block_8, _) = context.empty_block(&state_7, 8, H256::default());
+
+    assert_eq!(block_7.phase(), Phase::Fulu);
+    assert_eq!(block_8.phase(), Phase::Gloas);
+
+    let root_7 = block_7.message().hash_tree_root();
+
+    context.on_slot(block_8.message().slot());
+
+    context.on_acceptable_block(&block_7);
+    context.on_notified_valid_payload(&block_7);
+    context.assert_head_v2_events(&[(root_7, PayloadPresence::Full, false)]);
+}
+
+// ```text
 // 0 -e- 1
 // ```
 //
