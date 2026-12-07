@@ -60,9 +60,28 @@ pub trait ProverBackend: Send + Sync {
     /// Children are assumed valid.
     fn merge(&self, children: &[(&[Statement], &[u8])]) -> Result<Vec<u8>, Error>;
 
+    /// One proof of `child`'s statements followed by `statements`, as [`Self::merge`] of `child`
+    /// and [`Self::prove`] of `statements` would give. The child is assumed valid.
+    fn extend(
+        &self,
+        child: (&[Statement], &[u8]),
+        statements: &[Statement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Result<Vec<u8>, Error> {
+        let proof = self.prove(statements, signatures)?;
+        self.merge(&[child, (statements, &proof)])
+    }
+
     /// `VerifyAggregates`. `Ok(false)` means the proof is invalid. `Err` means the backend could
     /// not decide.
     fn verify(&self, statements: &[Statement], proof: &[u8]) -> Result<bool, Error>;
+
+    /// Whether a proof verifies against any statements with the same `(pubkey, message)` pairs,
+    /// however they are ordered and grouped. Only then can a proof [`Self::extend`]ed from parts of
+    /// a statement stand for the whole statement.
+    fn ignores_statement_order(&self) -> bool {
+        false
+    }
 }
 
 impl<B: ProverBackend + ?Sized> ProverBackend for Arc<B> {
@@ -82,8 +101,21 @@ impl<B: ProverBackend + ?Sized> ProverBackend for Arc<B> {
         (**self).merge(children)
     }
 
+    fn extend(
+        &self,
+        child: (&[Statement], &[u8]),
+        statements: &[Statement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Result<Vec<u8>, Error> {
+        (**self).extend(child, statements, signatures)
+    }
+
     fn verify(&self, statements: &[Statement], proof: &[u8]) -> Result<bool, Error> {
         (**self).verify(statements, proof)
+    }
+
+    fn ignores_statement_order(&self) -> bool {
+        (**self).ignores_statement_order()
     }
 }
 

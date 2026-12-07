@@ -149,6 +149,9 @@ fn admit(
     duty: Option<DutyRef>,
     workload: Workload,
 ) -> Option<Operation> {
+    // A backend call before this one, which belongs to no operation, must not be taken as its own.
+    BACKEND_CALL.set(None);
+
     let operation = Operation {
         id: telemetry.new_id("operation"),
         duty,

@@ -130,6 +130,35 @@ mod tests {
     }
 
     #[test]
+    fn extend_merges_the_child_with_a_proof_of_the_rest() -> Result<(), Box<dyn core::error::Error>>
+    {
+        let backend = ReferenceBackend;
+        let keys = (1..=3)
+            .map(|byte| XmssSecretKey::from_seed(&[byte; 32]))
+            .collect::<Vec<_>>();
+
+        let (child, child_signatures) = signed(&keys[..2], LEAF, [1; 32])?;
+        let (rest, rest_signatures) = signed(&keys[2..], LEAF, [1; 32])?;
+
+        let child_statements = [child];
+        let child_proof = backend.prove(&child_statements, &[child_signatures])?;
+        let rest_statements = [rest];
+
+        let extended = backend.extend(
+            (&child_statements, &child_proof),
+            &rest_statements,
+            &[rest_signatures],
+        )?;
+
+        let all_statements = [child_statements.as_slice(), &rest_statements].concat();
+
+        assert!(!backend.ignores_statement_order());
+        assert!(backend.verify(&all_statements, &extended)?);
+
+        Ok(())
+    }
+
+    #[test]
     fn prove_rejects_wrong_leaf_and_shape() -> Result<(), Box<dyn core::error::Error>> {
         let backend = ReferenceBackend;
         let keys = [XmssSecretKey::from_seed(&[7; 32])];

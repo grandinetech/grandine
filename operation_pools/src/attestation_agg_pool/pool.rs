@@ -155,6 +155,14 @@ impl<P: Preset> Pool<P> {
         self.pq_signatures.lock().await.seal(slot)
     }
 
+    pub async fn pq_signatures_so_far(&self, slot: Slot) -> Vec<CommitteeSignatures> {
+        self.pq_signatures.lock().await.snapshot(slot)
+    }
+
+    pub async fn set_pq_base_proof(&self, aggregate: &PqPoolAttestation<P>) {
+        self.pq_signatures.lock().await.set_base(aggregate);
+    }
+
     pub async fn pq_committee_signatures(
         &self,
         key: AttestationKey,

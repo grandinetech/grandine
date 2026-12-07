@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
@@ -273,7 +274,7 @@ impl<P: Preset, W: Wait> Manager<P, W> {
                 .checked_add(until(config.aggregate_due_bps_pq))
                 .unwrap_or(now);
 
-            let Some(input) = pool.pq_committee_signatures(key).await else {
+            let Some(mut input) = pool.pq_committee_signatures(key).await else {
                 return;
             };
 
@@ -293,6 +294,15 @@ impl<P: Preset, W: Wait> Manager<P, W> {
                 );
                 return;
             };
+
+            // Earlier aggregators may have proven more of the signatures while this one waited.
+            if let Some(latest) = pool.pq_committee_signatures(key).await {
+                input.take_newer_base(latest);
+            }
+
+            if pool.is_covered_by_pq_aggregate(key, &positions).await {
+                return;
+            }
 
             prove_and_pool(&controller, &pool, input, slot, deadline, position).await;
         });
@@ -374,6 +384,9 @@ impl<P: Preset, W: Wait> Manager<P, W> {
 
     /// Proves aggregates of the PQ signatures of `slot` collected until the aggregation cutoff of
     /// the first aggregator, committee by committee, largest first, until the aggregate is due.
+    ///
+    /// Committees with many signatures soon after attestations are due are proven then too, so
+    /// that at the cutoff only the signatures that arrived since need proving.
     fn prove_pq_aggregates(&self, slot: Slot) {
         let controller = self.controller.clone_arc();
         let pool = self.pool.clone_arc();
@@ -390,6 +403,26 @@ impl<P: Preset, W: Wait> Manager<P, W> {
 
                 clock::duration_until_due_bps(&config, genesis_time, slot, due_bps, now)
             };
+
+            // A quarter of the way to the cutoff: most signatures have arrived, and every moment
+            // before the cutoff that a base proof starts is a moment saved at the cutoff.
+            let attestation_due_bps =
+                config.attestation_due_bps_at(config.phase_at_slot::<P>(slot));
+            let early_bps = attestation_due_bps.saturating_add(
+                config
+                    .aggregation_cutoff_bps
+                    .saturating_sub(attestation_due_bps)
+                    / 4,
+            );
+
+            tokio::time::sleep(until(early_bps)).await;
+
+            let now = Instant::now();
+            let cutoff = now
+                .checked_add(until(config.aggregation_cutoff_bps))
+                .unwrap_or(now);
+
+            prove_pq_bases(&controller, &pool, &pq_proving, slot, cutoff).await;
 
             tokio::time::sleep(until(config.aggregation_cutoff_bps)).await;
 
@@ -439,6 +472,79 @@ impl<P: Preset, W: Wait> Manager<P, W> {
 
     fn spawn_detached(&self, task: impl PoolTask) {
         self.dedicated_executor.spawn(task.run()).detach()
+    }
+}
+
+// Fewer signatures prove in about half a second at the cutoff, so proving them earlier gains little.
+const MIN_SIGNATURES_FOR_BASE_PROOF: usize = 256;
+
+// Proves, largest first until `cutoff`, the committees of `slot` with enough signatures so far, and
+// keeps the proofs as bases for the aggregates proven at the cutoff. Aggregates are proven after
+// the bases, so a base is not started if, at the rate of the one before, it would end past the
+// cutoff.
+async fn prove_pq_bases<P: Preset, W: Wait>(
+    controller: &ApiController<P, W>,
+    pool: &Arc<Pool<P>>,
+    pq_proving: &Arc<Semaphore>,
+    slot: Slot,
+    cutoff: Instant,
+) {
+    if !pq_prover::aggregate_backend().ignores_statement_order() {
+        return;
+    }
+
+    let mut inputs = pool.pq_signatures_so_far(slot).await;
+
+    inputs.retain(|input| input.signature_count() >= MIN_SIGNATURES_FOR_BASE_PROOF);
+
+    if inputs.is_empty() {
+        return;
+    }
+
+    let Ok(_permit) = pq_proving.clone_arc().try_acquire_owned() else {
+        return;
+    };
+
+    inputs.sort_by_key(|input| core::cmp::Reverse(input.signature_count()));
+
+    let mut time_per_signature = None::<Duration>;
+
+    for input in inputs {
+        let signatures = u32::try_from(input.signature_count()).unwrap_or(u32::MAX);
+        let started = Instant::now();
+        let estimate = time_per_signature
+            .unwrap_or_default()
+            .saturating_mul(signatures);
+
+        if started
+            .checked_add(estimate)
+            .is_none_or(|end| end >= cutoff)
+        {
+            continue;
+        }
+
+        let controller = controller.clone_arc();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let state = current_state(&controller, input.target());
+
+            input.prove(
+                controller.chain_config(),
+                state.as_ref(),
+                pq_prover::aggregate_backend(),
+            )
+        })
+        .await;
+
+        time_per_signature = started.elapsed().checked_div(signatures);
+
+        match result {
+            Ok(Ok(aggregate)) => pool.set_pq_base_proof(&aggregate).await,
+            Ok(Err(error)) => {
+                debug_with_peers!("failed to prove a PQ base proof of slot {slot}: {error:?}");
+            }
+            Err(error) => warn_with_peers!("PQ base proving task of slot {slot} failed: {error:?}"),
+        }
     }
 }
 
@@ -493,6 +599,7 @@ async fn prove_and_pool<P: Preset, W: Wait>(
         Ok((Ok(aggregate), operation)) if Instant::now() < deadline => {
             let proof_bytes = aggregate.proof.as_bytes().len();
 
+            pool.set_pq_base_proof(&aggregate).await;
             pool.insert_pq_aggregate(Arc::new(aggregate)).await;
 
             if let Some(operation) = operation {

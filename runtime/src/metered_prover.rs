@@ -24,30 +24,22 @@ impl<B: ProverBackend> ProverBackend for MeteredBackend<B> {
         statements: &[Statement],
         signatures: &[Vec<XmssSignature>],
     ) -> Result<Vec<u8>, Error> {
-        let Some(metrics) = METRICS.get() else {
-            return self.inner.prove(statements, signatures);
-        };
+        observe_building(&[statements], || self.inner.prove(statements, signatures))
+    }
 
-        let timer = metrics.pq_aggregated_signatures_building_time.start_timer();
-        let result = self.inner.prove(statements, signatures);
+    fn extend(
+        &self,
+        child: (&[Statement], &[u8]),
+        statements: &[Statement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Result<Vec<u8>, Error> {
+        observe_building(&[child.0, statements], || {
+            self.inner.extend(child, statements, signatures)
+        })
+    }
 
-        if result.is_ok() {
-            timer.observe_duration();
-
-            let attestations = statements
-                .iter()
-                .map(|statement| statement.pubkeys.len() as u64)
-                .sum();
-
-            metrics.pq_aggregated_signatures.inc();
-            metrics
-                .pq_attestations_in_aggregated_signatures
-                .inc_by(attestations);
-        } else {
-            timer.stop_and_discard();
-        }
-
-        result
+    fn ignores_statement_order(&self) -> bool {
+        self.inner.ignores_statement_order()
     }
 
     fn merge(&self, children: &[(&[Statement], &[u8])]) -> Result<Vec<u8>, Error> {
@@ -77,4 +69,37 @@ impl<B: ProverBackend> ProverBackend for MeteredBackend<B> {
 
         result
     }
+}
+
+// Records building an aggregated signature of `statements` if `build` succeeds.
+fn observe_building(
+    statements: &[&[Statement]],
+    build: impl FnOnce() -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let Some(metrics) = METRICS.get() else {
+        return build();
+    };
+
+    let timer = metrics.pq_aggregated_signatures_building_time.start_timer();
+    let result = build();
+
+    if result.is_ok() {
+        timer.observe_duration();
+
+        let attestations = statements
+            .iter()
+            .copied()
+            .flatten()
+            .map(|statement| statement.pubkeys.len() as u64)
+            .sum();
+
+        metrics.pq_aggregated_signatures.inc();
+        metrics
+            .pq_attestations_in_aggregated_signatures
+            .inc_by(attestations);
+    } else {
+        timer.stop_and_discard();
+    }
+
+    result
 }

@@ -1,8 +1,11 @@
 //! The signatures of PQ single attestations, proven one aggregate per committee and attestation
 //! data: all of a slot at the aggregation cutoff of its first aggregators, and a committee again at
 //! the later cutoff of each own aggregator after the first.
+//!
+//! The latest proof of a committee's signatures is kept as its base, so that the next proof only
+//! proves the signatures that arrived since and extends the base with them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
 use helper_functions::{accessors, pq};
@@ -41,6 +44,14 @@ pub struct CommitteeSignatures {
     committee_length: usize,
     // Keyed by position in the committee, so that signatures come out in committee order.
     signatures: BTreeMap<usize, (ValidatorIndex, XmssSignature)>,
+    base: Option<BaseProof>,
+}
+
+// A proof of the signatures at `positions` in the committee.
+#[derive(Clone)]
+struct BaseProof {
+    positions: BTreeSet<usize>,
+    proof: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -73,7 +84,7 @@ impl PqSignaturePool {
             return;
         }
 
-        let key = (slot, data.hash_tree_root(), committee_index);
+        let key = key(data, committee_index);
 
         if !self.signatures.contains_key(&key) {
             let data_in_slot = self
@@ -97,6 +108,7 @@ impl PqSignaturePool {
                     committee_index,
                     committee_length,
                     signatures: BTreeMap::new(),
+                    base: None,
                 });
 
         if committee_signatures.committee_length == committee_length {
@@ -124,15 +136,46 @@ impl PqSignaturePool {
             .collect()
     }
 
+    /// The signatures of `slot` collected so far, without sealing it.
+    pub fn snapshot(&self, slot: Slot) -> Vec<CommitteeSignatures> {
+        self.signatures
+            .range((slot, H256::zero(), 0)..(slot.saturating_add(1), H256::zero(), 0))
+            .map(|(_, committee_signatures)| committee_signatures.clone())
+            .collect()
+    }
+
+    /// Keeps `aggregate` as the base of its committee's next proof, unless the base has as many
+    /// attesters already.
+    pub fn set_base<P: Preset>(&mut self, aggregate: &PqPoolAttestation<P>) {
+        let Some(committee_signatures) = self
+            .signatures
+            .get_mut(&key(aggregate.data, aggregate.committee_index))
+        else {
+            return;
+        };
+
+        let positions = aggregate
+            .aggregation_bits
+            .iter_ones()
+            .collect::<BTreeSet<_>>();
+
+        if Some(positions.len()) <= committee_signatures.base_attesters() {
+            return;
+        }
+
+        committee_signatures.base = Some(BaseProof {
+            positions,
+            proof: aggregate.proof.as_bytes().to_vec(),
+        });
+    }
+
     /// The signatures collected so far for `data` in the committee.
     pub fn committee_signatures(
         &self,
         data: AttestationData,
         committee_index: CommitteeIndex,
     ) -> Option<CommitteeSignatures> {
-        self.signatures
-            .get(&(data.slot, data.hash_tree_root(), committee_index))
-            .cloned()
+        self.signatures.get(&key(data, committee_index)).cloned()
     }
 
     fn prune(&mut self, current_slot: Slot) {
@@ -164,6 +207,10 @@ impl CommitteeSignatures {
         self.signatures.len()
     }
 
+    fn base_attesters(&self) -> Option<usize> {
+        self.base.as_ref().map(|base| base.positions.len())
+    }
+
     /// The committee positions of the attesters whose signatures were collected.
     pub fn positions(&self) -> impl Iterator<Item = usize> + '_ {
         self.signatures.keys().copied()
@@ -174,7 +221,18 @@ impl CommitteeSignatures {
         self.data.target
     }
 
-    /// [`get_aggregate_stark`] of the attesters whose signatures were collected.
+    /// Takes the base proof of `latest`, the same committee's signatures collected since, if it
+    /// proves more attesters than the base of these.
+    pub fn take_newer_base(&mut self, latest: Self) {
+        let attesters = |base: &Option<BaseProof>| base.as_ref().map(|base| base.positions.len());
+
+        if attesters(&latest.base) > attesters(&self.base) {
+            self.base = latest.base;
+        }
+    }
+
+    /// [`get_aggregate_stark`] of the attesters whose signatures were collected. A base proof of
+    /// some of them is extended with the rest instead of proving them all again.
     ///
     /// [`get_aggregate_stark`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/validator.md#aggregate-stark
     pub fn prove<P: Preset>(
@@ -188,6 +246,7 @@ impl CommitteeSignatures {
             committee_index,
             committee_length,
             signatures,
+            base,
         } = self;
 
         let committee = accessors::beacon_committee(state, data.slot, committee_index)?
@@ -200,35 +259,58 @@ impl CommitteeSignatures {
             committee.len(),
         );
 
-        let mut aggregation_bits = BitList::with_length(committee_length);
-        let mut attester_signatures = vec![];
+        let members = signatures
+            .into_iter()
+            .filter(|(position, (attester_index, _))| {
+                committee.get(*position) == Some(attester_index)
+            })
+            .map(|(position, (_, signature))| (position, signature))
+            .collect::<BTreeMap<_, _>>();
 
-        for (position, (attester_index, signature)) in signatures {
-            if committee.get(position) == Some(&attester_index) {
-                aggregation_bits.set(position, true);
-                attester_signatures.push(signature);
-            }
-        }
+        ensure!(!members.is_empty(), "no signatures of committee members");
 
-        ensure!(
-            !attester_signatures.is_empty(),
-            "no signatures of committee members"
-        );
-
-        let mut committee_bits = BitVector::default();
-        committee_bits.set(usize::try_from(committee_index)?, true);
-
-        let committee_bits_bytes: Vec<u8> = aggregation_bits.clone().into();
-
-        let attestation = PqAttestation::<P> {
-            aggregation_bits: BitList::try_from(committee_bits_bytes)?.into(),
-            data,
-            committee_bits,
+        let statements_of = |positions: &mut dyn Iterator<Item = usize>| {
+            let (aggregation_bits, attestation) =
+                attestation::<P>(data, committee_index, committee_length, positions)?;
+            let statements = pq::get_attestation_statements(config, state, &attestation)?;
+            Ok::<_, anyhow::Error>((aggregation_bits, statements))
         };
 
-        let statements = pq::get_attestation_statements(config, state, &attestation)?;
-        let proof =
-            pq_telemetry::backend_call(|| backend.prove(&statements, &[attester_signatures]))?;
+        let (aggregation_bits, statements) = statements_of(&mut members.keys().copied())?;
+
+        let base = base.filter(|base| {
+            backend.ignores_statement_order()
+                && base
+                    .positions
+                    .iter()
+                    .all(|position| members.contains_key(position))
+        });
+
+        let proof = if let Some(base) = base {
+            let (late_positions, late_signatures): (Vec<_>, Vec<_>) = members
+                .into_iter()
+                .filter(|(position, _)| !base.positions.contains(position))
+                .unzip();
+
+            if late_positions.is_empty() {
+                base.proof
+            } else {
+                let (_, base_statements) = statements_of(&mut base.positions.iter().copied())?;
+                let (_, late_statements) = statements_of(&mut late_positions.into_iter())?;
+
+                pq_telemetry::backend_call(|| {
+                    backend.extend(
+                        (&base_statements, &base.proof),
+                        &late_statements,
+                        &[late_signatures],
+                    )
+                })?
+            }
+        } else {
+            let signatures = members.into_values().collect();
+
+            pq_telemetry::backend_call(|| backend.prove(&statements, &[signatures]))?
+        };
 
         Ok(PqPoolAttestation {
             aggregation_bits,
@@ -237,6 +319,37 @@ impl CommitteeSignatures {
             proof: AttestationProof::<P>::try_from(proof)?,
         })
     }
+}
+
+fn key(data: AttestationData, committee_index: CommitteeIndex) -> Key {
+    (data.slot, data.hash_tree_root(), committee_index)
+}
+
+// The aggregate of the attesters at `positions` in the committee, and its aggregation bits.
+fn attestation<P: Preset>(
+    data: AttestationData,
+    committee_index: CommitteeIndex,
+    committee_length: usize,
+    positions: impl Iterator<Item = usize>,
+) -> Result<(BitList<P::MaxValidatorsPerCommittee>, PqAttestation<P>)> {
+    let mut aggregation_bits = BitList::with_length(committee_length);
+
+    for position in positions {
+        aggregation_bits.set(position, true);
+    }
+
+    let mut committee_bits = BitVector::default();
+    committee_bits.set(usize::try_from(committee_index)?, true);
+
+    let committee_bits_bytes: Vec<u8> = aggregation_bits.clone().into();
+
+    let attestation = PqAttestation::<P> {
+        aggregation_bits: BitList::try_from(committee_bits_bytes)?.into(),
+        data,
+        committee_bits,
+    };
+
+    Ok((aggregation_bits, attestation))
 }
 
 #[cfg(test)]
@@ -292,6 +405,111 @@ mod tests {
             .expect("signatures are still collected");
 
         assert_eq!(later.positions().collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn a_snapshot_does_not_seal_the_slot() {
+        let mut pool = PqSignaturePool::default();
+
+        pool.insert::<Minimal>(3, &attestation(3, 123, H256::zero()), 0, 2);
+
+        assert_eq!(pool.snapshot(3).len(), 1);
+        assert_eq!(pool.seal(3).len(), 1);
+    }
+
+    #[test]
+    fn a_base_proof_is_replaced_only_by_one_with_more_attesters() {
+        let mut pool = PqSignaturePool::default();
+        let single = attestation(3, 123, H256::zero());
+
+        pool.insert::<Minimal>(3, &single, 0, 4);
+
+        let aggregate = |positions: &[usize], proof: u8| {
+            let mut aggregation_bits = BitList::with_length(4);
+
+            for position in positions {
+                aggregation_bits.set(*position, true);
+            }
+
+            PqPoolAttestation::<Minimal> {
+                aggregation_bits,
+                data: single.data,
+                committee_index: 0,
+                proof: AttestationProof::<Minimal>::try_from(vec![proof])
+                    .expect("one byte fits in a proof"),
+            }
+        };
+
+        let base = |pool: &PqSignaturePool| {
+            pool.committee_signatures(single.data, 0)
+                .and_then(|signatures| signatures.base)
+                .map(|base| (base.positions.into_iter().collect::<Vec<_>>(), base.proof))
+        };
+
+        pool.set_base(&aggregate(&[0, 2], 1));
+        assert_eq!(base(&pool), Some((vec![0, 2], vec![1])));
+
+        pool.set_base(&aggregate(&[1], 2));
+        assert_eq!(base(&pool), Some((vec![0, 2], vec![1])));
+
+        pool.set_base(&aggregate(&[0, 1, 3], 3));
+        assert_eq!(base(&pool), Some((vec![0, 1, 3], vec![3])));
+
+        // A base for a committee without signatures is not kept.
+        let mut other = aggregate(&[0, 1, 2, 3], 4);
+        other.committee_index = 1;
+        pool.set_base(&other);
+        assert!(pool.committee_signatures(single.data, 1).is_none());
+    }
+
+    #[test]
+    fn a_waiting_aggregator_takes_only_a_newer_base() {
+        let mut pool = PqSignaturePool::default();
+        let single = attestation(3, 123, H256::zero());
+
+        pool.insert::<Minimal>(3, &single, 0, 4);
+
+        let aggregate = |positions: &[usize]| {
+            let mut aggregation_bits = BitList::with_length(4);
+
+            for position in positions {
+                aggregation_bits.set(*position, true);
+            }
+
+            PqPoolAttestation::<Minimal> {
+                aggregation_bits,
+                data: single.data,
+                committee_index: 0,
+                proof: AttestationProof::<Minimal>::try_from(vec![0])
+                    .expect("one byte fits in a proof"),
+            }
+        };
+
+        let attesters = |signatures: &CommitteeSignatures| {
+            signatures.base.as_ref().map(|base| base.positions.len())
+        };
+
+        pool.set_base(&aggregate(&[0]));
+
+        let mut snapshot = pool
+            .committee_signatures(single.data, 0)
+            .expect("signatures were inserted");
+
+        pool.set_base(&aggregate(&[0, 1, 2]));
+
+        let latest = || {
+            pool.committee_signatures(single.data, 0)
+                .expect("signatures were inserted")
+        };
+
+        snapshot.take_newer_base(latest());
+        assert_eq!(attesters(&snapshot), Some(3));
+
+        let mut newer = latest();
+        let mut older = snapshot.clone();
+        older.base = None;
+        newer.take_newer_base(older);
+        assert_eq!(attesters(&newer), Some(3));
     }
 
     #[test]

@@ -81,28 +81,43 @@ impl ProverBackend for InProcessBackend {
             return Ok(vec![]);
         }
 
-        let mut raw_signatures = vec![];
+        Self::aggregate(&[], raw_signatures(statements, signatures)?, &expected)
+            .map(|proof| proof.to_bytes())
+    }
 
-        for (statement_index, (statement, group)) in statements.iter().zip(signatures).enumerate() {
-            for (signature_index, (pubkey, signature)) in
-                statement.pubkeys.iter().zip(group).enumerate()
-            {
-                if u64::from(signature.leaf_index()) != statement.leaf_index {
-                    return Err(Error::InvalidSignature {
-                        statement: statement_index,
-                        signature: signature_index,
-                    });
-                }
+    // One leanVM call with the child as a recursion input, instead of a proof and then a merge.
+    fn extend(
+        &self,
+        (child_statements, child_proof): (&[Statement], &[u8]),
+        statements: &[Statement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Result<Vec<u8>, Error> {
+        check_shape(statements, signatures)?;
 
-                raw_signatures.push((
-                    LeanXmssPublicKey::from_bytes(pubkey.as_array()),
-                    statement.message,
-                    LeanXmssSignature::from_bytes(signature.as_array()),
-                ));
-            }
+        let child_claims = claims(child_statements);
+
+        match (child_claims.lean_xmss.is_empty(), child_proof.is_empty()) {
+            (true, true) => return self.prove(statements, signatures),
+            (false, false) => {}
+            _ => return Err(Error::ProofDoesNotMatchClaims { child: 0 }),
         }
 
-        Self::aggregate(&[], raw_signatures, &expected).map(|proof| proof.to_bytes())
+        let new_claims = claims(statements);
+
+        if new_claims.lean_xmss.is_empty() {
+            return Ok(child_proof.to_vec());
+        }
+
+        let child =
+            AggregateProof::from_bytes(child_proof).ok_or(Error::MalformedProof { child: 0 })?;
+        let expected = union([&child_claims, &new_claims]);
+
+        Self::aggregate(
+            &[(child_claims, child)],
+            raw_signatures(statements, signatures)?,
+            &expected,
+        )
+        .map(|proof| proof.to_bytes())
     }
 
     // Folds the children `MAX_RECURSIONS` at a time until one proof remains. A single child is
@@ -158,6 +173,40 @@ impl ProverBackend for InProcessBackend {
 
         Ok(AggregateProof::from_bytes(proof).is_some_and(|proof| proof.verify(&claims)))
     }
+
+    // Claims are sorted pairs without duplicates.
+    fn ignores_statement_order(&self) -> bool {
+        true
+    }
+}
+
+// leanVM's form of the signatures, refusing any made at another leaf than its statement's.
+fn raw_signatures(
+    statements: &[Statement],
+    signatures: &[Vec<XmssSignature>],
+) -> Result<Vec<(LeanXmssPublicKey, Message, LeanXmssSignature)>, Error> {
+    let mut raw_signatures = vec![];
+
+    for (statement_index, (statement, group)) in statements.iter().zip(signatures).enumerate() {
+        for (signature_index, (pubkey, signature)) in
+            statement.pubkeys.iter().zip(group).enumerate()
+        {
+            if u64::from(signature.leaf_index()) != statement.leaf_index {
+                return Err(Error::InvalidSignature {
+                    statement: statement_index,
+                    signature: signature_index,
+                });
+            }
+
+            raw_signatures.push((
+                LeanXmssPublicKey::from_bytes(pubkey.as_array()),
+                statement.message,
+                LeanXmssSignature::from_bytes(signature.as_array()),
+            ));
+        }
+    }
+
+    Ok(raw_signatures)
 }
 
 /// The claims a proof of `statements` attests: every `(pubkey, message)` pair, sorted by its bytes,
@@ -315,6 +364,40 @@ mod tests {
         statements[0].message = [0x33; 32];
 
         assert!(!backend.verify(&statements, &merged)?);
+
+        // A proof extended with more signers of the same message stands for one statement of all
+        // of them, in any order.
+        let early = Statement {
+            pubkeys: vec![keys[0].public_key(), keys[1].public_key()],
+            leaf_index,
+            message: [0x11; 32],
+        };
+        let late = Statement {
+            pubkeys: vec![keys[2].public_key()],
+            leaf_index,
+            message: [0x11; 32],
+        };
+        let late_signature = keys[2].sign(&[0x11; 32], 5)?;
+
+        let extended = backend.extend(
+            (core::slice::from_ref(&early), &children[0].1),
+            core::slice::from_ref(&late),
+            &[vec![late_signature]],
+        )?;
+
+        let whole = Statement {
+            pubkeys: vec![
+                keys[2].public_key(),
+                keys[0].public_key(),
+                keys[1].public_key(),
+            ],
+            leaf_index,
+            message: [0x11; 32],
+        };
+
+        assert!(backend.ignores_statement_order());
+        assert!(backend.verify(&[whole], &extended)?);
+        assert!(!backend.verify(&[early], &extended)?);
 
         let wrong_leaf = Statement {
             pubkeys: vec![keys[0].public_key()],
