@@ -7,7 +7,7 @@ use bls::PublicKeyBytes;
 use execution_engine::{ExecutionEngine, NullExecutionEngine};
 use helper_functions::{
     accessors::{
-        self, attestation_epoch, get_attestation_participation_flags, get_base_reward,
+        self, attestation_epoch, compute_base_reward, get_attestation_participation_flags,
         get_base_reward_per_increment, get_beacon_proposer_index, get_consolidation_churn_limit,
         get_current_epoch, get_pending_balance_to_withdraw, get_randao_mix, index_of_public_key,
         initialize_shuffled_indices,
@@ -22,8 +22,8 @@ use helper_functions::{
         kzg_commitment_to_versioned_hash,
     },
     mutators::{
-        balance, compute_consolidation_epoch_and_update_churn, compute_exit_epoch_and_update_churn,
-        decrease_balance, increase_balance, switch_to_compounding_validator,
+        balance, compute_exit_epoch_and_update_churn, decrease_balance, increase_balance,
+        initiate_validator_consolidation, switch_to_compounding_validator,
     },
     predicates::{
         has_compounding_withdrawal_credential, has_eth1_withdrawal_credential,
@@ -52,8 +52,7 @@ use types::{
         consts::{FULL_EXIT_REQUEST_AMOUNT, UNSET_DEPOSIT_REQUESTS_START_INDEX},
         containers::{
             Attestation, BeaconBlock, BeaconBlockBody, ConsolidationRequest, DepositRequest,
-            PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlock,
-            WithdrawalRequest,
+            PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlock, WithdrawalRequest,
         },
     },
     nonstandard::{AttestationEpoch, PartialValidator, SlashingKind, smallvec},
@@ -708,36 +707,39 @@ pub fn apply_attestation<P: Preset>(
     // > Update epoch participation flags
     let base_reward_per_increment = get_base_reward_per_increment(state)?;
 
-    let attesting_indices = get_attesting_indices(state, attestation)?;
+    let mut attesting_indices = get_attesting_indices(state, attestation)?;
+    attesting_indices.sort_unstable();
 
-    let attesting_indices_with_base_rewards = attesting_indices
-        .iter()
-        .copied()
-        .map(|validator_index| {
-            let base_reward = get_base_reward(state, validator_index, base_reward_per_increment)?;
-            Ok((validator_index, base_reward))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let epoch_participation = match attestation_epoch(state, attestation.data.target.epoch)? {
-        AttestationEpoch::Previous => state.previous_epoch_participation_mut(),
-        AttestationEpoch::Current => state.current_epoch_participation_mut(),
-    };
+    let (epoch_participation, validators) =
+        match attestation_epoch(state, attestation.data.target.epoch)? {
+            AttestationEpoch::Previous => state.previous_epoch_participation_mut_with_validators(),
+            AttestationEpoch::Current => state.current_epoch_participation_mut_with_validators(),
+        };
 
     let mut proposer_reward_numerator: Gwei = 0;
 
-    for (validator_index, base_reward) in attesting_indices_with_base_rewards {
-        let epoch_participation = epoch_participation.get_mut(validator_index)?;
+    epoch_participation.update_at(
+        &attesting_indices,
+        &mut |validator_index, epoch_participation| {
+            let base_reward = compute_base_reward::<P>(
+                validators.effective_balance(validator_index)?,
+                base_reward_per_increment,
+            )?;
 
-        for (flag_index, weight) in PARTICIPATION_FLAG_WEIGHTS {
-            if participation_flags.get_bit(flag_index) && !epoch_participation.get_bit(flag_index) {
-                proposer_reward_numerator =
-                    proposer_reward_numerator.try_add(base_reward.try_mul(weight)?)?;
+            for (flag_index, weight) in PARTICIPATION_FLAG_WEIGHTS {
+                if participation_flags.get_bit(flag_index)
+                    && !epoch_participation.get_bit(flag_index)
+                {
+                    proposer_reward_numerator =
+                        proposer_reward_numerator.try_add(base_reward.try_mul(weight)?)?;
+                }
             }
-        }
 
-        *epoch_participation |= participation_flags;
-    }
+            *epoch_participation |= participation_flags;
+
+            Ok(())
+        },
+    )?;
 
     // > Reward proposer
     let proposer_index = get_beacon_proposer_index(config, state)?;
@@ -834,8 +836,7 @@ pub fn validate_attestation_with_verifier<P: Preset>(
 // Checking deposit proofs during genesis is redundant since we would be the ones constructing them.
 //
 // This could be implemented in terms of `validate_deposits` if the latter were modified to make
-// proof checking optional, but the overhead of Rayon and `multi_verify` for single deposits is
-// enough to slow down genesis by over 50%.
+// proof checking optional, but the overhead of Rayon for single deposits would slow down genesis.
 pub fn process_deposit_data<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
@@ -1046,12 +1047,10 @@ pub fn validate_voluntary_exit_with_verifier<P: Preset>(
     signed_voluntary_exit: SignedVoluntaryExit,
     verifier: impl Verifier,
 ) -> Result<()> {
-    unphased::validate_voluntary_exit_with_verifier(
+    unphased::validate_voluntary_exit_without_signature(
         config,
-        pubkey_cache,
         state,
-        signed_voluntary_exit,
-        verifier,
+        signed_voluntary_exit.message,
     )?;
 
     // > [New in Electra:EIP7251] Only exit validator if it has no pending withdrawals in the queue
@@ -1060,7 +1059,13 @@ pub fn validate_voluntary_exit_with_verifier<P: Preset>(
         Error::<P>::VoluntaryExitWithPendingWithdrawals,
     );
 
-    Ok(())
+    unphased::verify_voluntary_exit_signature(
+        config,
+        pubkey_cache,
+        state,
+        signed_voluntary_exit,
+        verifier,
+    )
 }
 
 #[cfg_attr(feature = "tracing", tracing::instrument(level = "debug", skip_all))]
@@ -1284,26 +1289,7 @@ pub fn process_consolidation_request<P: Preset>(
         return Ok(());
     }
 
-    // > Initiate source validator exit and append pending consolidation
-    let source_effective_balance = state.validators().effective_balance(source_index)?;
-    let exit_epoch =
-        compute_consolidation_epoch_and_update_churn(config, state, source_effective_balance)?;
-
-    let source_validator = state.validators_mut().partial_validator_mut(source_index)?;
-
-    source_validator.exit_epoch = exit_epoch;
-    source_validator.withdrawable_epoch = source_validator
-        .exit_epoch
-        .try_add(config.min_validator_withdrawability_delay)?;
-
-    state
-        .pending_consolidations_mut()
-        .push(PendingConsolidation {
-            source_index,
-            target_index,
-        })?;
-
-    Ok(())
+    initiate_validator_consolidation(config, state, source_index, target_index)
 }
 
 fn is_valid_switch_to_compounding_request<P: Preset>(
@@ -1361,6 +1347,7 @@ fn compute_source_address(validator: &PartialValidator) -> ExecutionAddress {
 mod spec_tests {
     use core::fmt::Debug;
 
+    use bls::SignatureBytes;
     use execution_engine::MockExecutionEngine;
     use helper_functions::verifier::{NullVerifier, SingleVerifier};
     use serde::Deserialize;
@@ -1621,6 +1608,33 @@ mod spec_tests {
         "voluntary_exit",
         "consensus-spec-tests/tests/mainnet/electra/operations/voluntary_exit/*/*",
         "consensus-spec-tests/tests/minimal/electra/operations/voluntary_exit/*/*",
+    }
+
+    // Gossip ignores exits with pending withdrawals and rejects exits with invalid signatures.
+    // `consensus-specs` checks pending withdrawals first, so an exit failing both is ignored.
+    #[test]
+    fn pending_withdrawals_are_checked_before_signature() {
+        let case = Case {
+            case_path_relative_to_workspace_root: "consensus-spec-tests/tests/minimal/electra/operations/voluntary_exit/pyspec_tests/invalid_validator_has_pending_withdrawal",
+        };
+
+        let state = case.ssz_default::<ElectraBeaconState<Minimal>>("pre");
+        let mut voluntary_exit = case.ssz_default::<SignedVoluntaryExit>("voluntary_exit");
+
+        voluntary_exit.signature = SignatureBytes::default();
+
+        let error = validate_voluntary_exit(
+            &Minimal::default_config(),
+            &PubkeyCache::default(),
+            &state,
+            voluntary_exit,
+        )
+        .expect_err("validation should fail");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(Error::<Minimal>::VoluntaryExitWithPendingWithdrawals),
+        ));
     }
 
     // TODO(feature/electra): comment this & run missing test script

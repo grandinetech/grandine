@@ -19,6 +19,7 @@ members = [
     'database',
     'debug_info',
     'deposit_tree',
+    'diff',
     'directories',
     'doppelganger_protection',
     'eip_2335',
@@ -413,6 +414,7 @@ rust-kzg-blst = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'b
 rust-kzg-constantine = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
 rust-kzg-mcl = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
 rust-kzg-zkcrypto = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
+rustix = { version = '1', features = ['time'] }
 scc = '3.7'
 scrypt = '0.11'
 semver = '1'
@@ -437,6 +439,7 @@ strum = { version = '0.28', features = ['derive'] }
 syn = { version = '2', features = ['full'] }
 sysinfo = '0.38'
 tap = '1'
+tabled = { version = '0.21', default-features = false, features = ['std'] }
 tempfile = '3'
 test-case = '3'
 test-generator = '0.3'
@@ -489,6 +492,7 @@ data_dumper = { path = 'data_dumper' }
 database = { path = 'database' }
 debug_info = { path = 'debug_info' }
 deposit_tree = { path = 'deposit_tree' }
+diff = { path = 'diff' }
 directories = { path = 'directories' }
 doppelganger_protection = { path = 'doppelganger_protection' }
 eip_2335 = { path = 'eip_2335' }

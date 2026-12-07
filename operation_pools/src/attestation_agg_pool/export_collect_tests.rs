@@ -102,7 +102,9 @@ async fn export_collect_preserves_signed_candidates() {
         value
             .signature
             .aggregate_in_place(secret.sign(key.data.hash_tree_root()));
-        pool.aggregates(key).await.lock().await.push(value);
+        let group = pool.aggregates(key).await;
+        pool.add_data_root_to_key_entry(key).await;
+        group.lock().await.push(value);
     }
     let output = pool.aggregate_attestations_by_epoch(1).await;
     assert_eq!(output, pool.collect_epoch_baseline(1).await);

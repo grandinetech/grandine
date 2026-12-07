@@ -43,7 +43,7 @@ use eth2_libp2p::{
 };
 use features::Feature;
 use fork_choice_control::{
-    DEFAULT_ARCHIVAL_EPOCH_INTERVAL, DEFAULT_MAX_EVENTS, DEFAULT_ZSTD_COMPRESSION_LEVEL,
+    DEFAULT_MAX_EVENTS, DEFAULT_ZSTD_COMPRESSION_LEVEL, Hierarchy, StateStorageConfig,
 };
 use fork_choice_store::{
     BuilderCircuitBreakerConfig, DEFAULT_CACHE_LOCK_TIMEOUT_MILLIS, StoreConfig,
@@ -223,13 +223,20 @@ pub struct BeaconNodeOptions {
     #[clap(help_heading = "Chain", long, value_name = "EPOCH")]
     terminal_block_hash_activation_epoch_override: Option<Epoch>,
 
-    /// Disable additional 1 second wait before attesting for late blocks that are being processed at the start of the attest duty
+    /// Disable additional 1 second wait before attesting for late blocks that are being processed at the start of the attest duty.
+    /// There is no such wait in the first slot of an epoch, where a late block is also the target.
     #[clap(help_heading = "Block production", long)]
     disable_wait_for_late_blocks: bool,
 
     /// Disable appending blockprint graffiti. If specified, no blockprint graffiti will be appended.
     #[clap(help_heading = "Block production", long)]
     disable_blockprint_graffiti: bool,
+
+    /// Disable proposer boost re-orgs. If specified, own blocks always build on the head.
+    /// By default a head with little support that arrived after the attestation deadline
+    /// or comes from an equivocating proposer is re-orged by building on its parent.
+    #[clap(help_heading = "Block production", long)]
+    disable_proposer_reorgs: bool,
 
     /// Force checkpoint sync. Requires --checkpoint-sync-url
     /// [default: disabled]
@@ -263,6 +270,11 @@ pub struct BeaconNodeOptions {
     /// [default: disabled]
     #[clap(long)]
     sync_without_reconstruction: bool,
+
+    /// Run the Fast Confirmation Rule and report fast confirmed blocks to the execution layer as safe
+    /// [default: disabled]
+    #[clap(long)]
+    fast_confirmation: bool,
 
     /// Default data column reconstruction delay in milliseconds for nodes serving more than half of the available data columns.
     #[clap(long, default_value_t = DEFAULT_RECONSTRUCTION_DELAY_MS)]
@@ -334,9 +346,26 @@ pub struct BeaconNodeOptions {
     #[clap(help_heading = "Storage", long, allow_negative_numbers = true, default_value_t = DEFAULT_ZSTD_COMPRESSION_LEVEL)]
     zstd_compression_level: i32,
 
-    /// Archival epoch interval
-    #[clap(help_heading = "Storage", long, default_value_t = DEFAULT_ARCHIVAL_EPOCH_INTERVAL)]
-    archival_epoch_interval: NonZeroU64,
+    /// [DEPRECATED] Archival epoch interval. Ignored; use --state-hierarchy instead.
+    #[clap(help_heading = "Storage", long)]
+    archival_epoch_interval: Option<NonZeroU64>,
+
+    /// Hierarchy of state storage, defined as a comma separated list of slot
+    /// exponents, starting from the shallowest layer. The list must be
+    /// non-empty, strictly decreasing, and every exponent at most 63. Full
+    /// states are written at the frequency of the first exponent, all other
+    /// layers are stored as deltas
+    #[clap(help_heading = "Storage", long, default_value_t = Hierarchy::default())]
+    state_hierarchy: Hierarchy,
+
+    /// Number of states to keep in memory for every state storage hierarchy
+    /// layer, as a comma separated list starting from the shallowest one - the
+    /// full state snapshot, in the same order --state-hierarchy exponents are
+    /// listed in. May be shorter than --state-hierarchy, in which case the
+    /// remaining layers are not cached
+    /// [default: 2,4,8,8; 10,20,40,40 with --archive-storage]
+    #[clap(help_heading = "Storage", long, num_args = 1.., value_delimiter = ',')]
+    state_cache_sizes: Option<Vec<usize>>,
 
     /// Max size of the Eth2 database
     #[clap(help_heading = "Storage", long, default_value_t = DEFAULT_ETH2_DB_SIZE)]
@@ -465,12 +494,14 @@ impl BeaconNodeOptions {
             terminal_block_hash_activation_epoch_override: _,
             disable_wait_for_late_blocks: _,
             disable_blockprint_graffiti: _,
+            disable_proposer_reorgs,
             force_checkpoint_sync,
             state_slot,
             back_sync,
             mut back_sync_enabled,
             force_reset_beacon_db,
             sync_without_reconstruction,
+            fast_confirmation,
             reconstruction_delay,
             blacklisted_blocks,
             builder_api_format: _,
@@ -487,6 +518,8 @@ impl BeaconNodeOptions {
             store_payloads,
             zstd_compression_level,
             archival_epoch_interval,
+            state_hierarchy,
+            state_cache_sizes,
             database_size,
             unfinalized_states_in_memory,
             max_epochs_to_retain_states_in_cache,
@@ -620,16 +653,32 @@ impl BeaconNodeOptions {
             Error::ZstdCompressionLevelOutOfRange { range },
         );
 
+        if archival_epoch_interval.is_some() {
+            warn_with_peers!(
+                "--archival-epoch-interval is deprecated and ignored; \
+                 use --state-hierarchy instead"
+            );
+        }
+
+        let state_storage_config = StateStorageConfig {
+            cache_sizes: state_cache_sizes.unwrap_or_else(|| {
+                StateStorageConfig::default_cache_sizes(storage_mode, state_hierarchy.depth())
+            }),
+            hierarchy: state_hierarchy,
+        };
+
+        state_storage_config.validate()?;
+
         let storage_config = StorageConfig {
             in_memory,
             db_size: database_size,
             directories: directories.clone_arc(),
             eth1_db_size: eth1_database_size,
-            archival_epoch_interval,
             reset_databases: force_reset_beacon_db,
             storage_mode,
             store_execution_payloads: store_payloads,
             zstd_compression_level,
+            state_storage_config,
         };
 
         network_config_options.print_upnp_warning();
@@ -666,6 +715,8 @@ impl BeaconNodeOptions {
                 unfinalized_states_in_memory,
                 kzg_backend,
                 sync_without_reconstruction,
+                disable_proposer_reorgs,
+                fast_confirmation,
                 builder_circuit_breaker,
             },
             reconstruction_delay: Duration::from_millis(reconstruction_delay),
@@ -2406,6 +2457,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_storage_options_default_to_the_default_hierarchy() {
+        let config = config_from_args([]);
+        let state_storage_config = &beacon_node(&config).storage_config.state_storage_config;
+        let default = StateStorageConfig::default_for_mode(StorageMode::default());
+
+        assert_eq!(
+            state_storage_config.hierarchy.exponents(),
+            default.hierarchy.exponents(),
+        );
+
+        assert_eq!(state_storage_config.cache_sizes, default.cache_sizes);
+    }
+
+    #[test]
+    fn state_cache_sizes_default_to_the_configured_hierarchy_depth() {
+        let config = config_from_args(["--state-hierarchy", "11,9,5"]);
+        let state_storage_config = &beacon_node(&config).storage_config.state_storage_config;
+
+        assert_eq!(state_storage_config.hierarchy.exponents(), [11, 9, 5]);
+        assert_eq!(state_storage_config.cache_sizes, [2, 4, 8]);
+    }
+
+    #[test]
+    fn state_cache_sizes_default_to_the_storage_mode() {
+        let config = config_from_args(["--archive-storage"]);
+        let state_storage_config = &beacon_node(&config).storage_config.state_storage_config;
+
+        assert_eq!(
+            state_storage_config.cache_sizes,
+            StateStorageConfig::default_for_mode(StorageMode::Archive).cache_sizes,
+        );
+    }
+
+    #[test]
+    fn state_cache_sizes_are_parsed_as_a_comma_separated_list() {
+        let config = config_from_args([
+            "--state-hierarchy",
+            "11,9,5",
+            "--state-cache-sizes",
+            "1,2,3",
+        ]);
+
+        let state_storage_config = &beacon_node(&config).storage_config.state_storage_config;
+
+        assert_eq!(state_storage_config.cache_sizes, [1, 2, 3]);
+    }
+
+    #[test]
+    fn state_cache_sizes_may_be_shorter_than_the_hierarchy_depth() {
+        let config = config_from_args(["--state-cache-sizes", "5"]);
+        let state_storage_config = &beacon_node(&config).storage_config.state_storage_config;
+
+        assert!(state_storage_config.cache_sizes.len() < state_storage_config.hierarchy.depth());
+        assert_eq!(state_storage_config.cache_sizes, [5]);
+    }
+
+    #[test]
+    fn state_cache_sizes_must_not_exceed_the_hierarchy_depth() {
+        try_config_from_args([
+            "--state-hierarchy",
+            "11,9,5",
+            "--state-cache-sizes",
+            "1,2,3,4",
+        ])
+        .expect_err("cache sizes must not exceed the hierarchy depth");
+    }
+
+    #[test]
+    fn state_hierarchy_accepts_a_sub_epoch_deepest_layer() {
+        let config = config_from_args(["--state-hierarchy", "21,16,4"]);
+
+        assert_eq!(
+            beacon_node(&config)
+                .storage_config
+                .state_storage_config
+                .hierarchy
+                .exponents(),
+            [21, 16, 4],
+        );
+    }
+
+    #[test]
+    fn deprecated_archival_epoch_interval_is_accepted_and_ignored() {
+        config_from_args(["--archival-epoch-interval", "64"]);
+    }
+
+    #[test]
     fn network_config_options() {
         let config = config_from_args(["--discovery-port", "8888"]);
         let node = beacon_node(&config);
@@ -2817,6 +2955,22 @@ mod tests {
     }
 
     #[test]
+    fn disable_proposer_reorgs_reaches_the_store_config() {
+        let config = config_from_args(["--disable-proposer-reorgs"]);
+        let node = beacon_node(&config);
+
+        assert!(node.store_config.disable_proposer_reorgs);
+    }
+
+    #[test]
+    fn proposer_reorgs_are_enabled_by_default() {
+        let config = config_from_args([]);
+        let node = beacon_node(&config);
+
+        assert!(!node.store_config.disable_proposer_reorgs);
+    }
+
+    #[test]
     fn skipped_slot_thresholds_are_shared_with_the_gloas_circuit_breaker() {
         let config = config_from_args([
             "--builder-max-skipped-slots",
@@ -2921,6 +3075,20 @@ mod tests {
         let config = config_from_args(["--back-sync"]);
         let node = beacon_node(&config);
         assert!(node.back_sync_enabled);
+    }
+
+    #[test]
+    fn fast_confirmation_is_disabled_by_default() {
+        let config = config_from_args([]);
+        let node = beacon_node(&config);
+        assert!(!node.store_config.fast_confirmation);
+    }
+
+    #[test]
+    fn supports_fast_confirmation_flag() {
+        let config = config_from_args(["--fast-confirmation"]);
+        let node = beacon_node(&config);
+        assert!(node.store_config.fast_confirmation);
     }
 
     #[test]

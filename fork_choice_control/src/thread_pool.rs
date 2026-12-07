@@ -28,11 +28,11 @@ use crate::{
         BlockAttestationsTask, BlockPayloadAttestationsTask, BlockTask, BlockVerifyForGossipTask,
         CacheDepositSignaturesTask, CheckpointStateTask, DataColumnSidecarTask,
         ExecutionPayloadBidTask, ExecutionPayloadEnvelopeTask,
-        ExecutionPayloadEnvelopeVerifyForGossipTask, PayloadAttestationBatchTask,
-        PayloadAttestationTask, PersistBlobSidecarsTask, PersistDataColumnSidecarsTask,
-        PersistExecutionPayloadEnvelopesTask, PersistPubkeyCacheTask, PreprocessStateTask,
+        ExecutionPayloadEnvelopeVerifyForGossipTask, FastConfirmationTask,
+        PayloadAttestationBatchTask, PayloadAttestationTask, PersistBlobSidecarsTask,
+        PersistDataColumnSidecarsTask, PersistExecutionPayloadEnvelopesTask,
+        PersistFastConfirmedRootTask, PersistPubkeyCacheTask, PreprocessStateTask,
         ProposerPreferencesTask, PruneStateCacheTask, RetryDataColumnSidecarTask, Run,
-        StateAtSlotCacheFlushTask,
     },
     wait::Wait,
 };
@@ -131,6 +131,8 @@ enum HighPriorityTask<P: Preset, E, W> {
 #[derive(From)]
 enum MidPriorityTask<P: Preset, W> {
     DataColumnSidecar(DataColumnSidecarTask<P, W>),
+    // The Fast Confirmation Rule should finish well within the slot, but blocks come first.
+    FastConfirmation(FastConfirmationTask<P, W>),
 }
 
 impl<P: Preset, E: ExecutionEngine<P> + Send, W> Run for HighPriorityTask<P, E, W> {
@@ -152,6 +154,7 @@ impl<P: Preset, W> Run for MidPriorityTask<P, W> {
     fn run(self) {
         match self {
             Self::DataColumnSidecar(task) => task.run(),
+            Self::FastConfirmation(task) => task.run(),
         }
     }
 }
@@ -169,10 +172,10 @@ enum LowPriorityTask<P: Preset, W> {
     PayloadAttestationBatch(PayloadAttestationBatchTask<P, W>),
     ProposerPreferences(ProposerPreferencesTask<P, W>),
     PersistBlobSidecarsTask(PersistBlobSidecarsTask<P, W>),
+    PersistFastConfirmedRootTask(PersistFastConfirmedRootTask<P, W>),
     PersistPubkeyCacheTask(PersistPubkeyCacheTask<P, W>),
     CacheDepositSignaturesTask(CacheDepositSignaturesTask<P, W>),
     PruneStateCacheTask(PruneStateCacheTask<P, W>),
-    StateAtSlotCacheFlush(StateAtSlotCacheFlushTask<P>),
     PersistDataColumnSidecarsTask(PersistDataColumnSidecarsTask<P, W>),
     PersistExecutionPayloadEnvelopesTask(PersistExecutionPayloadEnvelopesTask<P, W>),
 }
@@ -190,10 +193,10 @@ impl<P: Preset, W> Run for LowPriorityTask<P, W> {
             Self::PayloadAttestationBatch(task) => task.run(),
             Self::ProposerPreferences(task) => task.run(),
             Self::PersistBlobSidecarsTask(task) => task.run(),
+            Self::PersistFastConfirmedRootTask(task) => task.run(),
             Self::PersistPubkeyCacheTask(task) => task.run(),
             Self::CacheDepositSignaturesTask(task) => task.run(),
             Self::PruneStateCacheTask(task) => task.run(),
-            Self::StateAtSlotCacheFlush(task) => task.run(),
             Self::PersistDataColumnSidecarsTask(task) => task.run(),
             Self::PersistExecutionPayloadEnvelopesTask(task) => task.run(),
         }
@@ -229,6 +232,12 @@ impl<P: Preset, E, W> Spawn<P, E, W> for BlobSidecarTask<P, W> {
 }
 
 impl<P: Preset, E, W> Spawn<P, E, W> for DataColumnSidecarTask<P, W> {
+    fn spawn(self, critical: &mut Critical<P, E, W>) {
+        critical.mid_priority_tasks.push_back(self.into())
+    }
+}
+
+impl<P: Preset, E, W> Spawn<P, E, W> for FastConfirmationTask<P, W> {
     fn spawn(self, critical: &mut Critical<P, E, W>) {
         critical.mid_priority_tasks.push_back(self.into())
     }
@@ -306,6 +315,12 @@ impl<P: Preset, E, W> Spawn<P, E, W> for PersistBlobSidecarsTask<P, W> {
     }
 }
 
+impl<P: Preset, E, W> Spawn<P, E, W> for PersistFastConfirmedRootTask<P, W> {
+    fn spawn(self, critical: &mut Critical<P, E, W>) {
+        critical.low_priority_tasks.push_back(self.into())
+    }
+}
+
 impl<P: Preset, E, W> Spawn<P, E, W> for PersistPubkeyCacheTask<P, W> {
     fn spawn(self, critical: &mut Critical<P, E, W>) {
         critical.low_priority_tasks.push_back(self.into())
@@ -327,12 +342,6 @@ impl<P: Preset, E, W> Spawn<P, E, W> for PruneStateCacheTask<P, W> {
 impl<P: Preset, E, W> Spawn<P, E, W> for RetryDataColumnSidecarTask<P, W> {
     fn spawn(self, critical: &mut Critical<P, E, W>) {
         critical.high_priority_tasks.push_back(self.into())
-    }
-}
-
-impl<P: Preset, E, W> Spawn<P, E, W> for StateAtSlotCacheFlushTask<P> {
-    fn spawn(self, critical: &mut Critical<P, E, W>) {
-        critical.low_priority_tasks.push_back(self.into())
     }
 }
 

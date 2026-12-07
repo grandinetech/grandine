@@ -1,5 +1,8 @@
-use core::ops::Range;
-use std::sync::{Arc, Mutex};
+use core::{ops::Range, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use anyhow::Result;
 use clock::Tick;
@@ -7,19 +10,25 @@ use crossbeam_utils::sync::WaitGroup;
 use eth2_libp2p::{GossipId, PeerId};
 use execution_engine::{
     EngineGetBlobsParams, EngineGetBlobsV1Params, EngineGetBlobsV2Params, ExecutionServiceMessage,
-    MockExecutionEngine, PayloadStatusV1, PayloadValidationStatus,
+    ForkchoiceUpdatedHead, MockExecutionEngine, PayloadStatusV1, PayloadValidationStatus,
 };
-use fork_choice_store::{AttestationItem, AttestationOrigin, PayloadPresence};
-use futures::channel::mpsc::UnboundedReceiver;
+use fork_choice_store::{
+    AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
+    FastConfirmationStore, PayloadPresence, StoreConfig,
+};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use helper_functions::{misc, signing::SignForSingleFork as _};
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::BitVector;
+use ssz::{BitVector, SszHash as _};
 use std_ext::ArcExt as _;
 use tokio::sync::broadcast::Receiver;
 use typenum::Unsigned as _;
 use types::{
-    combined::{Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedBeaconBlock},
+    combined::{
+        Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedAggregateAndProof,
+        SignedBeaconBlock,
+    },
     config::Config,
     deneb::containers::{BlobIdentifier, BlobSidecar},
     electra::containers::SingleAttestation,
@@ -31,25 +40,49 @@ use types::{
     },
     nonstandard::{PayloadStatus, Phase, TimedPowBlock},
     phase0::{
+        consts::GENESIS_SLOT,
         containers::Checkpoint,
         primitives::{
-            Epoch, ExecutionBlockHash, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
+            Epoch, ExecutionBlockHash, Gwei, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
         },
     },
     preset::{Minimal, Preset},
-    traits::SignedBeaconBlock as _,
+    traits::{BeaconState as _, SignedBeaconBlock as _},
 };
 use unwrap_none::UnwrapNone as _;
 
 use crate::{
     controller::MutatorHandle,
     events::{Event, EventChannels, Topic},
-    messages::P2pMessage,
+    messages::{MutatorMessage, P2pMessage, ValidatorMessage},
     misc::{MutatorIgnoreReason, MutatorRejectionReason},
     queries::BlockWithRoot,
     specialized::{TestController, TestExecutionEngine},
     storage::StoredBlock,
+    unbounded_sink::UnboundedSink,
 };
+
+// Keeps only what the tests look at.
+// Other messages hold `WaitGroup`s, which would make `Controller::wait_for_tasks` hang.
+struct PreparedPayloadSink(UnboundedSender<(Slot, H256)>);
+
+impl<P: Preset> UnboundedSink<ValidatorMessage<P, WaitGroup>> for PreparedPayloadSink {
+    fn clone(&self) -> Self {
+        Self(Clone::clone(&self.0))
+    }
+
+    fn unbounded_send(
+        &self,
+        message: ValidatorMessage<P, WaitGroup>,
+    ) -> Result<(), ValidatorMessage<P, WaitGroup>> {
+        if let ValidatorMessage::PrepareExecutionPayload(slot, block_root, ..) = message {
+            // The receiver lives as long as the `Context`, and a dropped one is of no interest.
+            let _unused = self.0.unbounded_send((slot, block_root));
+        }
+
+        Ok(())
+    }
+}
 
 pub struct Context<P: Preset> {
     pubkey_cache: Arc<PubkeyCache>,
@@ -61,6 +94,7 @@ pub struct Context<P: Preset> {
     mutator_handle: MutatorHandle<P, WaitGroup>,
     execution_engine: TestExecutionEngine<P>,
     p2p_rx: UnboundedReceiver<P2pMessage<P>>,
+    prepared_payload_rx: UnboundedReceiver<(Slot, H256)>,
     service_rx: UnboundedReceiver<ExecutionServiceMessage<P>>,
     // Subscribed from the start. Events are only sent while someone listens.
     block_rx: Receiver<Event<P>>,
@@ -82,16 +116,39 @@ impl<P: Preset> Drop for Context<P> {
 
 impl<P: Preset> Context<P> {
     fn with_config(config: Config) -> Result<Self> {
+        let store_config = StoreConfig::aggressive(&config);
+
+        Self::with_configs(config, store_config)
+    }
+
+    fn with_configs(config: Config, store_config: StoreConfig) -> Result<Self> {
+        Self::with_configs_at_slot(config, store_config, GENESIS_SLOT)
+    }
+
+    // Starting after the slot of the anchor is what happens when a node is restarted.
+    fn with_configs_at_slot(
+        config: Config,
+        store_config: StoreConfig,
+        start_slot: Slot,
+    ) -> Result<Self> {
         let config = Arc::new(config);
         let pubkey_cache = Arc::new(PubkeyCache::default());
         let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)?;
         let genesis_block = Arc::new(genesis::beacon_block(&genesis_state));
 
-        Ok(Self::new(
+        let tick = if start_slot == GENESIS_SLOT {
+            Tick::block_proposal(&genesis_block)
+        } else {
+            Tick::start_of_slot(start_slot)
+        };
+
+        Ok(Self::with_store_config(
             config,
             pubkey_cache,
+            store_config,
             genesis_block,
             genesis_state,
+            tick,
             true,
             None,
         ))
@@ -106,6 +163,32 @@ impl<P: Preset> Context<P> {
         optimistic_merge_block_validation: bool,
         thread_pool_size: Option<usize>,
     ) -> Self {
+        let store_config = StoreConfig::aggressive(&config);
+        let tick = Tick::block_proposal(&anchor_block);
+
+        Self::with_store_config(
+            config,
+            pubkey_cache,
+            store_config,
+            anchor_block,
+            anchor_state,
+            tick,
+            optimistic_merge_block_validation,
+            thread_pool_size,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn with_store_config(
+        config: Arc<Config>,
+        pubkey_cache: Arc<PubkeyCache>,
+        store_config: StoreConfig,
+        anchor_block: Arc<SignedBeaconBlock<P>>,
+        anchor_state: Arc<BeaconState<P>>,
+        tick: Tick,
+        optimistic_merge_block_validation: bool,
+        thread_pool_size: Option<usize>,
+    ) -> Self {
         let (service_tx, service_rx) = futures::channel::mpsc::unbounded();
 
         let execution_engine = Arc::new(Mutex::new(MockExecutionEngine::new(
@@ -115,6 +198,7 @@ impl<P: Preset> Context<P> {
         )));
 
         let (p2p_tx, p2p_rx) = futures::channel::mpsc::unbounded();
+        let (prepared_payload_tx, prepared_payload_rx) = futures::channel::mpsc::unbounded();
 
         let event_channels = Arc::new(EventChannels::default());
         let block_rx = event_channels.receiver_for(Topic::Block);
@@ -128,8 +212,11 @@ impl<P: Preset> Context<P> {
             pubkey_cache.clone_arc(),
             anchor_block,
             anchor_state,
+            tick,
             execution_engine.clone_arc(),
             p2p_tx,
+            PreparedPayloadSink(prepared_payload_tx),
+            store_config,
             event_channels,
             thread_pool_size,
         );
@@ -149,6 +236,7 @@ impl<P: Preset> Context<P> {
             controller: Some(controller),
             mutator_handle,
             p2p_rx,
+            prepared_payload_rx,
             service_rx,
             execution_engine,
             block_rx,
@@ -291,6 +379,23 @@ impl<P: Preset> Context<P> {
         .expect("block should be constructed successfully")
     }
 
+    /// Blocks in every slot up to the start of `end_epoch` with attestations from all validators
+    /// assigned to the previous slot.
+    #[must_use]
+    pub fn full_blocks_up_to_epoch(
+        &self,
+        genesis_state: &Arc<BeaconState<P>>,
+        end_epoch: Epoch,
+    ) -> Vec<Arc<SignedBeaconBlock<P>>> {
+        factory::full_blocks_up_to_epoch(
+            self.config(),
+            &self.pubkey_cache,
+            genesis_state.clone_arc(),
+            end_epoch,
+        )
+        .expect("blocks should be constructed successfully")
+    }
+
     #[must_use]
     pub fn block_justifying_current_epoch(
         &self,
@@ -307,6 +412,23 @@ impl<P: Preset> Context<P> {
             epoch,
             graffiti,
             None,
+        )
+        .expect("block should be constructed successfully")
+    }
+
+    #[must_use]
+    pub fn block_with_attestations_from_current_epoch(
+        &self,
+        pre_state: &Arc<BeaconState<P>>,
+        slot: Slot,
+        graffiti: H256,
+    ) -> (Arc<SignedBeaconBlock<P>>, Arc<BeaconState<P>>) {
+        factory::block_with_attestations_from_current_epoch(
+            self.config(),
+            &self.pubkey_cache,
+            pre_state.clone_arc(),
+            slot,
+            graffiti,
         )
         .expect("block should be constructed successfully")
     }
@@ -898,6 +1020,15 @@ impl<P: Preset> Context<P> {
             .insert_pow_block(block_hash, timed_pow_block);
     }
 
+    // Heads sent in `engine_forkchoiceUpdated` since the last call.
+    // See `MockExecutionEngine::take_forkchoice_updated_heads`.
+    pub fn take_forkchoice_updated_heads(&self) -> Vec<ForkchoiceUpdatedHead> {
+        self.execution_engine
+            .lock()
+            .expect("execution engine mutex is poisoned")
+            .take_forkchoice_updated_heads()
+    }
+
     pub fn on_notified_new_payload(
         &self,
         beacon_block_root: H256,
@@ -1068,6 +1199,20 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message().unwrap_none();
     }
 
+    // Adds `validator_indices` to `Store.equivocating_indices` like a validated attester slashing.
+    // Fork choice only accepts slashings of validators not slashed in the justified state.
+    // This makes equivocators of validators slashed in it without advancing justification.
+    pub fn on_equivocating_validators(&self, validator_indices: Vec<ValidatorIndex>) {
+        MutatorMessage::AttesterSlashing {
+            wait_group: self.controller().owned_wait_group(),
+            result: Ok(validator_indices),
+            origin: AttesterSlashingOrigin::Test(BlsSetting::Required),
+        }
+        .send(&self.controller().owned_mutator_tx());
+
+        self.controller().wait_for_tasks();
+    }
+
     pub fn on_notified_valid_payload(&self, block: &SignedBeaconBlock<P>) {
         let execution_block_hash = Self::execution_block_hash(block);
 
@@ -1126,6 +1271,65 @@ impl<P: Preset> Context<P> {
         self.controller().stored_blocks_by_range(range)
     }
 
+    // Checks that the state in `slot` can be found by its state root,
+    // like `GET /eth/v2/debug/beacon/states/{state_id}` does.
+    pub fn assert_state_found_by_state_root(&self, slot: Slot) {
+        let controller = self.controller();
+
+        let state_root = controller
+            .state_at_slot_blocking(slot)
+            .expect("no storage errors should occur")
+            .expect("state should be found by slot")
+            .value
+            .hash_tree_root();
+
+        let state = controller
+            .state_by_state_root_blocking(state_root)
+            .expect("no storage errors should occur")
+            .unwrap_or_else(|| panic!("state in slot {slot} should be found by its state root"))
+            .value;
+
+        assert_eq!(state.slot(), slot);
+        assert_eq!(state.hash_tree_root(), state_root);
+
+        // Most `/eth/v1/beacon/states/{state_id}/*` endpoints look up only the slot.
+        let state_slot = controller
+            .slot_by_state_root_blocking(state_root)
+            .expect("no storage errors should occur")
+            .unwrap_or_else(|| panic!("slot {slot} should be found by its state root"))
+            .value;
+
+        assert_eq!(state_slot, slot);
+    }
+
+    // Checks that the state in `slot` can be computed by slot but not found by its state root.
+    pub fn assert_state_in_slot_not_found_by_state_root(&self, slot: Slot) {
+        let state_root = self
+            .controller()
+            .state_at_slot_blocking(slot)
+            .expect("no storage errors should occur")
+            .expect("state should be computed by slot")
+            .value
+            .hash_tree_root();
+
+        self.assert_state_not_found_by_state_root(state_root);
+    }
+
+    pub fn assert_state_not_found_by_state_root(&self, state_root: H256) {
+        let controller = self.controller();
+
+        let state = controller
+            .state_by_state_root_blocking(state_root)
+            .expect("no storage errors should occur");
+
+        let slot = controller
+            .slot_by_state_root_blocking(state_root)
+            .expect("no storage errors should occur");
+
+        assert!(state.is_none());
+        assert!(slot.is_none());
+    }
+
     pub fn assert_payload_envelope_needed(&mut self, block: &SignedBeaconBlock<P>) {
         assert!(matches!(
             self.next_p2p_message(),
@@ -1166,6 +1370,132 @@ impl<P: Preset> Context<P> {
 
     pub fn assert_proposer_boost_root(&self, expected_root: H256) {
         assert_eq!(self.controller().proposer_boost_root(), expected_root);
+    }
+
+    // The specification calls `get_proposer_head` for the current slot at the time of the store.
+    // `Controller::proposer_head` cannot be used because it reads the system clock.
+    pub fn assert_proposer_head(&self, expected_root: H256) {
+        let controller = self.controller();
+        let offset_in_slot = controller
+            .tick()
+            .offset_in_slot::<P>(controller.chain_config());
+
+        self.assert_proposer_head_at(offset_in_slot, expected_root);
+    }
+
+    pub fn proposer_reorg_cutoff(&self) -> Duration {
+        let chain_config = self.controller().chain_config();
+
+        chain_config.slot_component_duration(chain_config.proposer_reorg_cutoff_bps)
+    }
+
+    pub fn assert_proposer_head_at(&self, offset_in_slot: Duration, expected_root: H256) {
+        let controller = self.controller();
+        let slot = controller.slot();
+
+        // The time left until the start of the slot, counted from the Unix epoch.
+        let slot_start = clock::duration_until_due_bps(
+            controller.chain_config(),
+            controller.genesis_time(),
+            slot,
+            0,
+            Duration::ZERO,
+        );
+
+        let time = slot_start.saturating_add(offset_in_slot);
+
+        assert_eq!(
+            controller.store_snapshot().proposer_head(slot, time),
+            expected_root,
+        );
+    }
+
+    pub fn assert_finalized_epoch(&self, expected_epoch: Epoch) {
+        assert_eq!(self.controller().finalized_epoch(), expected_epoch);
+    }
+
+    pub fn assert_predicted_proposer_head(&self, expected_root: H256) {
+        assert_eq!(
+            self.controller().store_snapshot().predicted_proposer_head(),
+            expected_root,
+        );
+    }
+
+    // Waits until an execution payload is prepared on `parent_root` and returns the block
+    // the next one is prepared on. The mutator sends the two messages one right after the other.
+    pub fn next_prepared_payload_after(&mut self, slot: Slot, parent_root: H256) -> (Slot, H256) {
+        self.wait_for_prepared_payload(slot, parent_root);
+        self.next_prepared_payload()
+    }
+
+    // Skips execution payloads prepared before the one on `parent_root`.
+    pub fn wait_for_prepared_payload(&mut self, slot: Slot, parent_root: H256) {
+        while self.next_prepared_payload() != (slot, parent_root) {}
+    }
+
+    // Sends what a `PreprocessStateTask` sends when it finishes.
+    // The mutator handles messages in order, so an execution payload prepared in response
+    // to a later message shows that none was prepared in response to this one.
+    pub fn on_preprocessed_state(
+        &self,
+        block_root: H256,
+        state: &Arc<BeaconState<P>>,
+        reorged_head_root: Option<H256>,
+    ) {
+        MutatorMessage::PreprocessedBeaconState {
+            block_root,
+            state: state.clone_arc(),
+            reorged_head_root,
+        }
+        .send(&self.controller().owned_mutator_tx());
+    }
+
+    // `Controller::wait_for_tasks` does not cover `PreprocessStateTask`, which sends some of these.
+    pub fn next_prepared_payload(&mut self) -> (Slot, H256) {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        let started_at = Instant::now();
+
+        loop {
+            if let Ok(prepared_payload) = self.prepared_payload_rx.try_recv() {
+                return prepared_payload;
+            }
+
+            assert!(
+                started_at.elapsed() < TIMEOUT,
+                "no execution payload was prepared",
+            );
+
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    pub fn assert_builds_on_full(&self, parent_root: H256, slot: Slot, expected_full: bool) {
+        assert_eq!(
+            self.controller()
+                .snapshot()
+                .should_build_on_full_for(parent_root, slot),
+            expected_full,
+        );
+    }
+
+    pub fn on_fast_confirmation(&self) {
+        self.controller().on_fast_confirmation();
+        self.controller().wait_for_tasks();
+    }
+
+    pub fn assert_fast_confirmation(&self, expected: FastConfirmationStore) {
+        assert_eq!(self.controller().fast_confirmation(), expected);
+    }
+
+    pub fn assert_fast_confirmed_execution_payload_hash(&self, expected: ExecutionBlockHash) {
+        assert_eq!(
+            self.controller()
+                .store_snapshot()
+                .fast_confirmed_execution_payload_hash(),
+            expected,
+        );
     }
 
     pub fn assert_payload_timeliness_vote(
@@ -1360,7 +1690,7 @@ impl<P: Preset> Context<P> {
                 .state_at_slot_blocking(head.slot())
                 .map(|state| state.map(|state| state.status)),
             controller
-                .state_by_state_root(head_state_root)
+                .state_by_state_root_blocking(head_state_root)
                 .map(|state| state.map(|state| state.status)),
         ];
 
@@ -1571,6 +1901,31 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
+    pub fn on_gossip_aggregate_and_proof(
+        &mut self,
+        aggregate_and_proof: SignedAggregateAndProof<P>,
+    ) -> Option<P2pMessage<P>> {
+        self.controller().on_aggregate_and_proof(
+            self.controller().owned_wait_group(),
+            Arc::new(aggregate_and_proof),
+            AggregateAndProofOrigin::Gossip(GossipId::default()),
+        );
+
+        self.controller().wait_for_tasks();
+        self.next_p2p_message()
+    }
+
+    /// Returns the score of an unfinalized block as kept by the fork choice store.
+    pub fn stored_attestation_score(&self, block_root: H256) -> Option<Gwei> {
+        self.controller()
+            .store_snapshot()
+            .unfinalized()
+            .values()
+            .flatten()
+            .find(|unfinalized_block| unfinalized_block.block_root() == block_root)
+            .map(|unfinalized_block| unfinalized_block.attesting_balances.pending)
+    }
+
     // The single attestation `member` would send in `epoch`, signed by `signer`. `state` must
     // already be in `epoch`, as the genesis state is for epoch 0.
     pub fn single_attestation_signed_by(
@@ -1671,6 +2026,72 @@ impl Context<Minimal> {
         Self::with_config(Config::minimal()).expect("minimal configuration is valid")
     }
 
+    pub fn minimal_with_fast_confirmation(max_empty_slots: u64) -> Self {
+        Self::minimal_restarted_with_fast_confirmation(max_empty_slots, GENESIS_SLOT)
+    }
+
+    /// A node that is at `slot` as soon as it starts, like one that has been restarted.
+    pub fn minimal_restarted_with_fast_confirmation(max_empty_slots: u64, slot: Slot) -> Self {
+        let config = Config::minimal();
+
+        let store_config = StoreConfig {
+            fast_confirmation: true,
+            max_empty_slots,
+            ..StoreConfig::aggressive(&config)
+        };
+
+        Self::with_configs_at_slot(config, store_config, slot)
+            .expect("minimal configuration is valid")
+    }
+
+    pub fn bellatrix_minimal_with_fast_confirmation() -> Self {
+        let config = Config::minimal().start_and_stay_in(Phase::Bellatrix);
+
+        let store_config = StoreConfig {
+            fast_confirmation: true,
+            ..StoreConfig::aggressive(&config)
+        };
+
+        Self::with_configs(config, store_config)
+            .expect("minimal configuration modified to start in Bellatrix is valid")
+    }
+
+    pub fn fast_confirmation(&self) -> FastConfirmationStore {
+        self.controller().fast_confirmation()
+    }
+
+    pub fn head_root(&self) -> H256 {
+        self.controller().head().value.block_root
+    }
+
+    /// Returns the safe block hash the store would report if `confirmed_root` were confirmed.
+    pub fn safe_execution_payload_hash_if_confirmed(
+        &self,
+        confirmed_root: H256,
+    ) -> ExecutionBlockHash {
+        let mut store = self.controller().store_snapshot().as_ref().clone();
+        store.set_fast_confirmed_root(confirmed_root);
+        store.safe_execution_payload_hash()
+    }
+
+    pub fn persisted_fast_confirmed_root(&self) -> Option<H256> {
+        self.controller()
+            .storage()
+            .fast_confirmed_root()
+            .expect("fast confirmed root should be readable from storage")
+    }
+
+    pub fn finalized_root(&self) -> H256 {
+        self.controller().finalized_root()
+    }
+
+    pub fn persist_fast_confirmed_root(&self, block_root: H256) {
+        self.controller()
+            .storage()
+            .save_fast_confirmed_root(block_root)
+            .expect("fast confirmed root should be written to storage");
+    }
+
     pub fn bellatrix_minimal() -> Self {
         Self::with_config(Config::minimal().start_and_stay_in(Phase::Bellatrix))
             .expect("minimal configuration modified to start in Bellatrix is valid")
@@ -1691,6 +2112,83 @@ impl Context<Minimal> {
     pub fn gloas_minimal() -> Self {
         Self::with_config(Config::minimal().start_and_stay_in(Phase::Gloas))
             .expect("minimal configuration modified to start in Gloas is valid")
+    }
+
+    #[must_use]
+    pub fn gloas_minimal_without_proposer_reorgs() -> Self {
+        let config = Config::minimal().start_and_stay_in(Phase::Gloas);
+
+        let store_config = StoreConfig {
+            disable_proposer_reorgs: true,
+            ..StoreConfig::aggressive(&config)
+        };
+
+        Self::with_configs(config, store_config)
+            .expect("minimal configuration modified to start in Gloas is valid")
+    }
+
+    // Like `Context::gloas_minimal`, but with `validator_indices` slashed in the anchor state.
+    // That is also the justified state. The validators stay active and in committees.
+    #[must_use]
+    pub fn gloas_minimal_with_slashed_validators(validator_indices: &[ValidatorIndex]) -> Self {
+        let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+        let pubkey_cache = Arc::new(PubkeyCache::default());
+
+        let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)
+            .expect("minimal configuration modified to start in Gloas is valid");
+
+        let mut anchor_state = genesis_state.as_ref().clone();
+
+        for validator_index in validator_indices.iter().copied() {
+            anchor_state
+                .validators_mut()
+                .partial_validator_mut(validator_index)
+                .expect("slashed validators should be in the genesis state")
+                .slashed = true;
+        }
+
+        let anchor_block = Arc::new(genesis::beacon_block(&anchor_state));
+
+        Self::new(
+            config,
+            pubkey_cache,
+            anchor_block,
+            Arc::new(anchor_state),
+            true,
+            None,
+        )
+    }
+
+    // Blocks built by `factory` do not justify checkpoints in Gloas, so Gloas starts in epoch 2.
+    // All validators have `balance` in the anchor state.
+    // Their effective balances still have the original value until the end of epoch 0.
+    #[must_use]
+    pub fn gloas_at_epoch_2_minimal_with_balance(balance: Gwei) -> Self {
+        let config = Arc::new(Config::minimal().upgrade_once(Phase::Gloas, 2));
+        let pubkey_cache = Arc::new(PubkeyCache::default());
+
+        let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)
+            .expect("minimal configuration modified to upgrade to Gloas in epoch 2 is valid");
+
+        let mut anchor_state = genesis_state.as_ref().clone();
+
+        for validator_index in 0..anchor_state.validators().len_u64() {
+            *anchor_state
+                .balances_mut()
+                .get_mut(validator_index)
+                .expect("every validator should have a balance") = balance;
+        }
+
+        let anchor_block = Arc::new(genesis::beacon_block(&anchor_state));
+
+        Self::new(
+            config,
+            pubkey_cache,
+            anchor_block,
+            Arc::new(anchor_state),
+            true,
+            None,
+        )
     }
 
     #[must_use]

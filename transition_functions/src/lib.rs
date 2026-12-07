@@ -1,9 +1,5 @@
 // TODO(Grandine Team): Optimize state transitions further.
 //
-//                      `altair::block_processing::apply_attestation` is slow due to calls to
-//                      `PersistentList::get`. That could be optimized by implementing an iterator
-//                      limited to specific indices.
-//
 //                      The most time-consuming parts of epoch processing in Phase 0 are
 //                      (slowest to fastest):
 //                      1. `phase0::epoch_intermediates::statistics_and_summaries`.
@@ -46,6 +42,7 @@ pub mod unphased {
         validate_proposer_slashing, validate_voluntary_exit, validate_voluntary_exit_with_verifier,
     };
     pub use epoch_intermediates::EpochDeltas;
+    pub use error::Error;
     pub use slot_processing::{ProcessSlots, process_slot};
     pub use state_transition::StateRootPolicy;
 
@@ -53,6 +50,7 @@ pub mod unphased {
         CombinedDeposit, process_block_header, process_block_header_for_gossip, process_eth1_data,
         process_randao, process_voluntary_exit, validate_attestation_with_verifier,
         validate_deposits, validate_proposer_slashing_with_verifier,
+        validate_voluntary_exit_without_signature, verify_voluntary_exit_signature,
     };
     pub(crate) use epoch_intermediates::ValidatorSummary;
     pub(crate) use epoch_processing::{
@@ -62,7 +60,6 @@ pub mod unphased {
         should_process_justification_and_finalization, should_process_rewards_and_penalties,
         weigh_justification_and_finalization,
     };
-    pub(crate) use error::Error;
 
     mod block_processing;
     mod epoch_intermediates;
@@ -104,8 +101,10 @@ pub mod phase0 {
 }
 
 pub mod altair {
+    pub use block_processing::sync_committee_rewards;
     pub use epoch_intermediates::{
-        AltairValidatorSummary as ValidatorSummary, EpochDeltasForReport, Statistics,
+        AltairValidatorSummary as ValidatorSummary, EpochDeltasForReport, EpochRewardScalars,
+        RewardSummary, Statistics,
     };
     pub use epoch_processing::EpochReport;
 
@@ -115,8 +114,7 @@ pub mod altair {
         verify_sync_aggregate_signature,
     };
     pub(crate) use epoch_intermediates::{
-        AltairEpochDeltas as EpochDeltas, EpochDeltasForTransition, epoch_deltas, statistics,
-        statistics_and_summaries,
+        EpochDeltasForTransition, epoch_deltas, statistics, statistics_and_summaries,
     };
     pub(crate) use epoch_processing::{
         epoch_report, process_epoch, process_inactivity_updates,
@@ -139,14 +137,12 @@ pub(crate) mod bellatrix {
         process_attester_slashing, process_block, process_block_for_gossip,
         process_proposer_slashing,
     };
-    pub use epoch_intermediates::epoch_deltas;
     pub use epoch_processing::{epoch_report, process_epoch, process_slashings};
     pub use slot_processing::process_slots;
     pub use state_transition::{state_transition, verify_signatures};
 
     mod blinded_block_processing;
     mod block_processing;
-    mod epoch_intermediates;
     mod epoch_processing;
     mod slot_processing;
     mod state_transition;
@@ -164,14 +160,12 @@ pub mod capella {
         process_block, process_block_for_gossip, process_bls_to_execution_change,
         process_operations, process_withdrawals, update_next_withdrawal_validator_index,
     };
-    pub(crate) use epoch_intermediates::epoch_deltas;
     pub(crate) use epoch_processing::{epoch_report, process_epoch};
     pub(crate) use slot_processing::process_slots;
     pub(crate) use state_transition::{state_transition, verify_signatures};
 
     mod blinded_block_processing;
     mod block_processing;
-    mod epoch_intermediates;
     mod epoch_processing;
     mod slot_processing;
     mod state_transition;
@@ -181,14 +175,12 @@ pub mod capella {
 pub mod deneb {
     pub(crate) use blinded_block_processing::custom_process_blinded_block;
     pub(crate) use block_processing::{process_block, process_block_for_gossip};
-    pub(crate) use epoch_intermediates::epoch_deltas;
     pub(crate) use epoch_processing::{epoch_report, process_epoch};
     pub(crate) use slot_processing::process_slots;
     pub(crate) use state_transition::{state_transition, verify_signatures};
 
     mod blinded_block_processing;
     mod block_processing;
-    mod epoch_intermediates;
     mod epoch_processing;
     mod slot_processing;
     mod state_transition;
@@ -210,7 +202,6 @@ pub mod electra {
         process_operations, process_proposer_slashing, process_withdrawal_request,
         process_withdrawals,
     };
-    pub(crate) use epoch_intermediates::epoch_deltas;
     pub(crate) use epoch_processing::{
         apply_pending_deposit, epoch_report, process_effective_balance_updates, process_epoch,
         process_pending_consolidations, process_registry_updates, process_slashings,
@@ -220,14 +211,12 @@ pub mod electra {
 
     mod blinded_block_processing;
     mod block_processing;
-    mod epoch_intermediates;
     mod epoch_processing;
     mod slot_processing;
     mod state_transition;
 }
 
 pub mod fulu {
-    pub(crate) use epoch_intermediates::epoch_deltas;
     pub use epoch_processing::process_proposer_lookahead;
 
     pub(crate) use blinded_block_processing::custom_process_blinded_block;
@@ -240,7 +229,6 @@ pub mod fulu {
 
     mod blinded_block_processing;
     mod block_processing;
-    mod epoch_intermediates;
     mod epoch_processing;
     mod slot_processing;
     mod state_transition;
@@ -249,17 +237,15 @@ pub mod fulu {
 pub mod gloas {
     pub use block_processing::{
         apply_parent_execution_payload, get_expected_withdrawals, process_parent_execution_payload,
-        process_withdrawals, validate_execution_payload_bid,
+        process_withdrawals, validate_execution_payload_bid, verify_execution_requests_limits,
     };
 
     pub(crate) use block_processing::{process_block, process_block_for_gossip};
-    pub(crate) use epoch_intermediates::epoch_deltas;
     pub(crate) use epoch_processing::process_epoch;
     pub(crate) use slot_processing::process_slots;
     pub(crate) use state_transition::{state_transition, verify_signatures};
 
     mod block_processing;
-    mod epoch_intermediates;
     mod epoch_processing;
     mod execution_payload_processing;
     mod slot_processing;

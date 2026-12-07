@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context as _, Error as AnyhowError, Result, anyhow};
+use anyhow::{Context as _, Error as AnyhowError, Result, anyhow, ensure};
 use bls::{
     AggregateSignature, PublicKeyBytes, SignatureBytes,
     traits::{Signature as _, SignatureBytes as _},
@@ -99,7 +99,7 @@ use types::{
         containers::{
             Attestation, AttestationData, AttesterSlashing as Phase0AttesterSlashing,
             BeaconBlock as Phase0BeaconBlock, BeaconBlockBody as Phase0BeaconBlockBody,
-            ProposerSlashing, SignedVoluntaryExit,
+            ProposerSlashing, SignedVoluntaryExit, VoluntaryExit,
         },
         primitives::{
             CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber,
@@ -116,6 +116,10 @@ use crate::misc::{
 
 const PAYLOAD_CACHE_SIZE: usize = 20;
 const PAYLOAD_ID_CACHE_SIZE: usize = 10;
+
+// The block to build on, the slot, and post-Gloas the execution block the payload extends.
+// A Gloas block has an empty and a full node, and the one to build on can change after preparing.
+type PayloadIdCacheKey = (H256, Slot, Option<ExecutionBlockHash>);
 
 pub type ExecutionPayloadHeaderJoinHandle<P> = JoinHandle<Result<Option<SignedBuilderBid<P>>>>;
 pub type BuilderApiBidsJoinHandle<P> = JoinHandle<Vec<BuilderApiBid<P>>>;
@@ -190,6 +194,56 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
     #[must_use]
     pub fn payload_builder_api(&self) -> &Arc<PayloadBuilderApi> {
         &self.producer_context.payload_builder_api
+    }
+
+    /// The state at `slot` of `parent_root`, if a proposal by `proposer_index` can build on it.
+    ///
+    /// A proposer re-org builds on the parent of the head. The HTTP API and the built-in
+    /// validator both decide with this, and build on the head instead if it fails. It fails if
+    /// - the state of `parent_root` at `slot` is unavailable;
+    /// - it names a proposer other than `proposer_index`, the proposer on the head's state;
+    /// - before Gloas, the execution engine does not start a payload on `parent_root`.
+    ///   See [`BlockBuildContext::ensure_local_execution_payload_id`].
+    pub async fn reorg_parent_state(
+        &self,
+        parent_root: H256,
+        slot: Slot,
+        proposer_index: ValidatorIndex,
+    ) -> Result<Arc<BeaconState<P>>> {
+        let beacon_state = self
+            .producer_context
+            .controller
+            .preprocessed_state_for_block_production(parent_root, slot)
+            .await?;
+
+        let parent_proposer_index = accessors::get_beacon_proposer_index(
+            &self.producer_context.chain_config,
+            &beacon_state,
+        )?;
+
+        ensure!(
+            parent_proposer_index == proposer_index,
+            "the proposer at slot {slot} is {parent_proposer_index} on the parent \
+             but {proposer_index} on the head",
+        );
+
+        // The payload ID does not depend on the build options.
+        let payload_obtainable = self
+            .new_build_context(
+                beacon_state.clone_arc(),
+                parent_root,
+                proposer_index,
+                BlockBuildOptions::default(),
+            )
+            .ensure_local_execution_payload_id()
+            .await;
+
+        ensure!(
+            payload_obtainable,
+            "the execution engine did not start a payload on the parent",
+        );
+
+        Ok(beacon_state)
     }
 
     pub fn new_build_context(
@@ -568,6 +622,8 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 voluntary_exits.push(exit);
                 PoolAdditionOutcome::Accept
             }
+            // Gossip ignores some of these exits instead.
+            // See `is_voluntary_exit_ignored_by_gossip`.
             Err(error) => {
                 log_with_feature(format_args!(
                     "external voluntary exit rejected (error: {error}, exit: {exit:?})"
@@ -820,7 +876,7 @@ struct ProducerContext<P: Preset, W: Wait> {
     attester_slashings: Mutex<Vec<AttesterSlashing<P>>>,
     voluntary_exits: Mutex<Vec<SignedVoluntaryExit>>,
     payload_cache: PayloadCache<P>,
-    payload_id_cache: Mutex<SizedCache<(H256, Slot), PayloadId>>,
+    payload_id_cache: Mutex<SizedCache<PayloadIdCacheKey, PayloadId>>,
     // Cached payload root by `BlockBuildContext.head_block_root` for `payload_cache` retrieval
     // used to construct execution payload envelope
     cached_payload_roots: Mutex<SizedCache<H256, H256>>,
@@ -867,6 +923,8 @@ pub struct BuilderApiBid<P: Preset> {
 pub struct BlockBuildContext<P: Preset, W: Wait> {
     producer_context: Arc<ProducerContext<P, W>>,
     beacon_state: Arc<BeaconState<P>>,
+    // The block the new block builds on.
+    // That is the head, or its parent if a proposer re-org is to orphan the head.
     head_block_root: H256,
     proposer_index: ValidatorIndex,
     options: BlockBuildOptions,
@@ -1269,13 +1327,11 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     })),
                     Phase::Gloas => {
                         let snapshot = self.producer_context.controller.snapshot();
-                        let parent_block = self.producer_context.controller.head_block();
+                        let parent_slot = self.beacon_state.latest_block_header().slot;
 
                         // TODO(gloas): payload attestations are valid only for one slot after block.
                         // spec says: "The slot of the parent block is exactly one slot before the proposing slot."
-                        let payload_attestations = if parent_block.value().to_header().message.slot
-                            == misc::previous_slot(slot)
-                        {
+                        let payload_attestations = if parent_slot == misc::previous_slot(slot) {
                             self.prepare_payload_attestations().await?.into()
                         } else {
                             ProgressiveList::default()
@@ -1283,7 +1339,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
                         info_with_peers!("block producer prepared payload attestations");
 
-                        let parent_execution_requests = if snapshot.should_build_on_full(slot) {
+                        let build_on_full = snapshot.should_build_on_full_for(parent_root, slot);
+
+                        let parent_execution_requests = if build_on_full {
                             // TODO(gloas): the block root needs to be checked if it is gloas or not.
                             // the current behavior erroneously returns empty execution requests
                             // when payload envelope is not found, though block may be from gloas
@@ -1467,13 +1525,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             None => {
                 // In ePBS (post-Gloas) the payload is decoupled from the beacon block, so a
                 // missing local payload is not fatal here: it is handled below by skipping
-                // self-build (and the proposal) rather than erroring. Before Gloas a post-merge
-                // block must carry a payload, so its absence is an error.
-                let payload_required = !self.beacon_state.is_post_gloas()
-                    && (self.beacon_state.post_capella().is_some()
-                        || post_merge_state(&self.beacon_state).is_some());
-
-                if payload_required {
+                // self-build (and the proposal) rather than erroring.
+                if self.is_local_execution_payload_required() {
                     return Err(AnyhowError::msg("no execution payload to include in block"));
                 }
 
@@ -2182,7 +2235,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 let target_gas_limit = self.gas_limit()?;
                 let snapshot = self.producer_context.controller.snapshot();
 
-                let withdrawals = if snapshot.should_build_on_full(state.slot())
+                let withdrawals = if snapshot.should_build_on_full_for(head_root, state.slot())
                     && let Some(envelope) = snapshot.stored_envelope_by_root(head_root)?
                 {
                     debug_with_peers!(
@@ -2273,7 +2326,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let parent_slot = state.latest_block_header().slot;
         let snapshot = self.producer_context.controller.snapshot();
 
-        if snapshot.should_build_on_full(state.slot())
+        if snapshot.should_build_on_full_for(self.head_block_root, state.slot())
             || self
                 .producer_context
                 .chain_config
@@ -2286,6 +2339,90 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         }
     }
 
+    // Before Gloas a post-merge block must carry a payload, and without a local one
+    // `BlockBuildContext::produce_beacon_block` fails, even if a builder offers a header.
+    fn is_local_execution_payload_required(&self) -> bool {
+        !self.beacon_state.is_post_gloas()
+            && (self.beacon_state.post_capella().is_some()
+                || post_merge_state(&self.beacon_state).is_some())
+    }
+
+    /// Whether the execution engine has started building a payload for this block, if it needs one.
+    ///
+    /// Uses the payload ID prepared for this block, or asks the execution engine for one now
+    /// and caches it for [`Self::get_local_execution_payload`].
+    /// That request is the one block production would otherwise make, so it has no extra effect.
+    ///
+    /// A proposer re-org builds on a canonical ancestor of the execution engine's head.
+    /// Some execution clients do not build on such a block, which leaves the proposal without
+    /// a payload. Checking this first lets the proposal build on the head instead.
+    pub async fn ensure_local_execution_payload_id(&self) -> bool {
+        // Fake payloads are made without the execution engine.
+        if self.producer_context.fake_execution_payloads
+            || !self.is_local_execution_payload_required()
+        {
+            return true;
+        }
+
+        let cache_key = self.payload_id_cache_key();
+
+        if self
+            .producer_context
+            .payload_id_cache
+            .lock()
+            .await
+            .cache_get(&cache_key)
+            .is_some()
+        {
+            return true;
+        }
+
+        let payload_attributes = match self.prepare_execution_payload_attributes().await {
+            Ok(Some(payload_attributes)) => payload_attributes,
+            Ok(None) => return false,
+            Err(error) => {
+                warn_with_peers!("unable to prepare payload attributes: {error:?}");
+                return false;
+            }
+        };
+
+        let snapshot = self.producer_context.controller.snapshot();
+
+        let payload_id = match self
+            .prepare_execution_payload(
+                snapshot.safe_execution_payload_hash(),
+                snapshot.finalized_execution_payload_hash(),
+                payload_attributes,
+            )
+            .await
+        {
+            Ok(Some(payload_id)) => payload_id,
+            Ok(None) => return false,
+            Err(error) => {
+                warn_with_peers!("error while preparing execution payload: {error:?}");
+                return false;
+            }
+        };
+
+        self.producer_context
+            .payload_id_cache
+            .lock()
+            .await
+            .cache_set(cache_key, payload_id);
+
+        true
+    }
+
+    fn payload_id_cache_key(&self) -> PayloadIdCacheKey {
+        let state = self.beacon_state.as_ref();
+
+        let parent_hash = state
+            .post_gloas()
+            .map(|state| self.gloas_payload_parent_hash(state));
+
+        (self.head_block_root, state.slot(), parent_hash)
+    }
+
     #[instrument(skip_all, level = "debug")]
     pub async fn prepare_execution_payload_for_slot(
         &self,
@@ -2295,6 +2432,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         payload_attributes: PayloadAttributes<P>,
     ) {
         let head_root = self.head_block_root;
+        let cache_key = self.payload_id_cache_key();
 
         let payload_id = self
             .prepare_execution_payload(
@@ -2317,15 +2455,33 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                             .payload_id_cache
                             .lock()
                             .await
-                            .cache_set((head_root, slot), payload_id);
+                            .cache_set(cache_key, payload_id);
                     }
                     // If we have no block at 4th-second mark, we preprocess new state without the block.
                     // In such case, after the state is preprocessed, we attempt to prepare the execution payload for the next slot with
                     // outdated EL head block hash, which EL client might discard as too old if it has seen newer blocks.
-                    None => warn_with_peers!(
-                        "could not prepare execution payload: payload_id is None; \
-                         ensure that multiple consensus clients are not driving the same execution client",
-                    ),
+                    //
+                    // The same happens when preparing on the parent of the head for a proposer re-org.
+                    // Some execution clients do not build on an ancestor of their head.
+                    None => {
+                        let fork_choice_head_root =
+                            self.producer_context.controller.head().value.block_root;
+
+                        if head_root == fork_choice_head_root {
+                            warn_with_peers!(
+                                "could not prepare execution payload: payload_id is None; \
+                                 ensure that multiple consensus clients are not driving \
+                                 the same execution client",
+                            );
+                        } else {
+                            warn_with_peers!(
+                                "could not prepare execution payload on {head_root:?} \
+                                 for slot {slot}: payload_id is None; the execution client \
+                                 may not build on a block other than the fork choice head \
+                                 {fork_choice_head_root:?}, as for a proposer re-org",
+                            );
+                        }
+                    }
                 }
             }
             Err(error) => warn_with_peers!("error while preparing execution payload: {error:?}"),
@@ -2392,6 +2548,10 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .execution_engine
             .notify_forkchoice_updated(
                 parent_hash,
+                self.producer_context
+                    .controller
+                    .snapshot()
+                    .block_root_with_payload(self.head_block_root, parent_hash),
                 safe_block_hash,
                 finalized_block_hash,
                 Either::Right(payload_attributes),
@@ -2446,8 +2606,11 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         }
 
         let state = self.beacon_state.post_gloas()?;
-        let parent_block_hash =
-            bid_parent_block_hash(&self.producer_context.controller.snapshot(), state);
+        let parent_block_hash = bid_parent_block_hash(
+            &self.producer_context.controller.snapshot(),
+            state,
+            self.head_block_root,
+        );
 
         let proposer_pubkey = match accessors::public_key(state, self.proposer_index) {
             Ok(pubkey) => *pubkey,
@@ -2490,7 +2653,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             return None;
         }
 
-        let parent_block_hash = bid_parent_block_hash(&snapshot, state);
+        let parent_block_hash = bid_parent_block_hash(&snapshot, state, self.head_block_root);
 
         let BlockBuildOptions {
             builder_boost_factor,
@@ -2660,7 +2823,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .payload_id_cache
             .lock()
             .await
-            .cache_get(&(self.head_block_root, self.beacon_state.slot()))
+            .cache_get(&self.payload_id_cache_key())
             .copied()
             .map(PayloadIdEntry::Cached);
 
@@ -2872,6 +3035,52 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     }
 }
 
+/// Whether gossip ignores `voluntary_exit`, which [`BlockProducer::handle_external_voluntary_exit`]
+/// rejected with `error`, instead of rejecting it.
+///
+/// > [IGNORE] The voluntary exit epoch is not in the future
+///
+/// > [IGNORE] The validator has not already initiated exit
+///
+/// > [New in Electra:EIP7251]
+/// > [IGNORE] The validator has no pending partial withdrawals
+///
+/// `consensus-specs` checks the epoch before anything else that can make validation fail, so an exit
+/// with an epoch after `current_epoch` is ignored whatever `error` is. The epoch is compared without
+/// allowing for clock disparity.
+///
+/// `consensus-specs` also checks whether the validator has initiated exit before whether it is
+/// active, which `process_voluntary_exit` checks first. An exit failing both is ignored as well.
+///
+/// `electra::validate_voluntary_exit` checks pending withdrawals before the signature, as gossip
+/// validation does, so exits with pending withdrawals are ignored even if their signatures are
+/// invalid.
+///
+/// The HTTP API still rejects such exits, so that callers learn they were not pooled.
+#[must_use]
+pub fn is_voluntary_exit_ignored_by_gossip<P: Preset>(
+    voluntary_exit: VoluntaryExit,
+    current_epoch: Epoch,
+    error: &AnyhowError,
+) -> bool {
+    if voluntary_exit.epoch > current_epoch {
+        return true;
+    }
+
+    // `VoluntaryExitIsExpired` is matched too in case the epoch has changed since validation.
+    match error.downcast_ref() {
+        Some(
+            unphased::Error::<P>::VoluntaryExitIsExpired { .. }
+            | unphased::Error::<P>::ValidatorAlreadyExited { .. }
+            | unphased::Error::<P>::VoluntaryExitWithPendingWithdrawals,
+        ) => true,
+        Some(unphased::Error::<P>::ValidatorNotActive { validator, .. }) => {
+            validator.exit_epoch != FAR_FUTURE_EPOCH
+        }
+        _ => false,
+    }
+}
+
 fn log_with_feature(message: impl Display) {
     features::log!(DebugBlockProducer, "{message}");
 }
@@ -3044,8 +3253,9 @@ async fn request_builder_api_bids<P: Preset>(
 fn bid_parent_block_hash<P: Preset>(
     snapshot: &Snapshot<P>,
     state: &(impl PostGloasBeaconState<P> + ?Sized),
+    parent_root: H256,
 ) -> ExecutionBlockHash {
-    if snapshot.should_build_on_full(state.slot()) {
+    if snapshot.should_build_on_full_for(parent_root, state.slot()) {
         state.latest_execution_payload_bid().block_hash
     } else {
         state.latest_execution_payload_bid().parent_block_hash
@@ -3210,7 +3420,7 @@ mod gloas_scoring_tests {
         use crossbeam_utils::sync::WaitGroup;
         use helper_functions::signing::SignForSingleFork as _;
         use ssz::{BitList, SszListMut as _};
-        use types::{phase0::containers::Validator, traits::SszValidatorListMut as _};
+        use types::{phase0::containers::Validator, traits::SszValidatorList as _};
 
         assert!(!Feature::TrustOwnBlockSignatures.is_enabled());
         let config = Arc::new(config.start_and_stay_in(Phase::Gloas));
@@ -3270,50 +3480,20 @@ mod gloas_scoring_tests {
         let anchor =
             Arc::new(BeaconBlock::from(Hc::new(anchor)).with_signature(SignatureBytes::empty()));
         let state = Arc::new(BeaconState::Gloas(Hc::new(state)));
-        let engine = Arc::new(Eth1ExecutionEngine::new(
-            config.clone_arc(),
-            Arc::new(eth1_api::Eth1Api::new(
-                config.clone_arc(),
-                reqwest::Client::new(),
-                Arc::default(),
-                None,
-                None,
-                None,
-            )),
-            futures::channel::mpsc::unbounded().0,
-        ));
-        let events = Arc::new(fork_choice_control::EventChannels::default());
-        let storage = Arc::new(fork_choice_control::Storage::new(
-            config.clone_arc(),
-            pubkeys.clone_arc(),
-            database::Database::in_memory(),
-            fork_choice_control::DEFAULT_ARCHIVAL_EPOCH_INTERVAL,
-            Default::default(),
-            true,
-            fork_choice_control::DEFAULT_ZSTD_COMPRESSION_LEVEL,
-        ));
-        let (controller, _mutator) = fork_choice_control::Controller::<P, _, _, WaitGroup>::new(
-            config.clone_arc(),
-            pubkeys.clone_arc(),
-            Default::default(),
+        let eth1_api::test_chain::TestChain {
+            controller,
+            mutator_handle: _mutator,
+            execution_engine: engine,
+            event_channels: events,
+            ..
+        } = eth1_api::test_chain::TestChain::new(
+            &config,
+            &pubkeys,
             anchor,
             state,
             clock::Tick::start_of_slot(proposal_slot),
-            events.clone_arc(),
-            engine.clone_arc(),
             None,
             futures::channel::mpsc::unbounded().0,
-            futures::sink::drain(),
-            futures::sink::drain(),
-            futures::sink::drain(),
-            futures::sink::drain(),
-            futures::sink::drain(),
-            storage,
-            core::iter::empty(),
-            true,
-            Default::default(),
-            Arc::default(),
-            Some(2),
         )?;
         let executor = Arc::new(DedicatedExecutor::new("gloas integration", 2, None, None));
         // Only the attestation task fails; the producer and other pools must keep running.
@@ -3588,6 +3768,32 @@ mod gloas_scoring_tests {
         );
         controller.wait_for_tasks();
         assert_eq!(controller.head().value.block_root, built_root);
+        let cache_key = |state: &Arc<BeaconState<P>>| {
+            producer
+                .new_build_context(
+                    state.clone_arc(),
+                    built_root,
+                    0,
+                    BlockBuildOptions::default(),
+                )
+                .payload_id_cache_key()
+        };
+        let empty_state = controller
+            .preprocessed_state_at_next_slot_blocking(controller.head().value.block_root)?;
+        let empty_bid = empty_state
+            .post_gloas()
+            .expect("fixture state is post-Gloas")
+            .latest_execution_payload_bid();
+        assert_ne!(empty_bid.block_hash, empty_bid.parent_block_hash);
+        // Without an envelope a payload can only extend the empty node of the block.
+        assert_eq!(
+            cache_key(&empty_state),
+            (
+                built_root,
+                empty_state.slot(),
+                Some(empty_bid.parent_block_hash),
+            ),
+        );
         let (envelope, _, _) = producer
             .build_local_execution_payload_envelope_contents(built_root, root)
             .await
@@ -3617,8 +3823,24 @@ mod gloas_scoring_tests {
         controller.wait_for_tasks();
         controller.on_slot(25);
         controller.wait_for_tasks();
-        let proposal_state = controller.preprocessed_state_at_next_slot_blocking()?;
+        let proposal_state = controller
+            .preprocessed_state_at_next_slot_blocking(controller.head().value.block_root)?;
         assert!(controller.snapshot().should_build_on_full(26));
+        // Once the full node is chosen, the ID prepared on the empty node must not be reused.
+        assert_eq!(
+            cache_key(&proposal_state),
+            (
+                built_root,
+                proposal_state.slot(),
+                Some(
+                    proposal_state
+                        .post_gloas()
+                        .expect("fixture state is post-Gloas")
+                        .latest_execution_payload_bid()
+                        .block_hash,
+                ),
+            ),
+        );
         let proposer = accessors::get_beacon_proposer_index(&config, &proposal_state)?;
         let preferences = ProposerPreferences {
             dependent_root: controller
@@ -3659,7 +3881,7 @@ mod gloas_scoring_tests {
         controller.on_api_execution_payload_bid(
             Arc::new(SignedExecutionPayloadBid {
                 signature: bid.sign(&config, &proposal_state, &keys[63]).into(),
-                message: bid,
+                message: bid.clone(),
             }),
             tx,
         );
@@ -3667,10 +3889,8 @@ mod gloas_scoring_tests {
             rx.await??,
             types::nonstandard::ValidationOutcomeWithReason::Accept
         );
-        // Bid validation replies before publishing the store snapshot and has no
-        // WaitGroup token. A subsequent tick provides a mutator-queue barrier.
-        controller.on_slot(26);
-        controller.wait_for_tasks();
+        // The mutator publishes the store snapshot before replying to bids,
+        // so the snapshot can be read as soon as the reply arrives.
         assert!(
             controller
                 .snapshot()
@@ -3678,6 +3898,64 @@ mod gloas_scoring_tests {
                 .iter()
                 .any(|bid| bid.message.builder_index == 0)
         );
+        let submit_bid = |value, signer: &SecretKey| {
+            let bid = ExecutionPayloadBid {
+                value,
+                ..bid.clone()
+            };
+            let (tx, rx) = futures::channel::oneshot::channel();
+            controller.on_api_execution_payload_bid(
+                Arc::new(SignedExecutionPayloadBid {
+                    signature: bid.sign(&config, &proposal_state, signer).into(),
+                    message: bid,
+                }),
+                tx,
+            );
+            rx
+        };
+        let stored_bid_value = || {
+            controller
+                .snapshot()
+                .accepted_payload_bids_at_slot(26)
+                .iter()
+                .find(|bid| bid.message.builder_index == 0)
+                .map(|bid| bid.message.value)
+        };
+        let accept = types::nonstandard::ValidationOutcomeWithReason::Accept;
+        // Bids validated concurrently are applied one at a time. Whichever order they are applied
+        // in, the higher bid is accepted, the lower one is accepted only if it is applied first,
+        // and the higher one is the one kept.
+        let higher = submit_bid(20, &keys[63]);
+        let lower = submit_bid(10, &keys[63]);
+        assert_eq!(higher.await??, accept);
+        let lower_accepted = lower.await?? == accept;
+        assert_eq!(stored_bid_value(), Some(20));
+        // The builder has 32 ETH, so it may submit 32 bids for the slot and parent.
+        let mut bid_count = if lower_accepted { 3 } else { 2 };
+        let mut value = 20;
+        while bid_count < 32 {
+            value += 1;
+            assert_eq!(submit_bid(value, &keys[63]).await??, accept);
+            bid_count += 1;
+        }
+        // A higher bid past the bid limit is not forwarded, but it is kept for the proposer.
+        let ignore = |outcome| {
+            matches!(
+                outcome,
+                types::nonstandard::ValidationOutcomeWithReason::Ignore(_)
+            )
+        };
+        assert!(ignore(submit_bid(1000, &keys[63]).await??));
+        assert_eq!(stored_bid_value(), Some(1000));
+        // Lower bids past the limit do not replace it.
+        assert!(ignore(submit_bid(500, &keys[63]).await??));
+        assert_eq!(stored_bid_value(), Some(1000));
+        // Signatures of bids past the limit are verified to keep them for the proposer.
+        // Invalid ones are rejected, so that peers cannot force verification without penalty.
+        submit_bid(1001, &keys[0])
+            .await?
+            .expect_err("bid with an invalid signature must be rejected");
+        assert_eq!(stored_bid_value(), Some(1000));
         let data = AttestationData {
             slot: 25,
             index: 1,
@@ -3756,6 +4034,8 @@ mod gloas_scoring_tests {
                 .builder_index,
             0
         );
+        // The proposer chooses the bid kept past the builder's bid limit.
+        assert_eq!(block.body.signed_execution_payload_bid.message.value, 1000);
         assert!(
             block
                 .body
@@ -3878,7 +4158,7 @@ mod gloas_scoring_tests {
     #[test]
     fn pre_gloas_parent_does_not_require_envelope() -> Result<()> {
         use ssz::SszListMut as _;
-        use types::traits::SszValidatorListMut as _;
+        use types::traits::SszValidatorList as _;
 
         let mut config = ChainConfig::minimal().start_and_stay_in(Phase::Fulu);
         config.gloas_fork_epoch = 12;
@@ -3939,5 +4219,498 @@ mod gloas_scoring_tests {
             GloasExecutionRequests::default()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod payload_id_tests {
+    use core::time::Duration;
+
+    use crossbeam_utils::sync::WaitGroup;
+    use execution_engine::{ExecutionServiceMessage, ForkchoiceUpdatedHead};
+    use fork_choice_control::controller::MutatorHandle;
+    use futures::channel::mpsc::UnboundedReceiver;
+    use types::{preset::Minimal, traits::SignedBeaconBlock as _};
+
+    use eth1_api::test_chain::TestChain;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    struct Fixture {
+        producer: BlockProducer<Minimal, WaitGroup>,
+        context: BlockBuildContext<Minimal, WaitGroup>,
+        parent_root: H256,
+        genesis_state: Arc<BeaconState<Minimal>>,
+        proposer_index: ValidatorIndex,
+        execution_service_rx: UnboundedReceiver<ExecutionServiceMessage<Minimal>>,
+        // Keep the mutator running until the end of the test.
+        _mutator_handle: MutatorHandle<Minimal, WaitGroup>,
+    }
+
+    impl Fixture {
+        // A build context for a proposal at slot 1 on the genesis block.
+        fn new(phase: Phase, fake_execution_payloads: bool) -> Result<Self> {
+            let config = Arc::new(ChainConfig::minimal().start_and_stay_in(phase));
+            let pubkey_cache = Arc::new(PubkeyCache::default());
+            let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)?;
+            let genesis_block = Arc::new(genesis::beacon_block(&genesis_state));
+            let genesis_root = genesis_block.message().hash_tree_root();
+
+            let (execution_service_tx, execution_service_rx) = futures::channel::mpsc::unbounded();
+
+            let TestChain {
+                controller,
+                mutator_handle,
+                execution_engine,
+                event_channels,
+                ..
+            } = TestChain::new(
+                &config,
+                &pubkey_cache,
+                genesis_block,
+                genesis_state.clone_arc(),
+                clock::Tick::start_of_slot(1),
+                None,
+                execution_service_tx,
+            )?;
+
+            let executor = Arc::new(DedicatedExecutor::new("payload ID tests", 2, None, None));
+
+            let attestation_agg_pool =
+                AttestationAggPool::new(controller.clone_arc(), executor.clone_arc(), None, None);
+
+            let (pool_tx, _) = futures::channel::mpsc::unbounded();
+
+            let sync_committee_agg_pool = SyncCommitteeAggPool::new(
+                executor.clone_arc(),
+                controller.clone_arc(),
+                pool_tx.clone(),
+                None,
+                None,
+            );
+
+            let (bls_to_execution_change_pool, _) = BlsToExecutionChangePool::new(
+                controller.clone_arc(),
+                event_channels,
+                pool_tx,
+                None,
+            );
+
+            let payload_attestation_agg_pool =
+                PayloadAttestationAggPool::new(controller.clone_arc(), executor.clone_arc(), None);
+
+            let proposer_configs = Arc::new(ProposerConfigs::new(
+                None,
+                Some(30_000_000),
+                H256::zero(),
+                keymanager::BuilderSettings::default(),
+                Arc::new(keymanager::ValidatorDefinitionsWithStorage::new(
+                    Arc::default(),
+                    keymanager::DefinitionsStorage::default(),
+                )),
+            ));
+
+            let producer = BlockProducer::new(
+                proposer_configs,
+                None,
+                Arc::new(PayloadBuilderApi::new(
+                    config.clone_arc(),
+                    reqwest::Client::new(),
+                    builder_api::BuilderApiFormat::default(),
+                    None,
+                )),
+                controller.clone_arc(),
+                executor,
+                execution_engine,
+                attestation_agg_pool,
+                bls_to_execution_change_pool,
+                sync_committee_agg_pool,
+                payload_attestation_agg_pool,
+                None,
+                Some(Options {
+                    fake_execution_payloads,
+                }),
+            );
+
+            let beacon_state = controller.preprocessed_state_at_current_slot_blocking()?;
+            let proposer_index = accessors::get_beacon_proposer_index(&config, &beacon_state)?;
+
+            let context = producer.new_build_context(
+                beacon_state,
+                genesis_root,
+                proposer_index,
+                BlockBuildOptions::default(),
+            );
+
+            Ok(Self {
+                producer,
+                context,
+                parent_root: genesis_root,
+                genesis_state,
+                proposer_index,
+                execution_service_rx,
+                _mutator_handle: mutator_handle,
+            })
+        }
+
+        // Answers the next `engine_forkchoiceUpdated` call with payload attributes.
+        // Calls the mutator makes on its own carry none and are skipped.
+        // Returns the head the call carried.
+        async fn answer_payload_preparation(
+            &mut self,
+            payload_id: Option<PayloadId>,
+        ) -> ForkchoiceUpdatedHead {
+            loop {
+                let message = tokio::time::timeout(TIMEOUT, self.execution_service_rx.next())
+                    .await
+                    .expect("execution payload should be prepared")
+                    .expect("execution service channel should be open");
+
+                if let ExecutionServiceMessage::NotifyForkchoiceUpdated {
+                    head_eth1_block_hash,
+                    head_beacon_block_root,
+                    payload_attributes: Either::Right(_),
+                    sender,
+                    ..
+                } = message
+                {
+                    sender
+                        .expect("payload preparation should wait for a payload ID")
+                        .send(payload_id)
+                        .expect("payload preparation should still be waiting");
+
+                    return (head_eth1_block_hash, head_beacon_block_root);
+                }
+            }
+        }
+
+        fn assert_no_payload_preparation(&mut self) {
+            while let Ok(message) = self.execution_service_rx.try_recv() {
+                assert!(
+                    !matches!(
+                        message,
+                        ExecutionServiceMessage::NotifyForkchoiceUpdated {
+                            payload_attributes: Either::Right(_),
+                            ..
+                        },
+                    ),
+                    "no execution payload should be prepared",
+                );
+            }
+        }
+
+        // For calls that must not wait for the execution engine, which never answers on its own.
+        async fn ensure_without_payload_preparation(&mut self) -> bool {
+            let ensured =
+                tokio::time::timeout(TIMEOUT, self.context.ensure_local_execution_payload_id())
+                    .await
+                    .expect("no execution payload should be prepared");
+
+            self.assert_no_payload_preparation();
+
+            ensured
+        }
+
+        async fn cached_payload_id(&self) -> Option<PayloadId> {
+            self.producer
+                .producer_context
+                .payload_id_cache
+                .lock()
+                .await
+                .cache_get(&self.context.payload_id_cache_key())
+                .copied()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(
+        clippy::default_trait_access,
+        reason = "the type in `PayloadId` is not a dependency of this crate"
+    )]
+    async fn payload_id_is_requested_and_cached_if_missing() -> Result<()> {
+        let mut fixture = Fixture::new(Phase::Electra, false)?;
+        let payload_id = PayloadId::Electra(Default::default());
+
+        let context = fixture.context.clone();
+        let ensured =
+            tokio::spawn(async move { context.ensure_local_execution_payload_id().await });
+
+        let (_, head_beacon_block_root) =
+            fixture.answer_payload_preparation(Some(payload_id)).await;
+
+        // The parent hash is the genesis block's own payload hash, so the root is the parent's.
+        // See `payload_preparation_on_empty_node_carries_root_of_block_with_payload` for the
+        // case where the parent payload belongs to an ancestor.
+        assert_eq!(head_beacon_block_root, Some(fixture.parent_root));
+
+        assert!(ensured.await?);
+        assert!(matches!(
+            fixture.cached_payload_id().await,
+            Some(PayloadId::Electra(_)),
+        ));
+
+        // Block production will use the cached ID, so it is not requested again.
+        assert!(fixture.ensure_without_payload_preparation().await);
+
+        Ok(())
+    }
+
+    // Some execution clients do not build on a canonical ancestor of their head.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payload_id_is_not_ensured_if_execution_engine_returns_none() -> Result<()> {
+        let mut fixture = Fixture::new(Phase::Electra, false)?;
+
+        let context = fixture.context.clone();
+        let ensured =
+            tokio::spawn(async move { context.ensure_local_execution_payload_id().await });
+
+        fixture.answer_payload_preparation(None).await;
+
+        assert!(!ensured.await?);
+        assert!(fixture.cached_payload_id().await.is_none());
+
+        Ok(())
+    }
+
+    // ```text
+    // 0 -e- 1 -f- 2
+    // ```
+    //
+    // A proposal on 2 while 2 is on its empty node builds on 1's payload.
+    // The payload preparation carries 1's root, the block that payload was sent with,
+    // so the execution service can match `engine_newPayload` verdicts for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payload_preparation_on_empty_node_carries_root_of_block_with_payload() -> Result<()> {
+        let mut fixture = Fixture::new(Phase::Gloas, false)?;
+        let producer_context = fixture.context.producer_context.clone_arc();
+        let config = &producer_context.chain_config;
+        let pubkey_cache = &producer_context.pubkey_cache;
+        let controller = &producer_context.controller;
+
+        let (block_1, state_1) = factory::empty_block(
+            config,
+            pubkey_cache,
+            fixture.genesis_state.clone_arc(),
+            1,
+            H256::default(),
+        )?;
+
+        let envelope_1 = factory::execution_payload_envelope(config, &block_1, &state_1)?;
+        let payload_1_hash = envelope_1.message.payload.block_hash;
+
+        let (block_2, _) = factory::empty_block_extending_parent_payload(
+            config,
+            pubkey_cache,
+            state_1,
+            2,
+            H256::default(),
+        )?;
+
+        let block_1_root = block_1.message().hash_tree_root();
+        let block_2_root = block_2.message().hash_tree_root();
+
+        controller.on_requested_block(block_1, None);
+        controller.wait_for_tasks();
+        controller.on_own_execution_payload_envelope(envelope_1);
+        controller.wait_for_tasks();
+        controller.on_slot(2);
+        controller.on_requested_block(block_2, None);
+        controller.wait_for_tasks();
+
+        assert_eq!(controller.head().value.block_root, block_2_root);
+
+        let proposal_state = controller.preprocessed_state_at_next_slot_blocking(block_2_root)?;
+        let proposer_index = accessors::get_beacon_proposer_index(config, &proposal_state)?;
+
+        let context = fixture.producer.new_build_context(
+            proposal_state,
+            block_2_root,
+            proposer_index,
+            BlockBuildOptions::default(),
+        );
+
+        let payload_attributes = PayloadAttributes::Gloas(PayloadAttributesV4 {
+            timestamp: 0,
+            prev_randao: H256::zero(),
+            suggested_fee_recipient: ExecutionAddress::zero(),
+            withdrawals: ContiguousList::default(),
+            parent_beacon_block_root: block_2_root,
+            slot_number: 3,
+            target_gas_limit: 30_000_000,
+        });
+
+        let prepared = tokio::spawn(async move {
+            context
+                .prepare_execution_payload(H256::zero(), H256::zero(), payload_attributes)
+                .await
+        });
+
+        let head = fixture.answer_payload_preparation(None).await;
+
+        assert!(prepared.await??.is_none());
+        assert_eq!(head, (payload_1_hash, Some(block_1_root)));
+
+        Ok(())
+    }
+
+    // A Gloas block does not carry the payload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payload_id_is_not_needed_after_gloas() -> Result<()> {
+        assert_payload_id_is_not_needed(Phase::Gloas, false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payload_id_is_not_needed_for_fake_execution_payloads() -> Result<()> {
+        assert_payload_id_is_not_needed(Phase::Electra, true).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reorg_parent_state_is_returned_for_the_same_proposer() -> Result<()> {
+        // No payload ID is needed after Gloas, so the execution engine does not have to answer.
+        let mut fixture = Fixture::new(Phase::Gloas, false)?;
+
+        let parent_state = tokio::time::timeout(
+            TIMEOUT,
+            fixture
+                .producer
+                .reorg_parent_state(fixture.parent_root, 1, fixture.proposer_index),
+        )
+        .await??;
+
+        assert_eq!(parent_state.slot(), 1);
+        assert_eq!(
+            accessors::latest_block_root(parent_state.as_ref()),
+            fixture.parent_root,
+        );
+        fixture.assert_no_payload_preparation();
+
+        Ok(())
+    }
+
+    // The randao reveal and signature are by the proposer on the head's state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reorg_parent_state_is_refused_for_another_proposer() -> Result<()> {
+        let mut fixture = Fixture::new(Phase::Electra, false)?;
+        let other_proposer_index = fixture.proposer_index.wrapping_add(1);
+
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            fixture
+                .producer
+                .reorg_parent_state(fixture.parent_root, 1, other_proposer_index),
+        )
+        .await?;
+
+        let error = result.expect_err("a proposal by another proposer cannot build on the parent");
+
+        assert!(
+            error.to_string().starts_with("the proposer at slot 1 is "),
+            "unexpected error: {error:?}",
+        );
+
+        // The proposer is checked before the execution engine is asked for a payload.
+        fixture.assert_no_payload_preparation();
+
+        Ok(())
+    }
+
+    async fn assert_payload_id_is_not_needed(
+        phase: Phase,
+        fake_execution_payloads: bool,
+    ) -> Result<()> {
+        let mut fixture = Fixture::new(phase, fake_execution_payloads)?;
+
+        assert!(fixture.ensure_without_payload_preparation().await);
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod voluntary_exit_tests {
+    use anyhow::anyhow;
+    use types::{phase0::containers::Validator, preset::Minimal};
+
+    use super::*;
+
+    #[test]
+    fn exits_are_ignored_by_gossip_where_consensus_specs_ignores_them() {
+        type Error = unphased::Error<Minimal>;
+
+        const CURRENT_EPOCH: Epoch = 1;
+
+        let exit = |epoch| VoluntaryExit {
+            epoch,
+            validator_index: 0,
+        };
+
+        let not_active = |activation_epoch, exit_epoch| {
+            AnyhowError::new(Error::ValidatorNotActive {
+                index: 0,
+                validator: Validator {
+                    activation_epoch,
+                    exit_epoch,
+                    ..Validator::default()
+                },
+                current_epoch: CURRENT_EPOCH,
+            })
+        };
+
+        let not_yet_active = || not_active(2, FAR_FUTURE_EPOCH);
+        let exited = || not_active(0, 1);
+
+        let ignored = |voluntary_exit, error| {
+            is_voluntary_exit_ignored_by_gossip::<Minimal>(voluntary_exit, CURRENT_EPOCH, &error)
+        };
+
+        // > [IGNORE] The voluntary exit epoch is not in the future
+        //
+        // This is checked before anything else, including whether the validator index is valid.
+        assert!(ignored(
+            exit(2),
+            AnyhowError::new(Error::VoluntaryExitIsExpired {
+                epoch: 2,
+                current_epoch: CURRENT_EPOCH,
+            }),
+        ));
+        assert!(ignored(exit(2), not_yet_active()));
+        assert!(ignored(exit(2), anyhow!("validator index out of bounds")));
+        assert!(ignored(exit(2), anyhow!("invalid signature")));
+
+        // The exit was validated in the previous epoch, when its epoch was still in the future.
+        assert!(ignored(
+            exit(CURRENT_EPOCH),
+            AnyhowError::new(Error::VoluntaryExitIsExpired {
+                epoch: CURRENT_EPOCH,
+                current_epoch: CURRENT_EPOCH - 1,
+            }),
+        ));
+
+        // > [IGNORE] The validator has not already initiated exit
+        assert!(ignored(
+            exit(1),
+            AnyhowError::new(Error::ValidatorAlreadyExited {
+                index: 0,
+                exit_epoch: 5,
+            }),
+        ));
+        assert!(ignored(exit(1), exited()));
+
+        // > [IGNORE] The validator has no pending partial withdrawals
+        assert!(ignored(
+            exit(1),
+            AnyhowError::new(Error::VoluntaryExitWithPendingWithdrawals),
+        ));
+
+        // > [REJECT] The validator index is valid
+        assert!(!ignored(exit(1), anyhow!("validator index out of bounds")));
+
+        // > [REJECT] The validator is active
+        assert!(!ignored(exit(1), not_yet_active()));
+
+        // > [REJECT] The signature is valid
+        assert!(!ignored(exit(1), anyhow!("invalid signature")));
     }
 }

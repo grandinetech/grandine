@@ -9,6 +9,8 @@ use bls::{
 use derive_more::Constructor;
 use enumset::{EnumSet, EnumSetType};
 #[cfg(not(target_os = "zkvm"))]
+use itertools::Itertools as _;
+#[cfg(not(target_os = "zkvm"))]
 use rayon::iter::{ParallelBridge as _, ParallelIterator as _};
 use static_assertions::assert_not_impl_any;
 use tap::TryConv as _;
@@ -330,6 +332,17 @@ impl Verifier for MultiVerifier {
             return Ok(());
         }
 
+        if let [triple] = self.triples.as_slice() {
+            let signature = Signature::try_from(triple.signature_bytes)?;
+
+            ensure!(
+                signature.verify(triple.message, &triple.public_key),
+                Error::SignatureInvalid(SignatureKind::Multi),
+            );
+
+            return Ok(());
+        }
+
         let messages = self.triples.iter().map(|triple| triple.message.as_bytes());
 
         let signatures = par_iter!(self.triples)
@@ -415,15 +428,19 @@ impl Verifier for Triple {
         public_keys: impl IntoIterator<IntoIter = impl Iterator<Item = Arc<PublicKey>> + Send>,
         _signature_kind: SignatureKind,
     ) -> Result<()> {
-        // TODO(Grandine Team): This may no longer be true as of Rayon 1.6.1. Benchmark again.
-        // The `ParallelBridge::par_bridge` here outperforms "native" parallel iterators.
         #[cfg(not(target_os = "zkvm"))]
-        let public_key = public_keys
-            .into_iter()
-            .par_bridge()
-            .fold(AggregatePublicKey::default, |a, b| a.add_public_key(&b))
-            .reduce(AggregatePublicKey::default, |a, b| a.add_aggregate(&b))
-            .to_public_key();
+        let public_key = match public_keys.into_iter().exactly_one() {
+            // A single attestation has one key, and aggregating one key yields the key itself,
+            // so there is nothing to parallelize.
+            Ok(public_key) => *public_key,
+            // TODO(Grandine Team): This may no longer be true as of Rayon 1.6.1. Benchmark again.
+            // The `ParallelBridge::par_bridge` here outperforms "native" parallel iterators.
+            Err(public_keys) => public_keys
+                .par_bridge()
+                .fold(AggregatePublicKey::default, |a, b| a.add_public_key(&b))
+                .reduce(AggregatePublicKey::default, |a, b| a.add_aggregate(&b))
+                .to_public_key(),
+        };
 
         #[cfg(target_os = "zkvm")]
         let public_key = public_keys
@@ -498,6 +515,27 @@ mod tests {
         let mut verifier = MultiVerifier::default();
         verifier.verify_singular(message, signature, public_key, SignatureKind::Block)?;
         verifier.finish()
+    }
+
+    // A lone triple is still checked against its message.
+    #[test]
+    fn multi_verifier_finalize_fails_with_1_invalid_signature() -> Result<()> {
+        let secret_key = secret_key();
+        let public_key = Arc::new(secret_key.to_public_key());
+        let signature = secret_key.sign(H256::default()).into();
+
+        let mut verifier = MultiVerifier::default();
+        verifier.verify_singular(
+            H256::repeat_byte(1),
+            signature,
+            public_key,
+            SignatureKind::Block,
+        )?;
+        verifier
+            .finish()
+            .expect_err("the signature is over a different message");
+
+        Ok(())
     }
 
     fn secret_key() -> SecretKey {

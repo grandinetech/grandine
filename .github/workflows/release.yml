@@ -133,7 +133,8 @@ jobs:
       - name: Install cross
         if: runner.os == 'Linux'
         # cross don't publish tags, so using commit hash instead
-        run: cargo install cross --git https://github.com/cross-rs/cross --rev f86fd03bb70b4c6802847c18087e21391498b0b4
+        # keep in sync with the image digests in Cross.toml
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff
 
       - name: Build binary & lib
         run: make ${{ matrix.target }}
@@ -177,10 +178,10 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           submodules: true
 
-      - name: Setup .NET 10
+      - name: Setup .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
       - name: Build nethermind plugin
         run: | 
@@ -192,7 +193,7 @@ jobs:
         with:
           name: plugin
           path: |
-            bindings/csharp/Grandine.NethermindPlugin/bin/Release/net10.0/Grandine.NethermindPlugin.dll
+            bindings/csharp/Grandine.NethermindPlugin/bin/Release/net11.0/Grandine.NethermindPlugin.dll
           if-no-files-found: error
 
   build_docker:
@@ -245,8 +246,8 @@ jobs:
       - name: Move C# artifacts
         if: needs.build_csharp_bindings.result == 'success'
         run: |
-          mkdir -p ./bindings/csharp/Grandine.NethermindPlugin/bin/Release/net10.0/
-          mv ./artifacts/Grandine.NethermindPlugin.dll ./bindings/csharp/Grandine.NethermindPlugin/bin/Release/net10.0/
+          mkdir -p ./bindings/csharp/Grandine.NethermindPlugin/bin/Release/net11.0/
+          mv ./artifacts/Grandine.NethermindPlugin.dll ./bindings/csharp/Grandine.NethermindPlugin/bin/Release/net11.0/
 
       - name: Login to Docker Hub
         uses: docker/login-action@v3
@@ -303,7 +304,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: plugin
-          path: ./bindings/csharp/Grandine.NethermindPlugin/bin/Release/net10.0/
+          path: ./bindings/csharp/Grandine.NethermindPlugin/bin/Release/net11.0/
 
       - name: Pack nethermind with bundled grandine
         run: |

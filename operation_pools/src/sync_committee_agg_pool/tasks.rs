@@ -398,8 +398,11 @@ fn validate_external_contribution_and_proof<P: Preset>(
 
     let aggregator_index = contribution_and_proof.aggregator_index;
     let aggregator_pubkey = state.validators().pubkey(aggregator_index)?.copy();
-    let subcommittee_pubkeys =
-        accessors::get_sync_subcommittee_pubkeys(state, contribution.subcommittee_index)?;
+    let subcommittee_pubkeys = accessors::get_sync_subcommittee_pubkeys(
+        state,
+        contribution.slot,
+        contribution.subcommittee_index,
+    )?;
 
     ensure!(
         subcommittee_pubkeys.contains(&aggregator_pubkey),
@@ -478,7 +481,7 @@ fn validate_external_message<P: Preset>(
     };
 
     let validator_index = message.validator_index;
-    let subnets = misc::compute_subnets_for_sync_committee(state, validator_index)?;
+    let subnets = misc::compute_subnets_for_sync_committee(state, message.slot, validator_index)?;
 
     ensure!(
         subnets.get(subnet_id.try_into()?).unwrap_or_default(),

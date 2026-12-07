@@ -1,6 +1,6 @@
 use core::panic::AssertUnwindSafe;
 use std::{
-    sync::{Arc, mpsc::Sender},
+    sync::{Arc, Mutex, mpsc::Sender},
     time::Instant,
 };
 
@@ -50,7 +50,6 @@ use crate::{
     block_processor::BlockProcessor,
     messages::MutatorMessage,
     misc::{ProcessingTimings, VerifyAggregateAndProofResult},
-    state_at_slot_cache::StateAtSlotCache,
     storage::Storage,
 };
 
@@ -708,6 +707,7 @@ pub struct ExecutionPayloadBidTask<P: Preset, W> {
     pub mutator_tx: Sender<MutatorMessage<P, W>>,
     pub payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     pub origin: ExecutionPayloadBidOrigin,
+    pub received_before_payload_attestation_deadline: bool,
 }
 
 impl<P: Preset, W> Run for ExecutionPayloadBidTask<P, W> {
@@ -718,9 +718,14 @@ impl<P: Preset, W> Run for ExecutionPayloadBidTask<P, W> {
             mutator_tx,
             payload_bid,
             origin,
+            received_before_payload_attestation_deadline,
         } = self;
 
-        let result = store_snapshot.validate_execution_payload_bid(payload_bid, &origin);
+        let result = store_snapshot.validate_execution_payload_bid(
+            payload_bid,
+            &origin,
+            received_before_payload_attestation_deadline,
+        );
 
         MutatorMessage::PayloadBid { result, origin }.send(&mutator_tx);
     }
@@ -1055,12 +1060,44 @@ impl<P: Preset, W> Run for CheckpointStateTask<P, W> {
     }
 }
 
+pub struct FastConfirmationTask<P: Preset, W> {
+    pub store_snapshot: Arc<Store<P, Storage<P>>>,
+    pub mutator_tx: Sender<MutatorMessage<P, W>>,
+    pub wait_group: W,
+    pub metrics: Option<Arc<Metrics>>,
+}
+
+impl<P: Preset, W> Run for FastConfirmationTask<P, W> {
+    #[instrument(skip_all, level = "debug", name = "FastConfirmationTask::run")]
+    fn run(self) {
+        let Self {
+            store_snapshot,
+            mutator_tx,
+            wait_group,
+            metrics,
+        } = self;
+
+        let _timer = metrics
+            .as_ref()
+            .map(|metrics| metrics.fc_fast_confirmation_times.start_timer());
+
+        MutatorMessage::FastConfirmedRoot {
+            wait_group,
+            slot: store_snapshot.slot(),
+            confirmed_root: store_snapshot.latest_fast_confirmed_root(),
+        }
+        .send(&mutator_tx);
+    }
+}
+
 pub struct PreprocessStateTask<P: Preset, W> {
     pub store_snapshot: Arc<Store<P, Storage<P>>>,
     pub state_cache: Arc<StateCacheProcessor<P>>,
     pub mutator_tx: Sender<MutatorMessage<P, W>>,
     pub head_block_root: H256,
     pub next_slot: Slot,
+    // Set if `head_block_root` is the parent of this head, which a proposal may re-org.
+    pub reorged_head_root: Option<H256>,
     pub pubkey_cache: Arc<PubkeyCache>,
     pub metrics: Option<Arc<Metrics>>,
 }
@@ -1074,6 +1111,7 @@ impl<P: Preset, W> Run for PreprocessStateTask<P, W> {
             mutator_tx,
             head_block_root,
             next_slot,
+            reorged_head_root,
             pubkey_cache,
             metrics,
         } = self;
@@ -1097,12 +1135,55 @@ impl<P: Preset, W> Run for PreprocessStateTask<P, W> {
                     );
                 }
 
-                MutatorMessage::PreprocessedBeaconState { state }.send(&mutator_tx);
+                MutatorMessage::PreprocessedBeaconState {
+                    block_root: head_block_root,
+                    state,
+                    reorged_head_root,
+                }
+                .send(&mutator_tx);
             }
             Err(error) => {
                 warn_with_peers!("failed to preprocess beacon state for the next slot: {error:?}");
             }
         }
+    }
+}
+
+pub struct PersistFastConfirmedRootTask<P: Preset, W> {
+    pub storage: Arc<Storage<P>>,
+    // Tasks may run out of order. The slot keeps an older root from overwriting a newer one.
+    pub last_persisted_slot: Arc<Mutex<Option<Slot>>>,
+    pub slot: Slot,
+    pub confirmed_root: H256,
+    pub wait_group: W,
+}
+
+impl<P: Preset, W> Run for PersistFastConfirmedRootTask<P, W> {
+    #[instrument(skip_all, level = "debug", name = "PersistFastConfirmedRootTask::run")]
+    fn run(self) {
+        let Self {
+            storage,
+            last_persisted_slot,
+            slot,
+            confirmed_root,
+            wait_group,
+        } = self;
+
+        // Holding the lock during the write keeps writes in slot order.
+        let mut last_persisted_slot = last_persisted_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if last_persisted_slot.is_some_and(|last_slot| last_slot > slot) {
+            return drop(wait_group);
+        }
+
+        match storage.save_fast_confirmed_root(confirmed_root) {
+            Ok(()) => *last_persisted_slot = Some(slot),
+            Err(error) => warn_with_peers!("failed to persist fast confirmed block: {error:?}"),
+        }
+
+        drop(wait_group);
     }
 }
 
@@ -1186,21 +1267,4 @@ fn initialize_preprocessed_state_cache<P: Preset>(
     accessors::get_or_init_total_active_balance(state, false);
 
     Ok(())
-}
-
-pub struct StateAtSlotCacheFlushTask<P: Preset> {
-    pub state_at_slot_cache: Arc<StateAtSlotCache<P>>,
-}
-
-impl<P: Preset> Run for StateAtSlotCacheFlushTask<P> {
-    #[instrument(skip_all, level = "debug", name = "StateAtSlotCacheFlushTask::run")]
-    fn run(self) {
-        let Self {
-            state_at_slot_cache,
-        } = self;
-
-        if let Err(error) = state_at_slot_cache.flush() {
-            warn_with_peers!("failed to flush state at slot cache: {error:?}");
-        }
-    }
 }

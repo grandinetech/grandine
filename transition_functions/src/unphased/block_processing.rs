@@ -31,7 +31,7 @@ use types::{
         consts::FAR_FUTURE_EPOCH,
         containers::{
             Attestation, AttestationData, BeaconBlockHeader, Deposit, DepositData, DepositMessage,
-            ProposerSlashing, SignedVoluntaryExit,
+            ProposerSlashing, SignedVoluntaryExit, VoluntaryExit,
         },
         primitives::{DepositIndex, H256, ValidatorIndex},
     },
@@ -632,12 +632,23 @@ pub fn validate_voluntary_exit_with_verifier<P: Preset>(
     pubkey_cache: &PubkeyCache,
     state: &impl BeaconState<P>,
     signed_voluntary_exit: SignedVoluntaryExit,
-    mut verifier: impl Verifier,
+    verifier: impl Verifier,
 ) -> Result<()> {
-    let voluntary_exit = signed_voluntary_exit.message;
+    validate_voluntary_exit_without_signature(config, state, signed_voluntary_exit.message)?;
+    verify_voluntary_exit_signature(config, pubkey_cache, state, signed_voluntary_exit, verifier)
+}
+
+/// Runs the checks in `process_voluntary_exit` that precede signature verification.
+///
+/// Electra adds a check between these and the signature.
+/// Gossip validation relies on it coming first, because it ignores exits failing it.
+pub fn validate_voluntary_exit_without_signature<P: Preset>(
+    config: &Config,
+    state: &impl BeaconState<P>,
+    voluntary_exit: VoluntaryExit,
+) -> Result<()> {
     let index = voluntary_exit.validator_index;
     let validator = state.validators().partial_validator(index)?;
-    let validator_pubkey = state.validators().pubkey(index)?;
     let current_epoch = get_current_epoch(state);
 
     // > Verify the validator is active
@@ -681,13 +692,24 @@ pub fn validate_voluntary_exit_with_verifier<P: Preset>(
         },
     );
 
+    Ok(())
+}
+
+pub fn verify_voluntary_exit_signature<P: Preset>(
+    config: &Config,
+    pubkey_cache: &PubkeyCache,
+    state: &impl BeaconState<P>,
+    signed_voluntary_exit: SignedVoluntaryExit,
+    mut verifier: impl Verifier,
+) -> Result<()> {
+    let voluntary_exit = signed_voluntary_exit.message;
+    let validator_pubkey = state.validators().pubkey(voluntary_exit.validator_index)?;
+
     // > Verify signature
     verifier.verify_singular(
         voluntary_exit.signing_root(config, state),
         signed_voluntary_exit.signature,
         pubkey_cache.get_or_insert(*validator_pubkey)?,
         SignatureKind::VoluntaryExit,
-    )?;
-
-    Ok(())
+    )
 }

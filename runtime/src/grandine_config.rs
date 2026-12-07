@@ -382,6 +382,15 @@ impl BeaconNodeConfig {
         } = self;
 
         info!("storage mode: {:?}", storage_config.storage_mode);
+        info!(
+            "state storage: hierarchy {}, cache sizes [{}]",
+            storage_config.state_storage_config.hierarchy,
+            storage_config
+                .state_storage_config
+                .cache_sizes
+                .iter()
+                .join(", "),
+        );
 
         storage_config.print_db_sizes();
 
@@ -395,10 +404,6 @@ impl BeaconNodeConfig {
             info!("HTTP API disabled");
         }
 
-        info!(
-            "archival interval: {} epochs",
-            storage_config.archival_epoch_interval
-        );
         info!("slasher enabled: {}", slasher_config.is_some());
 
         if *track_liveness {
@@ -428,6 +433,14 @@ impl BeaconNodeConfig {
 
         if store_config.sync_without_reconstruction {
             info!("sync with reconstruction disabled");
+        }
+
+        if store_config.disable_proposer_reorgs {
+            info!("proposer re-orgs disabled");
+        }
+
+        if store_config.fast_confirmation {
+            info!("fast confirmation rule enabled");
         }
 
         if chain_config.is_peerdas_scheduled() {

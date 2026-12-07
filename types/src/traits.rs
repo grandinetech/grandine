@@ -9,7 +9,7 @@
 //                      Update the comment at the top of `ssz::traits` if needed.
 // TODO(Grandine Team): GC unused impls for pointers.
 
-use core::fmt::Debug;
+use core::{fmt::Debug, ops::Range};
 #[cfg(target_os = "zkvm")]
 use std::slice::Iter as VectorIter;
 use std::sync::Arc;
@@ -106,12 +106,20 @@ use crate::{
         containers::{
             Attestation as GloasAttestation, AttesterSlashing as GloasAttesterSlashing,
             BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
-            ExecutionPayloadBid, IndexedAttestation as GloasIndexedAttestation, PayloadAttestation,
+            BlindedExecutionPayloadEnvelope as GloasBlindedExecutionPayloadEnvelope,
+            ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
+            ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
+            ExecutionRequests as GloasExecutionRequests,
+            IndexedAttestation as GloasIndexedAttestation, PayloadAttestation,
+            SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
             SignedExecutionPayloadBid,
+            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
         },
         primitives::BuilderIndex,
     },
-    nonstandard::{PartialValidator, Phase, PubkeyList},
+    nonstandard::{
+        EffectiveBalanceList, PartialValidator, PartialValidatorList, Phase, PubkeyList,
+    },
     phase0::{
         beacon_state::BeaconState as Phase0BeaconState,
         consts::JustificationBitsLength,
@@ -149,7 +157,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     // refactor, including `post_electra`/`post_fulu`/`post_gloas` methods, and
     // maybe few dozen other places.
     fn validators(&self) -> &dyn SszValidatorList;
-    fn balances(&self) -> &dyn SszList<Gwei>;
+    fn balances(&self) -> &dyn SszListMut<Gwei>;
     fn randao_mixes(&self) -> &RandaoMixes<P>;
     fn slashings(&self) -> &Slashings<P>;
     fn justification_bits(&self) -> BitVector<JustificationBitsLength>;
@@ -168,7 +176,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     fn eth1_data_mut(&mut self) -> &mut Eth1Data;
     fn eth1_data_votes_mut(&mut self) -> &mut Eth1DataVotes<P>;
     fn eth1_deposit_index_mut(&mut self) -> &mut DepositIndex;
-    fn validators_mut(&mut self) -> &mut dyn SszValidatorListMut;
+    fn validators_mut(&mut self) -> &mut dyn SszValidatorList;
     fn balances_mut(&mut self) -> &mut dyn SszListMut<Gwei>;
     fn randao_mixes_mut(&mut self) -> &mut RandaoMixes<P>;
     fn slashings_mut(&mut self) -> &mut Slashings<P>;
@@ -181,9 +189,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     // These are needed to split borrows in epoch processing.
     // A more general way to do this would be to return a struct containing references to all fields
     // in the state, but that would be unnecessarily verbose for our use case.
-    fn validators_mut_with_balances(
-        &mut self,
-    ) -> (&mut dyn SszValidatorListMut, &dyn SszList<Gwei>);
+    fn validators_mut_with_balances(&mut self) -> (&mut dyn SszValidatorList, &dyn SszList<Gwei>);
     fn balances_mut_with_slashings(&mut self) -> (&mut dyn SszListMut<Gwei>, &Slashings<P>);
 
     fn post_electra(&self) -> Option<&dyn PostElectraBeaconState<P>>;
@@ -468,7 +474,7 @@ impl<parameters> BeaconState<P> for implementor {
         [historical_roots] [HistoricalRoots<P>];
         [eth1_data_votes]  [Eth1DataVotes<P>];
         [validators]       [dyn SszValidatorList];
-        [balances]         [dyn SszList<Gwei>];
+        [balances]         [dyn SszListMut<Gwei>];
         [randao_mixes]     [RandaoMixes<P>];
         [slashings]        [Slashings<P>];
         [cache]            [Cache];
@@ -489,7 +495,7 @@ impl<parameters> BeaconState<P> for implementor {
         [eth1_data]                     [eth1_data_mut]                     [Eth1Data];
         [eth1_data_votes]               [eth1_data_votes_mut]               [Eth1DataVotes<P>];
         [eth1_deposit_index]            [eth1_deposit_index_mut]            [DepositIndex];
-        [validators]                    [validators_mut]                    [dyn SszValidatorListMut];
+        [validators]                    [validators_mut]                    [dyn SszValidatorList];
         [balances]                      [balances_mut]                      [dyn SszListMut<Gwei>];
         [randao_mixes]                  [randao_mixes_mut]                  [RandaoMixes<P>];
         [slashings]                     [slashings_mut]                     [Slashings<P>];
@@ -503,9 +509,7 @@ impl<parameters> BeaconState<P> for implementor {
         get_ref_mut([field], [method])
     }
 
-    fn validators_mut_with_balances(
-        &mut self,
-    ) -> (&mut dyn SszValidatorListMut, &dyn SszList<Gwei>) {
+    fn validators_mut_with_balances(&mut self) -> (&mut dyn SszValidatorList, &dyn SszList<Gwei>) {
         validators_mut_with_balances_body
     }
 
@@ -543,8 +547,8 @@ impl<parameters> BeaconState<P> for implementor {
 }
 
 pub trait PostAltairBeaconState<P: Preset>: BeaconState<P> {
-    fn previous_epoch_participation(&self) -> &dyn SszList<ParticipationFlags>;
-    fn current_epoch_participation(&self) -> &dyn SszList<ParticipationFlags>;
+    fn previous_epoch_participation(&self) -> &dyn SszListMut<ParticipationFlags>;
+    fn current_epoch_participation(&self) -> &dyn SszListMut<ParticipationFlags>;
     fn inactivity_scores(&self) -> &dyn SszList<u64>;
     fn current_sync_committee(&self) -> &Arc<Hc<SyncCommittee<P>>>;
     fn next_sync_committee(&self) -> &Arc<Hc<SyncCommittee<P>>>;
@@ -554,59 +558,81 @@ pub trait PostAltairBeaconState<P: Preset>: BeaconState<P> {
     fn inactivity_scores_mut(&mut self) -> &mut dyn SszListMut<u64>;
     fn current_sync_committee_mut(&mut self) -> &mut Arc<Hc<SyncCommittee<P>>>;
     fn next_sync_committee_mut(&mut self) -> &mut Arc<Hc<SyncCommittee<P>>>;
+
+    fn previous_epoch_participation_mut_with_validators(
+        &mut self,
+    ) -> (
+        &mut dyn SszListMut<ParticipationFlags>,
+        &dyn SszValidatorList,
+    );
+    fn current_epoch_participation_mut_with_validators(
+        &mut self,
+    ) -> (
+        &mut dyn SszListMut<ParticipationFlags>,
+        &dyn SszValidatorList,
+    );
 }
 
 #[duplicate_item(
     parameters
     implementor
     get_ref(field)
-    get_ref_mut(field, method);
+    get_ref_mut(field, method)
+    get_ref_mut_with_validators(field, method);
 
     [P: Preset, S: PostAltairBeaconState<P>]
     [Hc<S>]
     [self.as_ref().field()]
+    [self.as_mut().method()]
     [self.as_mut().method()];
 
     [P: Preset]
     [AltairBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 
     [P: Preset]
     [BellatrixBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 
     [P: Preset]
     [CapellaBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 
     [P: Preset]
     [DenebBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 
     [P: Preset]
     [ElectraBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 
     [P: Preset]
     [FuluBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 
     [P: Preset]
     [GloasBeaconState<P>]
     [&self.field]
-    [&mut self.field];
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
 )]
 impl<parameters> PostAltairBeaconState<P> for implementor {
     #[duplicate_item(
         field                          return_type;
-        [previous_epoch_participation] [dyn SszList<ParticipationFlags>];
-        [current_epoch_participation]  [dyn SszList<ParticipationFlags>];
+        [previous_epoch_participation] [dyn SszListMut<ParticipationFlags>];
+        [current_epoch_participation]  [dyn SszListMut<ParticipationFlags>];
         [current_sync_committee]       [Arc<Hc<SyncCommittee<P>>>];
         [inactivity_scores]            [dyn SszList<u64>];
         [next_sync_committee]          [Arc<Hc<SyncCommittee<P>>>];
@@ -625,6 +651,20 @@ impl<parameters> PostAltairBeaconState<P> for implementor {
     )]
     fn method(&mut self) -> &mut return_type {
         get_ref_mut([field], [method])
+    }
+
+    #[duplicate_item(
+        field                          method;
+        [previous_epoch_participation] [previous_epoch_participation_mut_with_validators];
+        [current_epoch_participation]  [current_epoch_participation_mut_with_validators];
+    )]
+    fn method(
+        &mut self,
+    ) -> (
+        &mut dyn SszListMut<ParticipationFlags>,
+        &dyn SszValidatorList,
+    ) {
+        get_ref_mut_with_validators([field], [method])
     }
 }
 
@@ -826,9 +866,9 @@ pub trait PostElectraBeaconState<P: Preset>: PostCapellaBeaconState<P> {
     fn earliest_exit_epoch(&self) -> Epoch;
     fn consolidation_balance_to_consume(&self) -> Gwei;
     fn earliest_consolidation_epoch(&self) -> Epoch;
-    fn pending_deposits(&self) -> &dyn SszList<PendingDeposit>;
-    fn pending_partial_withdrawals(&self) -> &dyn SszList<PendingPartialWithdrawal>;
-    fn pending_consolidations(&self) -> &dyn SszList<PendingConsolidation>;
+    fn pending_deposits(&self) -> &dyn SszListMut<PendingDeposit>;
+    fn pending_partial_withdrawals(&self) -> &dyn SszListMut<PendingPartialWithdrawal>;
+    fn pending_consolidations(&self) -> &dyn SszListMut<PendingConsolidation>;
 
     fn deposit_requests_start_index_mut(&mut self) -> &mut u64;
     fn deposit_balance_to_consume_mut(&mut self) -> &mut Gwei;
@@ -888,9 +928,9 @@ impl<parameters> PostElectraBeaconState<P> for implementor {
 
     #[duplicate_item(
         field                         return_type;
-        [pending_deposits]            [dyn SszList<PendingDeposit>];
-        [pending_partial_withdrawals] [dyn SszList<PendingPartialWithdrawal>];
-        [pending_consolidations]      [dyn SszList<PendingConsolidation>];
+        [pending_deposits]            [dyn SszListMut<PendingDeposit>];
+        [pending_partial_withdrawals] [dyn SszListMut<PendingPartialWithdrawal>];
+        [pending_consolidations]      [dyn SszListMut<PendingConsolidation>];
     )]
     fn field(&self) -> &return_type {
         get_ref([field])
@@ -1100,6 +1140,110 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBlindedBeaconBlock<P> {
             Self::Electra(block) => block.signature,
             Self::Fulu(block) => block.signature,
         }
+    }
+}
+
+pub trait SignedExecutionPayloadEnvelope<P: Preset>: Debug + Send + Sync {
+    fn message(&self) -> &dyn ExecutionPayloadEnvelope<P>;
+    fn signature(&self) -> SignatureBytes;
+
+    // `None` when the payload body has been stripped.
+    fn into_full(self: Arc<Self>) -> Option<Arc<GloasSignedExecutionPayloadEnvelope<P>>>;
+}
+
+impl<P: Preset> SignedExecutionPayloadEnvelope<P> for GloasSignedExecutionPayloadEnvelope<P> {
+    fn message(&self) -> &dyn ExecutionPayloadEnvelope<P> {
+        &self.message
+    }
+
+    fn signature(&self) -> SignatureBytes {
+        self.signature
+    }
+
+    fn into_full(self: Arc<Self>) -> Option<Arc<Self>> {
+        Some(self)
+    }
+}
+
+impl<P: Preset> SignedExecutionPayloadEnvelope<P>
+    for GloasSignedBlindedExecutionPayloadEnvelope<P>
+{
+    fn message(&self) -> &dyn ExecutionPayloadEnvelope<P> {
+        &self.message
+    }
+
+    fn signature(&self) -> SignatureBytes {
+        self.signature
+    }
+
+    fn into_full(self: Arc<Self>) -> Option<Arc<GloasSignedExecutionPayloadEnvelope<P>>> {
+        None
+    }
+}
+
+pub trait ExecutionPayloadEnvelope<P: Preset>: SszHash<PackingFactor = U1> {
+    fn slot(&self) -> Slot;
+    fn block_root(&self) -> H256;
+    fn builder_index(&self) -> BuilderIndex;
+    fn parent_root(&self) -> H256;
+    fn execution_requests(&self) -> &GloasExecutionRequests<P>;
+    fn parent_hash(&self) -> ExecutionBlockHash;
+    fn block_hash(&self) -> ExecutionBlockHash;
+    fn prev_randao(&self) -> H256;
+    fn gas_limit(&self) -> Gas;
+    fn timestamp(&self) -> UnixSeconds;
+    fn withdrawals_root(&self) -> H256;
+
+    // `None` when the payload body has been stripped.
+    fn execution_payload(&self) -> Option<&GloasExecutionPayload<P>>;
+}
+
+#[duplicate_item(
+    implementor
+    payload
+    execution_requests_body
+    withdrawals_root_body
+    execution_payload_body;
+
+    [GloasExecutionPayloadEnvelope<P>]
+    [payload]
+    [&self.execution_requests]
+    [self.payload.withdrawals.hash_tree_root()]
+    [Some(&self.payload)];
+
+    [GloasBlindedExecutionPayloadEnvelope<P>]
+    [payload_header]
+    [&self.execution_requests]
+    [self.payload_header.withdrawals_root]
+    [None];
+)]
+impl<P: Preset> ExecutionPayloadEnvelope<P> for implementor {
+    fn execution_requests(&self) -> &GloasExecutionRequests<P> {
+        execution_requests_body
+    }
+
+    fn withdrawals_root(&self) -> H256 {
+        withdrawals_root_body
+    }
+
+    fn execution_payload(&self) -> Option<&GloasExecutionPayload<P>> {
+        execution_payload_body
+    }
+
+    #[duplicate_item(
+        method          field                      return_type;
+        [slot]          [payload.slot_number]      [Slot];
+        [block_root]    [beacon_block_root]        [H256];
+        [builder_index] [builder_index]            [BuilderIndex];
+        [parent_root]   [parent_beacon_block_root] [H256];
+        [parent_hash]   [payload.parent_hash]      [ExecutionBlockHash];
+        [block_hash]    [payload.block_hash]       [ExecutionBlockHash];
+        [prev_randao]   [payload.prev_randao]      [H256];
+        [gas_limit]     [payload.gas_limit]        [Gas];
+        [timestamp]     [payload.timestamp]        [UnixSeconds];
+    )]
+    fn method(&self) -> return_type {
+        self.field
     }
 }
 
@@ -2194,13 +2338,39 @@ pub trait SszValidatorList: SszHash<PackingFactor = U1> {
 
     fn effective_balance(&self, index: u64) -> Result<u64, IndexError>;
 
+    fn effective_balance_mut(&mut self, index: u64) -> Result<&mut u64, IndexError>;
+
     fn partial_validator(&self, index: u64) -> Result<&PartialValidator, IndexError>;
 
+    fn partial_validator_mut(&mut self, index: u64) -> Result<&mut PartialValidator, IndexError>;
+
     fn pubkeys(&self) -> &PubkeyList;
+
+    /// Restores the public keys that were removed by [`Self::clear_pubkeys`].
+    fn restore_pubkeys(&mut self, pubkeys: &PubkeyList) -> Result<(), anyhow::Error>;
+
+    /// Fills in the public keys in `range` from `pubkeys`, leaving the keys outside it as they
+    /// are.
+    fn restore_pubkeys_in(
+        &mut self,
+        pubkeys: &PubkeyList,
+        range: Range<usize>,
+    ) -> Result<(), anyhow::Error>;
+
+    fn clear_pubkeys(&mut self, count: usize);
 
     fn partial_validators(&self) -> VectorIter<'_, PartialValidator>;
 
     fn effective_balances(&self) -> VectorIter<'_, Gwei>;
+
+    fn columns(&self) -> (&PubkeyList, &EffectiveBalanceList, &PartialValidatorList);
+
+    fn update_effective_balances(
+        &mut self,
+        updater: &mut dyn FnMut(&PartialValidator, Gwei) -> Result<Gwei, anyhow::Error>,
+    ) -> Result<(), anyhow::Error>;
+
+    fn push(&mut self, validator: Validator) -> Result<(), PushError>;
 
     fn len_usize(&self) -> usize;
 
@@ -2209,21 +2379,4 @@ pub trait SszValidatorList: SszHash<PackingFactor = U1> {
     fn iter<'a>(&'a self) -> Box<dyn ExactSizeIterator<Item = Validator> + 'a>;
 
     fn clone_boxed(&self) -> Box<dyn SszValidatorList>;
-}
-
-pub trait SszValidatorListMut: SszValidatorList {
-    fn effective_balance_mut(&mut self, index: u64) -> Result<&mut u64, IndexError>;
-
-    fn partial_validator_mut(&mut self, index: u64) -> Result<&mut PartialValidator, IndexError>;
-
-    fn update_effective_balances(
-        &mut self,
-        updater: &mut dyn FnMut(&PartialValidator, Gwei) -> Result<Gwei, anyhow::Error>,
-    ) -> Result<(), anyhow::Error>;
-
-    fn restore_pubkeys(&mut self, pubkeys: &PubkeyList) -> Result<(), anyhow::Error>;
-
-    fn clear_pubkeys(&mut self, count: usize);
-
-    fn push(&mut self, validator: Validator) -> Result<(), PushError>;
 }

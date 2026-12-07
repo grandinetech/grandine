@@ -23,8 +23,9 @@ use types::{
 use crate::{
     controller::{Controller, MutatorHandle},
     events::EventChannels,
-    messages::{AttestationVerifierMessage, P2pMessage},
-    storage::{DEFAULT_ARCHIVAL_EPOCH_INTERVAL, DEFAULT_ZSTD_COMPRESSION_LEVEL, Storage},
+    messages::{AttestationVerifierMessage, P2pMessage, ValidatorMessage},
+    state_storage_config::StateStorageConfig,
+    storage::{DEFAULT_ZSTD_COMPRESSION_LEVEL, Storage},
     unbounded_sink::UnboundedSink,
 };
 
@@ -104,26 +105,29 @@ where
         store_config: StoreConfig,
         anchor_block: Arc<SignedBeaconBlock<P>>,
         anchor_state: Arc<BeaconState<P>>,
+        tick: Tick,
         database: Database,
         execution_engine: E,
         metrics: Option<Arc<Metrics>>,
         p2p_tx: impl UnboundedSink<P2pMessage<P>>,
+        validator_tx: impl UnboundedSink<ValidatorMessage<P, WaitGroup>>,
         event_channels: Arc<EventChannels<P>>,
         thread_pool_size: Option<usize>,
     ) -> (Arc<Self>, MutatorHandle<P, WaitGroup>) {
-        let tick = Tick::block_proposal(&anchor_block);
-
-        let storage = Arc::new(Storage::new(
-            chain_config.clone_arc(),
-            pubkey_cache.clone_arc(),
-            database,
-            DEFAULT_ARCHIVAL_EPOCH_INTERVAL,
-            StorageMode::Standard {
-                custom_data_availability_window: None,
-            },
-            true,
-            DEFAULT_ZSTD_COMPRESSION_LEVEL,
-        ));
+        let storage = Arc::new(
+            Storage::new(
+                chain_config.clone_arc(),
+                pubkey_cache.clone_arc(),
+                database,
+                StorageMode::Standard {
+                    custom_data_availability_window: None,
+                },
+                true,
+                DEFAULT_ZSTD_COMPRESSION_LEVEL,
+                StateStorageConfig::default_for_mode(StorageMode::default()),
+            )
+            .expect("the default state cache sizes are valid"),
+        );
 
         Self::new(
             chain_config,
@@ -140,7 +144,7 @@ where
             futures::sink::drain(),
             futures::sink::drain(),
             futures::sink::drain(),
-            futures::sink::drain(),
+            validator_tx,
             storage,
             core::iter::empty(),
             true,
@@ -162,16 +166,20 @@ impl<P: Preset> AdHocBenchController<P> {
         database: Database,
         p2p_tx: impl UnboundedSink<P2pMessage<P>>,
     ) -> (Arc<Self>, MutatorHandle<P, WaitGroup>) {
+        let tick = Tick::block_proposal(&anchor_block);
+
         Self::new_internal(
             chain_config,
             pubkey_cache,
             store_config,
             anchor_block,
             anchor_state,
+            tick,
             database,
             NullExecutionEngine,
             None,
             p2p_tx,
+            futures::sink::drain(),
             Arc::new(EventChannels::default()),
             None,
         )
@@ -187,15 +195,19 @@ impl<P: Preset> BenchController<P> {
         anchor_block: Arc<SignedBeaconBlock<P>>,
         anchor_state: Arc<BeaconState<P>>,
     ) -> (Arc<Self>, MutatorHandle<P, WaitGroup>) {
+        let tick = Tick::block_proposal(&anchor_block);
+
         Self::new_internal(
             chain_config,
             pubkey_cache,
             StoreConfig::default(),
             anchor_block,
             anchor_state,
+            tick,
             Database::in_memory(),
             NullExecutionEngine,
             None,
+            futures::sink::drain(),
             futures::sink::drain(),
             Arc::new(EventChannels::default()),
             None,
@@ -210,13 +222,19 @@ impl<P: Preset> TestController<P> {
         anchor_block: Arc<SignedBeaconBlock<P>>,
         anchor_state: Arc<BeaconState<P>>,
     ) -> (Arc<Self>, MutatorHandle<P, WaitGroup>) {
+        let store_config = StoreConfig::aggressive(&chain_config);
+        let tick = Tick::block_proposal(&anchor_block);
+
         Self::with_p2p_tx(
             chain_config,
             Arc::new(PubkeyCache::default()),
             anchor_block,
             anchor_state,
+            tick,
             Arc::new(Mutex::new(MockExecutionEngine::new(true, false, None))),
             futures::sink::drain(),
+            futures::sink::drain(),
+            store_config,
             Arc::new(EventChannels::default()),
             None,
         )
@@ -228,23 +246,26 @@ impl<P: Preset> TestController<P> {
         pubkey_cache: Arc<PubkeyCache>,
         anchor_block: Arc<SignedBeaconBlock<P>>,
         anchor_state: Arc<BeaconState<P>>,
+        tick: Tick,
         execution_engine: TestExecutionEngine<P>,
         p2p_tx: impl UnboundedSink<P2pMessage<P>>,
+        validator_tx: impl UnboundedSink<ValidatorMessage<P, WaitGroup>>,
+        store_config: StoreConfig,
         event_channels: Arc<EventChannels<P>>,
         thread_pool_size: Option<usize>,
     ) -> (Arc<Self>, MutatorHandle<P, WaitGroup>) {
-        let store_config = StoreConfig::aggressive(&chain_config);
-
         Self::new_internal(
             chain_config,
             pubkey_cache,
             store_config,
             anchor_block,
             anchor_state,
+            tick,
             Database::in_memory(),
             execution_engine,
             None,
             p2p_tx,
+            validator_tx,
             event_channels,
             thread_pool_size,
         )

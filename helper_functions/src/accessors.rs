@@ -10,13 +10,13 @@ use nonzero_ext::nonzero;
 use num_integer::Roots as _;
 use pubkey_cache::PubkeyCache;
 use rc_box::ArcBox;
-use ssz::{ContiguousList, ContiguousVector, FitsInU64, Hc, SszHash as _};
+use ssz::{ContiguousList, ContiguousVector, FitsInU64, Hc, SszHash as _, SszList as _};
 use std_ext::CopyExt as _;
 use tap::{Pipe as _, TryConv as _};
 use try_from_iterator::TryFromIterator as _;
 use typenum::{IsGreaterOrEqual, Sub1, True, Unsigned as _};
 use types::{
-    Ptc,
+    Ptc, RandaoMixes,
     altair::{
         consts::{
             DOMAIN_SYNC_COMMITTEE, TIMELY_HEAD_FLAG_INDEX, TIMELY_SOURCE_FLAG_INDEX,
@@ -36,10 +36,11 @@ use types::{
         primitives::BuilderIndex,
     },
     nonstandard::{
-        AttestationEpoch, ForkInfo, PartialValidator, Participation, Phase, RelativeEpoch,
+        AttestationEpoch, ForkInfo, PartialValidator, PartialValidatorList, Participation, Phase,
+        RelativeEpoch,
     },
     phase0::{
-        consts::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER},
+        consts::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER, ETH_TO_GWEI},
         containers::AttestationData,
         primitives::{
             CommitteeIndex, DomainType, Epoch, Gwei, H128, H256, Slot, SubnetId, ValidatorIndex,
@@ -98,7 +99,11 @@ pub fn relative_epoch<P: Preset>(
     state: &impl BeaconState<P>,
     epoch: Epoch,
 ) -> Result<RelativeEpoch> {
-    match get_next_epoch(state)?.checked_sub(epoch) {
+    compute_relative_epoch(get_current_epoch(state), epoch)
+}
+
+pub fn compute_relative_epoch(current_epoch: Epoch, epoch: Epoch) -> Result<RelativeEpoch> {
+    match current_epoch.try_add(1)?.checked_sub(epoch) {
         None => bail!(Error::EpochAfterNext),
         Some(0) => Ok(RelativeEpoch::Next),
         Some(1) => Ok(RelativeEpoch::Current),
@@ -138,6 +143,17 @@ pub fn get_block_root_at_slot<P: Preset>(state: &impl BeaconState<P>, slot: Slot
     );
 
     Ok(state.block_roots().mod_index(slot).copy())
+}
+
+pub fn get_state_root_at_slot<P: Preset>(state: &impl BeaconState<P>, slot: Slot) -> Result<H256> {
+    ensure!(slot < state.slot(), Error::SlotOutOfRange);
+
+    ensure!(
+        state.slot() <= slot.try_add(SlotsPerHistoricalRoot::<P>::U64)?,
+        Error::SlotOutOfRange,
+    );
+
+    Ok(state.state_roots().mod_index(slot).copy())
 }
 
 /// <https://github.com/ethereum/consensus-specs/blob/2ef55744df782eb153fc0a3b1c7875b8c2e11730/specs/phase0/validator.md#ffg-vote>
@@ -209,16 +225,20 @@ fn get_active_validator_indices_by_epoch<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
     epoch: Epoch,
 ) -> impl Iterator<Item = ValidatorIndex> + '_ {
-    get_filtered_active_validator_indices_by_epoch(state, epoch, |_| true)
+    get_filtered_active_validator_indices_by_epoch(
+        state.validators().partial_validators(),
+        epoch,
+        |_| true,
+    )
 }
 
-fn get_filtered_active_validator_indices_by_epoch<'a, P: Preset>(
-    state: &'a (impl BeaconState<P> + ?Sized),
+fn get_filtered_active_validator_indices_by_epoch<'a>(
+    partial_validators: impl Iterator<Item = &'a PartialValidator> + 'a,
     epoch: Epoch,
     filter: impl Fn(&PartialValidator) -> bool + 'a,
 ) -> impl Iterator<Item = ValidatorIndex> + 'a {
     (0..)
-        .zip(state.validators().partial_validators())
+        .zip(partial_validators)
         .filter(move |&(_, validator)| predicates::is_active_validator(validator, epoch))
         .filter(move |(_, validator)| filter(validator))
         .map(|(index, _)| index)
@@ -254,12 +274,16 @@ pub fn get_or_init_active_validator_indices_ordered<P: Preset>(
 
         indices.extend(get_active_validator_indices(state, relative_epoch)?);
 
-        Ok(pack_indices(indices))
+        Ok(pack_indices(indices, state.validators().len_usize()))
     })
 }
 
-fn pack_indices(indices: Vec<ValidatorIndex>) -> PackedIndices {
-    fn pack<T>(indices: Vec<ValidatorIndex>) -> Arc<[T]>
+#[must_use]
+pub fn pack_indices(
+    indices: impl IntoIterator<Item = ValidatorIndex>,
+    validator_count: usize,
+) -> PackedIndices {
+    fn pack<T>(indices: impl IntoIterator<Item = ValidatorIndex>) -> Arc<[T]>
     where
         ValidatorIndex: TryInto<T, Error: Debug>,
     {
@@ -277,11 +301,14 @@ fn pack_indices(indices: Vec<ValidatorIndex>) -> PackedIndices {
             .collect()
     }
 
-    match indices.last().copied().unwrap_or_default() {
+    let last_index = ValidatorIndex::try_from(validator_count.saturating_sub(1))
+        .expect("the validator count fits in ValidatorIndex");
+
+    match last_index {
         0..0x100 => PackedIndices::U8(pack(indices)),
         0x100..0x1_0000 => PackedIndices::U16(pack(indices)),
         0x1_0000..0x1_0000_0000 => PackedIndices::U32(pack(indices)),
-        0x1_0000_0000..=u64::MAX => PackedIndices::U64(indices.into()),
+        0x1_0000_0000..=u64::MAX => PackedIndices::U64(pack(indices)),
     }
 }
 
@@ -320,7 +347,8 @@ where
     })
 }
 
-fn shuffle_indices<P: Preset>(ordered: &PackedIndices, seed: H256) -> PackedIndices
+#[must_use]
+pub fn shuffle_indices<P: Preset>(ordered: &PackedIndices, seed: H256) -> PackedIndices
 where
     P::ValidatorRegistryLimit: FitsInU64,
 {
@@ -393,19 +421,31 @@ fn get_seed_by_epoch<P: Preset>(
     epoch: Epoch,
     domain_type: DomainType,
 ) -> Result<H256> {
-    let mix = get_randao_mix(
-        state,
+    compute_seed::<P>(state.randao_mixes(), epoch, domain_type)
+}
+
+fn compute_seed<P: Preset>(
+    randao_mixes: &RandaoMixes<P>,
+    epoch: Epoch,
+    domain_type: DomainType,
+) -> Result<H256> {
+    let mix = compute_seed_mix::<P>(randao_mixes, epoch)?;
+
+    Ok(compute_seed_from_mix(mix, epoch, domain_type))
+}
+
+pub fn compute_seed_mix<P: Preset>(randao_mixes: &RandaoMixes<P>, epoch: Epoch) -> Result<H256> {
+    Ok(*randao_mixes.mod_index(
         epoch
             .try_add(P::EpochsPerHistoricalVector::U64)?
             .try_sub(P::MinSeedLookahead::U64)?
             .try_sub(1)?,
-    );
-
-    Ok(hashing::hash_32_64_256(
-        domain_type.to_fixed_bytes(),
-        epoch,
-        mix,
     ))
+}
+
+#[must_use]
+pub fn compute_seed_from_mix(mix: H256, epoch: Epoch, domain_type: DomainType) -> H256 {
+    hashing::hash_32_64_256(domain_type.to_fixed_bytes(), epoch, mix)
 }
 
 pub fn get_subnet_for_attestation<P: Preset>(
@@ -437,13 +477,68 @@ pub fn beacon_committee<P: Preset>(
     let epoch = misc::compute_epoch_at_slot::<P>(slot);
     let relative_epoch = relative_epoch(state, epoch)?;
     let committees_per_slot = get_committee_count_per_slot(state, relative_epoch)?;
+    let indices = active_validator_indices_shuffled(state, relative_epoch)?;
 
+    compute_beacon_committee::<P>(indices, committees_per_slot, slot, committee_index)
+}
+
+pub fn compute_shuffled_active_validator_indices<P: Preset>(
+    partial_validators: &PartialValidatorList,
+    randao_mixes: &RandaoMixes<P>,
+    epoch: Epoch,
+) -> Result<PackedIndices>
+where
+    P::ValidatorRegistryLimit: FitsInU64,
+{
+    let ordered = pack_indices(
+        get_filtered_active_validator_indices_by_epoch(partial_validators.iter(), epoch, |_| true),
+        partial_validators.len(),
+    );
+    let seed = compute_seed::<P>(randao_mixes, epoch, DOMAIN_BEACON_ATTESTER)?;
+
+    Ok(shuffle_indices::<P>(&ordered, seed))
+}
+
+pub fn compute_beacon_proposer_indices<P: Preset>(
+    config: &Config,
+    active: impl Iterator<Item = bool>,
+    effective_balances: &[Gwei],
+    seed_mix: H256,
+    epoch: Epoch,
+) -> Result<Vec<ValidatorIndex>> {
+    let indices = pack_indices(
+        (0..)
+            .zip(active)
+            .filter(|(_, active)| *active)
+            .map(|(index, _)| index),
+        effective_balances.len(),
+    );
+    let seed = compute_seed_from_mix(seed_mix, epoch, DOMAIN_BEACON_PROPOSER);
+
+    misc::slots_in_epoch::<P>(epoch)?
+        .map(|slot| {
+            misc::compute_proposer_index_from_balances::<P>(
+                config,
+                effective_balances,
+                &indices,
+                hashing::hash_256_64(seed, slot),
+                epoch,
+            )
+        })
+        .collect()
+}
+
+pub fn compute_beacon_committee<P: Preset>(
+    indices: &PackedIndices,
+    committees_per_slot: u64,
+    slot: Slot,
+    committee_index: CommitteeIndex,
+) -> Result<IndexSlice<'_>> {
     ensure!(
         committee_index < committees_per_slot,
         Error::CommitteeIndexOutOfBounds,
     );
 
-    let indices = active_validator_indices_shuffled(state, relative_epoch)?;
     let validator_count = ValidatorIndex::try_from(indices.len())?;
     let committees_in_epoch = committees_per_slot.try_mul(P::SlotsPerEpoch::U64)?;
     let slots_since_epoch_start = misc::slots_since_epoch_start::<P>(slot);
@@ -611,19 +706,28 @@ pub fn get_or_init_total_active_balance<P: Preset>(
                 }
             }
 
-            let current_epoch = get_current_epoch(state);
-            state
-                .validators()
-                .partial_validators()
-                .zip(state.validators().effective_balances())
-                .filter(|&(validator, _)| predicates::is_active_validator(validator, current_epoch))
-                .map(|(_, effective_balance)| *effective_balance)
-                .sum::<Gwei>()
-                .max(P::EFFECTIVE_BALANCE_INCREMENT.get())
-                .try_into()
-                .expect("the value is at least P::EFFECTIVE_BALANCE_INCREMENT, which is nonzero")
+            compute_total_active_balance::<P>(
+                state.validators().partial_validators(),
+                state.validators().effective_balances(),
+                get_current_epoch(state),
+            )
+            .try_into()
+            .expect("the value is at least P::EFFECTIVE_BALANCE_INCREMENT, which is nonzero")
         })
         .get()
+}
+
+pub fn compute_total_active_balance<'a, P: Preset>(
+    partial_validators: impl Iterator<Item = &'a PartialValidator>,
+    effective_balances: impl Iterator<Item = &'a Gwei>,
+    epoch: Epoch,
+) -> Gwei {
+    partial_validators
+        .zip(effective_balances)
+        .filter(|&(validator, _)| predicates::is_active_validator(validator, epoch))
+        .map(|(_, effective_balance)| *effective_balance)
+        .sum::<Gwei>()
+        .max(P::EFFECTIVE_BALANCE_INCREMENT.get())
 }
 
 fn get_next_sync_committee_indices<P: Preset>(
@@ -818,10 +922,14 @@ pub fn compute_base_reward<P: Preset>(
 }
 
 pub fn get_base_reward_per_increment<P: Preset>(state: &impl BeaconState<P>) -> Result<Gwei> {
+    compute_base_reward_per_increment::<P>(total_active_balance(state))
+}
+
+pub fn compute_base_reward_per_increment<P: Preset>(total_active_balance: Gwei) -> Result<Gwei> {
     P::EFFECTIVE_BALANCE_INCREMENT
         .get()
         .try_mul(P::BASE_REWARD_FACTOR)?
-        .try_div(total_active_balance(state).sqrt())
+        .try_div(total_active_balance.sqrt())
         .map_err(Into::into)
 }
 
@@ -893,12 +1001,16 @@ pub fn get_attestation_participation_flags<P: Preset>(
     Ok(participation_flags)
 }
 
+/// [`get_sync_subcommittee_pubkeys`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/altair/p2p-interface.md#new-get_sync_subcommittee_pubkeys)
+///
+/// > The committee assigned to `slot + 1` signs for `slot`
 pub fn get_sync_subcommittee_pubkeys<P: Preset>(
     state: &(impl PostAltairBeaconState<P> + ?Sized),
+    slot: Slot,
     subcommittee_index: SubcommitteeIndex,
 ) -> Result<&[PublicKeyBytes]> {
     let current_epoch = get_current_epoch(state);
-    let next_slot_epoch = misc::compute_epoch_at_slot::<P>(state.slot().try_add(1)?);
+    let next_slot_epoch = misc::compute_epoch_at_slot::<P>(slot.try_add(1)?);
 
     let sync_committee = if misc::sync_committee_period::<P>(current_epoch)
         == misc::sync_committee_period::<P>(next_slot_epoch)
@@ -1090,6 +1202,20 @@ pub fn get_pending_balance_to_withdraw_for_builder<P: Preset>(
         .map_err(Into::into)
 }
 
+/// [`get_builder_bid_limit`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-get_builder_bid_limit)
+///
+/// > Return the number of bids the builder may submit for each slot and parent.
+pub fn get_builder_bid_limit<P: Preset>(
+    state: &(impl PostGloasBeaconState<P> + ?Sized),
+    builder_index: BuilderIndex,
+) -> Result<u64> {
+    let balance = state.builders().get(builder_index)?.balance;
+    let pending_withdrawals_amount =
+        get_pending_balance_to_withdraw_for_builder(state, builder_index)?;
+
+    Ok(balance.saturating_sub(pending_withdrawals_amount) / ETH_TO_GWEI)
+}
+
 pub fn get_beacon_proposer_indices<P: Preset>(
     config: &Config,
     state: &impl BeaconState<P>,
@@ -1097,9 +1223,11 @@ pub fn get_beacon_proposer_indices<P: Preset>(
 ) -> Result<Vec<ValidatorIndex>> {
     let exclude_slashed = state.is_post_gloas();
 
-    let indices = get_filtered_active_validator_indices_by_epoch(state, epoch, |validator| {
-        !(exclude_slashed && validator.slashed)
-    });
+    let indices = get_filtered_active_validator_indices_by_epoch(
+        state.validators().partial_validators(),
+        epoch,
+        |validator| !(exclude_slashed && validator.slashed),
+    );
     let seed = get_seed_by_epoch(state, epoch, DOMAIN_BEACON_PROPOSER)?;
 
     misc::compute_proposer_indices(
@@ -1125,7 +1253,10 @@ pub fn ptc_for_epoch_processing<P: Preset>(
     state: &impl BeaconState<P>,
     epoch: Epoch,
 ) -> Result<(Vec<Ptc<P>>, PackedIndices, PackedIndices)> {
-    let ordered = pack_indices(get_active_validator_indices_by_epoch(state, epoch).collect());
+    let ordered = pack_indices(
+        get_active_validator_indices_by_epoch(state, epoch),
+        state.validators().len_usize(),
+    );
     let attester_seed = get_seed_by_epoch(state, epoch, DOMAIN_BEACON_ATTESTER)?;
     let shuffled = shuffle_indices::<P>(&ordered, attester_seed);
 
@@ -1189,13 +1320,8 @@ fn ptc_from_committee_members<P: Preset>(
     Ptc::<P>::try_from_iter(selection).map_err(Into::into)
 }
 
-pub fn get_ptc<P: Preset>(
-    config: &Config,
-    state: &impl BeaconState<P>,
-    slot: Slot,
-) -> Result<Ptc<P>> {
+pub fn ptc_window_index<P: Preset>(config: &Config, state_epoch: Epoch, slot: Slot) -> Result<u64> {
     let epoch = misc::compute_epoch_at_slot::<P>(slot);
-    let state_epoch = get_current_epoch(state);
 
     ensure!(
         epoch >= config.gloas_fork_epoch,
@@ -1213,7 +1339,18 @@ pub fn get_ptc<P: Preset>(
         .try_add(1)?
         .saturating_sub(state_epoch)
         .try_mul(P::SlotsPerEpoch::U64)?;
-    let index = offset.try_add(slot % P::SlotsPerEpoch::non_zero())?;
+
+    offset
+        .try_add(slot % P::SlotsPerEpoch::non_zero())
+        .map_err(Into::into)
+}
+
+pub fn get_ptc<P: Preset>(
+    config: &Config,
+    state: &impl BeaconState<P>,
+    slot: Slot,
+) -> Result<Ptc<P>> {
+    let index = ptc_window_index::<P>(config, get_current_epoch(state), slot)?;
 
     let state = state.post_gloas().ok_or(Error::InvalidPhase {
         error: anyhow!("get_ptc with pre-Gloas beacon state"),
@@ -1332,9 +1469,15 @@ pub fn get_upcoming_proposal_slots<'a, P: Preset>(
 
 #[cfg(test)]
 mod tests {
+    use ssz::SszListMut as _;
+    use test_case::test_case;
     use types::{
         ProposerLookahead,
         fulu::beacon_state::BeaconState as FuluBeaconState,
+        gloas::{
+            beacon_state::BeaconState as GloasBeaconState,
+            containers::{Builder, BuilderPendingPayment, BuilderPendingWithdrawal},
+        },
         phase0::{
             beacon_state::BeaconState as Phase0BeaconState,
             consts::GENESIS_EPOCH,
@@ -1361,6 +1504,34 @@ mod tests {
         };
 
         assert_eq!(get_current_epoch(&state), 4);
+    }
+
+    // `SLOTS_PER_HISTORICAL_ROOT` is 64 in the minimal preset.
+    #[test]
+    fn test_get_state_root_at_slot() {
+        let mut state = Phase0BeaconState::<Minimal> {
+            slot: 100,
+            ..Phase0BeaconState::default()
+        };
+
+        *state.state_roots.mod_index_mut(36) = H256::repeat_byte(36);
+        *state.state_roots.mod_index_mut(99) = H256::repeat_byte(99);
+
+        assert_eq!(
+            get_state_root_at_slot(&state, 36).ok(),
+            Some(H256::repeat_byte(36)),
+        );
+        assert_eq!(
+            get_state_root_at_slot(&state, 99).ok(),
+            Some(H256::repeat_byte(99)),
+        );
+
+        // Slots older than `SLOTS_PER_HISTORICAL_ROOT` have been overwritten.
+        assert_eq!(get_state_root_at_slot(&state, 35).ok(), None);
+
+        // The root of the state itself is not in `state.state_roots` yet.
+        assert_eq!(get_state_root_at_slot(&state, 100).ok(), None);
+        assert_eq!(get_state_root_at_slot(&state, 101).ok(), None);
     }
 
     // The version switches at the fork epoch, and a state and its fork info give the same domain.
@@ -1562,5 +1733,48 @@ mod tests {
             get_upcoming_proposal_slots(&config, &state, &validator_indices).next(),
             None,
         );
+    }
+
+    // Each whole ETH the builder can withdraw allows one bid. Pending withdrawals and payments do
+    // not count, and the limit does not underflow once they exceed the balance.
+    #[test_case(5_500_000_000, 0, 0 => 5)]
+    #[test_case(5_500_000_000, 1_000_000_000, 500_000_000 => 4)]
+    #[test_case(1_000_000_000, 2_000_000_000, 0 => 0)]
+    #[test_case(999_999_999, 0, 0 => 0)]
+    fn test_get_builder_bid_limit(
+        balance: Gwei,
+        pending_withdrawal: Gwei,
+        pending_payment: Gwei,
+    ) -> u64 {
+        let mut state = GloasBeaconState::<Minimal>::default();
+
+        state
+            .builders
+            .push(Builder {
+                balance,
+                ..Builder::default()
+            })
+            .expect("builder registry has room");
+
+        let withdrawal = |amount| BuilderPendingWithdrawal {
+            amount,
+            builder_index: 0,
+            ..BuilderPendingWithdrawal::default()
+        };
+
+        state
+            .builder_pending_withdrawals
+            .push(withdrawal(pending_withdrawal))
+            .expect("pending withdrawal list has room");
+
+        *state
+            .builder_pending_payments
+            .get_mut(0)
+            .expect("pending payments vector is not empty") = BuilderPendingPayment {
+            withdrawal: withdrawal(pending_payment),
+            ..BuilderPendingPayment::default()
+        };
+
+        get_builder_bid_limit(&state, 0).expect("builder exists")
     }
 }

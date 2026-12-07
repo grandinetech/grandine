@@ -23,8 +23,10 @@ use crate::attestation_agg_pool::types::{
     Aggregate, AggregateMap, AttestationKey, AttestationMap, AttestationSet, PoolAttestation,
 };
 
+// Attestations packed for proposals in one slot, keyed by the parent of the block.
+// A proposal that may re-org the head has them packed for both the head and its parent.
 #[expect(type_alias_bounds)]
-type AttestationsWithSlot<P: Preset> = (Vec<PoolAttestation<P>>, Slot);
+type PreparedAttestations<P: Preset> = (Slot, HashMap<H256, Vec<PoolAttestation<P>>>);
 
 pub struct Pool<P: Preset> {
     chain_config: Arc<ChainConfig>,
@@ -33,7 +35,7 @@ pub struct Pool<P: Preset> {
     // The type of the inner map does not affect the result of attestation packing,
     // though that may change if the packers are redesigned again.
     singular_attestations: RwLock<BTreeMap<Epoch, AttestationMap<P>>>,
-    best_proposable_attestations: Mutex<AttestationsWithSlot<P>>,
+    best_proposable_attestations: Mutex<PreparedAttestations<P>>,
     committees_with_aggregators: RwLock<BTreeMap<Slot, BTreeSet<CommitteeIndex>>>,
     proposer_indices: RwLock<BTreeMap<Slot, ValidatorIndex>>,
     registered_validator_indices: RwLock<HashSet<ValidatorIndex>>,
@@ -242,14 +244,17 @@ impl<P: Preset> Pool<P> {
         epoch: Epoch,
         committee_index: CommitteeIndex,
     ) -> Option<PoolAttestation<P>> {
-        self.aggregate_attestations_by_epoch(epoch)
+        let key = self
+            .data_root_to_key_map
+            .read()
             .await
-            .into_iter()
-            .filter(|attestation| {
-                attestation.committee_index == committee_index
-                    && attestation.data.hash_tree_root() == attestation_data_root
-            })
-            .max_by_key(|attestation| attestation.aggregation_bits.count_ones())
+            .get(&epoch)?
+            .get(&attestation_data_root)?
+            .iter()
+            .find(|key| key.committee_index == committee_index)
+            .copied()?;
+
+        self.best_aggregate_attestation(key).await
     }
 
     pub async fn best_aggregate_attestation_by_data_root(
@@ -257,47 +262,47 @@ impl<P: Preset> Pool<P> {
         attestation_data_root: H256,
         epoch: Epoch,
     ) -> Option<PoolAttestation<P>> {
-        if let Some(keys) = self
+        let keys = self
             .data_root_to_key_map
             .read()
             .await
-            .get(&epoch)
-            .and_then(|key_map| key_map.get(&attestation_data_root))
-            .cloned()
-        {
-            let mut best_attestation = None;
+            .get(&epoch)?
+            .get(&attestation_data_root)?
+            .clone();
 
-            for key in keys {
-                if let Some(attestation) = self.best_aggregate_attestation(key).await
-                    && best_attestation
-                        .as_ref()
-                        .is_none_or(|best: &PoolAttestation<P>| {
-                            attestation.aggregation_bits.count_ones()
-                                > best.aggregation_bits.count_ones()
-                        })
-                {
-                    best_attestation = Some(attestation);
-                }
-            }
+        let mut best_attestation = None;
 
-            if best_attestation.is_some() {
-                return best_attestation;
+        for key in keys {
+            if let Some(attestation) = self.best_aggregate_attestation(key).await
+                && best_attestation
+                    .as_ref()
+                    .is_none_or(|best: &PoolAttestation<P>| {
+                        attestation.aggregation_bits.count_ones()
+                            > best.aggregation_bits.count_ones()
+                    })
+            {
+                best_attestation = Some(attestation);
             }
         }
 
-        self.aggregate_attestations_by_epoch(epoch)
-            .await
-            .into_iter()
-            .filter(|attestation| attestation.data.hash_tree_root() == attestation_data_root)
-            .max_by_key(|attestation| attestation.aggregation_bits.count_ones())
+        best_attestation
     }
 
-    pub async fn best_proposable_attestations(&self, slot: Slot) -> Vec<PoolAttestation<P>> {
-        let attestations_with_slot = self.best_proposable_attestations.lock().await;
-        let (attestations, prepared_for_slot) = &*attestations_with_slot;
+    // Packing depends on the parent, as attestations it includes are worth less.
+    // A proposal that re-orgs the head has a different parent than the one prepared for.
+    pub async fn best_proposable_attestations(
+        &self,
+        slot: Slot,
+        parent_root: H256,
+    ) -> Vec<PoolAttestation<P>> {
+        let prepared_attestations = self.best_proposable_attestations.lock().await;
+        let (prepared_for_slot, attestations_by_parent_root) = &*prepared_attestations;
 
         if slot == *prepared_for_slot {
-            attestations.clone()
+            attestations_by_parent_root
+                .get(&parent_root)
+                .cloned()
+                .unwrap_or_default()
         } else {
             Vec::new()
         }
@@ -368,8 +373,17 @@ impl<P: Preset> Pool<P> {
         &self,
         attestations: Vec<PoolAttestation<P>>,
         prepared_for_slot: Slot,
+        prepared_for_parent_root: H256,
     ) {
-        *self.best_proposable_attestations.lock().await = (attestations, prepared_for_slot);
+        let mut prepared_attestations = self.best_proposable_attestations.lock().await;
+        let (slot, attestations_by_parent_root) = &mut *prepared_attestations;
+
+        if *slot != prepared_for_slot {
+            *slot = prepared_for_slot;
+            attestations_by_parent_root.clear();
+        }
+
+        attestations_by_parent_root.insert(prepared_for_parent_root, attestations);
     }
 
     pub async fn set_committees_with_aggregators(
@@ -447,3 +461,91 @@ impl<P: Preset> Pool<P> {
 #[cfg(test)]
 #[path = "export_collect_tests.rs"]
 mod export_collect_tests;
+
+#[cfg(test)]
+mod tests {
+    use bls::AggregateSignatureBytes;
+    use ssz::BitList;
+    use types::{phase0::containers::AttestationData, preset::Minimal};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn best_proposable_attestations_are_only_reused_for_the_parent_they_were_packed_for() {
+        let pool = Pool::<Minimal>::new(Arc::new(ChainConfig::minimal()));
+        let parent_root = H256::repeat_byte(1);
+        let other_root = H256::repeat_byte(2);
+
+        let attestation = PoolAttestation {
+            aggregation_bits: BitList::with_length(1),
+            data: AttestationData::default(),
+            committee_index: 0,
+            signature: AggregateSignatureBytes::default(),
+        };
+
+        pool.set_best_proposable_attestations(vec![attestation], 3, parent_root)
+            .await;
+
+        assert_eq!(
+            pool.best_proposable_attestations(3, parent_root)
+                .await
+                .len(),
+            1
+        );
+        assert!(
+            pool.best_proposable_attestations(3, other_root)
+                .await
+                .is_empty()
+        );
+        assert!(
+            pool.best_proposable_attestations(4, parent_root)
+                .await
+                .is_empty()
+        );
+    }
+
+    // A proposal that may re-org the head has attestations packed for the head and its parent.
+    #[tokio::test]
+    async fn best_proposable_attestations_are_kept_for_each_parent_in_a_slot() {
+        let pool = Pool::<Minimal>::new(Arc::new(ChainConfig::minimal()));
+        let head_root = H256::repeat_byte(1);
+        let parent_root = H256::repeat_byte(2);
+
+        let attestation = |committee_index| PoolAttestation {
+            aggregation_bits: BitList::with_length(1),
+            data: AttestationData::default(),
+            committee_index,
+            signature: AggregateSignatureBytes::default(),
+        };
+
+        pool.set_best_proposable_attestations(vec![attestation(0)], 3, head_root)
+            .await;
+        pool.set_best_proposable_attestations(vec![attestation(1), attestation(2)], 3, parent_root)
+            .await;
+
+        assert_eq!(
+            pool.best_proposable_attestations(3, head_root).await.len(),
+            1
+        );
+        assert_eq!(
+            pool.best_proposable_attestations(3, parent_root)
+                .await
+                .len(),
+            2
+        );
+
+        // Attestations packed for an earlier slot are dropped.
+        pool.set_best_proposable_attestations(vec![attestation(0)], 4, head_root)
+            .await;
+
+        assert!(
+            pool.best_proposable_attestations(4, parent_root)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            pool.best_proposable_attestations(4, head_root).await.len(),
+            1
+        );
+    }
+}

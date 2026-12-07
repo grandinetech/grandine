@@ -4,9 +4,8 @@
 
 use core::{fmt::Display, str::FromStr, time::Duration};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
-    time::SystemTime,
 };
 
 use anyhow::{Error as AnyhowError, Result, anyhow, ensure};
@@ -30,23 +29,27 @@ use builder_api::{
     gloas::containers::{BuilderConfig as GloasBuilderConfig, BuilderPreferencesEntry, BuilderUrl},
     unphased::containers::SignedValidatorRegistrationV1,
 };
-use clock::Tick;
 use dedicated_executor::DedicatedExecutor;
 use enum_iterator::Sequence as _;
 use eth1_api::{ApiController, ClientVersionV1, Eth1Api};
 use eth2_libp2p::{GossipId, PeerId};
 use fork_choice_control::{
-    Event, EventChannels, ForkChoiceContext, ForkTip, StoredBlock, Topic, Wait,
+    Event, EventChannels, FinalityCheckpoints, ForkChoiceContext, ForkTip, StoredBlock, Topic,
+    ValidatorRecords, Wait,
 };
 use fork_choice_store::{
     AttestationItem, AttestationOrigin, PayloadAttestationItem, PayloadAttestationOrigin,
+    StateCacheError,
 };
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot::Receiver as OneshotReceiver},
     stream::{FuturesOrdered, Stream, StreamExt as _},
 };
 use genesis::AnchorCheckpointProvider;
-use helper_functions::{accessors, error::Error as AccessorError, misc};
+use helper_functions::{
+    accessors, misc, predicates,
+    slot_report::{Delta, RealSlotReport, SlotReport as _},
+};
 use http_api_utils::{
     BlockHeadersResponse, BlockId, ETH_BLOB_DATA_INCLUDED, ETH_BUILDER_URL, EthResponse, JsonOrSsz,
     StateId, ValidatorAttesterDutyResponse, ValidatorLivenessResponse, ValidatorPTCDutyResponse,
@@ -70,7 +73,7 @@ use serde_json::Value;
 use serde_with::{As, DisplayFromStr};
 use ssz::{
     ByteVector, ContiguousList, ContiguousVector, DynamicList, Hc, ProgressiveList, Ssz,
-    SszHash as _, SszRead,
+    SszHash as _, SszList, SszListMut, SszRead,
 };
 use std_ext::ArcExt as _;
 use tap::Pipe as _;
@@ -78,12 +81,13 @@ use tokio::time::{interval, timeout};
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::instrument;
 use transition_functions::attestation_rewards::{
-    AttestationReward, AttestationRewards, ValidatorAttestationReward,
+    AttestationReward, AttestationRewards, PostAltairValidatorInputs, ValidatorAttestationReward,
+    post_altair_rewards_from_inputs,
 };
 use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
-    Ptc,
+    ProposerLookahead, Ptc,
     altair::{
         consts::SyncCommitteeSubnetCount,
         containers::{
@@ -92,6 +96,7 @@ use types::{
         },
         primitives::{SubcommitteeIndex, SyncCommitteePeriod},
     },
+    cache::PackedIndices,
     capella::containers::{SignedBlsToExecutionChange, Withdrawal},
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
@@ -116,11 +121,12 @@ use types::{
         primitives::BuilderIndex,
     },
     nonstandard::{
-        BlockRewards, KzgProofs, PayloadStatus, Phase, RelativeEpoch, ValidationOutcome,
-        ValidationOutcomeWithReason, WEI_IN_GWEI, WithBlobsAndMev, WithStatus,
+        BlockRewards, KzgProofs, PayloadStatus, Phase, PubkeyList, RawValidatorList, RelativeEpoch,
+        SyncCommitteeEpoch, ValidationOutcome, ValidationOutcomeWithReason, WEI_IN_GWEI,
+        WithBlobsAndMev, WithStatus,
     },
     phase0::{
-        consts::GENESIS_SLOT,
+        consts::{DOMAIN_BEACON_ATTESTER, GENESIS_SLOT},
         containers::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint, Fork,
             ProposerSlashing, SignedVoluntaryExit, Validator,
@@ -133,11 +139,11 @@ use types::{
     preset::{Preset, ProposerLookaheadLength, SyncSubcommitteeSize},
     traits::{
         self, BeaconBlock as _, BeaconState as _, BlockBodyWithBlobKzgCommitments,
-        BlockBodyWithPayloadBid, PostFuluBeaconState, PostGloasBeaconState, SignedBeaconBlock as _,
+        BlockBodyWithPayloadBid, BlockBodyWithSyncAggregate, SignedBeaconBlock as _,
     },
 };
 use validator::{
-    ApiToValidator, ValidatorConfig, attester_duties_at_slot, proposer_duties_at_epoch,
+    ApiToValidator, ValidatorConfig, attester_duties_from_shuffling, proposer_duties_at_epoch,
     proposer_lookahead_applies, ptc_duties_at_epoch,
 };
 
@@ -433,13 +439,6 @@ pub struct TotalAttestationRewardsResponse {
 }
 
 #[derive(Serialize)]
-pub struct StateFinalityCheckpointsResponse {
-    previous_justified: Checkpoint,
-    current_justified: Checkpoint,
-    finalized: Checkpoint,
-}
-
-#[derive(Serialize)]
 pub struct StateRandaoResponse {
     randao: H256,
 }
@@ -481,13 +480,20 @@ pub struct StateBuilderResponse {
     builder: Builder,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 struct StateSyncCommitteeResponse<'indices> {
     #[serde(with = "As::<Vec<DisplayFromStr>>")]
     validators: Vec<ValidatorIndex>,
     #[serde(with = "As::<Vec<&[DisplayFromStr]>>")]
     validator_aggregates: Vec<&'indices [ValidatorIndex]>,
 }
+
+#[derive(Serialize, Ssz)]
+#[serde(transparent)]
+#[ssz(derive_hash = false, derive_read = false, transparent)]
+struct StateProposerLookaheadResponse<P: Preset>(
+    #[serde(with = "serde_utils::string_or_native_sequence")] ProposerLookahead<P>,
+);
 
 #[derive(Serialize, Ssz)]
 pub struct StatePtcResponse<P: Preset> {
@@ -590,13 +596,18 @@ pub async fn genesis<P: Preset>(
 }
 
 /// `GET /eth/v1/builder/states/{state_id}/expected_withdrawals`
+#[expect(clippy::type_complexity)]
 #[instrument(skip_all, level = "debug", name = "http_api::expected_withdrawals")]
 pub async fn expected_withdrawals<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(state_id): EthPath<StateId>,
     EthQuery(query): EthQuery<ExpectedWithdrawalsQuery>,
-) -> Result<EthResponse<Vec<Withdrawal>>, Error> {
+    headers: HeaderMap,
+) -> Result<
+    EthResponse<ContiguousList<Withdrawal, P::MaxWithdrawalsPerPayload>, (), JsonOrSsz>,
+    Error,
+> {
     let WithStatus {
         value: state,
         status,
@@ -621,14 +632,32 @@ pub async fn expected_withdrawals<P: Preset, W: Wait>(
             tokio::task::block_in_place(|| {
                 controller.preprocessed_state_post_block_blocking(block_root, proposal_slot)
             })
+            .map_err(|error| match error.downcast_ref::<StateCacheError>() {
+                // The requested `proposal_slot` is too far ahead of the state.
+                // The default one is the next slot, so only a requested one is the client's fault.
+                Some(StateCacheError::StateFarBehind { .. }) if query.proposal_slot.is_some() => {
+                    Error::InvalidSlot(error)
+                }
+                _ => Error::Internal(error),
+            })
         })
         .transpose()?
         .unwrap_or(state);
 
-    let state = state.post_capella().ok_or(Error::StatePreCapella)?;
-    let expected_withdrawals = transition_functions::capella::get_expected_withdrawals(state)?;
+    let expected_withdrawals = if let Some(state) = state.post_gloas() {
+        transition_functions::gloas::get_expected_withdrawals(state)?.0
+    } else if let Some(state) = state.post_electra() {
+        transition_functions::electra::get_expected_withdrawals(state)?.0
+    } else if let Some(state) = state.post_capella() {
+        transition_functions::capella::get_expected_withdrawals(state)?
+    } else {
+        return Err(Error::StatePreCapella);
+    };
 
-    Ok(EthResponse::json(expected_withdrawals)
+    let expected_withdrawals =
+        ContiguousList::try_from_iter(expected_withdrawals).map_err(AnyhowError::new)?;
+
+    Ok(EthResponse::json_or_ssz(expected_withdrawals, &headers)?
         .execution_optimistic(status.is_optimistic())
         .finalized(finalized))
 }
@@ -640,13 +669,27 @@ pub async fn state_root<P: Preset, W: Wait>(
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(state_id): EthPath<StateId>,
 ) -> Result<EthResponse<RootResponse>, Error> {
+    let root_without_state = match state_id {
+        StateId::Root(root) => Some(
+            tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(root))?
+                .ok_or(Error::StateNotFound)?
+                .map(|_| root),
+        ),
+        StateId::Slot(slot) => controller
+            .stored_block_by_slot(slot)?
+            .map(|status| status.map(|block| block.block.message().state_root())),
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => None,
+    };
+
     let WithStatus {
-        value: state,
+        value: root,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
-
-    let root = state.hash_tree_root();
+    } = match root_without_state {
+        Some(root) => root,
+        None => state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?
+            .map(|state| state.hash_tree_root()),
+    };
 
     Ok(EthResponse::json(RootResponse { root })
         .execution_optimistic(status.is_optimistic())
@@ -658,15 +701,32 @@ pub async fn state_root<P: Preset, W: Wait>(
 pub async fn state_fork<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
 ) -> Result<EthResponse<Fork>, Error> {
+    let fork_without_state = match state_id {
+        StateId::Slot(slot) => controller.status_at_slot(slot)?.map(|status| {
+            status.map(|()| chain_config.fork_at_epoch(misc::compute_epoch_at_slot::<P>(slot)))
+        }),
+        StateId::Root(root) => Some(
+            tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(root))?
+                .ok_or(Error::StateNotFound)?
+                .map(|slot| chain_config.fork_at_epoch(misc::compute_epoch_at_slot::<P>(slot))),
+        ),
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => None,
+    };
+
     let WithStatus {
-        value: state,
+        value: fork,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = match fork_without_state {
+        Some(fork) => fork,
+        None => state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?
+            .map(|state| state.fork()),
+    };
 
-    Ok(EthResponse::json(state.fork())
+    Ok(EthResponse::json(fork)
         .execution_optimistic(status.is_optimistic())
         .finalized(finalized))
 }
@@ -681,22 +741,33 @@ pub async fn state_finality_checkpoints<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(state_id): EthPath<StateId>,
-) -> Result<EthResponse<StateFinalityCheckpointsResponse>, Error> {
-    let WithStatus {
-        value: state,
-        status,
-        finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+) -> Result<EthResponse<FinalityCheckpoints>, Error> {
+    let response = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => Some(
+            state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?
+                .map(FinalityCheckpoints::from),
+        ),
 
-    let response = StateFinalityCheckpointsResponse {
-        previous_justified: state.previous_justified_checkpoint(),
-        current_justified: state.current_justified_checkpoint(),
-        finalized: state.finalized_checkpoint(),
-    };
+        StateId::Slot(slot) => {
+            tokio::task::block_in_place(|| controller.finality_checkpoints_at_slot(slot))?
+        }
 
-    Ok(EthResponse::json(response)
-        .execution_optimistic(status.is_optimistic())
-        .finalized(finalized))
+        StateId::Root(state_root) => tokio::task::block_in_place(|| {
+            let slot = controller.slot_by_state_root_blocking(state_root)?;
+
+            slot.and_then(|slot| {
+                controller
+                    .finality_checkpoints_at_slot(slot.value)
+                    .transpose()
+            })
+            .transpose()
+        })?,
+    }
+    .ok_or(Error::StateNotFound)?;
+
+    Ok(EthResponse::json(response.value)
+        .execution_optimistic(response.status.is_optimistic())
+        .finalized(response.finalized))
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/validators`
@@ -769,34 +840,31 @@ pub async fn state_validator_identities<P: Preset, W: Wait>(
     Error,
 > {
     let WithStatus {
-        value: state,
+        value: (_, validators, _),
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = validators_and_balances(&state_id, &controller, &anchor_checkpoint_provider)?;
 
     let ids = ids.into_iter().collect::<HashSet<_>>();
 
-    let validators = (0..)
-        .zip(state.validators().iter())
-        .filter_map(|(index, validator)| {
-            if !ids.is_empty() {
-                let validator_index = ValidatorId::ValidatorIndex(index);
-                let validator_pubkey = ValidatorId::PublicKey(validator.pubkey);
+    let validators = (0..).zip(&validators).filter_map(|(index, validator)| {
+        if !ids.is_empty() {
+            let validator_index = ValidatorId::ValidatorIndex(index);
+            let validator_pubkey = ValidatorId::PublicKey(validator.pubkey);
 
-                let allowed_by_id =
-                    ids.contains(&validator_index) || ids.contains(&validator_pubkey);
+            let allowed_by_id = ids.contains(&validator_index) || ids.contains(&validator_pubkey);
 
-                if !allowed_by_id {
-                    return None;
-                }
+            if !allowed_by_id {
+                return None;
             }
+        }
 
-            Some(StateValidatorIdentityResponse {
-                index,
-                pubkey: validator.pubkey,
-                activation_epoch: validator.activation_epoch,
-            })
-        });
+        Some(StateValidatorIdentityResponse {
+            index,
+            pubkey: validator.pubkey,
+            activation_epoch: validator.activation_epoch,
+        })
+    });
 
     let validators = ContiguousList::try_from_iter(validators).map_err(AnyhowError::new)?;
 
@@ -813,22 +881,20 @@ pub async fn state_validator<P: Preset, W: Wait>(
     EthPath((state_id, validator_id)): EthPath<(StateId, ValidatorId)>,
 ) -> Result<EthResponse<StateValidatorResponse>, Error> {
     let WithStatus {
-        value: state,
+        value: (slot, validators, balances),
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = validators_and_balances(&state_id, &controller, &anchor_checkpoint_provider)?;
 
     let validator_index = validator_id
-        .validator_index(&state)
+        .validator_index(validators.pubkeys())
         .ok_or(Error::ValidatorNotFound)?;
 
-    let validator = state
-        .validators()
+    let validator = validators
         .get(validator_index)
-        .map_err(AnyhowError::new)?;
+        .map_err(|_| Error::ValidatorNotFound)?;
 
-    let balance = state
-        .balances()
+    let balance = balances
         .get(validator_index)
         .copied()
         .expect("list of validators and list of balances should have the same length");
@@ -836,7 +902,7 @@ pub async fn state_validator<P: Preset, W: Wait>(
     let response = StateValidatorResponse {
         balance,
         index: validator_index,
-        status: ValidatorStatus::new(&validator, &state),
+        status: ValidatorStatus::new(&validator, misc::compute_epoch_at_slot::<P>(slot)),
         validator: validator.clone(),
     };
 
@@ -921,27 +987,48 @@ fn state_validator_balances<P: Preset, W: Wait>(
     >,
     Error,
 > {
+    let response = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => Some(
+            state_id::state(&state_id, controller, anchor_checkpoint_provider)?.map(|state| {
+                (
+                    state.validators().pubkeys().clone(),
+                    state.balances().clone_boxed_mut(),
+                )
+            }),
+        ),
+        StateId::Slot(slot) => tokio::task::block_in_place(|| controller.balances_at_slot(slot))?,
+        StateId::Root(state_root) => tokio::task::block_in_place(|| {
+            let slot = controller.slot_by_state_root_blocking(state_root)?;
+
+            slot.and_then(|slot| controller.balances_at_slot(slot.value).transpose())
+                .transpose()
+        })?,
+    };
+
     let WithStatus {
-        value: state,
+        value: (pubkeys, balances),
         status,
         finalized,
-    } = state_id::state(&state_id, controller, anchor_checkpoint_provider)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
-    let balances = ContiguousList::try_from_iter(
-        izip!(
-            0..,
-            state.validators().iter(),
-            state.balances().into_iter().copied(),
+    let balances = if validator_ids.is_empty() {
+        ContiguousList::try_from_iter(
+            izip!(0.., balances.iter().copied())
+                .map(|(index, balance)| StateValidatorBalanceResponse { index, balance }),
         )
-        .filter(|(index, validator, _)| {
-            validator_ids.is_empty()
-                || validator_ids.iter().any(|validator_id| match validator_id {
-                    ValidatorId::ValidatorIndex(validator_index) => index == validator_index,
-                    ValidatorId::PublicKey(pubkey) => &validator.pubkey == pubkey,
-                })
-        })
-        .map(|(index, _, balance)| StateValidatorBalanceResponse { index, balance }),
-    )
+    } else {
+        ContiguousList::try_from_iter(
+            validator_ids
+                .iter()
+                .filter_map(|validator_id| validator_id.validator_index(&pubkeys))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|index| {
+                    let balance = balances.get(index).copied().ok()?;
+                    Some(StateValidatorBalanceResponse { index, balance })
+                }),
+        )
+    }
     .map_err(AnyhowError::new)?;
 
     Ok(EthResponse::json_or_ssz(balances, headers)?
@@ -950,6 +1037,7 @@ fn state_validator_balances<P: Preset, W: Wait>(
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/committees`
+#[expect(clippy::too_many_lines)]
 #[instrument(skip_all, level = "debug", name = "http_api::state_committees")]
 pub async fn state_committees<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
@@ -957,57 +1045,170 @@ pub async fn state_committees<P: Preset, W: Wait>(
     EthPath(state_id): EthPath<StateId>,
     EthQuery(query): EthQuery<StateCommitteesQuery>,
 ) -> Result<EthResponse<Vec<StateCommitteeResponse>>, Error> {
-    let WithStatus {
-        value: mut state,
-        status,
-        finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
-
-    let state_epoch = misc::compute_epoch_at_slot::<P>(state.slot());
-    let epoch = query.epoch.unwrap_or(state_epoch);
-
-    let slots = match query.slot {
-        Some(slot) => {
-            if misc::compute_epoch_at_slot::<P>(slot) != epoch {
-                return Err(Error::SlotNotInEpoch);
-            }
-            Either::Left(core::iter::once(slot))
-        }
-        None => Either::Right(misc::slots_in_epoch::<P>(epoch)?),
+    let stored_slot = match state_id {
+        StateId::Slot(slot) => Some(slot),
+        StateId::Root(state_root) => Some(
+            tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                .ok_or(Error::StateNotFound)?
+                .value,
+        ),
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => None,
     };
 
-    // TODO(Grandine Team): Optimize state lookup.
-    //                      The state is looked up twice, first in `StateId::state` above,
-    //                      then in `Controller::state_at_slot`.
-    //                      That means twice the amount of database lookups and state transitions.
-    if epoch == accessors::get_next_epoch(&state)?
-        || epoch == misc::compute_epoch_at_slot::<P>(controller.slot()).saturating_add(1)
-    {
-        let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch);
+    if let Some(state_slot) = stored_slot {
+        let state_epoch = misc::compute_epoch_at_slot::<P>(state_slot);
+        let epoch = query.epoch.unwrap_or(state_epoch);
 
-        state = tokio::task::spawn_blocking(move || {
-            controller
-                .state_at_slot_blocking(start_slot)?
-                .ok_or(Error::StateNotFound)?
-                .value
-                .pipe(Ok::<_, AnyhowError>)
-        })
-        .await??;
+        if accessors::compute_relative_epoch(state_epoch, epoch).is_ok() {
+            let WithStatus {
+                value: (),
+                status,
+                finalized,
+            } = controller
+                .status_at_slot(state_slot)?
+                .ok_or(Error::StateNotFound)?;
+
+            if let Some(slot) = query.slot
+                && misc::compute_epoch_at_slot::<P>(slot) != epoch
+            {
+                return Err(Error::SlotNotInEpoch);
+            }
+
+            let registry = tokio::task::block_in_place(|| {
+                controller.active_validators_and_seed_mix_at_epoch(epoch)
+            })?;
+
+            if let Some((active, seed_mix)) = registry {
+                let seed =
+                    accessors::compute_seed_from_mix(seed_mix, epoch, DOMAIN_BEACON_ATTESTER);
+
+                let ordered = accessors::pack_indices(
+                    active.iter_ones().map(|index| {
+                        ValidatorIndex::try_from(index).expect("validator indices fit in u64")
+                    }),
+                    active.len(),
+                );
+
+                let indices = accessors::shuffle_indices::<P>(&ordered, seed);
+
+                return Ok(
+                    EthResponse::json(committees_in_epoch::<P>(&indices, epoch, &query)?)
+                        .execution_optimistic(status.is_optimistic())
+                        .finalized(finalized),
+                );
+            }
+        }
     }
 
-    let relative_epoch = accessors::relative_epoch(&state, epoch)?;
-    let committee_count_per_slot = accessors::get_committee_count_per_slot(&state, relative_epoch)?;
+    let (state_slot, response) = match stored_slot {
+        Some(slot) => (
+            slot,
+            tokio::task::block_in_place(|| controller.validators_and_randao_mixes_at_slot(slot))?,
+        ),
+        None => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+            let slot = state.value.slot();
 
-    let indices = query
+            let response = state.map(|state| {
+                let (_, effective_balances, partial_validators) = state.validators().columns();
+
+                (
+                    (partial_validators.clone(), effective_balances.clone()),
+                    state.randao_mixes().clone(),
+                )
+            });
+
+            (slot, Some(response))
+        }
+    };
+
+    let WithStatus {
+        value: mut fields,
+        status,
+        finalized,
+    } = response.ok_or(Error::StateNotFound)?;
+
+    let mut state_epoch = misc::compute_epoch_at_slot::<P>(state_slot);
+    let epoch = query.epoch.unwrap_or(state_epoch);
+    let current_epoch = misc::compute_epoch_at_slot::<P>(controller.slot());
+
+    // The head state is not advanced to the current slot, so until the first
+    // block of an epoch is imported it is an epoch behind and cannot compute
+    // committees for the next epoch.
+    if matches!(state_id, StateId::Head)
+        && state_epoch < current_epoch
+        && epoch == current_epoch.saturating_add(1)
+    {
+        let start_slot = misc::compute_start_slot_at_epoch::<P>(current_epoch);
+
+        fields = tokio::task::block_in_place(|| {
+            controller.validators_and_randao_mixes_at_slot(start_slot)
+        })?
+        .ok_or(Error::StateNotFound)?
+        .value;
+
+        state_epoch = current_epoch;
+    }
+
+    if let Some(slot) = query.slot
+        && misc::compute_epoch_at_slot::<P>(slot) != epoch
+    {
+        return Err(Error::SlotNotInEpoch);
+    }
+
+    // Committees are only available for the previous, current and next epoch of the state.
+    accessors::compute_relative_epoch(state_epoch, epoch).map_err(Error::InvalidEpoch)?;
+
+    let ((partial_validators, _), randao_mixes) = fields;
+
+    let indices = accessors::compute_shuffled_active_validator_indices::<P>(
+        &partial_validators,
+        &randao_mixes,
+        epoch,
+    )?;
+
+    Ok(
+        EthResponse::json(committees_in_epoch::<P>(&indices, epoch, &query)?)
+            .execution_optimistic(status.is_optimistic())
+            .finalized(finalized),
+    )
+}
+
+fn committees_in_epoch<P: Preset>(
+    indices: &PackedIndices,
+    epoch: Epoch,
+    query: &StateCommitteesQuery,
+) -> Result<Vec<StateCommitteeResponse>, Error> {
+    let slots = match query.slot {
+        Some(slot) => Either::Left(core::iter::once(slot)),
+        None => Either::Right(misc::slots_in_epoch::<P>(epoch).map_err(Error::InvalidEpoch)?),
+    };
+
+    let committee_count_per_slot = misc::committee_count_from_active_validator_count::<P>(
+        u64::try_from(indices.len()).map_err(AnyhowError::new)?,
+    );
+
+    if let Some(index) = query.index
+        && index >= committee_count_per_slot
+    {
+        return Err(Error::CommitteeIndexOutOfRange { index, epoch });
+    }
+
+    let committee_indices = query
         .index
         .map(core::iter::once)
         .map(Either::Left)
         .unwrap_or_else(|| Either::Right(0..committee_count_per_slot));
 
     let responses = slots
-        .cartesian_product(indices)
+        .cartesian_product(committee_indices)
         .map(|(slot, index)| {
-            let committee = accessors::beacon_committee(&state, slot, index)?;
+            let committee = accessors::compute_beacon_committee::<P>(
+                indices,
+                committee_count_per_slot,
+                slot,
+                index,
+            )?;
 
             Ok(StateCommitteeResponse {
                 index,
@@ -1017,49 +1218,87 @@ pub async fn state_committees<P: Preset, W: Wait>(
         })
         .collect::<Result<_>>()?;
 
-    Ok(EthResponse::json(responses)
-        .execution_optimistic(status.is_optimistic())
-        .finalized(finalized))
+    Ok(responses)
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/sync_committees`
 #[instrument(skip_all, level = "debug", name = "http_api::state_sync_committees")]
 pub async fn state_sync_committees<P: Preset, W: Wait>(
+    State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(state_id): EthPath<StateId>,
     EthQuery(query): EthQuery<StateSyncCommitteesQuery>,
 ) -> Result<Response, Error> {
-    let WithStatus {
-        value: state,
-        status,
-        finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
 
-    let Some(state) = state.post_altair() else {
-        return Ok(EthResponse::json(StateSyncCommitteeResponse::default())
-            .execution_optimistic(status.is_optimistic())
-            .finalized(finalized)
-            .into_response());
+            let altair = state.value.post_altair().ok_or(Error::StatePreAltair)?;
+
+            let response = WithStatus {
+                value: (
+                    altair.current_sync_committee().clone_arc(),
+                    altair.next_sync_committee().clone_arc(),
+                ),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Altair {
+                return Err(Error::StatePreAltair);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.sync_committees_at_slot(slot))?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Altair {
+                return Err(Error::StatePreAltair);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.sync_committees_at_slot(slot))?,
+            )
+        }
     };
 
-    let state_epoch = misc::compute_epoch_at_slot::<P>(state.slot());
+    let WithStatus {
+        value: (current, next),
+        status,
+        finalized,
+    } = response.ok_or(Error::StateNotFound)?;
+
+    let state_epoch = misc::compute_epoch_at_slot::<P>(slot);
     let state_period = misc::sync_committee_period::<P>(state_epoch);
     let requested_epoch = query.epoch.unwrap_or(state_epoch);
     let requested_period = misc::sync_committee_period::<P>(requested_epoch);
 
     let committee = if requested_period == state_period {
-        state.current_sync_committee()
+        current
     } else if requested_period == state_period.saturating_add(1) {
-        state.next_sync_committee()
+        next
     } else {
         return Err(Error::EpochNotInSyncCommitteePeriod);
     };
 
+    let head_state = controller.head_state().value;
+
     let validator_indices = committee
         .pubkeys
         .iter()
-        .filter_map(|pubkey| accessors::index_of_public_key(state, pubkey))
+        .filter_map(|pubkey| accessors::index_of_public_key(&*head_state, pubkey))
         .collect_vec();
 
     let validators = validator_indices.clone();
@@ -1084,25 +1323,63 @@ pub async fn state_sync_committees<P: Preset, W: Wait>(
 pub async fn state_proposer_lookahead<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            let fulu = state.value.post_fulu().ok_or(Error::StatePreFulu)?;
+
+            let response = WithStatus {
+                value: fulu.proposer_lookahead().clone(),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Fulu {
+                return Err(Error::StatePreFulu);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.proposer_lookahead_at_slot(slot))?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Fulu {
+                return Err(Error::StatePreFulu);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.proposer_lookahead_at_slot(slot))?,
+            )
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: proposer_lookahead,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
-    let version = state.phase();
-    let proposer_lookahead = state
-        .post_fulu()
-        .map(PostFuluBeaconState::proposer_lookahead)
-        .ok_or(Error::StatePreFulu)?;
+    let proposer_lookahead = StateProposerLookaheadResponse::<P>(proposer_lookahead);
 
     Ok(EthResponse::json_or_ssz(proposer_lookahead, &headers)?
         .execution_optimistic(status.is_optimistic())
         .finalized(finalized)
-        .version(version)
+        .version(chain_config.phase_at_slot::<P>(slot))
         .into_response())
 }
 
@@ -1115,26 +1392,66 @@ pub async fn state_proposer_lookahead<P: Preset, W: Wait>(
 pub async fn state_builder_pending_withdrawals<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            let gloas = state.value.post_gloas().ok_or(Error::StatePreGloas)?;
+
+            let response = WithStatus {
+                value: gloas.builder_pending_withdrawals().clone(),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Gloas {
+                return Err(Error::StatePreGloas);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| {
+                    controller.builder_pending_withdrawals_at_slot(slot)
+                })?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Gloas {
+                return Err(Error::StatePreGloas);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| {
+                    controller.builder_pending_withdrawals_at_slot(slot)
+                })?,
+            )
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: builder_pending_withdrawals,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
-
-    let version = state.phase();
-    let builder_pending_withdrawals = state
-        .post_gloas()
-        .map(PostGloasBeaconState::builder_pending_withdrawals)
-        .ok_or(Error::StatePreGloas)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
     Ok(
-        EthResponse::json_or_ssz(builder_pending_withdrawals, &headers)?
+        EthResponse::json_or_ssz(&builder_pending_withdrawals, &headers)?
             .execution_optimistic(status.is_optimistic())
             .finalized(finalized)
-            .version(version)
+            .version(chain_config.phase_at_slot::<P>(slot))
             .into_response(),
     )
 }
@@ -1148,26 +1465,62 @@ pub async fn state_builder_pending_withdrawals<P: Preset, W: Wait>(
 pub async fn state_builder_pending_payments<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            let gloas = state.value.post_gloas().ok_or(Error::StatePreGloas)?;
+
+            let response = WithStatus {
+                value: gloas.builder_pending_payments().clone(),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Gloas {
+                return Err(Error::StatePreGloas);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.builder_pending_payments_at_slot(slot))?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Gloas {
+                return Err(Error::StatePreGloas);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.builder_pending_payments_at_slot(slot))?,
+            )
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: builder_pending_payments,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
-
-    let version = state.phase();
-    let builder_pending_payments = state
-        .post_gloas()
-        .map(PostGloasBeaconState::builder_pending_payments)
-        .ok_or(Error::StatePreGloas)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
     Ok(
-        EthResponse::json_or_ssz(builder_pending_payments, &headers)?
+        EthResponse::json_or_ssz(&builder_pending_payments, &headers)?
             .execution_optimistic(status.is_optimistic())
             .finalized(finalized)
-            .version(version)
+            .version(chain_config.phase_at_slot::<P>(slot))
             .into_response(),
     )
 }
@@ -1181,25 +1534,64 @@ pub async fn state_builder_pending_payments<P: Preset, W: Wait>(
 pub async fn state_pending_consolidations<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            let electra = state.value.post_electra().ok_or(Error::StatePreElectra)?;
+
+            let response = WithStatus {
+                value: electra.pending_consolidations().clone_boxed_mut(),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
+                return Err(Error::StatePreElectra);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.pending_consolidations_at_slot(slot))?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
+                return Err(Error::StatePreElectra);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.pending_consolidations_at_slot(slot))?,
+            )
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: pending_consolidations,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
-    let version = state.phase();
-    let state = state.post_electra().ok_or(Error::StatePreElectra)?;
+    let pending_consolidations: &dyn SszList<_> = &*pending_consolidations;
 
-    Ok(
-        EthResponse::json_or_ssz(state.pending_consolidations(), &headers)?
-            .execution_optimistic(status.is_optimistic())
-            .finalized(finalized)
-            .version(version)
-            .into_response(),
-    )
+    Ok(EthResponse::json_or_ssz(pending_consolidations, &headers)?
+        .execution_optimistic(status.is_optimistic())
+        .finalized(finalized)
+        .version(chain_config.phase_at_slot::<P>(slot))
+        .into_response())
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/pending_deposits`
@@ -1207,25 +1599,64 @@ pub async fn state_pending_consolidations<P: Preset, W: Wait>(
 pub async fn state_pending_deposits<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            let electra = state.value.post_electra().ok_or(Error::StatePreElectra)?;
+
+            let response = WithStatus {
+                value: electra.pending_deposits().clone_boxed_mut(),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
+                return Err(Error::StatePreElectra);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.pending_deposits_at_slot(slot))?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
+                return Err(Error::StatePreElectra);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.pending_deposits_at_slot(slot))?,
+            )
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: pending_deposits,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
-    let version = state.phase();
-    let state = state.post_electra().ok_or(Error::StatePreElectra)?;
+    let pending_deposits: &dyn SszList<_> = &*pending_deposits;
 
-    Ok(
-        EthResponse::json_or_ssz(state.pending_deposits(), &headers)?
-            .execution_optimistic(status.is_optimistic())
-            .finalized(finalized)
-            .version(version)
-            .into_response(),
-    )
+    Ok(EthResponse::json_or_ssz(pending_deposits, &headers)?
+        .execution_optimistic(status.is_optimistic())
+        .finalized(finalized)
+        .version(chain_config.phase_at_slot::<P>(slot))
+        .into_response())
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/pending_partial_withdrawals`
@@ -1237,23 +1668,68 @@ pub async fn state_pending_deposits<P: Preset, W: Wait>(
 pub async fn state_pending_partial_withdrawals<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
+    State(chain_config): State<Arc<ChainConfig>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            let electra = state.value.post_electra().ok_or(Error::StatePreElectra)?;
+
+            let response = WithStatus {
+                value: electra.pending_partial_withdrawals().clone_boxed_mut(),
+                status: state.status,
+                finalized: state.finalized,
+            };
+
+            (state.value.slot(), Some(response))
+        }
+        StateId::Slot(slot) => {
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
+                return Err(Error::StatePreElectra);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| {
+                    controller.pending_partial_withdrawals_at_slot(slot)
+                })?,
+            )
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if chain_config.phase_at_slot::<P>(slot) < Phase::Electra {
+                return Err(Error::StatePreElectra);
+            }
+
+            (
+                slot,
+                tokio::task::block_in_place(|| {
+                    controller.pending_partial_withdrawals_at_slot(slot)
+                })?,
+            )
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: pending_partial_withdrawals,
         status,
         finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
-    let version = state.phase();
-    let state = state.post_electra().ok_or(Error::StatePreElectra)?;
+    let pending_partial_withdrawals: &dyn SszList<_> = &*pending_partial_withdrawals;
 
     Ok(
-        EthResponse::json_or_ssz(state.pending_partial_withdrawals(), &headers)?
+        EthResponse::json_or_ssz(pending_partial_withdrawals, &headers)?
             .execution_optimistic(status.is_optimistic())
             .finalized(finalized)
-            .version(version)
+            .version(chain_config.phase_at_slot::<P>(slot))
             .into_response(),
     )
 }
@@ -1267,27 +1743,51 @@ pub async fn state_ptc<P: Preset, W: Wait>(
     EthQuery(query): EthQuery<StatePtcQuery>,
     headers: HeaderMap,
 ) -> Result<EthResponse<StatePtcResponse<P>, (), JsonOrSsz>, Error> {
-    let WithStatus {
-        value: state,
-        status,
-        finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    let chain_config = controller.chain_config();
 
-    if !state.is_post_gloas() {
+    let (state_slot, state) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+
+            (state.value.slot(), Some(state))
+        }
+        StateId::Slot(slot) => (slot, None),
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            (slot, None)
+        }
+    };
+
+    if chain_config.phase_at_slot::<P>(state_slot) < Phase::Gloas {
         return Err(Error::StatePreGloas);
     }
 
-    let slot = query.slot.unwrap_or_else(|| state.slot());
+    let slot = query.slot.unwrap_or(state_slot);
 
-    let validators =
-        accessors::get_ptc(controller.chain_config(), &state, slot).map_err(|error| {
-            match error.downcast_ref::<AccessorError>() {
-                Some(AccessorError::PreGloasSlot { .. } | AccessorError::SlotOutOfRange) => {
-                    Error::InvalidSlot(error)
-                }
-                _ => Error::Internal(error),
-            }
-        })?;
+    accessors::ptc_window_index::<P>(
+        chain_config,
+        misc::compute_epoch_at_slot::<P>(state_slot),
+        slot,
+    )
+    .map_err(Error::InvalidSlot)?;
+
+    let WithStatus {
+        value: validators,
+        status,
+        finalized,
+    } = match state {
+        Some(state) => {
+            let validators = accessors::get_ptc(chain_config, &state.value, slot)?;
+
+            state.map(|_| validators)
+        }
+        None => tokio::task::block_in_place(|| controller.ptc_at_slot(state_slot, slot))?
+            .ok_or(Error::StateNotFound)?,
+    };
 
     Ok(
         EthResponse::json_or_ssz(StatePtcResponse::<P> { slot, validators }, &headers)?
@@ -1304,24 +1804,44 @@ pub async fn state_randao<P: Preset, W: Wait>(
     EthPath(state_id): EthPath<StateId>,
     EthQuery(query): EthQuery<StateRandaoQuery>,
 ) -> Result<EthResponse<StateRandaoResponse>, Error> {
-    let WithStatus {
-        value: state,
-        status,
-        finalized,
-    } = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
+    let (slot, state) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
 
-    // If `epoch` is in the future, return the RANDAO mix for the current epoch.
-    // This matches how RANDAO mixes are updated during epoch transitions.
-    // RANDAO mixes for future epochs are unstable, but so is the one for the current epoch.
-    let state_epoch = accessors::get_current_epoch(&state);
-    let epoch = query.epoch.unwrap_or(state_epoch).min(state_epoch);
-    let difference = state_epoch.saturating_sub(epoch);
+            (state.value.slot(), Some(state))
+        }
+        StateId::Slot(slot) => (slot, None),
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
 
-    if difference > P::EpochsPerHistoricalVector::U64 {
+            (slot, None)
+        }
+    };
+
+    // `state.randao_mixes` only holds mixes for epochs in
+    // `(state_epoch - EPOCHS_PER_HISTORICAL_VECTOR, state_epoch]`.
+    // Mixes for future epochs are not known yet.
+    let state_epoch = misc::compute_epoch_at_slot::<P>(slot);
+    let epoch = query.epoch.unwrap_or(state_epoch);
+
+    if epoch > state_epoch || state_epoch.saturating_sub(epoch) >= P::EpochsPerHistoricalVector::U64
+    {
         return Err(Error::EpochOutOfRangeForStateRandao);
     }
 
-    let randao = accessors::get_randao_mix(&state, epoch);
+    let WithStatus {
+        value: randao,
+        status,
+        finalized,
+    } = match state {
+        Some(state) => state.map(|state| accessors::get_randao_mix(&*state, epoch)),
+        None => tokio::task::block_in_place(|| controller.randao_mix_at_slot(slot, epoch))?
+            .ok_or(Error::StateNotFound)?,
+    };
+
     let response = StateRandaoResponse { randao };
 
     Ok(EthResponse::json(response)
@@ -1372,13 +1892,30 @@ pub async fn block_headers<P: Preset, W: Wait>(
         BlockHeadersQuery {
             slot: None,
             parent_root: Some(parent_root),
-        } => controller
-            .stored_block_by_root(parent_root)?
-            .and_then(|parent_block| parent_block.value.message().slot().checked_add(1))
-            .map(opt_block_by_slot)
-            .transpose()?
-            .flatten()
-            .filter(|(_, with_status)| with_status.value.message().parent_root() == parent_root),
+        } => {
+            // The child may be separated from its parent by empty slots,
+            // so look for the first canonical block after the parent.
+            // Use one snapshot so both lookups see the same store.
+            let snapshot = controller.snapshot();
+
+            let child = snapshot
+                .stored_block_by_root(parent_root)?
+                .map(|parent_block| {
+                    snapshot.canonical_block_after_slot(parent_block.value.message().slot())
+                })
+                .transpose()?
+                .flatten()
+                .map(|with_status| {
+                    let root = with_status.value.root;
+                    (
+                        root,
+                        with_status.map(|block_with_root| block_with_root.block),
+                    )
+                });
+
+            child
+                .filter(|(_, with_status)| with_status.value.message().parent_root() == parent_root)
+        }
         BlockHeadersQuery {
             slot: Some(slot),
             parent_root: Some(parent_root),
@@ -1528,7 +2065,7 @@ pub async fn blinded_block<P: Preset, W: Wait>(
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(block_id): EthPath<BlockId>,
     headers: HeaderMap,
-) -> Result<EthResponse<SignedBlindedBeaconBlock<P>, (), JsonOrSsz>, Error> {
+) -> Result<Response, Error> {
     let WithStatus {
         value: block,
         status,
@@ -1536,6 +2073,16 @@ pub async fn blinded_block<P: Preset, W: Wait>(
     } = block_id::stored_block(block_id, &controller, &anchor_checkpoint_provider)?;
 
     let signed_blinded_block = match block {
+        // Blocks before Bellatrix have no execution payload, so their blinded form is the same.
+        StoredBlock::Full(block) if block.phase() < Phase::Bellatrix => {
+            let version = block.phase();
+
+            return Ok(EthResponse::json_or_ssz(block, &headers)?
+                .execution_optimistic(status.is_optimistic())
+                .finalized(finalized)
+                .version(version)
+                .into_response());
+        }
         StoredBlock::Full(block) => Arc::unwrap_or_clone(block)
             .try_into()
             .map_err(Error::BlockNotBlindable)?,
@@ -1547,7 +2094,8 @@ pub async fn blinded_block<P: Preset, W: Wait>(
     Ok(EthResponse::json_or_ssz(signed_blinded_block, &headers)?
         .execution_optimistic(status.is_optimistic())
         .finalized(finalized)
-        .version(version))
+        .version(version)
+        .into_response())
 }
 
 /// `GET /eth/v1/beacon/blob_sidecars/{block_id}`
@@ -2218,42 +2766,25 @@ pub async fn block_rewards<P: Preset, W: Wait>(
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(block_id): EthPath<BlockId>,
 ) -> Result<EthResponse<BlockRewardsResponse>, Error> {
+    let block = block_id::stored_block(block_id, &controller, &anchor_checkpoint_provider)?;
+
+    let proposer_index = block.value.message().proposer_index();
+
     let WithStatus {
-        value: signed_block,
+        value:
+            BlockRewards {
+                total,
+                attestations,
+                sync_aggregate,
+                proposer_slashings,
+                attester_slashings,
+            },
         status,
         finalized,
-    } = block_id::block(block_id, &controller, &anchor_checkpoint_provider).await?;
-
-    let block: BeaconBlock<P> = Arc::unwrap_or_clone(signed_block).into();
-    let block_slot = block.slot();
-
-    let block_rewards = (block_slot > GENESIS_SLOT)
-        .then(|| {
-            tokio::task::block_in_place(|| {
-                let parent_root = block.parent_root();
-
-                let state =
-                    controller.preprocessed_state_post_block_blocking(parent_root, block_slot)?;
-
-                controller
-                    .block_processor()
-                    .process_trusted_block_with_report(state, &block)
-            })
-        })
-        .transpose()?
-        .and_then(|(_, rewards)| rewards)
-        .unwrap_or_default();
-
-    let BlockRewards {
-        total,
-        attestations,
-        sync_aggregate,
-        proposer_slashings,
-        attester_slashings,
-    } = block_rewards;
+    } = tokio::task::block_in_place(|| controller.block_rewards(block))?;
 
     let rewards_response = BlockRewardsResponse {
-        proposer_index: block.proposer_index(),
+        proposer_index,
         total,
         attestations,
         sync_aggregate,
@@ -2290,20 +2821,44 @@ pub async fn attestation_rewards<P: Preset, W: Wait>(
         .saturating_sub(1);
 
     // The clock alone is not enough. A head behind `last_slot` is missing blocks.
-    // `state_at_slot_cached_blocking` would fill the gap with empty slots,
+    // `state_at_slot_checked_blocking` would fill the gap with empty slots,
     // dropping the attestations those blocks include.
     if controller.head_slot() < last_slot {
         return Err(Error::NodeIsSyncing);
     }
 
     tokio::task::spawn_blocking(move || {
+        if let Some(response) = stored_attestation_rewards(
+            &chain_config,
+            &controller,
+            epoch,
+            last_slot,
+            &validator_ids,
+        )? && let Some(WithStatus {
+            status, finalized, ..
+        }) = controller.status_at_slot(last_slot)?
+        {
+            return Ok::<_, Error>(
+                EthResponse::json(response)
+                    .execution_optimistic(status.is_optimistic())
+                    .finalized(finalized),
+            );
+        }
+
         let WithStatus {
             value: state,
             status,
             finalized,
         } = controller
-            .state_at_slot_cached_blocking(last_slot)?
+            .state_at_slot_checked_blocking(last_slot)?
             .ok_or(Error::StateNotFound)?;
+
+        // Reject unknown validators before computing rewards for the whole epoch.
+        let validator_indices = requested_validator_indices(
+            &validator_ids,
+            state.validators().pubkeys(),
+            state.validators().len_usize(),
+        )?;
 
         // The cached state is left intact. Its persistent parts are shared with the copy.
         let mut post_state = state.clone_arc();
@@ -2315,7 +2870,26 @@ pub async fn attestation_rewards<P: Preset, W: Wait>(
             epoch,
         )?;
 
-        let response = attestation_rewards_response(&state, &rewards, validator_ids)?;
+        let validators = rewards.validators();
+
+        // With no validators requested, respond with all that could have been rewarded or penalized.
+        let selected = if validator_indices.is_empty() {
+            izip!(0.., validators.iter().copied())
+                .filter(|(_, validator)| validator.eligible)
+                .collect_vec()
+        } else {
+            validator_indices
+                .into_iter()
+                .map(|validator_index| {
+                    Ok((
+                        validator_index,
+                        validators[usize::try_from(validator_index)?],
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let response = attestation_rewards_response(&rewards, selected)?;
 
         Ok::<_, Error>(
             EthResponse::json(response)
@@ -2326,42 +2900,114 @@ pub async fn attestation_rewards<P: Preset, W: Wait>(
     .await?
 }
 
-fn attestation_rewards_response<P: Preset>(
-    state: &BeaconState<P>,
-    rewards: &AttestationRewards<P>,
-    validator_ids: Vec<ValidatorId>,
-) -> Result<AttestationRewardsResponse> {
-    let validators = rewards.validators();
+fn stored_attestation_rewards<P: Preset, W: Wait>(
+    chain_config: &ChainConfig,
+    controller: &ApiController<P, W>,
+    epoch: Epoch,
+    last_slot: Slot,
+    validator_ids: &[ValidatorId],
+) -> Result<Option<AttestationRewardsResponse>, Error> {
+    let Some(columns) = controller.attestation_reward_columns(epoch)? else {
+        return Ok(None);
+    };
 
-    // With no validators requested, respond with all that could have been rewarded or penalized.
+    let Some(ValidatorRecords {
+        effective_balances,
+        active: mut eligible_for_penalties,
+        slashed,
+    }) = controller.validator_records_at_slot(last_slot)?
+    else {
+        return Ok(None);
+    };
+
+    for validator_index in &columns.eligibility_edits {
+        let index = usize::try_from(*validator_index).map_err(AnyhowError::new)?;
+        let flipped = !eligible_for_penalties[index];
+
+        eligible_for_penalties.set(index, flipped);
+    }
+
     let validator_indices = if validator_ids.is_empty() {
-        izip!(0.., validators)
-            .filter(|(_, validator)| validator.eligible)
+        izip!(0.., &eligible_for_penalties)
+            .filter(|(_, eligible)| **eligible)
             .map(|(validator_index, _)| validator_index)
             .collect_vec()
     } else {
-        validator_ids
-            .into_iter()
-            .filter_map(|validator_id| validator_id.validator_index(state))
-            .filter(|validator_index| {
-                usize::try_from(*validator_index).is_ok_and(|index| index < validators.len())
-            })
-            .collect_vec()
+        requested_validator_indices(
+            validator_ids,
+            &controller.finalized_pubkeys(),
+            effective_balances.len(),
+        )?
     };
 
+    let inputs = validator_indices
+        .iter()
+        .map(|validator_index| {
+            let index = usize::try_from(*validator_index)?;
+
+            Ok(PostAltairValidatorInputs {
+                effective_balance: effective_balances[index],
+                slashed: slashed[index],
+                eligible_for_penalties: eligible_for_penalties[index],
+                previous_epoch_participation: columns.participation[index],
+                inactivity_score: columns.inactivity_scores[index],
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let rewards = post_altair_rewards_from_inputs::<P>(
+        chain_config,
+        chain_config.phase_at_epoch(epoch.saturating_add(1)),
+        columns.scalars,
+        &inputs,
+    )?;
+
+    let selected = izip!(validator_indices, rewards.validators().iter().copied()).collect_vec();
+
+    Ok(Some(attestation_rewards_response(&rewards, selected)?))
+}
+
+// Unknown validators are rejected rather than skipped.
+fn requested_validator_indices(
+    validator_ids: &[ValidatorId],
+    pubkeys: &PubkeyList,
+    validator_count: usize,
+) -> Result<Vec<ValidatorIndex>, Error> {
+    let in_registry = |validator_index: &ValidatorIndex| {
+        usize::try_from(*validator_index).is_ok_and(|index| index < validator_count)
+    };
+
+    validator_ids
+        .iter()
+        .map(|validator_id| match *validator_id {
+            ValidatorId::ValidatorIndex(validator_index) => Some(validator_index)
+                .filter(in_registry)
+                .ok_or(Error::InvalidValidatorIndex(validator_index)),
+            ValidatorId::PublicKey(pubkey) => pubkeys
+                .index_of(&pubkey)
+                .filter(in_registry)
+                .ok_or(Error::UnknownValidatorPublicKey(pubkey)),
+        })
+        .collect()
+}
+
+fn attestation_rewards_response<P: Preset>(
+    rewards: &AttestationRewards<P>,
+    selected: Vec<(ValidatorIndex, ValidatorAttestationReward)>,
+) -> Result<AttestationRewardsResponse> {
     // Effective balances are multiples of `EFFECTIVE_BALANCE_INCREMENT`,
     // so a flag per increment count is enough to find the distinct ones.
     // That is far cheaper than a set when every validator is requested.
     let mut seen_increments = vec![];
 
-    let total_rewards = validator_indices
+    let total_rewards = selected
         .into_iter()
-        .map(|validator_index| {
+        .map(|(validator_index, validator)| {
             let ValidatorAttestationReward {
                 effective_balance,
                 eligible,
                 reward,
-            } = validators[usize::try_from(validator_index)?];
+            } = validator;
 
             if eligible {
                 let increments =
@@ -2426,9 +3072,9 @@ fn attestation_rewards_response<P: Preset>(
 }
 
 /// `POST /eth/v1/beacon/rewards/sync_committee/{block_id}`
+#[expect(clippy::too_many_lines)]
 #[instrument(skip_all, level = "debug", name = "http_api::sync_committee_rewards")]
 pub async fn sync_committee_rewards<P: Preset, W: Wait>(
-    State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(block_id): EthPath<BlockId>,
@@ -2448,36 +3094,107 @@ pub async fn sync_committee_rewards<P: Preset, W: Wait>(
             .finalized(finalized));
     }
 
-    let parent_root = block.message().parent_root();
+    let sync_aggregate = block
+        .message()
+        .body()
+        .with_sync_aggregate()
+        .map(BlockBodyWithSyncAggregate::sync_aggregate)
+        .expect("post-Altair blocks have a sync aggregate");
 
-    let (state, sync_committee_deltas) = tokio::task::spawn_blocking(move || {
-        let mut state =
-            controller.preprocessed_state_post_block_blocking(parent_root, block_slot)?;
+    let total_active_balance =
+        tokio::task::block_in_place(|| controller.total_active_balance_at_slot(block_slot))?
+            .ok_or(Error::StateNotFound)?
+            .value;
 
-        let slot_report = match block {
-            StoredBlock::Full(block) => {
-                transition_functions::combined::state_transition_for_report(
-                    &chain_config,
-                    controller.pubkey_cache(),
-                    state.make_mut(),
-                    &block,
-                )?
+    let (committee, _) =
+        tokio::task::block_in_place(|| controller.sync_committees_at_slot(block_slot))?
+            .ok_or(Error::StateNotFound)?
+            .value;
+
+    let (participant_reward, proposer_reward) =
+        transition_functions::altair::sync_committee_rewards::<P>(total_active_balance)?;
+
+    let state = controller.head_state().value;
+    let block_epoch = misc::compute_epoch_at_slot::<P>(block_slot);
+    let proposer_index = block.message().proposer_index();
+
+    let seats = committee
+        .pubkeys
+        .iter()
+        .zip(sync_aggregate.sync_committee_bits)
+        .map(|(pubkey, participated)| {
+            let validator_index = accessors::index_of_public_key(&*state, pubkey)
+                .ok_or_else(|| anyhow!("sync committee member {pubkey:?} is not a validator"))?;
+
+            Ok((validator_index, participated))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut balances = HashMap::new();
+
+    for (validator_index, participated) in &seats {
+        if *participated {
+            continue;
+        }
+
+        let validator = state
+            .validators()
+            .get(*validator_index)
+            .map_err(AnyhowError::new)?;
+
+        if validator.slashed || validator.withdrawable_epoch <= block_epoch {
+            let pre_state = tokio::task::block_in_place(|| {
+                controller.preprocessed_state_post_block_blocking(
+                    block.message().parent_root(),
+                    block_slot,
+                )
+            })?;
+
+            for index in seats
+                .iter()
+                .map(|(index, _)| *index)
+                .chain([proposer_index])
+            {
+                balances.insert(
+                    index,
+                    *pre_state.balances().get(index).map_err(AnyhowError::new)?,
+                );
             }
-            StoredBlock::Blinded(block) => {
-                transition_functions::combined::blinded_state_transition_for_report(
-                    &chain_config,
-                    controller.pubkey_cache(),
-                    state.make_mut(),
-                    &block,
-                )?
+
+            break;
+        }
+    }
+
+    let mut slot_report = RealSlotReport::default();
+
+    for (validator_index, participated) in seats {
+        let delta = if participated {
+            if let Some(balance) = balances.get_mut(&validator_index) {
+                *balance = balance.saturating_add(participant_reward);
             }
+
+            if let Some(balance) = balances.get_mut(&proposer_index) {
+                *balance = balance.saturating_add(proposer_reward);
+            }
+
+            Delta::Reward(participant_reward)
+        } else {
+            let penalty =
+                balances
+                    .get_mut(&validator_index)
+                    .map_or(participant_reward, |balance| {
+                        let penalty = participant_reward.min(*balance);
+                        *balance = balance.saturating_sub(penalty);
+                        penalty
+                    });
+
+            Delta::Penalty(penalty)
         };
 
-        let sync_committee_deltas = slot_report.sync_committee_deltas;
+        slot_report.set_sync_committee_delta(validator_index, delta)?;
+    }
 
-        Ok::<_, AnyhowError>((state, sync_committee_deltas))
-    })
-    .await??;
+    let sync_committee_deltas = slot_report.sync_committee_deltas;
 
     let response = if validator_ids.is_empty() {
         sync_committee_deltas.into_iter().pipe(Either::Left)
@@ -2485,7 +3202,7 @@ pub async fn sync_committee_rewards<P: Preset, W: Wait>(
         validator_ids
             .into_iter()
             .filter_map(|validator_id| {
-                let validator_index = validator_id.validator_index(&state)?;
+                let validator_index = validator_id.validator_index(state.validators().pubkeys())?;
                 let delta = *sync_committee_deltas.get(&validator_index)?;
                 Some((validator_index, delta))
             })
@@ -2793,7 +3510,8 @@ pub async fn submit_pool_sync_committees<P: Preset, W: Wait>(
             let run = || {
                 let message = serde_json::from_value::<SyncCommitteeMessage>(json)?;
                 let validator_index = message.validator_index;
-                let subnets = misc::compute_subnets_for_sync_committee(state, validator_index)?;
+                let subnets =
+                    misc::compute_subnets_for_sync_committee(state, message.slot, validator_index)?;
                 Ok((index, message, subnets))
             };
 
@@ -3113,7 +3831,7 @@ pub async fn beacon_state<P: Preset, W: Wait>(
     State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(state_id): EthPath<StateId>,
     headers: HeaderMap,
-) -> Result<EthResponse<Arc<BeaconState<P>>, (), JsonOrSsz>, Error> {
+) -> Result<Response, Error> {
     let WithStatus {
         value: state,
         status,
@@ -3122,10 +3840,12 @@ pub async fn beacon_state<P: Preset, W: Wait>(
 
     let version = state.phase();
 
-    Ok(EthResponse::json_or_ssz(state, &headers)?
+    let response = EthResponse::json_or_ssz(state, &headers)?
         .execution_optimistic(status.is_optimistic())
         .finalized(finalized)
-        .version(version))
+        .version(version);
+
+    Ok(tokio::task::block_in_place(|| response.into_response()))
 }
 
 /// `GET /eth/v2/debug/beacon/heads`
@@ -3311,13 +4031,11 @@ pub async fn node_health(State(is_synced): State<Arc<SyncedStatus>>) -> StatusCo
     name = "http_api::validator_attester_duties"
 )]
 pub async fn validator_attester_duties<P: Preset, W: Wait>(
-    State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
-    State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(epoch): EthPath<Epoch>,
     EthJson(validator_indices): EthJson<Vec<ValidatorIndex>>,
 ) -> Result<EthResponse<Vec<ValidatorAttesterDutyResponse>>, Error> {
-    let current_epoch = current_epoch_with_clock_disparity(&controller, &chain_config)?;
+    let current_epoch = current_epoch_with_clock_disparity(&controller)?;
 
     if epoch > current_epoch.saturating_add(1) {
         return Err(Error::InvalidEpoch(anyhow!(
@@ -3326,43 +4044,96 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
     }
 
     let head_state = controller.head_state();
-
-    let state = match accessors::relative_epoch(&head_state.value, epoch) {
-        Ok(_) => head_state,
-        Err(_) => {
-            // Committees are known an epoch ahead, so the state at the start of the previous
-            // epoch serves them without advancing through that whole epoch.
-            let start_slot = misc::compute_start_slot_at_epoch::<P>(misc::previous_epoch(epoch));
-
-            state_id::state(
-                &StateId::Slot(start_slot),
-                &controller,
-                &anchor_checkpoint_provider,
-            )?
-        }
-    };
-
-    let WithStatus {
-        value: state,
-        status,
-        // `duties` responses are not supposed to contain a `finalized` field.
-        finalized: _,
-    } = state;
+    let relative_epoch = accessors::relative_epoch(&head_state.value, epoch).ok();
 
     // Unlike `GET /eth/v1/validator/duties/proposer/{epoch}`,
     // this endpoint is supposed to return the dependent root for the previous epoch.
     let previous_epoch = misc::previous_epoch(epoch);
-    let dependent_root = controller.dependent_root(&state, previous_epoch)?;
+
+    // Committees are known an epoch ahead, so the state at the start of the previous
+    // epoch serves them without advancing through that whole epoch.
+    let start_slot = misc::compute_start_slot_at_epoch::<P>(previous_epoch);
+
+    let (dependent_root, status) = if relative_epoch.is_some() {
+        (
+            controller.dependent_root(&head_state.value, previous_epoch)?,
+            head_state.status,
+        )
+    } else {
+        let status = controller
+            .status_at_slot(start_slot)?
+            .ok_or(Error::StateNotFound)?
+            .status;
+
+        let dependent_root =
+            match controller.block_root_before_or_at_slot(start_slot.saturating_sub(1))? {
+                Some(dependent_root) => dependent_root,
+                None => {
+                    let state = state_id::state_at_slot(start_slot, &controller)?.value;
+
+                    controller.dependent_root(&state, previous_epoch)?
+                }
+            };
+
+        (dependent_root, status)
+    };
 
     let indices = validator_indices
-        .into_iter()
+        .iter()
+        .copied()
         .collect::<HashSet<ValidatorIndex>>();
 
-    let response = misc::slots_in_epoch::<P>(epoch)?
-        .map(|slot| attester_duties_at_slot(&state, slot, &indices))
-        .flatten_ok()
-        .try_collect()
-        .map_err(Error::Internal)?;
+    let response = if indices.is_empty() {
+        vec![]
+    } else {
+        let shuffled = if let Some(relative_epoch) = relative_epoch {
+            accessors::active_validator_indices_shuffled(&head_state.value, relative_epoch)?.clone()
+        } else if let Some((active, seed_mix)) = tokio::task::block_in_place(|| {
+            controller.active_validators_and_seed_mix_at_epoch(epoch)
+        })? {
+            let seed = accessors::compute_seed_from_mix(seed_mix, epoch, DOMAIN_BEACON_ATTESTER);
+
+            let ordered = accessors::pack_indices(
+                active.iter_ones().map(|index| {
+                    ValidatorIndex::try_from(index).expect("validator indices fit in u64")
+                }),
+                active.len(),
+            );
+
+            accessors::shuffle_indices::<P>(&ordered, seed)
+        } else {
+            let ((partial_validators, _), randao_mixes) = tokio::task::block_in_place(|| {
+                controller.validators_and_randao_mixes_at_slot(start_slot)
+            })?
+            .ok_or(Error::StateNotFound)?
+            .value;
+
+            accessors::compute_shuffled_active_validator_indices::<P>(
+                &partial_validators,
+                &randao_mixes,
+                epoch,
+            )?
+        };
+
+        let duties = misc::slots_in_epoch::<P>(epoch)?
+            .map(|slot| {
+                attester_duties_from_shuffling::<P>(
+                    head_state.value.validators(),
+                    &shuffled,
+                    slot,
+                    &indices,
+                )
+            })
+            .flatten_ok()
+            .map_ok(|duty| (duty.validator_index, duty))
+            .collect::<Result<HashMap<_, _>>>()
+            .map_err(Error::Internal)?;
+
+        validator_indices
+            .iter()
+            .filter_map(|validator_index| duties.get(validator_index).copied())
+            .collect()
+    };
 
     Ok(EthResponse::json(response)
         .dependent_root(dependent_root)
@@ -3371,17 +4142,8 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
 
 fn current_epoch_with_clock_disparity<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
-    chain_config: &ChainConfig,
 ) -> Result<Epoch> {
-    // Fork choice enters a slot only once it handles the slot's tick, which a request sent at
-    // the epoch boundary can beat by a few milliseconds.
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-    let time = now.saturating_add(chain_config.maximum_gossip_clock_disparity);
-    let tick = Tick::at_time_in_ms::<P>(
-        chain_config,
-        u64::try_from(time.as_millis())?,
-        controller.genesis_time(),
-    )?;
+    let tick = state_id::tick_with_clock_disparity(controller)?;
 
     Ok(tick
         .epoch::<P>()
@@ -3390,13 +4152,11 @@ fn current_epoch_with_clock_disparity<P: Preset, W: Wait>(
 
 /// `POST /eth/v1/validator/duties/ptc/{epoch}`
 pub async fn validator_ptc_duties<P: Preset, W: Wait>(
-    State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
-    State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(epoch): EthPath<Epoch>,
     EthJson(validator_indices): EthJson<Vec<ValidatorIndex>>,
 ) -> Result<EthResponse<Vec<ValidatorPTCDutyResponse>>, Error> {
-    let current_epoch = current_epoch_with_clock_disparity(&controller, &chain_config)?;
+    let current_epoch = current_epoch_with_clock_disparity(&controller)?;
 
     if epoch > current_epoch.saturating_add(1) {
         return Err(Error::InvalidEpoch(anyhow!(
@@ -3436,11 +4196,7 @@ pub async fn validator_ptc_duties<P: Preset, W: Wait>(
             status,
             // `duties` responses are not supposed to contain a `finalized` field.
             finalized: _,
-        } = state_id::state(
-            &StateId::Slot(start_slot),
-            &controller,
-            &anchor_checkpoint_provider,
-        )?;
+        } = state_id::state_at_slot(start_slot, &controller)?;
 
         (state, status)
     };
@@ -3471,17 +4227,9 @@ pub async fn validator_ptc_duties<P: Preset, W: Wait>(
 pub async fn validator_proposer_duties<P: Preset, W: Wait>(
     State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
-    State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(epoch): EthPath<Epoch>,
 ) -> Result<EthResponse<Vec<ValidatorProposerDutyResponse>>, Error> {
-    get_proposer_duties(
-        chain_config,
-        controller,
-        anchor_checkpoint_provider,
-        epoch,
-        false,
-    )
-    .await
+    get_proposer_duties(chain_config, controller, epoch, false).await
 }
 
 // This endpoint is introduced to account for deterministic proposer lookahead
@@ -3490,65 +4238,137 @@ pub async fn validator_proposer_duties<P: Preset, W: Wait>(
 pub async fn validator_proposer_duties_v2<P: Preset, W: Wait>(
     State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
-    State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(epoch): EthPath<Epoch>,
 ) -> Result<EthResponse<Vec<ValidatorProposerDutyResponse>>, Error> {
-    get_proposer_duties(
-        chain_config,
-        controller,
-        anchor_checkpoint_provider,
-        epoch,
-        true,
-    )
-    .await
+    get_proposer_duties(chain_config, controller, epoch, true).await
 }
 
 async fn get_proposer_duties<P: Preset, W: Wait>(
     chain_config: Arc<ChainConfig>,
     controller: ApiController<P, W>,
-    anchor_checkpoint_provider: AnchorCheckpointProvider<P>,
     epoch: Epoch,
     post_fulu_check: bool,
 ) -> Result<EthResponse<Vec<ValidatorProposerDutyResponse>>, Error> {
+    let current_epoch = current_epoch_with_clock_disparity(&controller)?;
+
+    if epoch > current_epoch.saturating_add(1) {
+        return Err(Error::InvalidEpoch(anyhow!(
+            "epoch {epoch} is after the next epoch"
+        )));
+    }
+
     let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch);
     let head = controller.head();
 
-    let (state, status) = if start_slot >= head.value.slot() {
+    let dependent_epoch = if post_fulu_check && proposer_lookahead_applies(&chain_config, epoch) {
+        // Post-Fulu get dependent root for the previous epoch because proposer suffling is done at
+        // the last slot of epoch N - 2 with proposer lookahead. We should note that `dependent_root`
+        // itself will return block root of the last slot in epoch `epoch` - 1.
+        misc::previous_epoch(epoch)
+    } else {
+        // Pre-Fulu get dependent root for the epoch because proposer suffling is done at
+        // the last slot of epoch N - 1
+        epoch
+    };
+
+    if start_slot >= head.value.slot() {
         let block_root = controller.head().value.block_root;
-        // `state_id::state` allows only a limited range of empty slots to be processed
+        // `state_id::state_at_slot` allows only a limited range of empty slots to be processed
         let state = controller
             .preprocessed_state_for_block_production(block_root, start_slot)
             .await?;
 
-        (state, head.status)
-    } else {
+        let dependent_root = controller.dependent_root(&state, dependent_epoch)?;
+        let response =
+            proposer_duties_at_epoch(&chain_config, &state, epoch).map_err(Error::Internal)?;
+
+        return Ok(EthResponse::json(response)
+            .dependent_root(dependent_root)
+            .execution_optimistic(head.status.is_optimistic()));
+    }
+
+    let (proposers, status) = if chain_config.phase_at_epoch(epoch) >= Phase::Fulu {
         let WithStatus {
-            value: state,
+            value: proposer_lookahead,
             status,
             // `duties` responses are not supposed to contain a `finalized` field.
             finalized: _,
-        } = state_id::state(
-            &StateId::Slot(start_slot),
-            &controller,
-            &anchor_checkpoint_provider,
+        } = tokio::task::block_in_place(|| controller.proposer_lookahead_at_slot(start_slot))?
+            .ok_or(Error::StateNotFound)?;
+
+        let proposers = (&proposer_lookahead)
+            .into_iter()
+            .take(P::SlotsPerEpoch::USIZE)
+            .copied()
+            .collect_vec();
+
+        (proposers, status)
+    } else if let Some(((_, seed_mix), records)) = tokio::task::block_in_place(|| {
+        Ok::<_, AnyhowError>(
+            controller
+                .active_validators_and_seed_mix_at_epoch(epoch)?
+                .zip(controller.validator_records_at_slot(start_slot)?),
+        )
+    })? {
+        let WithStatus { status, .. } = controller
+            .status_at_slot(start_slot)?
+            .ok_or(Error::StateNotFound)?;
+
+        let proposers = accessors::compute_beacon_proposer_indices::<P>(
+            &chain_config,
+            records.active.iter().by_vals(),
+            &records.effective_balances,
+            seed_mix,
+            epoch,
         )?;
 
-        (state, status)
-    };
-
-    let dependent_root = if post_fulu_check && proposer_lookahead_applies(&chain_config, epoch) {
-        // Post-Fulu get dependent root for the previous epoch because proposer suffling is done at
-        // the last slot of epoch N - 2 with proposer lookahead. We should note that `dependent_root`
-        // itself will return block root of the last slot in epoch `epoch` - 1.
-        controller.dependent_root(&state, misc::previous_epoch(epoch))?
+        (proposers, status)
     } else {
-        // Pre-Fulu get dependent root for the epoch because proposer suffling is done at
-        // the last slot of epoch N - 1
-        controller.dependent_root(&state, epoch)?
+        let WithStatus {
+            value: ((partial_validators, effective_balances), randao_mixes),
+            status,
+            finalized: _,
+        } = tokio::task::block_in_place(|| {
+            controller.validators_and_randao_mixes_at_slot(start_slot)
+        })?
+        .ok_or(Error::StateNotFound)?;
+
+        let proposers = accessors::compute_beacon_proposer_indices::<P>(
+            &chain_config,
+            partial_validators
+                .iter()
+                .map(|validator| predicates::is_active_validator(validator, epoch)),
+            &effective_balances.iter().copied().collect_vec(),
+            accessors::compute_seed_mix::<P>(&randao_mixes, epoch)?,
+            epoch,
+        )?;
+
+        (proposers, status)
     };
 
-    let response =
-        proposer_duties_at_epoch(&chain_config, &state, epoch).map_err(Error::Internal)?;
+    let dependent_slot = misc::compute_start_slot_at_epoch::<P>(dependent_epoch).saturating_sub(1);
+
+    let dependent_root = match controller.block_root_before_or_at_slot(dependent_slot)? {
+        Some(dependent_root) => dependent_root,
+        None => {
+            let state = state_id::state_at_slot(start_slot, &controller)?.value;
+
+            controller.dependent_root(&state, dependent_epoch)?
+        }
+    };
+
+    let head_state = controller.head_state().value;
+
+    let response = misc::slots_in_epoch::<P>(epoch)?
+        .zip(proposers)
+        .map(|(slot, validator_index)| {
+            Ok(ValidatorProposerDutyResponse {
+                pubkey: *accessors::public_key(&*head_state, validator_index)?,
+                validator_index,
+                slot,
+            })
+        })
+        .collect::<Result<_>>()?;
 
     Ok(EthResponse::json(response)
         .dependent_root(dependent_root)
@@ -3570,7 +4390,6 @@ async fn get_proposer_duties<P: Preset, W: Wait>(
 pub async fn validator_sync_committee_duties<P: Preset, W: Wait>(
     State(chain_config): State<Arc<ChainConfig>>,
     State(controller): State<ApiController<P, W>>,
-    State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     EthPath(epoch): EthPath<Epoch>,
     EthJson(validator_indices): EthJson<Vec<ValidatorIndex>>,
 ) -> Result<EthResponse<Vec<ValidatorSyncDutyResponse>>, Error> {
@@ -3581,39 +4400,50 @@ pub async fn validator_sync_committee_duties<P: Preset, W: Wait>(
     let requested_period = misc::sync_committee_period::<P>(epoch);
     let head_state = controller.head_state();
 
-    let (
+    let WithStatus {
+        value: committee,
+        status,
+        // `duties` responses are not supposed to contain a `finalized` field.
+        finalized: _,
+    } = if let Some(committee) = state_sync_committee(&head_state.value, requested_period) {
         WithStatus {
-            value: state,
-            status,
-            // `duties` responses are not supposed to contain a `finalized` field.
-            finalized: _,
-        },
-        committee,
-    ) = if let Some(committee) = state_sync_committee(&head_state.value, requested_period) {
-        (head_state, committee)
+            value: committee,
+            status: head_state.status,
+            finalized: head_state.finalized,
+        }
     } else {
-        // A committee is known a period ahead, so the state at the current epoch serves the next
-        // period even while fork choice is still finishing the previous one.
-        let current_epoch = current_epoch_with_clock_disparity(&controller, &chain_config)?;
-        let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch.min(current_epoch));
+        let current_epoch = current_epoch_with_clock_disparity(&controller)?;
+        let (state_epoch, committee_epoch) = sync_committee_source::<P>(epoch, current_epoch)?;
+        let start_slot = misc::compute_start_slot_at_epoch::<P>(state_epoch);
 
-        let state = state_id::state(
-            &StateId::Slot(start_slot),
-            &controller,
-            &anchor_checkpoint_provider,
-        )?;
-
-        if let Some(committee) = state_sync_committee(&state.value, requested_period) {
-            (state, committee)
-        } else {
+        if chain_config.phase_at_slot::<P>(start_slot) < Phase::Altair {
             return Err(Error::EpochNotInSyncCommitteePeriod);
         }
+
+        let WithStatus {
+            value: (current, next),
+            status,
+            finalized,
+        } = tokio::task::block_in_place(|| controller.sync_committees_at_slot(start_slot))?
+            .ok_or(Error::StateNotFound)?;
+
+        WithStatus {
+            value: match committee_epoch {
+                SyncCommitteeEpoch::Current => current,
+                SyncCommitteeEpoch::Next => next,
+            },
+            status,
+            finalized,
+        }
     };
+
+    let state = head_state.value;
 
     let duties = validator_indices
         .into_iter()
         .map(|validator_index| {
-            let validator_pubkey = accessors::public_key(&state, validator_index)?;
+            let validator_pubkey = accessors::public_key(&state, validator_index)
+                .map_err(|_| Error::InvalidValidatorIndex(validator_index))?;
 
             let validator_sync_committee_indices = committee
                 .pubkeys
@@ -3633,7 +4463,7 @@ pub async fn validator_sync_committee_duties<P: Preset, W: Wait>(
             }))
         })
         .filter_map(Result::transpose)
-        .collect::<Result<_>>()?;
+        .collect::<Result<_, Error>>()?;
 
     Ok(EthResponse::json(duties).execution_optimistic(status.is_optimistic()))
 }
@@ -3646,13 +4476,39 @@ fn state_sync_committee<P: Preset>(
     let state_epoch = misc::compute_epoch_at_slot::<P>(state.slot());
     let state_period = misc::sync_committee_period::<P>(state_epoch);
 
-    if requested_period == state_period {
-        return Some(state.current_sync_committee().clone_arc());
-    } else if requested_period == state_period.saturating_add(1) {
-        return Some(state.next_sync_committee().clone_arc());
+    match sync_committee_epoch(requested_period, state_period)? {
+        SyncCommitteeEpoch::Current => Some(state.current_sync_committee().clone_arc()),
+        SyncCommitteeEpoch::Next => Some(state.next_sync_committee().clone_arc()),
     }
+}
 
-    None
+// A state carries the committees of its own period and the next one.
+const fn sync_committee_epoch(
+    requested_period: SyncCommitteePeriod,
+    state_period: SyncCommitteePeriod,
+) -> Option<SyncCommitteeEpoch> {
+    if requested_period == state_period {
+        Some(SyncCommitteeEpoch::Current)
+    } else if requested_period == state_period.saturating_add(1) {
+        Some(SyncCommitteeEpoch::Next)
+    } else {
+        None
+    }
+}
+
+// Used when the head state does not carry the requested period, e.g. while it still lags in the
+// previous period. The state at the current epoch then carries the next period's committee.
+fn sync_committee_source<P: Preset>(
+    requested_epoch: Epoch,
+    current_epoch: Epoch,
+) -> Result<(Epoch, SyncCommitteeEpoch), Error> {
+    let requested_period = misc::sync_committee_period::<P>(requested_epoch);
+    let state_epoch = requested_epoch.min(current_epoch);
+    let state_period = misc::sync_committee_period::<P>(state_epoch);
+
+    sync_committee_epoch(requested_period, state_period)
+        .map(|committee_epoch| (state_epoch, committee_epoch))
+        .ok_or(Error::EpochNotInSyncCommitteePeriod)
 }
 
 /// `GET /eth/v1/validator/aggregate_attestation`
@@ -3769,10 +4625,8 @@ pub async fn validator_blinded_block<P: Preset, W: Wait>(
         return Err(Error::InvalidRandaoReveal);
     }
 
-    let block_root = controller.head().value.block_root;
-    let beacon_state = controller
-        .preprocessed_state_for_block_production(block_root, slot)
-        .await?;
+    let (block_root, beacon_state) =
+        proposal_parent(&chain_config, &block_producer, &controller, slot).await?;
 
     let Ok(proposer_index) = accessors::get_beacon_proposer_index(&chain_config, &beacon_state)
     else {
@@ -3820,6 +4674,55 @@ pub async fn validator_blinded_block<P: Preset, W: Wait>(
     let version = blinded_block.phase();
 
     Ok(EthResponse::json(blinded_block).version(version))
+}
+
+// The block a proposal for `slot` builds on, with its state at `slot`.
+// That is the head, or its parent if the head is to be re-orged.
+// `BlockProducer::reorg_parent_state` decides whether a re-org can build on the parent.
+async fn proposal_parent<P: Preset, W: Wait>(
+    chain_config: &ChainConfig,
+    block_producer: &BlockProducer<P, W>,
+    controller: &ApiController<P, W>,
+    slot: Slot,
+) -> Result<(H256, Arc<BeaconState<P>>), Error> {
+    let head = controller.head().value;
+    let head_root = head.block_root;
+    let parent_root = head.parent_root();
+
+    let head_state = controller
+        .preprocessed_state_for_block_production(head_root, slot)
+        .await?;
+
+    // The head may have changed since it was read. Only its parent counts as a re-org.
+    if controller.proposer_head(slot) != parent_root {
+        return Ok((head_root, head_state));
+    }
+
+    // A failure here is left to the endpoint, which computes the proposer of the state it builds on.
+    let Ok(proposer_index) = accessors::get_beacon_proposer_index(chain_config, &head_state) else {
+        return Ok((head_root, head_state));
+    };
+
+    match block_producer
+        .reorg_parent_state(parent_root, slot, proposer_index)
+        .await
+    {
+        Ok(parent_state) => {
+            info_with_peers!(
+                "re-orging head {head_root:?} by building on {parent_root:?} at slot {slot}",
+            );
+
+            Ok((parent_root, parent_state))
+        }
+        Err(error) => {
+            warn_with_peers!(
+                "building on head {head_root:?} instead of re-orging it \
+                 by building on {parent_root:?} at slot {slot}: {error:?}",
+            );
+
+            Ok((head_root, head_state))
+        }
+    }
 }
 
 // Refuses a block that extends a payload the execution engine has not validated.
@@ -3881,10 +4784,8 @@ pub async fn validator_block<P: Preset, W: Wait>(
         return Err(Error::InvalidRandaoReveal);
     }
 
-    let block_root = controller.head().value.block_root;
-    let beacon_state = controller
-        .preprocessed_state_for_block_production(block_root, slot)
-        .await?;
+    let (block_root, beacon_state) =
+        proposal_parent(&chain_config, &block_producer, &controller, slot).await?;
     let proposer_index = accessors::get_beacon_proposer_index(&chain_config, &beacon_state)?;
 
     let block_build_context = block_producer.new_build_context(
@@ -3936,10 +4837,8 @@ pub async fn validator_block_v3<P: Preset, W: Wait>(
         return Err(Error::InvalidRandaoReveal);
     }
 
-    let block_root = controller.head().value.block_root;
-    let beacon_state = controller
-        .preprocessed_state_for_block_production(block_root, slot)
-        .await?;
+    let (block_root, beacon_state) =
+        proposal_parent(&chain_config, &block_producer, &controller, slot).await?;
 
     if beacon_state.is_post_gloas() {
         return Err(Error::StatePostGloas);
@@ -4052,10 +4951,8 @@ pub async fn validator_block_v4<P: Preset, W: Wait>(
         return Err(Error::InvalidRandaoReveal);
     }
 
-    let head_block_root = controller.head().value.block_root;
-    let beacon_state = controller
-        .preprocessed_state_for_block_production(head_block_root, slot)
-        .await?;
+    let (head_block_root, beacon_state) =
+        proposal_parent(&chain_config, &block_producer, &controller, slot).await?;
 
     if !beacon_state.is_post_gloas() {
         return Err(Error::StatePreGloas);
@@ -4235,7 +5132,7 @@ pub async fn validator_attestation_data<P: Preset, W: Wait>(
     // A late block cannot change the attested block of a past slot.
     // Late blocks are only counted for the current slot.
     let should_wait_for_late_block = slot >= controller.slot()
-        && !validator_config.disable_wait_for_late_blocks
+        && validator_config.attesting_waits_for_late_blocks::<P>(slot)
         && controller.has_current_slot_blocks_in_processing();
 
     if is_optimistic || should_wait_for_late_block {
@@ -4366,7 +5263,6 @@ pub async fn validator_attestation_data<P: Preset, W: Wait>(
 )]
 pub async fn validator_subscribe_to_beacon_committee<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
-    State(anchor_checkpoint_provider): State<AnchorCheckpointProvider<P>>,
     State(subnet_service_tx): State<UnboundedSender<ToSubnetService>>,
     EthJson(subscriptions): EthJson<Vec<BeaconCommitteeSubscription>>,
 ) -> Result<(), Error> {
@@ -4386,11 +5282,7 @@ pub async fn validator_subscribe_to_beacon_committee<P: Preset, W: Wait>(
             Ok(relative_epoch) => (current_state.clone_arc(), relative_epoch),
             Err(_) => {
                 let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch);
-                let state_with_status = state_id::state(
-                    &StateId::Slot(start_slot),
-                    &controller,
-                    &anchor_checkpoint_provider,
-                )?;
+                let state_with_status = state_id::state_at_slot(start_slot, &controller)?;
 
                 (state_with_status.value, RelativeEpoch::Current)
             }
@@ -4926,6 +5818,56 @@ pub async fn validator_sync_committee_selections() -> Error {
     Error::EndpointNotImplemented
 }
 
+#[expect(clippy::type_complexity)]
+fn validators_and_balances<P: Preset, W: Wait>(
+    state_id: &StateId,
+    controller: &ApiController<P, W>,
+    anchor_checkpoint_provider: &AnchorCheckpointProvider<P>,
+) -> Result<WithStatus<(Slot, RawValidatorList, Box<dyn SszListMut<Gwei>>)>, Error> {
+    let (slot, response) = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(state_id, controller, anchor_checkpoint_provider)?;
+
+            let slot = state.value.slot();
+
+            let response = state.map(|state| {
+                let (pubkeys, effective_balances, partial_validators) =
+                    state.validators().columns();
+
+                let validators = RawValidatorList::from_columns(
+                    pubkeys.clone(),
+                    effective_balances.clone(),
+                    partial_validators.clone(),
+                );
+
+                (validators, state.balances().clone_boxed_mut())
+            });
+
+            (slot, Some(response))
+        }
+        StateId::Slot(slot) => (
+            *slot,
+            tokio::task::block_in_place(|| controller.validators_and_balances_at_slot(*slot))?,
+        ),
+        StateId::Root(state_root) => {
+            let slot = tokio::task::block_in_place(|| {
+                controller.slot_by_state_root_blocking(*state_root)
+            })?
+            .ok_or(Error::StateNotFound)?
+            .value;
+
+            (
+                slot,
+                tokio::task::block_in_place(|| controller.validators_and_balances_at_slot(slot))?,
+            )
+        }
+    };
+
+    Ok(response
+        .ok_or(Error::StateNotFound)?
+        .map(|(validators, balances)| (slot, validators, balances)))
+}
+
 fn state_validators<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
     anchor_checkpoint_provider: &AnchorCheckpointProvider<P>,
@@ -4933,57 +5875,48 @@ fn state_validators<P: Preset, W: Wait>(
     ids_and_statuses: &impl ValidatorIdsAndStatuses,
 ) -> Result<EthResponse<Vec<StateValidatorResponse>>, Error> {
     let WithStatus {
-        value: state,
+        value: (slot, validators, balances),
         status,
         finalized,
-    } = state_id::state(&state_id, controller, anchor_checkpoint_provider)?;
+    } = validators_and_balances(&state_id, controller, anchor_checkpoint_provider)?;
 
-    let ids = ids_and_statuses
-        .ids()
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
-
+    let epoch = misc::compute_epoch_at_slot::<P>(slot);
     let statuses = ids_and_statuses.statuses();
 
-    let validators = izip!(
-        0..,
-        state.validators().iter(),
-        state.balances().into_iter().copied(),
-    )
-    .filter(|(index, validator, _)| {
-        if !ids.is_empty() {
-            let validator_index = ValidatorId::ValidatorIndex(*index);
-            let validator_pubkey = ValidatorId::PublicKey(validator.pubkey);
+    let response = |index, validator: Validator, balance| {
+        let validator_status = ValidatorStatus::new(&validator, epoch);
 
-            let allowed_by_id = ids.contains(&validator_index) || ids.contains(&validator_pubkey);
-
-            if !allowed_by_id {
-                return false;
-            }
-        }
-
-        if !statuses.is_empty() {
-            let validator_status = ValidatorStatus::new(validator, &state);
-
-            let allowed_by_status = statuses
+        let allowed_by_status = statuses.is_empty()
+            || statuses
                 .iter()
                 .any(|status| status.matches(validator_status));
 
-            if !allowed_by_status {
-                return false;
-            }
-        }
+        allowed_by_status.then_some(StateValidatorResponse {
+            index,
+            balance,
+            status: validator_status,
+            validator,
+        })
+    };
 
-        true
-    })
-    .map(|(index, validator, balance)| StateValidatorResponse {
-        index,
-        balance,
-        status: ValidatorStatus::new(&validator, &state),
-        validator: validator.clone(),
-    })
-    .collect();
+    let validators = if ids_and_statuses.ids().is_empty() {
+        izip!(0.., &validators, balances.iter().copied())
+            .filter_map(|(index, validator, balance)| response(index, validator, balance))
+            .collect()
+    } else {
+        ids_and_statuses
+            .ids()
+            .iter()
+            .filter_map(|validator_id| validator_id.validator_index(validators.pubkeys()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|index| {
+                let validator = validators.get(index).ok()?;
+                let balance = balances.get(index).copied().ok()?;
+                response(index, validator, balance)
+            })
+            .collect()
+    };
 
     Ok(EthResponse::json(validators)
         .execution_optimistic(status.is_optimistic())
@@ -4996,13 +5929,44 @@ fn state_builders<P: Preset, W: Wait>(
     state_id: StateId,
     ids_and_statuses: &BuilderIdsAndStatusesBody,
 ) -> Result<EthResponse<Vec<StateBuilderResponse>>, Error> {
+    let response = match state_id {
+        StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => {
+            let state = state_id::state(&state_id, controller, anchor_checkpoint_provider)?;
+
+            let gloas = state.value.post_gloas().ok_or(Error::StatePreGloas)?;
+
+            Some(WithStatus {
+                value: (gloas.builders().clone(), gloas.finalized_checkpoint().epoch),
+                status: state.status,
+                finalized: state.finalized,
+            })
+        }
+        StateId::Slot(slot) => {
+            if controller.chain_config().phase_at_slot::<P>(slot) < Phase::Gloas {
+                return Err(Error::StatePreGloas);
+            }
+
+            tokio::task::block_in_place(|| controller.builders_and_finalized_epoch_at_slot(slot))?
+        }
+        StateId::Root(state_root) => {
+            let slot =
+                tokio::task::block_in_place(|| controller.slot_by_state_root_blocking(state_root))?
+                    .ok_or(Error::StateNotFound)?
+                    .value;
+
+            if controller.chain_config().phase_at_slot::<P>(slot) < Phase::Gloas {
+                return Err(Error::StatePreGloas);
+            }
+
+            tokio::task::block_in_place(|| controller.builders_and_finalized_epoch_at_slot(slot))?
+        }
+    };
+
     let WithStatus {
-        value: state,
+        value: (builders, finalized_epoch),
         status,
         finalized,
-    } = state_id::state(&state_id, controller, anchor_checkpoint_provider)?;
-
-    let post_gloas_state = state.post_gloas().ok_or(Error::StatePreGloas)?;
+    } = response.ok_or(Error::StateNotFound)?;
 
     let ids = ids_and_statuses
         .ids()
@@ -5012,7 +5976,7 @@ fn state_builders<P: Preset, W: Wait>(
 
     let statuses = ids_and_statuses.statuses();
 
-    let builders = izip!(0.., post_gloas_state.builders())
+    let builders = izip!(0.., &builders)
         .filter(|(index, builder)| {
             if !ids.is_empty() {
                 let builder_index = BuilderId::BuilderIndex(*index);
@@ -5026,7 +5990,7 @@ fn state_builders<P: Preset, W: Wait>(
             }
 
             if !statuses.is_empty() {
-                let builder_status = BuilderStatus::new(builder, &state);
+                let builder_status = BuilderStatus::new(builder, finalized_epoch);
 
                 let allowed_by_status = statuses.iter().any(|status| status == &builder_status);
 
@@ -5039,7 +6003,7 @@ fn state_builders<P: Preset, W: Wait>(
         })
         .map(|(index, builder)| StateBuilderResponse {
             index,
-            status: BuilderStatus::new(builder, &state),
+            status: BuilderStatus::new(builder, finalized_epoch),
             builder: builder.clone(),
         })
         .collect();
@@ -6352,6 +7316,26 @@ mod tests {
     use types::{phase0::containers::Attestation as Phase0Attestation, preset::Mainnet};
 
     use super::*;
+
+    // Mainnet: 256 epochs per period.
+    #[test]
+    fn sync_committee_duties_are_taken_from_the_committees_of_the_requested_period() {
+        let source = |requested_epoch, current_epoch| {
+            sync_committee_source::<Mainnet>(requested_epoch, current_epoch).ok()
+        };
+
+        assert_eq!(source(100, 300), Some((100, SyncCommitteeEpoch::Current)));
+        assert_eq!(source(300, 300), Some((300, SyncCommitteeEpoch::Current)));
+        assert_eq!(source(400, 300), Some((300, SyncCommitteeEpoch::Current)));
+
+        // The head state lags in the previous period, so the next one is two periods ahead of it.
+        assert_eq!(source(512, 256), Some((256, SyncCommitteeEpoch::Next)));
+        assert_eq!(source(600, 300), Some((300, SyncCommitteeEpoch::Next)));
+
+        // Committees further ahead are not known yet.
+        assert_eq!(source(768, 256), None);
+        assert_eq!(source(768, 511), None);
+    }
 
     // `produceBlockV4` takes the boost factor in the body, not the query.
     #[tokio::test]

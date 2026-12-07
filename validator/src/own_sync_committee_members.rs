@@ -9,6 +9,7 @@ use itertools::Itertools as _;
 use p2p::SyncCommitteeSubscription;
 use scc::HashMap as SccHashMap;
 use std_ext::ArcExt as _;
+use tokio::sync::{Mutex, MutexGuard};
 use typenum::Unsigned as _;
 use types::{
     altair::consts::SyncCommitteeSubnetCount,
@@ -25,11 +26,17 @@ use crate::{
     },
 };
 
+/// Spare epochs to retry a failed next period fetch before its subscriptions may be due.
+const NEXT_PERIOD_FETCH_MARGIN: u64 = 2;
+
 /// Sync committee members of the periods in flight.
 pub struct OwnSyncCommitteeMembers {
     periods: SccHashMap<u64, PeriodDuties>,
-    /// The epoch subscriptions were last sent in; resent each epoch for restarted nodes.
-    subscriptions_sent_at: AtomicU64,
+    /// The first epoch subscriptions are still due in. Only moves forward, so late tasks don't
+    /// resend them.
+    subscriptions_due_from: AtomicU64,
+    /// Held while a prefetch task runs, so slow ones started every slot don't overlap.
+    prefetching: Mutex<()>,
 }
 
 /// One period's answer from one duties fetch.
@@ -46,7 +53,8 @@ impl OwnSyncCommitteeMembers {
     pub fn new() -> Self {
         Self {
             periods: SccHashMap::new(),
-            subscriptions_sent_at: AtomicU64::new(u64::MAX),
+            subscriptions_due_from: AtomicU64::new(0),
+            prefetching: Mutex::new(()),
         }
     }
 
@@ -177,7 +185,7 @@ impl OwnSyncCommitteeMembers {
         current_epoch: Epoch,
     ) -> Option<Vec<SyncCommitteeSubscription>> {
         // Sent every epoch, so that a restarted or newly reachable node still learns them.
-        if self.subscriptions_sent_at.load(Ordering::Relaxed) == current_epoch {
+        if current_epoch < self.subscriptions_due_from.load(Ordering::Relaxed) {
             return None;
         }
 
@@ -216,15 +224,31 @@ impl OwnSyncCommitteeMembers {
     }
 
     pub fn mark_subscriptions_sent(&self, current_epoch: Epoch) {
-        self.subscriptions_sent_at
-            .store(current_epoch, Ordering::Relaxed);
+        self.subscriptions_due_from
+            .fetch_max(current_epoch.saturating_add(1), Ordering::Relaxed);
     }
 
     #[must_use]
-    pub fn periods_to_prefetch<P: Preset>(current_epoch: Epoch) -> [u64; 2] {
-        let current_period = misc::sync_committee_period::<P>(current_epoch);
+    pub fn start_prefetch(&self) -> Option<MutexGuard<'_, ()>> {
+        self.prefetching.try_lock().ok()
+    }
 
-        [current_period, current_period.saturating_add(1)]
+    // A node's head may still lag in the previous period at the start of a period and answer for
+    // the next one wrongly, so the next period is fetched from halfway through, or earlier when
+    // that leaves less than `NEXT_PERIOD_FETCH_MARGIN` epochs before its subscriptions may be due.
+    pub fn periods_to_prefetch<P: Preset>(current_epoch: Epoch) -> impl Iterator<Item = u64> {
+        let current_period = misc::sync_committee_period::<P>(current_epoch);
+        let epochs_per_period = P::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
+        let halfway = epochs_per_period.get() / 2;
+        let before_subscriptions = epochs_per_period
+            .get()
+            .saturating_sub(SyncCommitteeSubnetCount::U64)
+            .saturating_sub(NEXT_PERIOD_FETCH_MARGIN);
+        let next_period_due =
+            current_epoch % epochs_per_period >= halfway.min(before_subscriptions);
+
+        core::iter::once(current_period)
+            .chain(next_period_due.then(|| current_period.saturating_add(1)))
     }
 
     pub async fn prune<P: Preset>(&self, current_epoch: Epoch) {
@@ -250,7 +274,7 @@ fn period_at_slot<P: Preset>(slot: Slot) -> u64 {
 #[cfg(test)]
 mod tests {
     use bls::PublicKeyBytes;
-    use types::preset::Minimal;
+    use types::preset::{Mainnet, Minimal};
 
     use super::*;
 
@@ -264,16 +288,45 @@ mod tests {
     }
 
     #[test]
-    fn prefetching_covers_the_current_period_and_the_next() {
-        assert_eq!(
-            OwnSyncCommitteeMembers::periods_to_prefetch::<Minimal>(0),
-            [0, 1],
-        );
+    fn prefetching_covers_the_next_period_before_its_subscriptions_may_be_due() {
+        // Minimal: 8 epochs per period and 4 subnets, so subscriptions may be due from epoch 4.
+        let periods =
+            |epoch| OwnSyncCommitteeMembers::periods_to_prefetch::<Minimal>(epoch).collect_vec();
 
-        assert_eq!(
-            OwnSyncCommitteeMembers::periods_to_prefetch::<Minimal>(8),
-            [1, 2],
-        );
+        assert_eq!(periods(0), [0]);
+        assert_eq!(periods(1), [0]);
+        assert_eq!(periods(2), [0, 1]);
+        assert_eq!(periods(7), [0, 1]);
+        assert_eq!(periods(8), [1]);
+        assert_eq!(periods(9), [1]);
+        assert_eq!(periods(10), [1, 2]);
+    }
+
+    #[test]
+    fn prefetching_covers_the_next_period_from_halfway_through_a_long_one() {
+        // Mainnet: 256 epochs per period.
+        let periods =
+            |epoch| OwnSyncCommitteeMembers::periods_to_prefetch::<Mainnet>(epoch).collect_vec();
+
+        assert_eq!(periods(127), [0]);
+        assert_eq!(periods(128), [0, 1]);
+        assert_eq!(periods(255), [0, 1]);
+        assert_eq!(periods(256), [1]);
+    }
+
+    #[test]
+    fn one_prefetch_runs_at_a_time() {
+        let members = OwnSyncCommitteeMembers::new();
+
+        let guard = members.start_prefetch();
+
+        assert!(guard.is_some());
+        assert!(members.start_prefetch().is_none());
+        assert!(members.start_prefetch().is_none());
+
+        drop(guard);
+
+        assert!(members.start_prefetch().is_some());
     }
 
     fn subscription(
@@ -319,6 +372,22 @@ mod tests {
         assert!(members.subscriptions_to_send::<Minimal>(3).await.is_some());
         assert!(members.subscriptions_to_send::<Minimal>(4).await.is_none());
         assert!(members.subscriptions_to_send::<Minimal>(7).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn subscriptions_are_not_resent_for_an_epoch_before_the_last_sent_one() {
+        let members = OwnSyncCommitteeMembers::new();
+
+        cache_period(&members, 0, [(0, subscription(0, 8))]).await;
+
+        assert!(members.subscriptions_to_send::<Minimal>(0).await.is_some());
+
+        members.mark_subscriptions_sent(2);
+        members.mark_subscriptions_sent(1);
+
+        assert!(members.subscriptions_to_send::<Minimal>(1).await.is_none());
+        assert!(members.subscriptions_to_send::<Minimal>(2).await.is_none());
+        assert!(members.subscriptions_to_send::<Minimal>(3).await.is_some());
     }
 
     // A subscription is held back until the epoch drawn for it.

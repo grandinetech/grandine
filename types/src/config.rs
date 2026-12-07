@@ -206,6 +206,8 @@ pub struct Config {
     pub max_request_blob_sidecars_fulu: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub max_request_payloads: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub min_transaction_gas: NonZeroU64,
     pub blob_schedule: Vec<BlobScheduleEntry>,
     pub gas_limit_schedule: Vec<GasLimitScheduleEntry>,
 
@@ -348,6 +350,7 @@ impl Default for Config {
             blob_sidecar_subnet_count_electra: nonzero!(9_u64),
             max_request_blob_sidecars_fulu: 1536,
             max_request_payloads: 128,
+            min_transaction_gas: nonzero!(4096_u64),
             blob_schedule: vec![],
             gas_limit_schedule: vec![],
 
@@ -786,7 +789,7 @@ impl Config {
         }
     }
 
-    /// [Hoodi configuration](https://github.com/eth-clients/hoodi/blob/21a110a60e6558a2ba7c819fa4b80029d49ab205/metadata/config.yaml)
+    /// [Hoodi configuration](https://github.com/eth-clients/hoodi/blob/615af5e5c734f1515f1ee1b9f935220bb2601b50/metadata/config.yaml)
     #[must_use]
     pub fn hoodi() -> Self {
         Self {
@@ -811,6 +814,8 @@ impl Config {
             electra_fork_version: H32(hex!("60000910")),
             fulu_fork_epoch: 50_688,
             fulu_fork_version: H32(hex!("70000910")),
+            gloas_fork_epoch: 143_616,
+            gloas_fork_version: H32(hex!("80000910")),
 
             // Time parameters
             seconds_per_eth1_block: 12,
@@ -835,6 +840,10 @@ impl Config {
                     max_blobs_per_block: 21,
                 },
             ],
+            gas_limit_schedule: vec![GasLimitScheduleEntry {
+                epoch: 143_616,
+                gas_limit: 200_000_000,
+            }],
 
             // Transition
             terminal_total_difficulty: Difficulty::ZERO,
@@ -1080,14 +1089,15 @@ impl Config {
         }
     }
 
-    /// <https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.0/specs/phase0/fork-choice.md#get_slot_component_duration_ms>
+    /// <https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md#get_slot_component_duration_ms>
     #[must_use]
     pub fn slot_component_duration(&self, bps: u64) -> Duration {
-        // Rounds down to whole milliseconds, like the spec.
+        // Rounds to the nearest whole millisecond, like the spec.
         let millis = self
             .slot_duration_ms
             .as_millis()
             .saturating_mul(bps.into())
+            .saturating_add((BASIS_POINTS / 2).into())
             .checked_div(BASIS_POINTS.into())
             .and_then(|millis| millis.try_into().ok())
             .unwrap_or(u64::MAX);
@@ -1652,7 +1662,10 @@ mod tests {
 
     // A custom config's slot duration or bps saturates the duration rather than panicking.
     #[test_case(Duration::from_secs(12), 2_500 => Duration::from_secs(3))]
-    #[test_case(Duration::from_secs(12), 3_333 => Duration::from_millis(3_999); "rounds down to whole milliseconds")]
+    #[test_case(Duration::from_secs(12), 3_333 => Duration::from_millis(4_000); "rounds up to the nearest millisecond")]
+    #[test_case(Duration::from_secs(12), 6_667 => Duration::from_millis(8_000); "rounds 8000.4 down to the nearest millisecond")]
+    #[test_case(Duration::from_millis(1), 4_999 => Duration::ZERO; "rounds 0.4999 down")]
+    #[test_case(Duration::from_millis(1), 5_000 => Duration::from_millis(1); "rounds half up")]
     #[test_case(Duration::MAX, BASIS_POINTS => Duration::from_millis(u64::MAX))]
     #[test_case(Duration::from_secs(12), u64::MAX => Duration::from_millis(u64::MAX))]
     fn slot_component_duration_scales_and_saturates(

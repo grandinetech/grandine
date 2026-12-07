@@ -6,7 +6,10 @@ use bls::{SignatureBytes, traits::SignatureBytes as _};
 use ssz::SszListMut as _;
 use types::{
     config::Config,
-    electra::{consts::COMPOUNDING_WITHDRAWAL_PREFIX, containers::PendingDeposit},
+    electra::{
+        consts::COMPOUNDING_WITHDRAWAL_PREFIX,
+        containers::{PendingConsolidation, PendingDeposit},
+    },
     gloas::primitives::BuilderIndex,
     phase0::{
         consts::{FAR_FUTURE_EPOCH, GENESIS_SLOT},
@@ -252,6 +255,36 @@ pub fn compute_consolidation_epoch_and_update_churn<P: Preset>(
     *state.earliest_consolidation_epoch_mut() = earliest_consolidation_epoch;
 
     Ok(state.earliest_consolidation_epoch())
+}
+
+/// [`initiate_validator_consolidation`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/electra/beacon-chain.md#new-initiate_validator_consolidation)
+///
+/// > Initiate the consolidation of the validator with index ``source_index`` into
+/// > the validator with index ``target_index``.
+pub fn initiate_validator_consolidation<P: Preset>(
+    config: &Config,
+    state: &mut impl PostElectraBeaconState<P>,
+    source_index: ValidatorIndex,
+    target_index: ValidatorIndex,
+) -> Result<()> {
+    let source_effective_balance = state.validators().effective_balance(source_index)?;
+    let exit_epoch =
+        compute_consolidation_epoch_and_update_churn(config, state, source_effective_balance)?;
+
+    let source_validator = state.validators_mut().partial_validator_mut(source_index)?;
+
+    source_validator.exit_epoch = exit_epoch;
+    source_validator.withdrawable_epoch =
+        exit_epoch.try_add(config.min_validator_withdrawability_delay)?;
+
+    state
+        .pending_consolidations_mut()
+        .push(PendingConsolidation {
+            source_index,
+            target_index,
+        })?;
+
+    Ok(())
 }
 
 #[cfg(test)]

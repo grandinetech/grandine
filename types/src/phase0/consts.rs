@@ -18,6 +18,7 @@ pub const DOMAIN_RANDAO: DomainType = H32(hex!("02000000"));
 pub const DOMAIN_SELECTION_PROOF: DomainType = H32(hex!("05000000"));
 pub const DOMAIN_VOLUNTARY_EXIT: DomainType = H32(hex!("04000000"));
 pub const ETH1_ADDRESS_WITHDRAWAL_PREFIX: &[u8] = &hex!("01");
+pub const ETH_TO_GWEI: u64 = 1_000_000_000;
 pub const FAR_FUTURE_EPOCH: Epoch = Epoch::MAX;
 pub const GENESIS_EPOCH: Epoch = 0;
 pub const GENESIS_SLOT: Slot = 0;

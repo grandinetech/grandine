@@ -11,8 +11,11 @@
 #![expect(clippy::similar_names)]
 #![expect(clippy::too_many_lines)]
 
+use core::time::Duration;
 use std::sync::Arc;
 
+use bls::SignatureBytes;
+use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
 #[cfg(feature = "eth2-cache")]
@@ -22,7 +25,7 @@ use helper_functions::{accessors, misc};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::{ContiguousList, ProgressiveList};
+use ssz::{BitVector, ContiguousList, ProgressiveList};
 #[cfg(feature = "eth2-cache")]
 use std_ext::ArcExt as _;
 #[cfg(feature = "eth2-cache")]
@@ -31,6 +34,10 @@ use types::{
     combined::{Attestation, DataColumnSidecar},
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
+    electra::containers::{
+        AggregateAndProof as ElectraAggregateAndProof, Attestation as ElectraAttestation,
+        SignedAggregateAndProof as ElectraSignedAggregateAndProof,
+    },
     fulu::containers::{DataColumnIdentifier, DataColumnSidecar as FuluDataColumnSidecar},
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
@@ -49,12 +56,12 @@ use types::{
     traits::{BeaconState as _, SignedBeaconBlock as _},
 };
 
-use fork_choice_store::PayloadPresence;
+use fork_choice_store::{PayloadPresence, StoreConfig};
 
 use crate::{
     helpers::{Context, Status, epoch_at_slot, is_at_start_of_epoch, start_of_epoch},
     messages::P2pMessage,
-    misc::MutatorIgnoreReason,
+    misc::{MutatorIgnoreReason, MutatorRejectionReason},
     storage::StoredBlock,
 };
 
@@ -646,6 +653,290 @@ fn finalizes_and_prunes_many_segments_correctly() {
         unfinalized_block_count_in_fork: 3,
         unfinalized_block_count_total: 3,
     });
+}
+
+// States in empty slots are not produced by any block, so no block records their state roots.
+// They should still be found by state root after they are archived.
+//
+// ```text
+// | epoch 0| epoch 1| epoch 2| epoch 3| epoch 4|   ...  |epoch 11|
+// |--□--□--|--------|□------▣|-------▣|□-------|--------|□-------|
+// |  1  2  |        |3      4|       5|6       |        |7       |
+// ```
+//
+// Block 6 finalizes block 3 and causes everything before it to be archived.
+// Block 7 moves the head far enough that its state no longer holds the roots of archived slots,
+// so they have to be found in storage. It no longer holds the roots of slots right after the anchor
+// either, so they have to be found in the state of block 5.
+#[test]
+fn finds_archived_states_in_empty_slots_by_state_root() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 5, H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, start_of_epoch(2), H256::default());
+    let (block_4, state_4) = context.block_justifying_current_epoch(&state_3, 2, H256::default());
+    let (block_5, state_5) = context.block_justifying_current_epoch(&state_4, 3, H256::default());
+    let (block_6, state_6) = context.empty_block(&state_5, start_of_epoch(4), H256::default());
+    let (block_7, _) = context.empty_block(&state_6, start_of_epoch(11), H256::default());
+
+    context.on_slot(start_of_epoch(11));
+
+    for block in [
+        &block_1, &block_2, &block_3, &block_4, &block_5, &block_6, &block_7,
+    ] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(2);
+
+    assert_eq!(
+        context.anchor_block().message().hash_tree_root(),
+        block_3.message().hash_tree_root(),
+    );
+
+    for slot in GENESIS_SLOT..=start_of_epoch(11) {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// Unfinalized states in empty slots are not in storage.
+// They should be found by state root in the state of the head.
+//
+// ```text
+// | epoch 0|
+// |--□--□--|
+// |  1  2  |
+// ```
+#[test]
+fn finds_unfinalized_states_in_empty_slots_by_state_root() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 5, H256::default());
+
+    context.on_slot(5);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+
+    for slot in GENESIS_SLOT..=5 {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// States in empty slots after the head block are not in its state either.
+// They should be found in the head state advanced to the current slot.
+//
+// ```text
+// | epoch 0| epoch 1|
+// |--□--□--|------  |
+// |  1  2  |      ^ current slot
+// ```
+#[test]
+fn finds_states_in_empty_slots_after_the_head_by_state_root() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 5, H256::default());
+
+    context.on_slot(5);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_slot(start_of_epoch(1) + 5);
+
+    for slot in GENESIS_SLOT..=start_of_epoch(1) + 5 {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// The head state is not advanced to look up state roots if it is more than `max_empty_slots`
+// (32 in tests) slots behind the current slot, like when the node is syncing. States in empty
+// slots after the head should then not be found by state root, but states up to the head should,
+// and unknown state roots should not be found rather than cause errors.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  |epoch 12|
+// |--□--□--|--------|--------|^-------|
+// |  1  2  |        |        |current slot
+// ```
+#[test]
+fn finds_states_in_empty_slots_by_state_root_with_head_far_behind() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 5, H256::default());
+
+    context.on_slot(5);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_slot(start_of_epoch(12));
+
+    for slot in GENESIS_SLOT..=5 {
+        context.assert_state_found_by_state_root(slot);
+    }
+
+    context.assert_state_in_slot_not_found_by_state_root(6);
+    context.assert_state_not_found_by_state_root(H256::repeat_byte(0xff));
+}
+
+// Without finality, unfinalized states in empty slots older than `SLOTS_PER_HISTORICAL_ROOT`
+// (64 in the minimal preset) slots before the head are not in its state either.
+// They should be found in states of older blocks.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  | epoch 7| epoch 8|   ...  |epoch 12|   ...  |epoch 18|
+// |--□-----|--------|--------|----□---|--------|--------|----□---|--------|------□-|
+// |  1     |        |        |    2   |        |        |    3   |        |      4 |
+// ```
+#[test]
+fn finds_unfinalized_states_in_empty_slots_by_state_root_past_the_head_state() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 60, H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, 100, H256::default());
+    let (block_4, _) = context.empty_block(&state_3, 150, H256::default());
+
+    context.on_slot(150);
+
+    for block in [&block_1, &block_2, &block_3, &block_4] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+
+    for slot in GENESIS_SLOT..=150 {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// Without finality, a gap longer than `SLOTS_PER_HISTORICAL_ROOT` (64 in the minimal preset) slots
+// loses the roots of its earliest empty slots. States in empty slots before the gap should still
+// be found in the state of the block right before it.
+//
+// ```text
+// | epoch 0| epoch 1| epoch 2| epoch 3|   ...  |epoch 25|
+// |--□-----|--------|--------|------□-|--------|□-------|
+// |  1     |        |        |      2 |        |3       |
+// ```
+#[test]
+fn finds_unfinalized_states_in_empty_slots_by_state_root_before_long_gaps() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 30, H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, start_of_epoch(25), H256::default());
+
+    context.on_slot(start_of_epoch(25));
+
+    for block in [&block_1, &block_2, &block_3] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+
+    // States in the gap cannot be computed by slot either.
+    for slot in (GENESIS_SLOT..=30).chain([start_of_epoch(25)]) {
+        context.assert_state_found_by_state_root(slot);
+    }
+
+    // The state of block 3 holds the roots of the last 64 slots of the gap, but states that far
+    // after block 2 cannot be computed. They should not be found rather than cause errors.
+    for slot in start_of_epoch(17)..start_of_epoch(25) {
+        let state_root = accessors::get_state_root_at_slot(&*state_3, slot)
+            .expect("state of block 3 should hold the roots of the 64 slots before it");
+
+        context.assert_state_not_found_by_state_root(state_root);
+    }
+}
+
+// The archived batch spans more than `SLOTS_PER_HISTORICAL_ROOT` (64 in the minimal preset) slots.
+// The head state (block 6) no longer holds the state roots of the earliest empty slots,
+// so they have to be taken from the state of block 2.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  | epoch 5|   ...  |epoch 10|epoch 11|epoch 12|
+// |-□------|--------|--------|□-------|--------|□------▣|-------▣|□-------|
+// | 1      |        |        |2       |        |3      4|       5|6       |
+// ```
+//
+// Block 6 finalizes block 3 and causes everything before it to be archived.
+#[test]
+fn finds_archived_states_in_empty_slots_by_state_root_across_long_batches() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, start_of_epoch(5), H256::default());
+    let (block_3, state_3) = context.empty_block(&state_2, start_of_epoch(10), H256::default());
+    let (block_4, state_4) = context.block_justifying_current_epoch(&state_3, 10, H256::default());
+    let (block_5, state_5) = context.block_justifying_current_epoch(&state_4, 11, H256::default());
+    let (block_6, _) = context.empty_block(&state_5, start_of_epoch(12), H256::default());
+
+    context.on_slot(start_of_epoch(12));
+
+    for block in [&block_1, &block_2, &block_3, &block_4, &block_5, &block_6] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(10);
+
+    assert_eq!(
+        context.anchor_block().message().hash_tree_root(),
+        block_3.message().hash_tree_root(),
+    );
+
+    for slot in GENESIS_SLOT..start_of_epoch(10) {
+        context.assert_state_found_by_state_root(slot);
+    }
+}
+
+// The archived gap between blocks 1 and 2 is longer than `SLOTS_PER_HISTORICAL_ROOT`
+// (64 in the minimal preset), so no later state holds the roots of its earliest empty slots.
+// They have to be computed by advancing the state of block 1 through the gap.
+//
+// ```text
+// | epoch 0| epoch 1|   ...  |epoch 10|epoch 11|epoch 12|
+// |-□------|--------|--------|□------▣|-------▣|□-------|
+// | 1      |        |        |2      3|       4|5       |
+// ```
+//
+// Block 5 finalizes block 2 and causes everything before it to be archived.
+#[test]
+fn finds_archived_states_in_empty_slots_by_state_root_after_long_gaps() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, start_of_epoch(10), H256::default());
+    let (block_3, state_3) = context.block_justifying_current_epoch(&state_2, 10, H256::default());
+    let (block_4, state_4) = context.block_justifying_current_epoch(&state_3, 11, H256::default());
+    let (block_5, _) = context.empty_block(&state_4, start_of_epoch(12), H256::default());
+
+    context.on_slot(start_of_epoch(12));
+
+    for block in [&block_1, &block_2, &block_3, &block_4, &block_5] {
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_finalized_epoch(10);
+
+    assert_eq!(
+        context.anchor_block().message().hash_tree_root(),
+        block_2.message().hash_tree_root(),
+    );
+
+    for slot in GENESIS_SLOT..start_of_epoch(10) {
+        context.assert_state_found_by_state_root(slot);
+    }
 }
 
 // This covers a bug we found in `Store::unload_old_states` while implementing in-memory mode.
@@ -2256,6 +2547,88 @@ fn forkchoice_updated_invalid_verdict_invalidates_payloads_after_latest_valid_ha
     context.assert_head(1, block_1.message().hash_tree_root());
 }
 
+// A second identical update would only be a redundant call to the execution engine.
+// The update carries the root of the block, so the execution service can recognize
+// a head that `engine_newPayload` has already answered INVALID.
+#[test]
+fn forkchoice_updated_is_sent_once_with_root_for_block_extending_canonical_chain() {
+    let mut context = Context::bellatrix_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let (block_2, _) =
+        context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+
+    let head_1 = (
+        H256::repeat_byte(1),
+        Some(block_1.message().hash_tree_root()),
+    );
+    let head_2 = (
+        H256::repeat_byte(2),
+        Some(block_2.message().hash_tree_root()),
+    );
+
+    context.on_slot(block_2.message().slot());
+
+    context.on_acceptable_block(&block_1);
+
+    assert_eq!(context.take_forkchoice_updated_heads(), [head_1]);
+
+    context.on_acceptable_block(&block_2);
+
+    assert_eq!(context.take_forkchoice_updated_heads(), [head_2]);
+}
+
+// ```text
+// 0 - 1 - 2 - 3
+// ```
+//
+// The execution engine answers INVALID for 3 with 1 as the latest valid payload.
+// Updates after that must move the execution engine to 1, never back to 2 or 3.
+#[test]
+fn forkchoice_updated_invalid_verdict_is_followed_by_update_to_latest_valid_payload() {
+    let mut context = Context::bellatrix_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let (block_2, state_2) =
+        context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+    let (block_3, _) =
+        context.block_with_payload(&state_2, 3, H256::default(), H256::repeat_byte(3));
+
+    let head_1 = (
+        H256::repeat_byte(1),
+        Some(block_1.message().hash_tree_root()),
+    );
+    let head_2 = (
+        H256::repeat_byte(2),
+        Some(block_2.message().hash_tree_root()),
+    );
+    let head_3 = (
+        H256::repeat_byte(3),
+        Some(block_3.message().hash_tree_root()),
+    );
+
+    context.on_slot(block_3.message().slot());
+
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_block(&block_3);
+
+    assert_eq!(
+        context.take_forkchoice_updated_heads(),
+        [head_1, head_2, head_3],
+    );
+
+    context.on_notified_invalid_fork_choice_update(&block_3, Some(&block_1));
+
+    context.assert_head(1, block_1.message().hash_tree_root());
+
+    assert_eq!(context.take_forkchoice_updated_heads(), [head_1]);
+}
+
 // No `latest_valid_hash` means only the head payload is known to be invalid.
 #[test]
 fn forkchoice_updated_invalid_verdict_without_latest_valid_hash_invalidates_head() {
@@ -2884,6 +3257,135 @@ fn gloas_forkchoice_updated_invalid_verdict_invalidates_the_block_carrying_the_h
     context.assert_payload_status(&block_3, Some(PayloadStatus::Invalid));
     context.assert_head(1, block_1.message().hash_tree_root());
     context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+}
+
+// ```text
+// 0 -e- 1 -e- 2
+// ```
+//
+// The execution engine answers INVALID for 1's payload, which was sent as the head.
+// 1 stays the head on its empty node, so later updates must send the payload 1 builds on.
+// That is the genesis payload. No block was sent with it, so the updates carry no root.
+#[test]
+fn gloas_forkchoice_updated_after_invalid_head_payload_sends_payload_under_empty_node() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let payload_0_hash = block_1
+        .message()
+        .payload_bid()
+        .expect("Gloas blocks have payload bids")
+        .parent_block_hash;
+
+    let payload_1_hash = envelope_1.message.payload.block_hash;
+
+    context.on_slot(block_1.message().slot());
+
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    assert_eq!(
+        context.take_forkchoice_updated_heads(),
+        [
+            (payload_0_hash, None),
+            (payload_1_hash, Some(block_1.message().hash_tree_root())),
+        ],
+    );
+
+    context.on_notified_invalid_fork_choice_update(&block_1, None);
+    context.assert_payload_envelope_invalidated(&block_1);
+
+    context.assert_head(1, block_1.message().hash_tree_root());
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    context.on_slot(block_2.message().slot());
+    context.on_acceptable_block(&block_2);
+
+    context.assert_head(2, block_2.message().hash_tree_root());
+
+    assert_eq!(
+        context.take_forkchoice_updated_heads(),
+        [(payload_0_hash, None)],
+    );
+}
+
+// ```text
+// 0 -e- 1 -f- 2
+// ```
+//
+// 2 is the head on its empty node, which rests on 1's payload.
+// The update carries 1's root, so the execution service can recognize the payload
+// if `engine_newPayload` has answered INVALID for it.
+#[test]
+fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+    let payload_1_hash = envelope_1.message.payload.block_hash;
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.take_forkchoice_updated_heads();
+
+    context.on_slot(block_2.message().slot());
+    context.on_acceptable_block(&block_2);
+
+    context.assert_head(2, block_2.message().hash_tree_root());
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    assert_eq!(
+        context.take_forkchoice_updated_heads(),
+        [(payload_1_hash, Some(block_1.message().hash_tree_root()))],
+    );
+}
+
+// ```text
+// 0 -e- 1 -f- 2 -e- 3
+// ```
+//
+// 3 is the head on its empty node, which rests on 1's payload two blocks down.
+// The update carries 1's root, not that of 3's parent.
+#[test]
+fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload_past_empty_nodes() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) =
+        context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+    let (block_3, _) = context.empty_block(&state_2, 3, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+    let payload_1_hash = envelope_1.message.payload.block_hash;
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.take_forkchoice_updated_heads();
+
+    context.on_slot(block_3.message().slot());
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_block(&block_3);
+
+    context.assert_head(3, block_3.message().hash_tree_root());
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    let head = (payload_1_hash, Some(block_1.message().hash_tree_root()));
+
+    // One update for 2, then one for 3.
+    assert_eq!(context.take_forkchoice_updated_heads(), [head, head]);
 }
 
 // ```text
@@ -4112,4 +4614,899 @@ async fn gloas_data_column_sidecar_for_anchor_at_finalized_slot_is_accepted() {
         context.on_data_column_sidecar(data_column_sidecar).await,
         Some(P2pMessage::Accept(_)),
     ));
+}
+
+// ```text
+// 0 -e- 1 -f- 2
+// ```
+//
+// 2 arrives after the attestation deadline and gets no votes.
+// The attesters of slots 1 and 2 vote for 1, which makes it strong.
+// A proposal at slot 3 re-orgs 2 and builds on the node of 1 that 2 extended.
+// Once the proposal is no longer on time, it builds on 2.
+#[test]
+fn gloas_proposal_reorgs_late_weak_head_onto_parent_node() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    for slot in 1..=2 {
+        let attesters = accessors::beacon_committees(&state_1, slot)
+            .expect("committees of the current epoch can be computed")
+            .flatten()
+            .collect_vec();
+
+        for validator_index in attesters {
+            // Attesters of slot 2 vote for the full node of 1, which 2 extends.
+            if slot == 1 {
+                context.on_acceptable_singular_attestation(
+                    &state_1,
+                    GENESIS_EPOCH,
+                    validator_index,
+                );
+            } else {
+                context.on_acceptable_singular_attestation_for_payload(
+                    &state_1,
+                    GENESIS_EPOCH,
+                    validator_index,
+                );
+            }
+        }
+    }
+
+    context.assert_head(2, root_2);
+
+    context.assert_predicted_proposer_head(root_1);
+
+    context.on_slot(3);
+
+    context.assert_head(2, root_2);
+    context.assert_proposer_head(root_1);
+
+    context.assert_builds_on_full(root_1, 3, true);
+
+    // The `Propose` tick lasts past the cutoff, so the time of the proposal has to decide.
+    let cutoff = context.proposer_reorg_cutoff();
+
+    context.assert_proposer_head_at(cutoff, root_1);
+    context.assert_proposer_head_at(cutoff.saturating_add(Duration::from_millis(1)), root_2);
+
+    context.on_tick(Tick {
+        slot: 3,
+        kind: TickKind::Attest,
+    });
+
+    context.assert_proposer_head(root_2);
+}
+
+// ```text
+// 0 -e- 1 -f- 2
+// ```
+//
+// 2 arrives after the attestation deadline, but nobody votes for 1 either.
+// At the end of slot 2, the payload for slot 3 is prepared on 1 in case the proposal re-orgs 2.
+// The head goes last, which leaves the execution engine on it.
+// 1 is not strong, so the proposal builds on 2 after all.
+#[test]
+fn gloas_proposal_keeps_late_head_if_parent_is_not_strong() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    context.assert_predicted_proposer_head(root_1);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::PayloadAttestFourth,
+    });
+
+    assert_eq!(context.next_prepared_payload_after(3, root_1), (3, root_2));
+
+    context.on_slot(3);
+
+    context.assert_proposer_head(root_2);
+}
+
+// ```text
+// 0 -e- 1 -f- 2
+// ```
+//
+// The state of 1 at slot 3 is preprocessed at the `Attest` tick of slot 2, while 1 is the head.
+// 2 arrives after that, as late heads do, so the payload for slot 3 is prepared on 1
+// from the cached state at the last tick. The head goes last, leaving the execution engine on it.
+#[test]
+fn gloas_proposal_prepares_payload_on_parent_from_cached_state() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Attest,
+    });
+
+    context.wait_for_prepared_payload(3, root_1);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    context.wait_for_prepared_payload(3, root_2);
+
+    context.assert_head(2, root_2);
+    context.assert_predicted_proposer_head(root_1);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::PayloadAttestFourth,
+    });
+
+    assert_eq!(context.next_prepared_payload(), (3, root_1));
+    assert_eq!(context.next_prepared_payload(), (3, root_2));
+}
+
+// ```text
+// 0 -e- 1 -e- 2
+//   \
+//    e- 3'
+// ```
+//
+// `PreprocessStateTask`s may finish after the head has changed.
+// Preparing payloads on what they preprocessed would move the execution engine off the head.
+// 3' is never imported. It only provides a state at slot 3 that descends from 0.
+#[test]
+fn gloas_outdated_preprocessed_states_do_not_prepare_payloads() {
+    let mut context = Context::gloas_minimal();
+
+    let (block_0, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 2, H256::default());
+    let (_, state_3_on_0) = context.empty_block(&state_0, 3, H256::default());
+    let (_, state_3_on_1) = context.empty_block(&state_1, 3, H256::default());
+    let (_, state_3_on_2) = context.empty_block(&state_2, 3, H256::default());
+
+    let root_0 = block_0.message().hash_tree_root();
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+
+    context.on_slot(2);
+    context.on_acceptable_block(&block_2);
+
+    // Wait for the payload prepared for the new head, which leaves no `PreprocessStateTask` running.
+    context.wait_for_prepared_payload(3, root_2);
+
+    context.assert_head(2, root_2);
+
+    // A task spawned while 1 was the head.
+    context.on_preprocessed_state(root_1, &state_3_on_1, None);
+
+    // A task spawned while 1 was the head and a proposal might re-org it.
+    context.on_preprocessed_state(root_0, &state_3_on_0, Some(root_1));
+
+    context.on_slot(3);
+
+    // A task spawned in slot 2 for a proposal in slot 3 that might re-org 2.
+    context.on_preprocessed_state(root_1, &state_3_on_1, Some(root_2));
+
+    // A task for the head is still acted on.
+    context.on_preprocessed_state(root_2, &state_3_on_2, None);
+
+    assert_eq!(context.next_prepared_payload(), (3, root_2));
+}
+
+// ```text
+// 0 -e- 1 -e- 2
+// ```
+//
+// 1 has a payload, but 2 extends its empty node.
+// A proposal that re-orgs 2 has to keep building on that node.
+#[test]
+fn gloas_proposal_reorg_preserves_empty_parent_node() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) = context.empty_block(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    let attesters = accessors::beacon_committees(&state_2, 2)
+        .expect("committees of the current epoch can be computed")
+        .flatten()
+        .collect_vec();
+
+    for validator_index in attesters {
+        context.on_acceptable_singular_attestation(&state_2, GENESIS_EPOCH, validator_index);
+    }
+
+    context.on_slot(3);
+
+    context.assert_head(2, root_2);
+    context.assert_builds_on_full(root_1, 3, false);
+}
+
+// ```text
+// 0 -e- 1 -e- 2a
+//         \
+//          e- 2b
+// ```
+//
+// The proposer of slot 2 equivocates. 2a and 2b are on time and nobody votes for them.
+// The boost of the head has not worn off when the payload for slot 3 is prepared,
+// but a proposal for slot 3 re-orgs the head, so the payload has to be prepared on 1 as well.
+#[test]
+fn gloas_proposal_reorgs_timely_equivocating_head() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2a, _) = context.empty_block(&state_1, 2, H256::default());
+    let (block_2b, _) = context.empty_block(&state_1, 2, H256::repeat_byte(1));
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2a = block_2a.message().hash_tree_root();
+    let root_2b = block_2b.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+
+    context.on_slot(2);
+    context.on_acceptable_block(&block_2a);
+    context.on_acceptable_block(&block_2b);
+
+    context.assert_predicted_proposer_head(root_1);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::PayloadAttestFourth,
+    });
+
+    // The execution engine has to be left on the head, which is either of 2a and 2b.
+    let (_, next_root) = context.next_prepared_payload_after(3, root_1);
+
+    assert!([root_2a, root_2b].contains(&next_root));
+
+    context.on_slot(3);
+
+    context.assert_proposer_head(root_1);
+}
+
+// ```text
+// 0 -e- 1 -e- 2
+// ```
+//
+// 2 is late and weak, and the attesters of slots 1 and 2 vote for 1, which makes it strong.
+// With re-orgs enabled, a proposal at slot 3 would build on 1, but they are disabled.
+// The proposal has to build on 2, and the prediction keeps a payload from being prepared on 1.
+#[test]
+fn gloas_proposal_keeps_late_weak_head_if_reorgs_are_disabled() {
+    let mut context = Context::gloas_minimal_without_proposer_reorgs();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 2, H256::default());
+
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    // 2 extends the empty node of 1, so the attesters of slot 2 vote for that node.
+    for slot in 1..=2 {
+        let attesters = accessors::beacon_committees(&state_1, slot)
+            .expect("committees of the current epoch can be computed")
+            .flatten()
+            .collect_vec();
+
+        for validator_index in attesters {
+            context.on_acceptable_singular_attestation(&state_1, GENESIS_EPOCH, validator_index);
+        }
+    }
+
+    context.assert_head(2, root_2);
+    context.assert_predicted_proposer_head(root_2);
+
+    context.on_slot(3);
+
+    context.assert_head(2, root_2);
+    context.assert_proposer_head(root_2);
+}
+
+// ```text
+// 0 -e- 1 -e- 2
+// ```
+//
+// Two members of the committee of slot 2 are slashed in the justified state.
+// 2 is late and gets no votes. The other attesters of slots 1 and 2 vote for 1, making it strong.
+// A proposal at slot 3 re-orgs 2 until the two are known to equivocate.
+// `is_head_weak` then counts their effective balances for 2, even though they are slashed.
+// That lifts 2 to 64 ETH, above the threshold of 20% of 62 * 32 ETH / 8, which is 49.6 ETH.
+#[test]
+fn gloas_proposal_counts_equivocators_slashed_in_justified_state_for_head() {
+    let slot_2_attesters;
+    let proposers;
+
+    // Slashing does not change committees or proposers, so they can be found beforehand.
+    {
+        let context = Context::gloas_minimal();
+        let (_, state_0) = context.genesis();
+
+        slot_2_attesters = accessors::beacon_committees(&state_0, 2)
+            .expect("committees of the current epoch can be computed")
+            .flatten()
+            .collect_vec();
+
+        proposers = (1..=3)
+            .map(|slot| {
+                let (block, _) = context.empty_block(&state_0, slot, H256::default());
+                block.message().proposer_index()
+            })
+            .collect_vec();
+    }
+
+    // Slashed validators cannot propose.
+    let equivocators = slot_2_attesters
+        .iter()
+        .copied()
+        .filter(|validator_index| !proposers.contains(validator_index))
+        .take(2)
+        .collect_vec();
+
+    assert_eq!(equivocators.len(), 2);
+
+    let mut context = Context::gloas_minimal_with_slashed_validators(&equivocators);
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 2, H256::default());
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    for slot in 1..=2 {
+        let attesters = accessors::beacon_committees(&state_1, slot)
+            .expect("committees of the current epoch can be computed")
+            .flatten()
+            .filter(|validator_index| !equivocators.contains(validator_index))
+            .collect_vec();
+
+        for validator_index in attesters {
+            context.on_acceptable_singular_attestation(&state_1, GENESIS_EPOCH, validator_index);
+        }
+    }
+
+    context.on_slot(3);
+
+    context.assert_head(2, root_2);
+    context.assert_proposer_head(root_1);
+
+    context.on_equivocating_validators(equivocators);
+
+    context.assert_head(2, root_2);
+    context.assert_proposer_head(root_2);
+}
+
+// ```text
+// 0 - 23 - 30 - 31
+// ```
+//
+// 23 justifies epoch 2. 30 carries enough attestations to justify epoch 3 and finalize epoch 2.
+// 31 arrives late, in the last slot of the epoch, and is competitive with 30.
+// The finalized checkpoint is still far behind, but the tick of slot 32 will pull it up.
+#[test]
+fn proposal_reorg_is_predicted_for_first_slot_of_epoch_on_finalizing_chain() {
+    let mut context = Context::fulu_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_23, state_23) = context.block_justifying_current_epoch(&state_0, 2, H256::default());
+    let (block_30, state_30) =
+        context.block_with_attestations_from_current_epoch(&state_23, 30, H256::default());
+    let (block_31, _) = context.empty_block(&state_30, 31, H256::default());
+
+    let root_30 = block_30.message().hash_tree_root();
+    let root_31 = block_31.message().hash_tree_root();
+
+    context.on_slot(30);
+    context.on_acceptable_block(&block_23);
+    context.on_acceptable_block(&block_30);
+
+    context.on_tick(Tick {
+        slot: 31,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_31);
+
+    context.assert_head(31, root_31);
+    context.assert_finalized_epoch(GENESIS_EPOCH);
+    context.assert_predicted_proposer_head(root_30);
+
+    context.on_slot(32);
+
+    context.assert_finalized_epoch(2);
+}
+
+// ```text
+// 0 - 30 - 31
+// ```
+//
+// 31 arrives late, in the last slot of the epoch, but nothing is about to be finalized.
+// A proposal for slot 32 will not re-org 31, so no payload has to be prepared on 30.
+#[test]
+fn proposal_reorg_is_not_predicted_for_first_slot_of_epoch_on_non_finalizing_chain() {
+    let mut context = Context::fulu_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_30, state_30) = context.empty_block(&state_0, 30, H256::default());
+    let (block_31, _) = context.empty_block(&state_30, 31, H256::default());
+
+    let root_31 = block_31.message().hash_tree_root();
+
+    context.on_slot(30);
+    context.on_acceptable_block(&block_30);
+
+    context.on_tick(Tick {
+        slot: 31,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_31);
+
+    context.assert_predicted_proposer_head(root_31);
+}
+
+#[test]
+fn fast_confirmation_rule_runs_at_the_start_of_every_slot() {
+    let mut context =
+        Context::minimal_with_fast_confirmation(StoreConfig::default().max_empty_slots);
+
+    let (genesis_block, genesis_state) = context.genesis();
+    let genesis_root = genesis_block.message().hash_tree_root();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 3);
+
+    let confirmed_slot = |context: &Context<Minimal>| {
+        let confirmed_root = context.fast_confirmation().confirmed_root;
+
+        blocks
+            .iter()
+            .find(|block| block.message().hash_tree_root() == confirmed_root)
+            .map(|block| block.message().slot())
+            .unwrap_or_default()
+    };
+
+    let mut confirmed_slots = vec![];
+
+    for block in &blocks {
+        context.on_slot(block.message().slot());
+        context.on_acceptable_block(block);
+        confirmed_slots.push(confirmed_slot(&context));
+    }
+
+    // Each block contains attestations from the previous slot, so votes lag one slot behind.
+    // Epoch 1 is only justified by the block in slot 16. Until then the observed justified
+    // checkpoint stays in epoch 0, so the Fast Confirmation Rule falls back to the finalized block
+    // (genesis) for the whole of epoch 2.
+    //
+    // Committee weights are computed precisely, so ranges spanning the epoch boundary need no
+    // safety margin. That lets the block in slot 6 be confirmed in slots 10 to 12.
+    assert_eq!(
+        confirmed_slots,
+        [
+            0, 0, 0, 0, 0, 1, 2, // slots 1-7
+            3, 5, 6, 6, 6, 7, 7, 7, // slots 8-15
+            0, 0, 0, 0, 0, 0, 0, 0,  // slots 16-23
+            19, // slot 24
+        ],
+    );
+
+    // The confirmed block is persisted whenever it changes.
+    let confirmed_root = context.fast_confirmation().confirmed_root;
+
+    assert_ne!(confirmed_root, genesis_root);
+    assert_eq!(
+        context.persisted_fast_confirmed_root(),
+        Some(confirmed_root)
+    );
+}
+
+#[test]
+fn fast_confirmation_rule_restores_block_confirmed_before_restart() {
+    // A small number of allowed empty slots makes it easy to start out of sync.
+    let max_empty_slots = 4;
+
+    // The node is not synced at this point, so the Fast Confirmation Rule does not run.
+    let mut context = Context::minimal_restarted_with_fast_confirmation(max_empty_slots, 16);
+
+    let (_, genesis_state) = context.genesis();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 2);
+    let root_before_restart = blocks[12].message().hash_tree_root();
+
+    assert_eq!(blocks[12].message().slot(), 13);
+
+    context.persist_fast_confirmed_root(root_before_restart);
+
+    // The last block brings the head to the current slot.
+    for block in &blocks {
+        context.on_acceptable_block(block);
+    }
+
+    // Running the Fast Confirmation Rule for the first time in epoch 2 falls back to the
+    // finalized block because the variables have not been updated in previous epochs.
+    // The block confirmed before the restart is newer, not old enough to have been finalized,
+    // and canonical, so it is restored.
+    context.on_slot(17);
+
+    assert_eq!(
+        context.fast_confirmation().confirmed_root,
+        root_before_restart,
+    );
+}
+
+// The head may still be where it was before the restart, so it says nothing about whether the block
+// confirmed before the restart is canonical.
+#[test]
+fn fast_confirmation_rule_does_not_restore_block_until_head_reaches_current_slot() {
+    // A small number of allowed empty slots makes it easy to start out of sync.
+    let max_empty_slots = 4;
+    let mut context = Context::minimal_restarted_with_fast_confirmation(max_empty_slots, 17);
+
+    let (_, genesis_state) = context.genesis();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 2);
+    let root_before_restart = blocks[12].message().hash_tree_root();
+
+    context.persist_fast_confirmed_root(root_before_restart);
+
+    for block in &blocks {
+        context.on_acceptable_block(block);
+    }
+
+    // The head is at slot 16, which counts as forward synced, but no block has reached
+    // the current slot since the restart.
+    context.on_slot(18);
+
+    assert_ne!(
+        context.fast_confirmation().confirmed_root,
+        root_before_restart,
+    );
+}
+
+// The stored root is the block to restore until it has been restored.
+#[test]
+fn fast_confirmation_rule_does_not_overwrite_stored_block_before_restoring_it() {
+    let mut context = Context::minimal_restarted_with_fast_confirmation(4, 1);
+
+    let (genesis_block, genesis_state) = context.genesis();
+    let genesis_root = genesis_block.message().hash_tree_root();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 2);
+    let root_before_restart = H256::repeat_byte(1);
+
+    context.persist_fast_confirmed_root(root_before_restart);
+
+    // Every block arrives one slot late, so the head never reaches the current slot.
+    for block in blocks
+        .iter()
+        .take_while(|block| block.message().slot() < 15)
+    {
+        context.on_slot(block.message().slot() + 1);
+        context.on_acceptable_block(block);
+    }
+
+    assert_ne!(context.fast_confirmation().confirmed_root, genesis_root);
+    assert_eq!(
+        context.persisted_fast_confirmed_root(),
+        Some(root_before_restart),
+    );
+}
+
+// Votes cast in the slot of their block count only toward its pending node.
+// Treating them as votes for the empty node made the balance of that node go below zero when the
+// justified balances decreased, which reset all balances of the block.
+#[test]
+fn justification_preserves_score_of_block_voted_for_in_its_own_slot() {
+    let balance = 16_000_000_000;
+    let mut context = Context::gloas_at_epoch_2_minimal_with_balance(balance);
+
+    let (_, state_0) = context.genesis();
+    let blocks = context.full_blocks_up_to_epoch(&state_0, 2);
+    let (last_block, earlier_blocks) = blocks
+        .split_last()
+        .expect("blocks up to epoch 2 should not be empty");
+
+    // A competing block in the first slot of Gloas. It gets no other votes.
+    let (voted_block, voted_state) = context.empty_block(&state_0, 16, H256::repeat_byte(1));
+    let voted_root = voted_block.message().hash_tree_root();
+
+    let validator_index = accessors::beacon_committees(voted_state.as_ref(), 16)
+        .expect("committees should be available")
+        .flatten()
+        .next()
+        .expect("slot 16 should have attesters");
+
+    for block in earlier_blocks {
+        context.on_slot(block.message().slot());
+        context.on_acceptable_block(block);
+    }
+
+    context.on_slot(16);
+    context.on_acceptable_block(&voted_block);
+    context.on_acceptable_singular_attestation(&voted_state, 2, validator_index);
+    context.on_slot(17);
+
+    assert_eq!(
+        context.stored_attestation_score(voted_root),
+        Some(32_000_000_000),
+    );
+
+    // The last block makes epoch 1 unrealized justified. Because it arrives after its epoch, the
+    // checkpoint is pulled up at once and the lower effective balances of epoch 1 take effect.
+    context.on_slot(24);
+    context.on_acceptable_block(last_block);
+
+    assert_eq!(context.stored_attestation_score(voted_root), Some(balance));
+}
+
+#[test]
+fn aggregate_from_multiple_committees_is_rejected_before_other_validations() {
+    let mut context = Context::electra_minimal();
+
+    let (genesis_block, _) = context.genesis();
+    let genesis_root = genesis_block.message().hash_tree_root();
+    let target = Checkpoint {
+        epoch: GENESIS_EPOCH,
+        root: genesis_root,
+    };
+
+    let unknown_block = AttestationData {
+        slot: 1,
+        beacon_block_root: H256::repeat_byte(1),
+        target,
+        ..AttestationData::default()
+    };
+
+    let future_slot = AttestationData {
+        slot: 2,
+        beacon_block_root: genesis_root,
+        target,
+        ..AttestationData::default()
+    };
+
+    // Outside the current and previous epoch once the clock reaches epoch 2.
+    // Without the committee check running first, this aggregate would be ignored.
+    let old_epoch = AttestationData {
+        slot: 1,
+        beacon_block_root: genesis_root,
+        target,
+        ..AttestationData::default()
+    };
+
+    let old_epoch_clock_slot = misc::compute_start_slot_at_epoch::<Minimal>(2);
+
+    for (clock_slot, data) in [
+        (1, unknown_block),
+        (1, future_slot),
+        (old_epoch_clock_slot, old_epoch),
+    ] {
+        context.on_slot(clock_slot);
+
+        let mut committee_bits = BitVector::default();
+
+        committee_bits.set(0, true);
+        committee_bits.set(1, true);
+
+        let aggregate_and_proof = ElectraSignedAggregateAndProof {
+            message: ElectraAggregateAndProof {
+                aggregator_index: 0,
+                aggregate: ElectraAttestation {
+                    data,
+                    committee_bits,
+                    ..ElectraAttestation::default()
+                },
+                selection_proof: SignatureBytes::default(),
+            },
+            signature: SignatureBytes::default(),
+        };
+
+        assert!(matches!(
+            context.on_gossip_aggregate_and_proof(aggregate_and_proof.into()),
+            Some(P2pMessage::Reject(
+                _,
+                MutatorRejectionReason::InvalidAggregateAndProof,
+            )),
+        ));
+    }
+}
+
+// Execution clients reject forkchoice states with a safe block outside the chain of the head.
+#[test]
+fn safe_block_is_finalized_block_if_confirmed_block_is_not_canonical() {
+    let mut context = Context::bellatrix_minimal_with_fast_confirmation();
+
+    let (_, state_0) = context.genesis();
+    let hash_1 = H256::repeat_byte(1);
+    let hash_2 = H256::repeat_byte(2);
+    let (block_1, _) = context.block_with_payload(&state_0, 1, H256::default(), hash_1);
+    let (block_2, _) = context.block_with_payload(&state_0, 1, H256::default(), hash_2);
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+
+    // Which of the two competing blocks becomes the head depends on their roots.
+    let (canonical_root, canonical_hash, other_root) = if context.head_root() == root_1 {
+        (root_1, hash_1, root_2)
+    } else {
+        (root_2, hash_2, root_1)
+    };
+
+    assert_eq!(context.head_root(), canonical_root);
+    assert_eq!(
+        context.safe_execution_payload_hash_if_confirmed(canonical_root),
+        canonical_hash,
+    );
+    assert_eq!(
+        context.safe_execution_payload_hash_if_confirmed(other_root),
+        H256::default(),
+    );
+}
+
+// Without this, a node that falls behind would keep reporting an old block as safe.
+#[test]
+fn fast_confirmation_rule_reverts_to_finalized_block_while_not_synced() {
+    // A small number of allowed empty slots makes it easy to fall out of sync.
+    let max_empty_slots = 4;
+    let mut context = Context::minimal_with_fast_confirmation(max_empty_slots);
+
+    let (_, genesis_state) = context.genesis();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 2);
+
+    // The block in slot 16 justifies epoch 1, which makes the rule fall back to genesis.
+    // Stop before it, while the block in slot 7 is confirmed.
+    for block in blocks
+        .iter()
+        .take_while(|block| block.message().slot() < 16)
+    {
+        context.on_slot(block.message().slot());
+        context.on_acceptable_block(block);
+    }
+
+    let confirmed_root = context.fast_confirmation().confirmed_root;
+
+    assert_eq!(confirmed_root, blocks[6].message().hash_tree_root());
+    assert_eq!(blocks[6].message().slot(), 7);
+    assert_eq!(
+        context.persisted_fast_confirmed_root(),
+        Some(confirmed_root)
+    );
+
+    // The node falls behind. The Fast Confirmation Rule does not run, but the confirmed block
+    // is now more than an epoch old, so `get_latest_confirmed` would revert to the finalized block.
+    context.on_slot(30);
+
+    let finalized_root = context.finalized_root();
+
+    assert_eq!(context.fast_confirmation().confirmed_root, finalized_root);
+    assert_eq!(
+        context.persisted_fast_confirmed_root(),
+        Some(finalized_root)
+    );
+}
+
+#[test]
+fn fast_confirmation_rule_keeps_block_confirmed_before_restart_while_not_synced() {
+    // A small number of allowed empty slots makes it easy to start out of sync.
+    let max_empty_slots = 4;
+    let mut context = Context::minimal_with_fast_confirmation(max_empty_slots);
+
+    let (genesis_block, genesis_state) = context.genesis();
+    let genesis_root = genesis_block.message().hash_tree_root();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 5);
+    let root_before_restart = blocks[12].message().hash_tree_root();
+
+    context.persist_fast_confirmed_root(root_before_restart);
+
+    context.on_slot(45);
+
+    for block in &blocks {
+        context.on_acceptable_block(block);
+    }
+
+    // The node is still not synced. Finality has advanced past the anchor, so the confirmed block
+    // reverts to the finalized block, but the block confirmed before the restart must not be
+    // overwritten before it has been restored.
+    context.on_slot(46);
+
+    let finalized_root = context.finalized_root();
+
+    assert_ne!(finalized_root, genesis_root);
+    assert_eq!(context.fast_confirmation().confirmed_root, finalized_root);
+    assert_eq!(
+        context.persisted_fast_confirmed_root(),
+        Some(root_before_restart),
+    );
 }

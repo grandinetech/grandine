@@ -18,7 +18,7 @@ use core::panic::AssertUnwindSafe;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{Receiver, Sender},
     },
     thread::Builder,
@@ -38,10 +38,10 @@ use fork_choice_store::{
     AttestationItem, AttestationOrigin, AttestationValidationError, AttesterSlashingOrigin,
     BlobSidecarAction, BlobSidecarOrigin, BlockAction, BlockItem, BlockOrigin, ChainLink,
     DataColumnSidecarAction, DataColumnSidecarOrigin, Error, ExecutionPayloadBidAction,
-    ExecutionPayloadBidOrigin, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    PayloadAction, PayloadAttestationAction, PayloadAttestationItem, PayloadPresence,
-    ProposerPreferencesAction, ProposerPreferencesOrigin, StateCacheProcessor, Store,
-    ValidAttestation, ValidPayloadAttestation,
+    ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, PayloadAction, PayloadAttestationAction,
+    PayloadAttestationItem, PayloadPresence, ProposerPreferencesAction, ProposerPreferencesOrigin,
+    StateCacheProcessor, Store, ValidAttestation, ValidPayloadAttestation,
 };
 use futures::channel::{mpsc::Sender as MultiSender, oneshot::Sender as OneshotSender};
 use helper_functions::{accessors, misc, predicates, verifier::NullVerifier};
@@ -63,7 +63,7 @@ use types::{
     },
     deneb::containers::{BlobIdentifier, BlobSidecar},
     fulu::{containers::DataColumnIdentifier, primitives::ColumnIndex},
-    gloas::containers::{PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope},
+    gloas::containers::PayloadEnvelopeIdentifier,
     nonstandard::{
         PayloadStatus, Phase, RelativeEpoch, ValidationOutcome, ValidationOutcomeWithReason,
     },
@@ -73,11 +73,12 @@ use types::{
         primitives::{ExecutionBlockHash, H256, Slot, ValidatorIndex},
     },
     preset::Preset,
-    traits::{BeaconState as _, SignedBeaconBlock as _},
+    traits::{self, BeaconState as _, SignedBeaconBlock as _},
 };
 
 use crate::{
     MutatorIgnoreReason, SidecarsPendingReconstruction,
+    archival_pool::ArchivalPool,
     block_processor::BlockProcessor,
     events::{DependentRootsBundle, EventChannels},
     messages::{
@@ -91,14 +92,14 @@ use crate::{
         PendingProposerPreferences, ProcessingTimings, ReorgSource, VerifyAggregateAndProofResult,
         VerifyAttestationResult, VerifyPayloadAttestationResult, WaitingForCheckpointState,
     },
-    state_at_slot_cache::StateAtSlotCache,
     storage::Storage,
     tasks::{
         AttestationTask, BlobSidecarTask, BlockAttestationsTask, BlockPayloadAttestationsTask,
         BlockTask, CacheDepositSignaturesTask, CheckpointStateTask, DataColumnSidecarTask,
-        ExecutionPayloadEnvelopeTask, PayloadAttestationTask, PersistBlobSidecarsTask,
-        PersistDataColumnSidecarsTask, PersistExecutionPayloadEnvelopesTask,
-        PersistPubkeyCacheTask, PreprocessStateTask, ProposerPreferencesTask, PruneStateCacheTask,
+        ExecutionPayloadEnvelopeTask, FastConfirmationTask, PayloadAttestationTask,
+        PersistBlobSidecarsTask, PersistDataColumnSidecarsTask,
+        PersistExecutionPayloadEnvelopesTask, PersistFastConfirmedRootTask, PersistPubkeyCacheTask,
+        PreprocessStateTask, ProposerPreferencesTask, PruneStateCacheTask,
         RetryDataColumnSidecarTask,
     },
     thread_pool::{Spawn, ThreadPool},
@@ -150,14 +151,16 @@ pub struct Mutator<P: Preset, E, W, TS, PS, LS, NS, SS, VS> {
     // succession would still perform slot processing independently.
     waiting_for_checkpoint_states: HashMap<Checkpoint, WaitingForCheckpointState<P>>,
     sidecars_pending_reconstruction: SidecarsPendingReconstruction<P>,
-    state_at_slot_cache: Arc<StateAtSlotCache<P>>,
     storage: Arc<Storage<P>>,
+    archival_pool: ArchivalPool,
     thread_pool: ThreadPool<P, E, W>,
     metrics: Option<Arc<Metrics>>,
     finished_loading_from_storage: bool,
     has_pending_archive_tasks: bool,
     is_archiving_finalized: bool,
     consecutive_failed_archives: u8,
+    fast_confirmed_root_restoration: FastConfirmedRootRestoration,
+    last_persisted_fast_confirmed_slot: Arc<Mutex<Option<Slot>>>,
     pending_state_cache_prune: Option<bool>,
     mutator_tx: Sender<MutatorMessage<P, W>>,
     mutator_rx: Receiver<MutatorMessage<P, W>>,
@@ -167,6 +170,14 @@ pub struct Mutator<P: Preset, E, W, TS, PS, LS, NS, SS, VS> {
     subnet_tx: NS,
     sync_tx: SS,
     validator_tx: VS,
+}
+
+// The block confirmed by the Fast Confirmation Rule before a restart is restored at most once,
+// the first time the rule runs while the node is synced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastConfirmedRootRestoration {
+    Pending,
+    Done,
 }
 
 impl<P, E, W, TS, PS, LS, NS, SS, VS> Mutator<P, E, W, TS, PS, LS, NS, SS, VS>
@@ -190,7 +201,6 @@ where
         event_channels: Arc<EventChannels<P>>,
         execution_engine: E,
         sidecars_pending_reconstruction: SidecarsPendingReconstruction<P>,
-        state_at_slot_cache: Arc<StateAtSlotCache<P>>,
         storage: Arc<Storage<P>>,
         thread_pool: ThreadPool<P, E, W>,
         metrics: Option<Arc<Metrics>>,
@@ -220,14 +230,16 @@ where
             delayed_until_state: HashMap::new(),
             waiting_for_checkpoint_states: HashMap::new(),
             sidecars_pending_reconstruction,
-            state_at_slot_cache,
             storage,
+            archival_pool: ArchivalPool::default(),
             thread_pool,
             metrics,
             finished_loading_from_storage: false,
             has_pending_archive_tasks: false,
             is_archiving_finalized: false,
             consecutive_failed_archives: 0,
+            fast_confirmed_root_restoration: FastConfirmedRootRestoration::Pending,
+            last_persisted_fast_confirmed_slot: Arc::default(),
             pending_state_cache_prune: None,
             mutator_tx,
             mutator_rx,
@@ -253,6 +265,15 @@ where
                     wait_group,
                     is_back_synced,
                 } => self.handle_back_sync_status(wait_group, is_back_synced),
+                #[cfg(test)]
+                MutatorMessage::FastConfirmation { wait_group } => {
+                    self.handle_fast_confirmation(wait_group);
+                }
+                MutatorMessage::FastConfirmedRoot {
+                    wait_group,
+                    slot,
+                    confirmed_root,
+                } => self.handle_fast_confirmed_root(wait_group, slot, confirmed_root),
                 MutatorMessage::Block {
                     wait_group,
                     result,
@@ -398,9 +419,11 @@ where
                     result,
                     origin,
                 } => self.handle_proposer_preferences(&wait_group, result, origin),
-                MutatorMessage::PreprocessedBeaconState { state } => {
-                    self.prepare_execution_payload_for_next_slot(&state);
-                }
+                MutatorMessage::PreprocessedBeaconState {
+                    block_root,
+                    state,
+                    reorged_head_root,
+                } => self.handle_preprocessed_state(block_root, &state, reorged_head_root),
                 MutatorMessage::NotifiedForkChoiceUpdate {
                     wait_group,
                     head_execution_block_hash,
@@ -461,12 +484,10 @@ where
             return Ok(());
         };
 
-        let head_slot = self
-            .storage
-            .checkpoint_state_slot(&*self.store.finalized_validators())?
-            .unwrap_or_else(|| last_block.message().slot());
-
-        self.handle_tick(&wait_group, Tick::start_of_slot(head_slot))?;
+        self.handle_tick(
+            &wait_group,
+            Tick::start_of_slot(last_block.message().slot()),
+        )?;
 
         for result in blocks.chain(core::iter::once(Ok(last_block))) {
             let block = result?;
@@ -612,6 +633,33 @@ where
             return Ok(());
         };
 
+        // `Store::apply_tick` has applied attestations from past slots by now.
+        // Running the Fast Confirmation Rule while syncing would be useless and expensive.
+        //
+        // Only the variables have to be updated at the start of the slot.
+        // Finding the confirmed block takes tens of milliseconds with a mainnet validator set,
+        // so it is done in a task to avoid delaying blocks arriving at the start of the slot.
+        if changes.is_slot_updated() && self.store.store_config().fast_confirmation {
+            if self.store.is_forward_synced() {
+                self.store_mut().update_fast_confirmation_variables();
+
+                self.spawn(FastConfirmationTask {
+                    store_snapshot: self.owned_store(),
+                    mutator_tx: self.owned_mutator_tx(),
+                    wait_group: wait_group.clone(),
+                    metrics: self.metrics.clone(),
+                });
+            } else {
+                // Without this the block confirmed before falling behind would stay safe.
+                // `get_latest_confirmed` would revert it to the finalized block.
+                let old_confirmed_root = self.store.fast_confirmation().confirmed_root;
+                let old_safe_block_hash = self.store.safe_execution_payload_hash();
+
+                self.store_mut().revert_outdated_fast_confirmed_root();
+                self.after_fast_confirmation(wait_group, old_confirmed_root, old_safe_block_hash);
+            }
+        }
+
         // schedule state cache prune task on a new slot, but not at the beginning of the slot
         if changes.is_slot_updated() {
             // preserve unfinalized fork tips if not finalized or epoch did not change
@@ -700,7 +748,23 @@ where
         }
 
         if tick.is_last_tick::<P>(self.store.chain_config()) {
-            self.prepare_execution_payload_for_head(self.store.head().block_root);
+            let head_root = self.store.head().block_root;
+            let proposer_head = self.store.predicted_proposer_head();
+
+            // A proposal for the next slot may re-org the head and build on its parent.
+            // Whether it does is only known once the slot starts, so a payload is prepared on both.
+            // The head goes last for the execution engine to be left on the fork choice head.
+            if proposer_head != head_root {
+                debug_with_peers!(
+                    "preparing execution payload for slot {} on {proposer_head:?} \
+                     in case head {head_root:?} is re-orged",
+                    tick.slot.saturating_add(1),
+                );
+
+                self.prepare_execution_payload_for_possible_reorg(proposer_head, head_root);
+            }
+
+            self.prepare_execution_payload_for_head(head_root);
             self.track_collection_metrics();
         }
 
@@ -714,6 +778,115 @@ where
         }
 
         drop(wait_group);
+    }
+
+    // Runs the Fast Confirmation Rule synchronously.
+    #[cfg(test)]
+    fn handle_fast_confirmation(&mut self, wait_group: W) {
+        let old_confirmed_root = self.store.fast_confirmation().confirmed_root;
+        let old_safe_block_hash = self.store.safe_execution_payload_hash();
+
+        self.store_mut().update_fast_confirmation_variables();
+
+        let confirmed_root = self.store.latest_fast_confirmed_root();
+
+        self.store_mut().set_fast_confirmed_root(confirmed_root);
+        self.after_fast_confirmation(&wait_group, old_confirmed_root, old_safe_block_hash);
+        self.update_store_snapshot();
+
+        drop(wait_group);
+    }
+
+    fn handle_fast_confirmed_root(&mut self, wait_group: W, slot: Slot, confirmed_root: H256) {
+        // The variables have been updated for a later slot by now.
+        // The next result will be computed from the current confirmed block, which is still safe.
+        if slot != self.store.slot() {
+            debug_with_peers!(
+                "discarding fast confirmed block computed for an earlier slot \
+                 (slot: {slot}, current slot: {})",
+                self.store.slot(),
+            );
+
+            return drop(wait_group);
+        }
+
+        let old_confirmed_root = self.store.fast_confirmation().confirmed_root;
+        let old_safe_block_hash = self.store.safe_execution_payload_hash();
+
+        self.store_mut().set_fast_confirmed_root(confirmed_root);
+        self.after_fast_confirmation(&wait_group, old_confirmed_root, old_safe_block_hash);
+        self.update_store_snapshot();
+
+        drop(wait_group);
+    }
+
+    fn after_fast_confirmation(
+        &mut self,
+        wait_group: &W,
+        old_confirmed_root: H256,
+        old_safe_block_hash: ExecutionBlockHash,
+    ) {
+        // > `get_restart_resilient_confirmed_root` MUST be called once the node is fully synced
+        // > and `on_fast_confirmation` has been called.
+        //
+        // `Store::is_forward_synced` alone is not enough. It is true while the head is up to
+        // `StoreConfig.max_empty_slots` behind, so right after a restart the head could still be
+        // where it was before the restart and the canonicality check would be meaningless.
+        if self.fast_confirmed_root_restoration == FastConfirmedRootRestoration::Pending
+            && self.store.finished_initial_forward_sync()
+            && self.store.is_forward_synced()
+        {
+            self.fast_confirmed_root_restoration = FastConfirmedRootRestoration::Done;
+
+            match self.storage.fast_confirmed_root() {
+                Ok(Some(root_before_restart)) => {
+                    self.store_mut()
+                        .restore_fast_confirmed_root(root_before_restart);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn_with_peers!("failed to load fast confirmed block: {error:?}");
+                }
+            }
+        }
+
+        let confirmed_root = self.store.fast_confirmation().confirmed_root;
+        let confirmed_slot = self.store.chain_link(confirmed_root).map(ChainLink::slot);
+
+        // Set the gauge even if the confirmed block has not changed.
+        // Otherwise it would read 0 after a restart until the rule confirms a newer block.
+        if let Some(metrics) = self.metrics.as_ref()
+            && let Some(confirmed_slot) = confirmed_slot
+        {
+            metrics.set_beacon_fast_confirmed_slot(confirmed_slot);
+        }
+
+        if confirmed_root != old_confirmed_root {
+            if let Some(confirmed_slot) = confirmed_slot {
+                debug_with_peers!(
+                    "fast confirmed block at slot {confirmed_slot}: {confirmed_root:?}"
+                );
+            }
+
+            // Until the block confirmed before the restart has been restored, the stored root is
+            // that block. Overwriting it while syncing would prevent restoring it.
+            if self.fast_confirmed_root_restoration == FastConfirmedRootRestoration::Done {
+                // Writing to the database in the mutator thread could block it behind other writers.
+                self.spawn(PersistFastConfirmedRootTask {
+                    storage: self.storage.clone_arc(),
+                    last_persisted_slot: self.last_persisted_fast_confirmed_slot.clone_arc(),
+                    slot: self.store.slot(),
+                    confirmed_root,
+                    wait_group: wait_group.clone(),
+                });
+            }
+        }
+
+        // The safe block is only sent to the execution engine along with the head.
+        // The head usually changes every slot, but the safe block should not wait for it.
+        if self.store.safe_execution_payload_hash() != old_safe_block_hash {
+            self.notify_forkchoice_updated(self.store.head());
+        }
     }
 
     fn spawn_state_cache_prune_task(&self, preserve_unfinalized_fork_tips: bool, wait_group: W) {
@@ -1221,7 +1394,6 @@ where
             Ok(AggregateAndProofAction::Accept {
                 aggregate_and_proof,
                 attesting_indices,
-                is_subset_aggregate,
             }) => {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_mutator_aggregate_and_proof(&["accepted"]);
@@ -1242,11 +1414,17 @@ where
                 }
 
                 let message = aggregate_and_proof.message();
+                let aggregate = message.aggregate();
 
                 self.store.observe_gossip_aggregator(
                     message.aggregator_index(),
-                    message.aggregate().data().target.epoch,
+                    aggregate.data().target.epoch,
                 );
+
+                // Aggregates validated concurrently are not observed until they reach the mutator.
+                let is_subset_aggregate = self.store.is_gossip_aggregate_subset_known(&aggregate);
+
+                self.store.observe_gossip_aggregate(&aggregate);
 
                 let (gossip_id, sender) = origin.split();
 
@@ -2351,7 +2529,7 @@ where
                         "execution payload envelope accepted (\
                             block root: {beacon_block_root:?}, \
                             slot: {slot}, \
-                            seen before deadline: {seen_before_deadline} \
+                            seen before deadline: {seen_before_deadline}\
                         )",
                     );
                 } else {
@@ -2388,7 +2566,11 @@ where
                     Ok(ValidationOutcome::Accept),
                 );
 
-                self.accept_execution_payload_envelope(&wait_group, envelope, seen_before_deadline);
+                let head_notified = self.accept_execution_payload_envelope(
+                    &wait_group,
+                    envelope,
+                    seen_before_deadline,
+                );
 
                 if should_generate_event
                     && let Some(chain_link) = self.store.chain_link(beacon_block_root)
@@ -2408,9 +2590,11 @@ where
                     // Post-Gloas head events go out regardless, like everywhere else.
                     // The events are sent again once the verdict validates the payload.
                     // See `Mutator::handle_potential_head_change`.
+                    //
+                    // A head that moved to this block has had its events sent already.
                     let head = self.store.head();
 
-                    if head.block_root == beacon_block_root {
+                    if head.block_root == beacon_block_root && !head_notified {
                         let head = head.clone();
                         let payload_status = self.store.head_payload_status();
                         let execution_optimistic =
@@ -2710,7 +2894,10 @@ where
                 }
 
                 let source = error.to_string();
-                warn_with_peers!("execution payload envelope rejected (error: {error:?})");
+                warn_with_peers!(
+                    "execution payload envelope rejected \
+                     (identifier: {payload_envelope_identifier:?}, error: {error:?})",
+                );
 
                 let (gossip_id, sender) = origin.split();
 
@@ -2731,14 +2918,43 @@ where
         result: Result<ExecutionPayloadBidAction<P>>,
         origin: ExecutionPayloadBidOrigin,
     ) {
+        // Bids are only applied here, so this decides the outcome of bids validated concurrently.
+        let result = result.map(|action| match action {
+            ExecutionPayloadBidAction::Accept {
+                payload_bid,
+                bid_limit,
+            } => {
+                let outcome = self
+                    .store_mut()
+                    .apply_execution_payload_bid(payload_bid.clone_arc(), bid_limit);
+
+                match outcome {
+                    ExecutionPayloadBidOutcome::Accepted => {
+                        self.update_store_snapshot();
+                        Ok(payload_bid)
+                    }
+                    ExecutionPayloadBidOutcome::KeptForProposer(message) => {
+                        self.update_store_snapshot();
+
+                        debug_with_peers!(
+                            "payload bid past the builder's bid limit kept for the proposer \
+                             (payload_bid: {payload_bid:?})",
+                        );
+
+                        Err(message)
+                    }
+                    ExecutionPayloadBidOutcome::Ignored(message) => Err(message),
+                }
+            }
+            ExecutionPayloadBidAction::Ignore(message) => Err(message),
+        });
+
         match result {
-            Ok(ExecutionPayloadBidAction::Accept(payload_bid)) => {
+            Ok(Ok(payload_bid)) => {
                 trace_with_peers!("payload bid accepted (payload_bid: {payload_bid:?})");
 
-                self.event_channels.send_execution_payload_bid_event(
-                    self.store.head().block.phase(),
-                    payload_bid.clone_arc(),
-                );
+                self.event_channels
+                    .send_execution_payload_bid_event(self.store.head().block.phase(), payload_bid);
 
                 let (gossip_id, sender) = origin.split();
 
@@ -2750,11 +2966,8 @@ where
                     sender,
                     Ok(ValidationOutcomeWithReason::Accept),
                 );
-
-                self.store_mut().apply_execution_payload_bid(payload_bid);
-                self.update_store_snapshot();
             }
-            Ok(ExecutionPayloadBidAction::Ignore(message)) => {
+            Ok(Err(message)) => {
                 debug_with_peers!("payload bid ignored (reason: {message})");
 
                 let (gossip_id, sender) = origin.split();
@@ -3222,7 +3435,12 @@ where
             .update_chain_payload_statuses(latest_valid_hash, None);
         self.update_store_snapshot();
 
-        self.handle_potential_head_change(wait_group, &old_head, head_was_optimistic);
+        self.handle_potential_head_change(
+            wait_group,
+            &old_head,
+            head_was_optimistic,
+            ReorgSource::PayloadResponse,
+        );
     }
 
     fn handle_notified_new_payload(
@@ -3318,15 +3536,23 @@ where
             );
         }
 
-        self.handle_potential_head_change(wait_group, &old_head, head_was_optimistic);
+        self.handle_potential_head_change(
+            wait_group,
+            &old_head,
+            head_was_optimistic,
+            ReorgSource::PayloadResponse,
+        );
     }
 
+    // Returns whether the head moved to another block.
+    // `Mutator::notify_about_reorganization` has then notified everyone about the new head.
     fn handle_potential_head_change(
         &self,
         wait_group: &W,
         old_head: &ChainLink<P>,
         head_was_optimistic: bool,
-    ) {
+        reorg_source: ReorgSource,
+    ) -> bool {
         let head = self.store.head();
         let head_changed = head.block_root != old_head.block_root;
 
@@ -3346,14 +3572,12 @@ where
         }
 
         if head_changed {
-            self.notify_about_reorganization(
-                wait_group.clone(),
-                old_head,
-                ReorgSource::PayloadResponse,
-            );
+            self.notify_about_reorganization(wait_group.clone(), old_head, reorg_source);
 
             self.spawn_preprocess_head_state_for_next_slot_task();
         }
+
+        head_changed
     }
 
     // Post-Gloas fork choice can move the head between the nodes of one block.
@@ -3570,9 +3794,7 @@ where
             let wait_group = wait_group.clone();
 
             if !unloaded.is_empty() {
-                Builder::new()
-                .name("store-unloader".to_owned())
-                .spawn(move || {
+                let unload = move || {
                     let finalized_validators = store.finalized_validators();
 
                     debug_with_peers!("persisting unloaded old beacon states…");
@@ -3589,12 +3811,16 @@ where
                             )
                         }
                         Err(error) => {
-                            error_with_peers!("persisting unloaded old beacon states to storage failed: {error:?}")
+                            error_with_peers!(
+                                "persisting unloaded old beacon states to storage failed: {error:?}"
+                            )
                         }
                     }
 
                     drop(wait_group);
-                })?;
+                };
+
+                self.archival_pool.submit(unload)?;
             }
         }
 
@@ -3806,13 +4032,8 @@ where
                     ));
                 }
 
-                // After Gloas, notify FCU should only be called when payload is processed or block produced
-                if self.store.phase() < Phase::Gloas {
-                    self.notify_forkchoice_updated(&new_head);
-                }
-
-                // Keep the old FCU call in post-Gloas phases to help
-                // with recovering from temporary EL problems
+                // Post-Gloas the payload of the block is processed separately, which sends another
+                // update. This one still helps with recovering from temporary EL problems.
                 self.notify_forkchoice_updated(&new_head);
 
                 self.maybe_spawn_preprocess_head_state_for_current_slot_task(block_slot);
@@ -3892,23 +4113,40 @@ where
         reply_block_validation_result_to_http_api(sender, Err(error));
     }
 
+    // Returns whether the execution engine and event subscribers have already been notified about
+    // the current head, so that callers do not notify them again.
     fn accept_execution_payload_envelope(
         &mut self,
         wait_group: &W,
-        envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        envelope: Arc<impl traits::SignedExecutionPayloadEnvelope<P>>,
         is_before_deadline: bool,
-    ) {
-        let beacon_block_root = envelope.block_root();
-        let execution_block_hash = envelope.message.payload.block_hash;
+    ) -> bool {
+        let beacon_block_root = envelope.message().block_root();
+        let execution_block_hash = envelope.message().block_hash();
+        let old_head = self.store.head().clone();
+        let head_was_optimistic = self.store.head_node_payload_status().is_optimistic();
 
+        // A verified payload adds the full node of its block to fork choice, so the head may move.
         self.store_mut()
             .apply_execution_payload_envelope(envelope, is_before_deadline);
 
         self.update_store_snapshot();
 
+        // Handled before the delayed payload statuses, which compare against the head after this.
+        let head_changed = self.handle_potential_head_change(
+            wait_group,
+            &old_head,
+            head_was_optimistic,
+            ReorgSource::ExecutionPayloadEnvelope,
+        );
+
+        let mut payload_statuses_replayed = false;
+
         // `notify_new_payload` is called during the envelope validation, so the payload status
         // may arrive before the payload is even handled in the mutator
         if let Some(payload_statuses) = self.delayed_until_payload.remove(&execution_block_hash) {
+            payload_statuses_replayed = true;
+
             for (payload_status, _) in payload_statuses {
                 self.handle_notified_new_payload(
                     wait_group,
@@ -3919,7 +4157,13 @@ where
             }
         }
 
-        self.notify_forkchoice_updated(self.store.head());
+        // A reorganization notifies the execution engine and event subscribers about the new head.
+        // Payload statuses replayed after it may change the head's status, so they are told again.
+        let head_notified = head_changed && !payload_statuses_replayed;
+
+        if !head_notified {
+            self.notify_forkchoice_updated(self.store.head());
+        }
 
         if self.store.head().block_root == beacon_block_root {
             self.prepare_execution_payload_for_head(beacon_block_root);
@@ -3935,6 +4179,8 @@ where
         }
 
         self.spawn_persist_execution_payload_envelopes_task(wait_group);
+
+        head_notified
     }
 
     fn accept_blob_sidecar(&mut self, wait_group: &W, blob_sidecar: &Arc<BlobSidecar<P>>) {
@@ -4130,7 +4376,7 @@ where
         let finalized_block_hash = store.finalized_execution_payload_hash();
 
         let head_block_hash = if let Some(post_gloas_state) = new_head_state.post_gloas() {
-            // Match the branch the current-slot proposer will build on.
+            // Match the branch a proposer building on the head will use.
             if store.should_build_on_full(store.slot()) {
                 post_gloas_state.latest_execution_payload_bid().block_hash
             } else {
@@ -4139,6 +4385,8 @@ where
         } else {
             state.latest_execution_payload_header().block_hash()
         };
+
+        let head_block_root = store.block_root_with_payload(new_head.block_root, head_block_hash);
 
         if store.phase() >= Phase::Gloas {
             let head_root = new_head.block_root;
@@ -4161,6 +4409,7 @@ where
 
         self.execution_engine.notify_forkchoice_updated(
             head_block_hash,
+            head_block_root,
             safe_block_hash,
             finalized_block_hash,
             Either::Left(new_head.block.phase()),
@@ -5380,6 +5629,60 @@ where
         });
     }
 
+    fn handle_preprocessed_state(
+        &self,
+        block_root: H256,
+        state: &Arc<BeaconState<P>>,
+        reorged_head_root: Option<H256>,
+    ) {
+        let head_root = self.store.head().block_root;
+
+        match reorged_head_root {
+            // The task may finish after the head changed.
+            // Preparing a payload on the old head would move the execution engine back to it.
+            None if block_root == head_root => {
+                self.prepare_execution_payload_for_next_slot(block_root, state);
+            }
+            Some(reorged_head_root)
+                if reorged_head_root == head_root
+                    && state.slot() == self.store.slot().saturating_add(1) =>
+            {
+                self.prepare_execution_payload_for_next_slot(block_root, state);
+
+                // Leave the execution engine on the fork choice head.
+                self.prepare_execution_payload_for_head(head_root);
+            }
+            _ => debug_with_peers!(
+                "not preparing execution payload on {block_root:?} \
+                 because it is outdated (head: {head_root:?})",
+            ),
+        }
+    }
+
+    // The state is usually not cached if the head was imported before the `Attest` tick.
+    fn prepare_execution_payload_for_possible_reorg(&self, parent_root: H256, head_root: H256) {
+        let store = &self.store;
+        let next_slot = store.slot().saturating_add(1);
+
+        if let Some(state) = self
+            .state_cache
+            .existing_state_at_slot(store, parent_root, next_slot)
+        {
+            self.prepare_execution_payload_for_next_slot(parent_root, &state);
+        } else if store.is_forward_synced() {
+            self.spawn(PreprocessStateTask {
+                store_snapshot: self.owned_store(),
+                state_cache: self.state_cache.clone_arc(),
+                mutator_tx: self.owned_mutator_tx(),
+                head_block_root: parent_root,
+                next_slot,
+                reorged_head_root: Some(head_root),
+                pubkey_cache: self.pubkey_cache.clone_arc(),
+                metrics: self.metrics.clone(),
+            });
+        }
+    }
+
     fn prepare_execution_payload_for_head(&self, head_block_root: H256) {
         let store = &self.store;
 
@@ -5388,11 +5691,15 @@ where
             head_block_root,
             store.slot().saturating_add(1),
         ) {
-            self.prepare_execution_payload_for_next_slot(&state);
+            self.prepare_execution_payload_for_next_slot(head_block_root, &state);
         }
     }
 
-    fn prepare_execution_payload_for_next_slot(&self, next_slot_state: &BeaconState<P>) {
+    fn prepare_execution_payload_for_next_slot(
+        &self,
+        block_root: H256,
+        next_slot_state: &Arc<BeaconState<P>>,
+    ) {
         let Some(state) = next_slot_state.post_bellatrix() else {
             return;
         };
@@ -5406,6 +5713,8 @@ where
 
         self.send_to_validator(ValidatorMessage::PrepareExecutionPayload(
             state.slot(),
+            block_root,
+            next_slot_state.clone_arc(),
             safe_block_hash,
             finalized_block_hash,
         ));
@@ -5443,6 +5752,7 @@ where
                 mutator_tx: self.owned_mutator_tx(),
                 head_block_root: self.store.head().block_root,
                 next_slot: self.store.slot(),
+                reorged_head_root: None,
                 pubkey_cache: self.pubkey_cache.clone_arc(),
                 metrics: self.metrics.clone(),
             })
@@ -5460,6 +5770,7 @@ where
             mutator_tx: self.owned_mutator_tx(),
             head_block_root: self.store.head().block_root,
             next_slot: self.store.slot().saturating_add(1),
+            reorged_head_root: None,
             pubkey_cache: self.pubkey_cache.clone_arc(),
             metrics: self.metrics.clone(),
         })
@@ -5503,7 +5814,6 @@ where
         if let Some(latest_archivable_index) = self.store.latest_archivable_index() {
             debug_with_peers!("archiving finalized blocks and anchor state…");
 
-            let state_at_slot_cache = self.state_at_slot_cache.clone_arc();
             let store = self.owned_store();
             let storage = self.storage.clone_arc();
             let sync_tx = self.sync_tx.clone();
@@ -5516,99 +5826,66 @@ where
 
             let last_finalized_slot = self.store.last_finalized().slot();
 
-            Builder::new()
-                .name("store-archiver".to_owned())
-                .spawn(move || {
-                    // Storage writes are transactional and a panic counts as a failed save, so the
-                    // blocks stay in the store for the next archive to write again, unless saving
-                    // fails `MAX_CONSECUTIVE_FAILED_ARCHIVES` times in a row and they are dropped.
-                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        debug_with_peers!("saving finalized blocks and anchor state…");
+            let archive = move || {
+                // Storage writes are transactional and a panic counts as a failed save, so the
+                // blocks stay in the store for the next archive to write again, unless saving
+                // fails `MAX_CONSECUTIVE_FAILED_ARCHIVES` times in a row and they are dropped.
+                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    debug_with_peers!("saving finalized blocks and anchor state…");
 
-                        let saved = match storage.append(core::iter::empty(), archived.iter(), &store) {
-                            Ok(slots) => {
-                                if let Some(chain_link) = archived.back() {
-                                    let finalized_block = chain_link.block.clone_arc();
-                                    let anchor_epoch = misc::compute_epoch_at_slot::<P>(chain_link.slot());
+                    let saved = match storage.append(core::iter::empty(), archived.iter(), &store) {
+                        Ok(slots) => {
+                            if finished_loading_from_storage
+                                && let Some(chain_link) = archived.back()
+                            {
+                                SyncMessage::Finalized(chain_link.block.clone_arc()).send(&sync_tx);
+                            }
 
-                                    for candidate in &archived {
-                                        let candidate_slot = candidate.slot();
-                                        let candidate_epoch = misc::compute_epoch_at_slot::<P>(candidate_slot);
-
-                                        let is_last_block = candidate_slot.saturating_add(1) == chain_link.slot();
-                                        let is_first_block = candidate_epoch == anchor_epoch.saturating_sub(1)
-                                            && misc::is_epoch_start::<P>(candidate_slot);
-
-                                        // preload first and the last block of previous epoch into state_at_slot_cache
-                                        // to handle some of the beacon API use cases
-                                        if is_first_block || is_last_block {
-                                            debug_with_peers!(
-                                                "preloading state_at_slot_cache with chain_link: \
-                                                slot: {candidate_slot}, epoch: {candidate_epoch}, \
-                                                is_first_block: {is_first_block}, is_last_block: {is_last_block}",
-                                            );
-
-                                            if let Err(error) = state_at_slot_cache
-                                                .get_or_try_init(candidate.slot(), || {
-                                                    Ok(Some(candidate.state(&store)))
-                                                })
-                                            {
-                                                debug_with_peers!(
-                                                    "failed to preload state_at_slot_cache with \
-                                                    a chainlink: {error:?}",
-                                                );
-                                            }
-                                        }
-                                    }
-
-                                    if finished_loading_from_storage {
-                                        SyncMessage::Finalized(finalized_block).send(&sync_tx);
-                                    }
-                                }
-
-                                debug_with_peers!(
-                                    "finalized blocks and anchor state saved \
+                            debug_with_peers!(
+                                "finalized blocks and anchor state saved \
                                      (appended block slots: {slots:?})",
-                                );
+                            );
 
-                                true
+                            true
+                        }
+                        Err(error) => {
+                            error_with_peers!("saving to storage failed: {error:?}");
+                            false
+                        }
+                    };
+
+                    debug_with_peers!("removing unfinalized blocks");
+
+                    if !storage.archive_storage_enabled() {
+                        match storage.prune_unfinalized_blocks(last_finalized_slot) {
+                            Ok(slots) => {
+                                debug_with_peers!(
+                                    "unfinalized block pruning complete: pruned slots: {slots:?}"
+                                );
                             }
                             Err(error) => {
-                                error_with_peers!("saving to storage failed: {error:?}");
-                                false
-                            }
-                        };
-
-                        debug_with_peers!("removing unfinalized blocks");
-
-                        if !storage.archive_storage_enabled() {
-                            match storage.prune_unfinalized_blocks(last_finalized_slot) {
-                                Ok(slots) => {
-                                    debug_with_peers!(
-                                        "unfinalized block pruning complete: pruned slots: {slots:?}"
-                                    );
-                                }
-                                Err(error) => {
-                                    error_with_peers!("unfinalized block pruning failed: {error:?}")
-                                }
+                                error_with_peers!("unfinalized block pruning failed: {error:?}")
                             }
                         }
-
-                        saved
-                    }));
-
-                    let saved = result.unwrap_or_else(|payload| {
-                        panics::log(payload);
-                        false
-                    });
-
-                    MutatorMessage::FinishedArchivingFinalized {
-                        wait_group,
-                        new_anchor_index: latest_archivable_index,
-                        saved,
                     }
-                    .send(&mutator_tx);
-                })?;
+
+                    saved
+                }));
+
+                let saved = result.unwrap_or_else(|payload| {
+                    panics::log(payload);
+                    false
+                });
+
+                MutatorMessage::FinishedArchivingFinalized {
+                    wait_group,
+                    new_anchor_index: latest_archivable_index,
+                    saved,
+                }
+                .send(&mutator_tx);
+            };
+
+            self.archival_pool.submit(archive)?;
 
             self.is_archiving_finalized = true;
         }
@@ -6462,6 +6739,7 @@ fn reply_delayed_data_column_sidecar_validation_result<P: Preset>(
 mod tests {
     use eth2_libp2p::PeerId;
     use types::{
+        gloas::containers::SignedExecutionPayloadEnvelope,
         phase0::primitives::SubnetId,
         preset::{Mainnet, Minimal},
     };

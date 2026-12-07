@@ -78,16 +78,18 @@
 pub use crate::{
     builder_circuit_breaker::{BuilderCircuitBreaker, BuilderCircuitBreakerConfig},
     error::Error,
+    fast_confirmation::FastConfirmationStore,
     misc::{
         AggregateAndProofAction, AggregateAndProofOrigin, ApplyBlockChanges, ApplyTickChanges,
         AttestationAction, AttestationItem, AttestationOrigin, AttestationValidationError,
         AttesterSlashingOrigin, BlobSidecarAction, BlobSidecarOrigin, BlockAction, BlockItem,
         BlockOrigin, ChainLink, DataAvailabilityPolicy, DataColumnSidecarAction,
         DataColumnSidecarOrigin, ExecutionPayloadBidAction, ExecutionPayloadBidOrigin,
-        ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin, PartialBlockAction,
-        PayloadAction, PayloadAttestationAction, PayloadAttestationItem, PayloadAttestationOrigin,
-        PayloadAttestationValidationError, PayloadPresence, ProposerPreferencesAction,
-        ProposerPreferencesOrigin, Storage, ValidAttestation, ValidPayloadAttestation,
+        ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
+        PartialBlockAction, PayloadAction, PayloadAttestationAction, PayloadAttestationItem,
+        PayloadAttestationOrigin, PayloadAttestationValidationError, PayloadPresence,
+        ProposerPreferencesAction, ProposerPreferencesOrigin, Storage, ValidAttestation,
+        ValidPayloadAttestation,
     },
     segment::Segment,
     state_cache_processor::{Error as StateCacheError, StateCacheProcessor},
@@ -101,6 +103,7 @@ mod builder_circuit_breaker;
 mod data_column_cache;
 mod error;
 mod execution_payload_envelope_cache;
+mod fast_confirmation;
 mod misc;
 mod segment;
 mod state_cache_processor;

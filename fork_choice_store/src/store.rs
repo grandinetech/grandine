@@ -2,6 +2,7 @@ use core::{
     cell::OnceCell,
     cmp::Ordering::{Equal, Greater, Less},
     ops::{Bound, RangeInclusive},
+    time::Duration,
 };
 use std::{
     backtrace::Backtrace,
@@ -45,10 +46,12 @@ use tap::Pipe as _;
 use tracing::{debug_span, instrument};
 use transition_functions::{
     combined,
+    gloas::verify_execution_requests_limits,
     unphased::{self, ProcessSlots, StateRootPolicy},
 };
 use typenum::Unsigned as _;
 use types::{
+    bellatrix::primitives::Gas,
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, ExecutionPayloadParams,
         SignedAggregateAndProof, SignedBeaconBlock,
@@ -100,6 +103,7 @@ use crate::{
     data_column_cache::DataColumnCache,
     error::Error,
     execution_payload_envelope_cache::ExecutionPayloadEnvelopeCache,
+    fast_confirmation::FastConfirmationStore,
     misc::{
         AggregateAndProofAction, AggregateAndProofOrigin, ApplyBlockChanges, ApplyTickChanges,
         AttestationAction, AttestationItem, AttestationOrigin, AttestationValidationError,
@@ -107,11 +111,12 @@ use crate::{
         BlockAction, BlockBalances, BlockTimeliness, BranchPoint, ChainLink,
         DataAvailabilityPolicy, DataColumnSidecarAction, DataColumnSidecarOrigin, Difference,
         DifferenceAtLocation, Differences, DissolvedDifference, ExecutionPayloadBidAction,
-        ExecutionPayloadBidOrigin, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-        LatestMessage, Location, PartialAttestationAction, PartialBlockAction, PayloadAction,
-        PayloadAttestationAction, PayloadAttestationItem, PayloadAttestationValidationError,
-        PayloadPresence, ProposerPreferencesAction, ProposerPreferencesOrigin, Score, SegmentId,
-        Storage, UnfinalizedBlock, ValidAttestation, ValidPayloadAttestation,
+        ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
+        ExecutionPayloadEnvelopeOrigin, LatestMessage, Location, PartialAttestationAction,
+        PartialBlockAction, PayloadAction, PayloadAttestationAction, PayloadAttestationItem,
+        PayloadAttestationValidationError, PayloadPresence, ProposerPreferencesAction,
+        ProposerPreferencesOrigin, Score, SegmentId, Storage, UnfinalizedBlock, ValidAttestation,
+        ValidPayloadAttestation,
     },
     segment::{Position, Segment},
     state_cache_processor::StateCacheProcessor,
@@ -122,6 +127,24 @@ use crate::{
 
 // Parent root and parent payload presence of the first block of each segment.
 type BranchChildren = StdHashSet<(H256, PayloadPresence)>;
+
+const BID_LIMIT_REACHED: &str = "the builder has reached its bid limit for this slot and parent";
+
+const BID_NOT_HIGHEST_VALUE: &str =
+    "the bid is not the highest value bid seen for the slot and parent";
+
+/// Bids accepted from one builder for a slot and parent.
+#[derive(Clone)]
+struct BuilderBids<P: Preset> {
+    /// The number of bids counted against the builder's bid limit.
+    count: u64,
+    /// The highest-value bid counted against the bid limit. Gossip validation compares new bids
+    /// with these. `None` if no bid from the builder has been counted.
+    counted: Option<Arc<SignedExecutionPayloadBid<P>>>,
+    /// The highest-value bid from the builder, including bids past its bid limit.
+    /// The proposer chooses from these.
+    best: Arc<SignedExecutionPayloadBid<P>>,
+}
 
 #[derive(Default)]
 struct SeenGossipAttestations {
@@ -152,6 +175,9 @@ pub struct Store<P: Preset, S: Storage<P>> {
     // though it would only matter in an extremely unlikely edge case that `consensus-specs` assumes
     // won't happen.
     proposer_boost_root: H256,
+    // Updated by the Fast Confirmation Rule, which is not part of the fork choice rule itself.
+    // See `Store::update_fast_confirmation_variables` and `Store::set_fast_confirmed_root`.
+    fast_confirmation: FastConfirmationStore,
     equivocating_indices: HashSet<ValidatorIndex>,
     // This contains blocks starting with the anchor and ending with the last finalized block.
     finalized: Vector<ChainLink<P>>,
@@ -289,10 +315,7 @@ pub struct Store<P: Preset, S: Storage<P>> {
         HashMap<H256, ContiguousList<KzgCommitment, P::MaxBlobCommitmentsPerBlock>>,
     >,
     accepted_gloas_data_column_sidecars: HashMap<(H256, ColumnIndex), Slot>,
-    accepted_payload_bids: HashMap<
-        Slot,
-        HashMap<(BuilderIndex, ExecutionBlockHash, H256), SignedExecutionPayloadBid<P>>,
-    >,
+    accepted_payload_bids: HashMap<Slot, BidsAtSlot<P>>,
     accepted_execution_payload_envelopes: HashSet<(Slot, H256, BuilderIndex)>,
     accepted_proposer_preferences:
         HashMap<(H256, Slot, ValidatorIndex), Arc<SignedProposerPreferences>>,
@@ -381,6 +404,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             unrealized_justified_checkpoint: checkpoint,
             unrealized_finalized_checkpoint: checkpoint,
             proposer_boost_root: H256::zero(),
+            fast_confirmation: FastConfirmationStore::new(checkpoint),
             equivocating_indices: HashSet::new(),
             finalized: Vector::unit(anchor),
             unfinalized: ordmap! {},
@@ -501,7 +525,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     pub fn accepted_payload_bids_at_slot(&self, slot: Slot) -> Vec<SignedExecutionPayloadBid<P>> {
         self.accepted_payload_bids
             .get(&slot)
-            .map(|bids| bids.values().cloned().collect())
+            .map(|bids| {
+                bids.values()
+                    .map(|builder_bids| builder_bids.best.as_ref().clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -511,19 +539,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.accepted_proposer_preferences.values()
     }
 
-    fn accepted_payload_bids_for_parent(
+    fn builder_bids_for_parent(
         &self,
         slot: Slot,
         parent_block_hash: ExecutionBlockHash,
         parent_block_root: H256,
-    ) -> impl Iterator<Item = &SignedExecutionPayloadBid<P>> {
+    ) -> impl Iterator<Item = &BuilderBids<P>> {
         self.accepted_payload_bids
             .get(&slot)
             .into_iter()
-            .flat_map(HashMap::values)
-            .filter(move |bid| {
-                bid.message.parent_block_hash == parent_block_hash
-                    && bid.message.parent_block_root == parent_block_root
+            .flat_map(move |bids| {
+                builder_bids_for_parent(bids, parent_block_hash, parent_block_root)
             })
     }
 
@@ -540,7 +566,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .flatten()
             .map(|envelope| &envelope.message.execution_requests);
 
-        self.accepted_payload_bids_for_parent(slot, parent_block_hash, parent_block_root)
+        self.builder_bids_for_parent(slot, parent_block_hash, parent_block_root)
+            .map(|builder_bids| builder_bids.best.as_ref())
             .filter(move |bid| {
                 // filtering out those bids whose builder is exiting or has exited, those bids may have
                 // been accepted if the bid arrived before its parent payload envelope was accepted in
@@ -610,6 +637,101 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     #[must_use]
     pub const fn proposer_boost_root(&self) -> H256 {
         self.proposer_boost_root
+    }
+
+    #[must_use]
+    pub const fn fast_confirmation(&self) -> &FastConfirmationStore {
+        &self.fast_confirmation
+    }
+
+    /// [`update_fast_confirmation_variables`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#update_fast_confirmation_variables)
+    ///
+    /// First part of [`on_fast_confirmation`]. The rest is [`Store::latest_fast_confirmed_root`]
+    /// followed by [`Store::set_fast_confirmed_root`], which may happen later in the slot using a
+    /// snapshot of the store.
+    ///
+    /// Must be called once per slot, after attestations from past slots have been applied and
+    /// before attestations for the current slot are due.
+    ///
+    /// [`on_fast_confirmation`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#on_fast_confirmation
+    pub fn update_fast_confirmation_variables(&mut self) {
+        let mut fast_confirmation = self.fast_confirmation;
+        fast_confirmation.update_variables(self);
+        self.fast_confirmation = fast_confirmation;
+    }
+
+    /// [`get_latest_confirmed`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_latest_confirmed)
+    ///
+    /// This is expensive enough that it should not be called in the mutator thread.
+    #[must_use]
+    pub fn latest_fast_confirmed_root(&self) -> H256 {
+        // Failures can only be caused by bugs or by blocks missing from the store.
+        // Falling back to the finalized block is always safe.
+        self.fast_confirmation
+            .latest_confirmed(self)
+            .unwrap_or_else(|error| {
+                warn_with_peers!("fast confirmation rule failed: {error:?}");
+                self.finalized_checkpoint.root
+            })
+    }
+
+    pub const fn set_fast_confirmed_root(&mut self, confirmed_root: H256) {
+        self.fast_confirmation.confirmed_root = confirmed_root;
+    }
+
+    /// Reverts the confirmed block to the finalized block if it is too old or no longer canonical,
+    /// as [`get_latest_confirmed`] would, without running the Fast Confirmation Rule.
+    ///
+    /// Used while the node is not synced and the rule is not run.
+    ///
+    /// [`get_latest_confirmed`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_latest_confirmed
+    pub fn revert_outdated_fast_confirmed_root(&mut self) {
+        let revert = self
+            .fast_confirmation
+            .is_confirmed_root_outdated(self)
+            .unwrap_or_else(|error| {
+                warn_with_peers!("failed to check fast confirmed block: {error:?}");
+                true
+            });
+
+        if revert {
+            self.fast_confirmation.confirmed_root = self.finalized_checkpoint.root;
+        }
+    }
+
+    /// Restores the block confirmed before a restart if it is still safe to consider it confirmed.
+    ///
+    /// Corresponds to [`get_restart_resilient_confirmed_root`]. Must be called once, after the
+    /// result of the Fast Confirmation Rule for the current slot has been applied and both
+    /// [`Store::finished_initial_forward_sync`] and [`Store::is_forward_synced`] hold.
+    ///
+    /// [`get_restart_resilient_confirmed_root`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_restart_resilient_confirmed_root
+    pub fn restore_fast_confirmed_root(&mut self, root_before_restart: H256) {
+        match self
+            .fast_confirmation
+            .restart_resilient_confirmed_root(self, root_before_restart)
+        {
+            Ok(confirmed_root) => self.fast_confirmation.confirmed_root = confirmed_root,
+            Err(error) => {
+                warn_with_peers!("failed to restore fast confirmed block: {error:?}");
+            }
+        }
+    }
+
+    pub(crate) const fn latest_messages(&self) -> &Vector<Option<Arc<LatestMessage>>> {
+        &self.latest_messages
+    }
+
+    pub(crate) const fn equivocating_indices(&self) -> &HashSet<ValidatorIndex> {
+        &self.equivocating_indices
+    }
+
+    pub(crate) const fn justified_active_balances(&self) -> &Arc<[Gwei]> {
+        &self.justified_active_balances
+    }
+
+    pub(crate) fn pubkey_cache(&self) -> &PubkeyCache {
+        &self.pubkey_cache
     }
 
     #[must_use]
@@ -742,13 +864,18 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
     #[must_use]
     pub fn state_by_state_root(&self, state_root: H256) -> Option<WithStatus<Arc<BeaconState<P>>>> {
-        self.canonical_chain()
-            .find(|chain_link| chain_link.block.message().state_root() == state_root)
+        self.chain_link_by_state_root(state_root)
             .map(|chain_link| WithStatus {
                 value: chain_link.state(self),
                 status: self.reported_payload_status(chain_link),
                 finalized: self.is_slot_finalized(chain_link.slot()),
             })
+    }
+
+    #[must_use]
+    pub fn chain_link_by_state_root(&self, state_root: H256) -> Option<&ChainLink<P>> {
+        self.canonical_chain()
+            .find(|chain_link| chain_link.block.message().state_root() == state_root)
     }
 
     pub fn state_by_block_root(&self, block_root: H256) -> Option<Arc<BeaconState<P>>> {
@@ -1034,6 +1161,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     // > Return whether the proposer should build on the parent's full payload (as
     // > opposed to its empty variant). The relevant ``head`` is ``get_head(store)``,
     // > i.e. the parent block the proposer is building on, so we resolve it here.
+    //
+    // A proposer re-org does not build on `get_head(store)`.
+    // Proposals use `Store::should_build_on_full_for` with the block they actually build on.
     pub fn should_build_on_full(&self, slot: Slot) -> bool {
         let (head, payload_status) = self.head_with_payload_status();
 
@@ -1057,6 +1187,60 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             && !self.payload_data_availability(head.block_root, false)
     }
 
+    // Like `Store::should_build_on_full`, but for a proposal building on `parent_root`.
+    // A proposer re-org builds on the parent of the head.
+    // > preserve the payload status of the parent node when a proposer re-org is selected
+    #[must_use]
+    pub fn should_build_on_full_for(&self, parent_root: H256, slot: Slot) -> bool {
+        let head = self.head();
+
+        if parent_root != head.block_root && parent_root == head.parent_root() {
+            // A pre-Gloas parent has no empty node. Its payload is part of the block.
+            return head.parent_payload_presence != PayloadPresence::Empty;
+        }
+
+        self.should_build_on_full(slot)
+    }
+
+    /// [`get_proposer_head`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fork-choice.md#get_proposer_head)
+    ///
+    /// Returns the root of the block a proposal for `slot` should build on.
+    /// That is the parent of the head if the head is weak enough to be re-orged by proposer boost.
+    ///
+    /// Only valid once the store has reached `slot`. Called earlier, it returns the head.
+    ///
+    /// `time` is the time of the proposal, measured from the Unix epoch.
+    #[must_use]
+    pub fn proposer_head(&self, slot: Slot, time: Duration) -> H256 {
+        let head = self.head();
+
+        if self.slot() == slot && self.should_reorg_head(head, slot, Some(time)) {
+            head.parent_root()
+        } else {
+            head.block_root
+        }
+    }
+
+    /// Anticipates [`Store::proposer_head`] for the next slot.
+    ///
+    /// Used to prepare the execution payload for the next slot on the block it may extend.
+    /// The weights of the head and its parent are not known until the slot ends,
+    /// so this may return the parent even if [`Store::proposer_head`] will return the head.
+    /// It returns the parent whenever [`Store::proposer_head`] can, other than for
+    /// equivocations seen only after this is called.
+    #[must_use]
+    pub fn predicted_proposer_head(&self) -> H256 {
+        let head = self.head();
+        let slot = self.slot().saturating_add(1);
+
+        if self.should_reorg_head(head, slot, None) {
+            head.parent_root()
+        } else {
+            head.block_root
+        }
+    }
+
+    /// [`is_bid_compatible_with_head`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-is_bid_compatible_with_head)
     pub fn is_bid_compatible_with_head(&self, bid: &ExecutionPayloadBid<P>) -> bool {
         let head = self.head();
         let head_block = head.block.message();
@@ -1071,7 +1255,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let builds_on_parent_payload = bid.parent_block_hash == head_bid.parent_block_hash;
 
         if builds_on_parent_block && builds_on_parent_payload {
-            return true;
+            // > A proposer only builds on the head's parent to re-org the head
+            let bid_slot_ok = head.slot().saturating_add(1) == bid.slot;
+
+            return bid_slot_ok
+                && (self.is_head_late(head.block_root) || self.is_proposer_equivocation(head));
         }
 
         if bid.parent_block_root != head.block_root {
@@ -1406,7 +1594,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     // The anchor feature is underdeveloped and poorly specified, so this might not be intended.
     fn is_block_viable(&self, unfinalized_block: &UnfinalizedBlock<P>) -> bool {
         let block_root = unfinalized_block.block_root();
-        let voting_source = self.voting_source(unfinalized_block);
+        let voting_source = self.voting_source(&unfinalized_block.chain_link);
 
         // > The voting source should be at the same height as the store's justified checkpoint or
         // > not more than two epochs ago
@@ -1454,13 +1642,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     /// [`get_voting_source`](https://github.com/ethereum/consensus-specs/blob/v1.3.0/specs/phase0/fork-choice.md#get_voting_source)
-    fn voting_source(&self, unfinalized_block: &UnfinalizedBlock<P>) -> Checkpoint {
-        if self.current_epoch() > unfinalized_block.epoch() {
+    pub(crate) fn voting_source(&self, chain_link: &ChainLink<P>) -> Checkpoint {
+        if self.current_epoch() > chain_link.epoch() {
             // > The block is from a prior epoch, the voting source will be pulled-up
-            unfinalized_block.chain_link.unrealized_justified_checkpoint
+            chain_link.unrealized_justified_checkpoint
         } else {
             // > The block is not from a prior epoch, therefore the voting source is not pulled up
-            unfinalized_block.chain_link.current_justified_checkpoint
+            chain_link.current_justified_checkpoint
         }
     }
 
@@ -1469,41 +1657,214 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .total_active_balance
             .get_or_init(|| self.justified_active_balances.iter().sum::<Gwei>());
 
-        let committee_weight = total_active_balance / P::SlotsPerEpoch::non_zero();
+        Self::committee_fraction(total_active_balance, committee_percent)
+    }
+
+    pub(crate) fn committee_fraction(total_balance: Gwei, committee_percent: u64) -> Gwei {
+        let committee_weight = total_balance / P::SlotsPerEpoch::non_zero();
 
         committee_weight.saturating_mul(committee_percent) / 100
+    }
+
+    fn attestation_score(&self, block_root: H256) -> Result<(&ChainLink<P>, Gwei)> {
+        let Some(block_with_score) = self.stored_attestation_score(block_root) else {
+            bail!(Error::<P>::BlockNotFound { block_root })
+        };
+
+        Ok(block_with_score)
+    }
+
+    // The block with its `get_attestation_score` for its pending node, weighted by
+    // `Store.justified_active_balances`.
+    // Only unfinalized blocks and the last finalized block have attestation scores.
+    pub(crate) fn stored_attestation_score(
+        &self,
+        block_root: H256,
+    ) -> Option<(&ChainLink<P>, Gwei)> {
+        if let Some(location) = self.unfinalized_locations.get(&block_root) {
+            let Location {
+                segment_id,
+                position,
+            } = location;
+
+            let block = &self.unfinalized[segment_id][*position];
+
+            return Some((&block.chain_link, block.attesting_balances.pending));
+        }
+
+        (self.last_finalized().block_root == block_root)
+            .then(|| self.finalized_indices.get(&block_root))
+            .flatten()
+            .map(|index| {
+                (
+                    &self.finalized[*index],
+                    self.last_finalized_attesting_balances().pending,
+                )
+            })
+    }
+
+    // The conditions of `get_proposer_head` for building on the parent of `head` at `slot`.
+    // They are checked from least to most expensive, as the specification allows.
+    //
+    // `proposal_time` is `None` when anticipating the decision during the slot of the head.
+    // The attestations from that slot are only applied once it ends, so the weights are not known.
+    // Like `should_override_forkchoice_update` in earlier specifications, the head is then assumed
+    // weak and the parent strong. Whether the proposal will be on time is not known either.
+    fn should_reorg_head(
+        &self,
+        head: &ChainLink<P>,
+        slot: Slot,
+        proposal_time: Option<Duration>,
+    ) -> bool {
+        if self.store_config.disable_proposer_reorgs {
+            return false;
+        }
+
+        let head_root = head.block_root;
+        let parent_root = head.parent_root();
+
+        // > Only re-org a single slot at most.
+        let current_time_ok = head.slot().saturating_add(1) == slot;
+
+        // > ensure boost has worn off
+        //
+        // When anticipating the decision, the boost of the head is still there but will be gone.
+        if !current_time_ok || proposal_time.is_some() && self.proposer_boost_root == head_root {
+            return false;
+        }
+
+        let Some(parent) = self.chain_link(parent_root) else {
+            return false;
+        };
+
+        // The tick of a new epoch pulls up finalization before a proposal in it can be made.
+        let finalized_epoch = if proposal_time.is_none() && misc::is_epoch_start::<P>(slot) {
+            self.finalized_epoch()
+                .max(self.unrealized_finalized_checkpoint.epoch)
+        } else {
+            self.finalized_epoch()
+        };
+
+        let is_reorg_allowed = self.is_head_late(head_root)
+            && Self::is_shuffling_stable(self.chain_config.phase_at_slot::<P>(slot), slot)
+            && Self::is_ffg_competitive(head, parent)
+            && self.is_finalization_ok(slot, finalized_epoch)
+            && proposal_time.is_none_or(|time| self.is_proposing_on_time(slot, time))
+            && parent.slot().saturating_add(1) == head.slot();
+
+        // > Re-org more aggressively if there is a proposer equivocation in the previous slot.
+        // The scan is only needed if the other conditions fail or the parent is not strong.
+        let is_proposer_equivocation = || self.is_proposer_equivocation(head);
+
+        if !is_reorg_allowed && !is_proposer_equivocation() {
+            return false;
+        }
+
+        if proposal_time.is_none() {
+            return true;
+        }
+
+        // > Check that the head has few enough votes to be overpowered by our proposer boost.
+        match self.is_head_weak(head_root) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                warn_with_peers!("proposer re-org check failed: {error:?}");
+                return false;
+            }
+        }
+
+        if !is_reorg_allowed {
+            return true;
+        }
+
+        // > Check that the missing votes are assigned to the parent and not being hoarded.
+        match self.is_parent_strong(parent_root) {
+            Ok(is_parent_strong) => is_parent_strong || is_proposer_equivocation(),
+            Err(error) => {
+                warn_with_peers!("proposer re-org check failed: {error:?}");
+                false
+            }
+        }
+    }
+
+    /// [`is_proposer_equivocation`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md#is_proposer_equivocation)
+    fn is_proposer_equivocation(&self, chain_link: &ChainLink<P>) -> bool {
+        self.exhibits_equivocation_on_blocks(
+            chain_link.slot(),
+            chain_link.block.message().proposer_index(),
+            chain_link.block_root,
+            |_| true,
+        )
+    }
+
+    // > Only re-org the head block if it arrived later than the attestation deadline.
+    //
+    // Blocks without a record, like the anchor, are treated as timely.
+    fn is_head_late(&self, head_root: H256) -> bool {
+        self.block_timeliness
+            .get(&head_root)
+            .is_some_and(|timeliness| !timeliness.before_attestation_due)
+    }
+
+    // > Do not re-org on an epoch boundary where the proposer shuffling could change.
+    //
+    // Fulu no longer checks this. The proposer lookahead fixes proposers an epoch in advance.
+    fn is_shuffling_stable(phase: Phase, slot: Slot) -> bool {
+        phase >= Phase::Fulu || !misc::is_epoch_start::<P>(slot)
+    }
+
+    // > Ensure that the FFG information of the new head will be competitive with the current head.
+    fn is_ffg_competitive(head: &ChainLink<P>, parent: &ChainLink<P>) -> bool {
+        head.unrealized_justified_checkpoint == parent.unrealized_justified_checkpoint
+    }
+
+    // > Do not re-org if the chain is not finalizing with acceptable frequency.
+    fn is_finalization_ok(&self, slot: Slot, finalized_epoch: Epoch) -> bool {
+        let epochs_since_finalization = Self::epoch_at_slot(slot).saturating_sub(finalized_epoch);
+
+        epochs_since_finalization <= self.chain_config.reorg_max_epochs_since_finalization
+    }
+
+    // > Only re-org if we are proposing on-time.
+    //
+    // `PROPOSER_REORG_CUTOFF_BPS` is not an interval start, so ticks cannot place it exactly.
+    // No tick emitted by default even ends before it, as `Propose` lasts until `ProposeFourth`.
+    fn is_proposing_on_time(&self, slot: Slot, time: Duration) -> bool {
+        clock::is_at_or_before_due_bps_in_slot(
+            &self.chain_config,
+            self.last_finalized().state(self).genesis_time(),
+            slot,
+            self.chain_config.proposer_reorg_cutoff_bps,
+            time,
+        )
+    }
+
+    fn is_parent_strong(&self, parent_root: H256) -> Result<bool> {
+        let parent_threshold =
+            self.calculate_committee_fraction(self.chain_config.reorg_parent_weight_threshold);
+
+        let (_, parent_weight) = self.attestation_score(parent_root)?;
+
+        Ok(parent_weight > parent_threshold)
     }
 
     fn is_head_weak(&self, head_root: H256) -> Result<bool> {
         let reorg_threshold =
             self.calculate_committee_fraction(self.chain_config.reorg_head_weight_threshold);
 
-        let (head, mut head_weight) =
-            if let Some(location) = self.unfinalized_locations.get(&head_root) {
-                let Location {
-                    segment_id,
-                    position,
-                } = location;
-
-                let head = &self.unfinalized[segment_id][*position];
-
-                (&head.chain_link, head.attesting_balances.pending)
-            } else if let Some(index) = (self.last_finalized().block_root == head_root)
-                .then(|| self.finalized_indices.get(&head_root))
-                .flatten()
-            {
-                (
-                    &self.finalized[*index],
-                    self.last_finalized_attesting_balances().pending,
-                )
-            } else {
-                bail!(Error::<P>::BlockNotFound {
-                    block_root: head_root
-                });
-            };
+        let (head, mut head_weight) = self.attestation_score(head_root)?;
 
         if !self.equivocating_indices.is_empty() {
             let head_state = head.state(self);
+
+            // > justified_state.validators[index].effective_balance
+            // > for index in committee
+            // > if index in store.equivocating_indices
+            //
+            // Unlike vote weights, this counts equivocators slashed or inactive in the justified state.
+            // `Store.justified_active_balances` would count them as 0.
+            let justified_validators = self.justified_state().validators();
 
             for committee in accessors::beacon_committees(&head_state, head.slot())? {
                 head_weight = head_weight.saturating_add(
@@ -1513,13 +1874,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                             self.equivocating_indices.contains(validator_index)
                         })
                         .map(|validator_index| {
-                            let index: usize = validator_index
-                                .try_into()
-                                .expect("validator index should fit into usize");
-
-                            self.justified_active_balances
-                                .get(index)
-                                .copied()
+                            justified_validators
+                                .effective_balance(validator_index)
                                 .unwrap_or_default()
                         })
                         .sum::<Gwei>(),
@@ -1800,14 +2156,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         )
     }
 
-    fn timely_proposer_score(&self) -> Gwei {
-        let total_active_balance = *self
-            .total_active_balance
-            .get_or_init(|| self.justified_active_balances.iter().sum::<Gwei>());
-
-        let committee_weight = total_active_balance / P::SlotsPerEpoch::non_zero();
-
-        committee_weight.saturating_mul(self.chain_config.proposer_score_boost) / 100
+    pub(crate) fn timely_proposer_score(&self) -> Gwei {
+        self.calculate_committee_fraction(self.chain_config.proposer_score_boost)
     }
 
     /// [`get_ancestor`](https://github.com/ethereum/consensus-specs/blob/v1.3.0/specs/phase0/fork-choice.md#get_ancestor)
@@ -1815,7 +2165,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     /// This should never return `None` in normal operation, but the reasons for that are slightly
     /// different at each call site, so we call `Option::expect` every time we use this instead of
     /// changing the type.
-    fn ancestor(&self, descendant_root: H256, ancestor_slot: Slot) -> Option<H256> {
+    pub(crate) fn ancestor(&self, descendant_root: H256, ancestor_slot: Slot) -> Option<H256> {
         if let Some(location) = self.unfinalized_locations.get(&descendant_root).copied() {
             let descendant_segment = &self.unfinalized[&location.segment_id];
 
@@ -1902,11 +2252,45 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     /// [`get_safe_execution_payload_hash`](https://github.com/ethereum/consensus-specs/blob/v1.3.0/fork_choice/safe-block.md#get_safe_execution_payload_hash)
+    ///
+    /// Uses the block confirmed by the Fast Confirmation Rule if it is enabled.
     #[must_use]
     pub fn safe_execution_payload_hash(&self) -> ExecutionBlockHash {
+        if self.store_config.fast_confirmation {
+            return self.fast_confirmed_execution_payload_hash();
+        }
+
         self.justified_chain_link()
             .map(Self::checkpoint_execution_payload_hash)
             .unwrap_or_default()
+    }
+
+    /// [`get_safe_execution_block_hash`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/gloas/fast-confirmation.md#modified-get_safe_execution_block_hash)
+    /// from the Fast Confirmation Rule.
+    ///
+    /// Falls back to the finalized block if, since [`get_latest_confirmed`] last ran, the confirmed
+    /// block has been pruned, finality has advanced past it, or the head has moved to a chain that
+    /// does not contain it. `get_latest_confirmed` would revert to the finalized block in all of
+    /// those cases. Until then, reporting the confirmed block would make the safe block older than
+    /// the finalized one or put it outside the chain of the head. Execution clients reject such
+    /// forkchoice states.
+    ///
+    /// [`get_latest_confirmed`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fast-confirmation.md#get_latest_confirmed
+    #[must_use]
+    pub fn fast_confirmed_execution_payload_hash(&self) -> ExecutionBlockHash {
+        let finalized = self.last_finalized();
+        let confirmed_root = self.fast_confirmation.confirmed_root;
+
+        let safe_block = self
+            .chain_link(confirmed_root)
+            .filter(|confirmed| {
+                confirmed.slot() >= finalized.slot()
+                    && self.ancestor(self.head().block_root, confirmed.slot())
+                        == Some(confirmed_root)
+            })
+            .unwrap_or(finalized);
+
+        Self::checkpoint_execution_payload_hash(safe_block)
     }
 
     // In Post-Gloas phases, block being finalized does not guarantee that the block hash in payload bid
@@ -2356,6 +2740,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
         origin: &ExecutionPayloadBidOrigin,
+        received_before_payload_attestation_deadline: bool,
     ) -> Result<ExecutionPayloadBidAction<P>> {
         let bid = &payload_bid.message;
         let builder_index = bid.builder_index;
@@ -2387,6 +2772,16 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             ));
         }
 
+        // > [IGNORE] The bid is received after the payload attestation deadline of the previous slot
+        //
+        // The arrival time decides, not the store tick.
+        // Pre-Gloas slots have no tick at `PAYLOAD_ATTESTATION_DUE_BPS`.
+        if received_before_payload_attestation_deadline {
+            return Ok(ExecutionPayloadBidAction::Ignore(
+                "the bid is received before the payload attestation deadline of the previous slot",
+            ));
+        }
+
         // > Verify commitments are under limit
         let bid_epoch = misc::compute_epoch_at_slot::<P>(bid.slot);
         let in_bid = bid.blob_kzg_commitments.len();
@@ -2399,32 +2794,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             Error::<P>::TooManyBlobKzgCommitments { maximum, in_bid }
         );
 
-        if let Some(payload_bids) = self.accepted_payload_bids.get(&bid.slot) {
-            // > this is the first signed bid seen with a valid signature from the given builder for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)
-            if payload_bids.contains_key(&(
-                builder_index,
-                bid.parent_block_hash,
-                bid.parent_block_root,
-            )) {
-                return Ok(ExecutionPayloadBidAction::Ignore(
-                    "this is the first signed bid seen from the given builder for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)",
-                ));
-            }
-
-            // > this bid is the highest value bid seen for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)
-            if let Some(highest_bid) = self
-                .accepted_payload_bids_for_parent(
-                    bid.slot,
-                    bid.parent_block_hash,
-                    bid.parent_block_root,
-                )
-                .max_by_key(|b| b.message.value)
-                && bid.value <= highest_bid.message.value
-            {
-                return Ok(ExecutionPayloadBidAction::Ignore(
-                    "this bid is the highest value bid seen for the tuple (bid.slot, bid.parent_block_hash, bid.parent_block_root)",
-                ));
-            }
+        // > [IGNORE] This is the highest value bid seen for the slot and parent
+        //
+        // Repeated in `Store::apply_execution_payload_bid`.
+        if self.is_bid_value_not_highest(bid) {
+            return Ok(ExecutionPayloadBidAction::Ignore(BID_NOT_HIGHEST_VALUE));
         }
 
         let Some(parent) = self.chain_link(bid.parent_block_root) else {
@@ -2569,6 +2943,28 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         );
 
+        // > [IGNORE] The builder has not reached its bid limit for this slot and parent
+        //
+        // Repeated in `Store::apply_execution_payload_bid`, which also decides what to do with bids
+        // past the limit. Bid counts only grow, so a bid past the limit here will be past it there.
+        //
+        // > *Note*: The proposer for `bid.slot` SHOULD consider higher-value bids from a
+        // > builder for its block regardless of how many bids it has already seen from that
+        // > builder for the same slot and parent.
+        //
+        // The bid is ignored here only if it would not be kept for the proposer either.
+        // The node does not know whether it serves the proposer, so it keeps such bids regardless.
+        let builder_bids = self.builder_bids(bid);
+        let bid_limit = accessors::get_builder_bid_limit(post_gloas_state, builder_index)?;
+        let bid_count = builder_bids.map_or(0, |builder_bids| builder_bids.count);
+        let is_past_bid_limit = bid_count >= bid_limit;
+
+        if is_past_bid_limit
+            && builder_bids.is_some_and(|builder_bids| bid.value <= builder_bids.best.message.value)
+        {
+            return Ok(ExecutionPayloadBidAction::Ignore(BID_LIMIT_REACHED));
+        }
+
         // > the `bid.value` is less or equal than the builder's excess balance
         if !predicates::can_builder_cover_bid(post_gloas_state, builder_index, bid.value)? {
             return Ok(ExecutionPayloadBidAction::Ignore(
@@ -2596,13 +2992,34 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             if let Err(error) =
                 bid.verify(&self.chain_config, &state, payload_bid.signature, pubkey)
             {
+                // Deviation from the spec: a bid past the limit with an invalid signature is
+                // rejected, not ignored. `consensus-specs` checks the limit before the signature,
+                // but the signature is verified here to keep bids past the limit for the proposer.
+                // Ignoring them would let peers force signature checks without being penalized.
                 bail!(
                     error.context(Error::<P>::InvalidExecutionPayloadBidSignature { payload_bid })
                 );
             }
         }
 
-        Ok(ExecutionPayloadBidAction::Accept(payload_bid))
+        Ok(ExecutionPayloadBidAction::Accept {
+            payload_bid,
+            bid_limit,
+        })
+    }
+
+    fn builder_bids(&self, bid: &ExecutionPayloadBid<P>) -> Option<&BuilderBids<P>> {
+        self.accepted_payload_bids.get(&bid.slot)?.get(&(
+            bid.builder_index,
+            bid.parent_block_hash,
+            bid.parent_block_root,
+        ))
+    }
+
+    fn is_bid_value_not_highest(&self, bid: &ExecutionPayloadBid<P>) -> bool {
+        self.accepted_payload_bids
+            .get(&bid.slot)
+            .is_some_and(|bids| is_bid_value_not_highest(bids, bid))
     }
 
     pub fn validate_proposer_preferences(
@@ -2721,6 +3138,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let selection_proof = message.selection_proof();
         let aggregate = Arc::new(message.aggregate());
 
+        self.ensure_single_committee(&aggregate)?;
+
         match self.validate_attestation_internal(&aggregate, false)? {
             PartialAttestationAction::Accept => {}
             PartialAttestationAction::Ignore => {
@@ -2773,6 +3192,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 aggregate_and_proof,
             }
         );
+
+        // > A valid aggregate attestation defined by `hash_tree_root(aggregate.data)` whose
+        // > `aggregation_bits` is a non-strict superset has _not_ already been seen.
+        if origin.gossip_id_ref().is_some() && self.is_gossip_aggregate_subset_known(&aggregate) {
+            return Ok(AggregateAndProofAction::Ignore);
+        }
 
         // > Get state at the `target` to fully validate attestation
         //
@@ -2871,13 +3296,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return Ok(AggregateAndProofAction::Ignore);
         }
 
-        // https://github.com/ethereum/consensus-specs/pull/2847
-        let is_subset_aggregate = !self.aggregate_and_proof_supersets.check(&aggregate);
-
         Ok(AggregateAndProofAction::Accept {
             aggregate_and_proof,
             attesting_indices,
-            is_subset_aggregate,
         })
     }
 
@@ -2887,6 +3308,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         attestation: AttestationItem<P, I>,
         skip_signatures_verification: bool,
     ) -> Result<AttestationAction<P, I>, AttestationValidationError<P, I>> {
+        if attestation.origin.must_be_singular()
+            && let Err(source) = self.ensure_single_committee(&attestation.item)
+        {
+            return Err(AttestationValidationError::Other {
+                attestation: Box::new(attestation),
+                source,
+            });
+        }
+
         match self
             .validate_attestation_internal(&attestation.item, attestation.origin.is_from_block())
         {
@@ -3072,6 +3502,32 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         })
     }
 
+    /// Gossip validation for attestations in Electra and Fulu.
+    ///
+    /// This must run before [`Store::validate_attestation_internal`]. The networking specification
+    /// lists this `REJECT` before the conditions that ignore or delay an attestation.
+    ///
+    /// This is not part of [`Store::validate_attestation_internal`] because the Fork Choice
+    /// specification does not limit the number of committees. `fast_confirmation` test cases in
+    /// `consensus-spec-tests` contain bare aggregates spanning multiple committees.
+    fn ensure_single_committee(&self, attestation: &Arc<Attestation<P>>) -> Result<()> {
+        if (Phase::Electra..Phase::Gloas).contains(&self.phase())
+            && let Attestation::Electra(electra_attestation) = attestation.as_ref()
+        {
+            let committee_indices =
+                misc::get_committee_indices::<P>(electra_attestation.committee_bits);
+
+            ensure!(
+                committee_indices.count() == 1,
+                Error::AttestationFromMultipleCommittees {
+                    attestation: attestation.clone_arc()
+                }
+            );
+        }
+
+        Ok(())
+    }
+
     /// Performs validations needed for both singular attestations and aggregates.
     ///
     /// Roughly corresponds to [`validate_on_attestation`] from the Fork Choice specification.
@@ -3120,18 +3576,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                         attestation: attestation.clone_arc()
                     }
                 );
-
-                if let Attestation::Electra(electra_attestation) = attestation.as_ref() {
-                    let committee_indices =
-                        misc::get_committee_indices::<P>(electra_attestation.committee_bits);
-
-                    ensure!(
-                        committee_indices.count() == 1,
-                        Error::AttestationFromMultipleCommittees {
-                            attestation: attestation.clone_arc()
-                        }
-                    );
-                }
             }
 
             // > Attestations must be from the current or previous epoch
@@ -3995,14 +4439,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     #[instrument(level = "debug", skip_all)]
-    pub fn validate_execution_payload_envelope(
+    pub fn validate_execution_payload_envelope<E>(
         &self,
-        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        envelope: &Arc<E>,
         origin: &ExecutionPayloadEnvelopeOrigin,
         execution_engine: &(impl ExecutionEngine<P> + Send),
         _verifier: impl Verifier + Send,
-    ) -> Result<ExecutionPayloadEnvelopeAction<P>> {
-        let block_root = envelope.block_root();
+    ) -> Result<ExecutionPayloadEnvelopeAction<P, E>>
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let block_root = envelope.message().block_root();
         let chain_link = self.chain_link(block_root);
 
         let block_info = || chain_link.map(|chain_link| chain_link.block.clone_arc());
@@ -4011,7 +4458,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             // > Make a copy of the state to avoid mutability issues
             self
                 .state_cache
-                .before_or_at_slot(self, block_root, envelope.slot())
+                .before_or_at_slot(self, block_root, envelope.message().slot())
                 .or_else(|| {
                     if Feature::WarnOnStateCacheSlotProcessing.is_enabled() && self.is_forward_synced()
                     {
@@ -4020,7 +4467,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                         warn_with_peers!(
                             "processing slots for beacon state not found in state cache before state transition \
                             (block root: {block_root:?} at slot {})\n{}",
-                            envelope.slot(),
+                            envelope.message().slot(),
                             Backtrace::force_capture(),
                         );
                     }
@@ -4038,14 +4485,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         )
     }
 
-    pub fn validate_execution_payload_envelope_for_gossip_rules(
+    pub fn validate_execution_payload_envelope_for_gossip_rules<E>(
         &self,
-        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        envelope: &Arc<E>,
         origin: &ExecutionPayloadEnvelopeOrigin,
-    ) -> Option<ExecutionPayloadEnvelopeAction<P>> {
-        let slot = envelope.slot();
-        let beacon_block_root = envelope.block_root();
-        let builder_index = envelope.builder_index();
+    ) -> Option<ExecutionPayloadEnvelopeAction<P, E>>
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let slot = envelope.message().slot();
+        let beacon_block_root = envelope.message().block_root();
+        let builder_index = envelope.message().builder_index();
 
         if slot
             > self
@@ -4075,17 +4525,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     #[expect(clippy::too_many_lines)]
-    pub fn validate_execution_payload_envelope_with_state(
+    pub fn validate_execution_payload_envelope_with_state<E>(
         &self,
-        envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        envelope: Arc<E>,
         origin: &ExecutionPayloadEnvelopeOrigin,
         block_info: impl FnOnce() -> Option<Arc<SignedBeaconBlock<P>>>,
         state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         execution_engine: &(impl ExecutionEngine<P> + Send),
-    ) -> Result<ExecutionPayloadEnvelopeAction<P>> {
-        let slot = envelope.slot();
-        let beacon_block_root = envelope.block_root();
-        let builder_index = envelope.builder_index();
+    ) -> Result<ExecutionPayloadEnvelopeAction<P, E>>
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let slot = envelope.message().slot();
+        let beacon_block_root = envelope.message().block_root();
+        let builder_index = envelope.message().builder_index();
 
         if let Some(payload_action) =
             self.validate_execution_payload_envelope_for_gossip_rules(&envelope, origin)
@@ -4097,7 +4550,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         ensure!(
             !self.rejected_block_roots.contains(&beacon_block_root),
             Error::<P>::PayloadEnvelopeInvalidBlock {
-                payload_envelope: envelope
+                block_root: beacon_block_root,
             },
         );
 
@@ -4117,11 +4570,29 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .with_payload_bid()
             .map(|body| &body.signed_execution_payload_bid().message)
         else {
-            return Err(Error::PayloadEnvelopeInvalidBlock {
-                payload_envelope: envelope,
+            return Err(Error::<P>::PayloadEnvelopeInvalidBlock {
+                block_root: beacon_block_root,
             }
             .into());
         };
+
+        // [REJECT] block.slot == payload.slot_number
+        ensure!(
+            block.message().slot() == slot,
+            Error::<P>::ExecutionPayloadEnvelopeBlockSlotMismatch {
+                block_slot: block.message().slot(),
+                envelope_slot: slot,
+            },
+        );
+
+        // > [REJECT] The envelope's parent beacon block root matches the block's parent root
+        ensure!(
+            envelope.message().parent_root() == block.message().parent_root(),
+            Error::<P>::ExecutionPayloadParentBeaconBlockRootMismatch {
+                expected: Box::new(block.message().parent_root()),
+                actual: Box::new(envelope.message().parent_root()),
+            },
+        );
 
         // [REJECT] envelope.builder_index == bid.builder_index
         ensure!(
@@ -4133,27 +4604,41 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         );
 
         ensure!(
-            envelope.message.payload.prev_randao == bid.prev_randao,
+            envelope.message().prev_randao() == bid.prev_randao,
             Error::<P>::ExecutionPayloadPrevRandaoMismatch {
-                envelope,
                 expected: Box::new(bid.prev_randao),
+                actual: Box::new(envelope.message().prev_randao()),
             },
         );
 
         ensure!(
-            envelope.message.payload.gas_limit == bid.gas_limit,
+            envelope.message().gas_limit() == bid.gas_limit,
             Error::<P>::ExecutionPayloadGasLimitMismatch {
-                envelope,
                 expected: bid.gas_limit,
+                actual: envelope.message().gas_limit(),
             },
         );
 
         // [REJECT] payload.block_hash == bid.block_hash
         ensure!(
-            envelope.message.payload.block_hash == bid.block_hash,
+            envelope.message().block_hash() == bid.block_hash,
             Error::<P>::ExecutionPayloadBlockHashMismatch {
-                envelope,
                 expected: Box::new(bid.block_hash),
+                actual: Box::new(envelope.message().block_hash()),
+            },
+        );
+
+        // [REJECT] The execution request counts are within their limits
+        verify_execution_requests_limits(envelope.message().execution_requests())?;
+
+        // [REJECT] hash_tree_root(envelope.execution_requests) == bid.execution_requests_root
+        let execution_requests_root = envelope.message().execution_requests().hash_tree_root();
+
+        ensure!(
+            execution_requests_root == bid.execution_requests_root,
+            Error::<P>::ExecutionPayloadRequestsHashMismatch {
+                expected: Box::new(bid.execution_requests_root),
+                actual: Box::new(execution_requests_root),
             },
         );
 
@@ -4175,12 +4660,22 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             ));
         };
 
-        // [REJECT] block.slot equals envelope.slot
         ensure!(
             state.slot() == slot,
             Error::<P>::ExecutionPayloadEnvelopeSlotMismatch {
                 expected: state.slot(),
                 actual: slot,
+            },
+        );
+
+        let expected_timestamp =
+            misc::compute_timestamp_at_slot(&self.chain_config, &state, state.slot())?;
+
+        ensure!(
+            envelope.message().timestamp() == expected_timestamp,
+            Error::<P>::ExecutionPayloadTimestampMismatch {
+                expected: expected_timestamp,
+                actual: envelope.message().timestamp(),
             },
         );
 
@@ -4191,29 +4686,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let header_root = header.hash_tree_root();
 
         ensure!(
-            envelope.message.beacon_block_root == header_root,
+            envelope.message().block_root() == header_root,
             Error::<P>::ExecutionPayloadBeaconBlockRootMismatch {
-                envelope,
                 expected: Box::new(header_root),
+                actual: Box::new(beacon_block_root),
             },
         );
 
         let parent_beacon_block_root = state.latest_block_header().parent_root;
 
         ensure!(
-            envelope.message.parent_beacon_block_root == parent_beacon_block_root,
+            envelope.message().parent_root() == parent_beacon_block_root,
             Error::<P>::ExecutionPayloadParentBeaconBlockRootMismatch {
-                envelope,
                 expected: Box::new(parent_beacon_block_root),
-            },
-        );
-
-        // [REJECT] hash_tree_root(envelope.execution_requests) == bid.execution_requests_root
-        ensure!(
-            envelope.message.execution_requests.hash_tree_root() == bid.execution_requests_root,
-            Error::<P>::ExecutionPayloadRequestsHashMismatch {
-                envelope,
-                expected: Box::new(bid.execution_requests_root),
+                actual: Box::new(envelope.message().parent_root()),
             },
         );
 
@@ -4226,32 +4712,58 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         };
 
         ensure!(
-            envelope.message.payload.parent_hash == post_gloas_state.latest_block_hash(),
+            envelope.message().parent_hash() == post_gloas_state.latest_block_hash(),
             Error::<P>::ExecutionPayloadParentHashMismatch {
-                envelope,
                 expected: Box::new(post_gloas_state.latest_block_hash()),
+                actual: Box::new(envelope.message().parent_hash()),
             },
         );
 
-        let expected_timestamp =
-            misc::compute_timestamp_at_slot(&self.chain_config, &state, state.slot())?;
+        // [REJECT] The number of withdrawals is within the limit
+        if let Some(payload) = envelope.message().execution_payload() {
+            let withdrawal_count = payload.withdrawals.len_usize();
+
+            ensure!(
+                withdrawal_count <= P::MaxWithdrawalsPerPayload::USIZE,
+                Error::<P>::ExecutionPayloadTooManyWithdrawals {
+                    in_payload: withdrawal_count,
+                    maximum: P::MaxWithdrawalsPerPayload::USIZE,
+                },
+            );
+
+            // > [REJECT] The number of transactions is within the limit implied by the parent payload's gas limit
+            let max_gas_limit = self.max_payload_gas_limit(bid);
+            let maximum = max_gas_limit / self.chain_config.min_transaction_gas;
+            let in_payload = payload.transactions.len_u64();
+
+            ensure!(
+                in_payload <= maximum,
+                Error::<P>::ExecutionPayloadTooManyTransactions {
+                    in_payload,
+                    maximum,
+                },
+            );
+
+            // > [REJECT] The payload contains no empty transactions
+            ensure!(
+                payload
+                    .transactions
+                    .iter()
+                    .all(|transaction| !transaction.as_bytes().is_empty()),
+                Error::<P>::ExecutionPayloadEmptyTransaction,
+            );
+        }
+
+        let withdrawals_root = envelope.message().withdrawals_root();
+        let expected_withdrawals_root = post_gloas_state
+            .payload_expected_withdrawals()
+            .hash_tree_root();
 
         ensure!(
-            envelope.message.payload.timestamp == expected_timestamp,
-            Error::<P>::ExecutionPayloadTimestampMismatch {
-                envelope,
-                expected: expected_timestamp,
-            },
-        );
-
-        ensure!(
-            envelope.message.payload.withdrawals.hash_tree_root()
-                == post_gloas_state
-                    .payload_expected_withdrawals()
-                    .hash_tree_root(),
+            withdrawals_root == expected_withdrawals_root,
             Error::<P>::ExecutionPayloadWithdrawalsHashMismatch {
-                envelope,
-                expected: Box::new(post_gloas_state.payload_expected_withdrawals().clone()),
+                expected: Box::new(expected_withdrawals_root),
+                actual: Box::new(withdrawals_root),
             },
         );
 
@@ -4265,51 +4777,81 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
             // [REJECT] The builder signature envelope.signature is valid
             SingleVerifier.verify_singular(
-                envelope.message.signing_root(&self.chain_config, &state),
-                envelope.signature,
+                envelope.message().signing_root(&self.chain_config, &state),
+                envelope.signature(),
                 self.pubkey_cache.get_or_insert(pubkey)?,
                 SignatureKind::ExecutionPayloadEnvelope,
             )?;
         }
 
-        if origin.verify_block_hash() {
-            // > assert execution_engine.verify_and_notify_new_payload(...)
-            // That includes `is_valid_block_hash`. It is checked here, without the execution layer.
-            // It runs after the signature check, so unsigned junk payloads are not hashed.
-            let computed_block_hash = compute_block_hash(
-                &envelope.message.payload,
-                envelope.message.parent_beacon_block_root,
-                &envelope.message.execution_requests,
-            )?;
+        // A blinded envelope comes from storage, so its payload was already sent to the EL.
+        if let Some(payload) = envelope.message().execution_payload() {
+            if origin.verify_block_hash() {
+                // > assert execution_engine.verify_and_notify_new_payload(...)
+                // That includes `is_valid_block_hash`. It is checked here, without the execution layer.
+                // It runs after the signature check, so unsigned junk payloads are not hashed.
+                let computed_block_hash = compute_block_hash(
+                    payload,
+                    envelope.message().parent_root(),
+                    envelope.message().execution_requests(),
+                )?;
 
-            ensure!(
-                computed_block_hash == envelope.message.payload.block_hash,
-                Error::<P>::ExecutionPayloadBlockHashInvalid {
-                    envelope,
-                    computed: Box::new(computed_block_hash),
-                },
-            );
+                ensure!(
+                    computed_block_hash == envelope.message().block_hash(),
+                    Error::<P>::ExecutionPayloadBlockHashInvalid {
+                        in_envelope: Box::new(envelope.message().block_hash()),
+                        computed: Box::new(computed_block_hash),
+                    },
+                );
+            }
+
+            let versioned_hashes = bid
+                .blob_kzg_commitments
+                .iter()
+                .copied()
+                .map(misc::kzg_commitment_to_versioned_hash)
+                .collect();
+
+            let params = Some(ExecutionPayloadParams::Gloas {
+                versioned_hashes,
+                parent_beacon_block_root,
+                execution_requests: envelope.message().execution_requests().clone(),
+            });
+
+            // TODO(Gloas): review envelope validation for HTTP API
+            execution_engine.notify_new_payload(
+                beacon_block_root,
+                payload.clone().into(),
+                params,
+                None,
+            )?;
         }
 
-        let versioned_hashes = bid
-            .blob_kzg_commitments
-            .iter()
-            .copied()
-            .map(misc::kzg_commitment_to_versioned_hash)
-            .collect();
-
-        let params = Some(ExecutionPayloadParams::Gloas {
-            versioned_hashes,
-            parent_beacon_block_root,
-            execution_requests: envelope.message.execution_requests.clone(),
-        });
-
-        let payload = envelope.message.payload.clone().into();
-
-        // TODO(Gloas): review envelope validation for HTTP API
-        execution_engine.notify_new_payload(beacon_block_root, payload, params, None)?;
-
         Ok(ExecutionPayloadEnvelopeAction::Accept(envelope))
+    }
+
+    /// [`get_max_payload_gas_limit`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-get_max_payload_gas_limit)
+    ///
+    /// > Return the highest gas limit the EIP-1559 transition rule allows for the
+    /// > execution payload of ``block``, given the gas limit of the parent payload,
+    /// > i.e. the payload of the closest full ancestor. If no ancestor in the store
+    /// > is full, the parent payload is unknown and the bid's gas limit is the bound.
+    ///
+    /// The closest full ancestor is the one whose payload `bid.parent_block_hash` refers to.
+    /// Its gas limit is committed to by its bid, which its envelope must match.
+    /// Pre-Gloas blocks carry the payload itself.
+    fn max_payload_gas_limit(&self, bid: &ExecutionPayloadBid<P>) -> Gas {
+        let last_finalized = self.last_finalized();
+
+        self.unfinalized_chain_link_by_execution_block_hash(bid.parent_block_hash)
+            .or_else(|| {
+                (last_finalized.execution_block_hash() == Some(bid.parent_block_hash))
+                    .then_some(last_finalized)
+            })
+            .and_then(|chain_link| chain_link.block.execution_gas_limit())
+            .map_or(bid.gas_limit, |parent_gas_limit| {
+                parent_gas_limit.saturating_add((parent_gas_limit / 1024).saturating_sub(1))
+            })
     }
 
     pub fn validate_payload_attestation(
@@ -4940,14 +5482,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .pipe(Ok)
     }
 
-    pub fn apply_execution_payload_envelope(
+    pub fn apply_execution_payload_envelope<E: traits::SignedExecutionPayloadEnvelope<P>>(
         &mut self,
-        envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        envelope: Arc<E>,
         is_before_deadline: bool,
     ) {
-        let slot = envelope.slot();
-        let beacon_block_root = envelope.block_root();
-        let builder_index = envelope.builder_index();
+        let slot = envelope.message().slot();
+        let beacon_block_root = envelope.message().block_root();
+        let builder_index = envelope.message().builder_index();
 
         let is_block_invalid = self.is_block_invalid(beacon_block_root);
         let first_delivery = self.payloads.insert(beacon_block_root).is_none();
@@ -4961,7 +5503,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         if let Some(location) = self.unfinalized_locations.get(&beacon_block_root).copied() {
             self.execution_payload_locations
-                .insert(envelope.message.payload.block_hash, location);
+                .insert(envelope.message().block_hash(), location);
 
             // On first delivery the status says nothing about this payload.
             // It was inherited, caught up, or set for an envelope the execution engine rejected.
@@ -4974,8 +5516,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         }
 
-        if !is_block_invalid {
+        if !is_block_invalid && let Some(envelope) = envelope.into_full() {
             self.execution_payload_envelope_cache.insert(envelope);
+        }
+
+        // `get_node_children` in `consensus-specs` only includes the full node of a block once
+        // `is_payload_verified` returns `True`. The head is computed on demand there, so it can
+        // move to the full node as soon as the payload is verified.
+        if first_delivery {
+            self.update_head_segment_id();
         }
     }
 
@@ -4997,19 +5546,22 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.blob_cache.insert(blob_sidecar);
     }
 
-    pub fn apply_execution_payload_bid(&mut self, payload_bid: Arc<SignedExecutionPayloadBid<P>>) {
-        let accepted_bids = self
+    /// Applies a bid that passed [`Store::validate_execution_payload_bid`].
+    ///
+    /// Bids are validated in parallel against snapshots of the store, but applied one at a time.
+    /// Checks that depend on bids applied earlier are repeated here, so that the outcome is the
+    /// same as if the bids had been validated in the order they are applied.
+    pub fn apply_execution_payload_bid(
+        &mut self,
+        payload_bid: Arc<SignedExecutionPayloadBid<P>>,
+        bid_limit: u64,
+    ) -> ExecutionPayloadBidOutcome {
+        let bids = self
             .accepted_payload_bids
             .entry(payload_bid.message.slot)
             .or_default();
 
-        let key = (
-            payload_bid.message.builder_index,
-            payload_bid.message.parent_block_hash,
-            payload_bid.message.parent_block_root,
-        );
-
-        accepted_bids.insert(key, Arc::unwrap_or_clone(payload_bid));
+        apply_payload_bid(bids, payload_bid, bid_limit)
     }
 
     pub fn apply_proposer_preferences(
@@ -5436,10 +5988,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 continue;
             }
 
+            // Votes cast in the slot of their block only count toward the pending node.
+            let payload_present = (latest_message.post_gloas::<P>(&self.chain_config)
+                && self
+                    .chain_link(latest_message.root)
+                    .is_some_and(|chain_link| chain_link.slot() < latest_message.slot))
+            .then_some(latest_message.payload_present);
+
             let differences_entry = differences.entry(latest_message.root).or_default();
-            let payload_present = latest_message
-                .post_gloas::<P>(&self.chain_config)
-                .then(|| latest_message.payload_present);
 
             differences_entry
                 .checked_sub_balance_mut(old_balance, payload_present)
@@ -5500,6 +6056,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .aggregators
             .get(&epoch)
             .is_some_and(|set| set.contains(&aggregator_index))
+    }
+
+    pub fn observe_gossip_aggregate(&self, aggregate: &Attestation<P>) {
+        self.aggregate_and_proof_supersets.observe(aggregate);
+    }
+
+    pub fn is_gossip_aggregate_subset_known(&self, aggregate: &Attestation<P>) -> bool {
+        self.aggregate_and_proof_supersets
+            .is_known_subset(aggregate)
     }
 
     fn prune_seen_gossip_attestations(&self, oldest_retained_epoch: Epoch) {
@@ -5693,6 +6258,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 let index = usize::try_from(validator_index)?;
                 let balance = self.justified_active_balance(index);
 
+                // The justified state may contain validators added after the last finalized block.
+                // Without a latest message, every new vote of one would add its balance again.
+                if index >= self.latest_messages.len() {
+                    let missing = index
+                        .saturating_add(1)
+                        .saturating_sub(self.latest_messages.len());
+
+                    self.latest_messages
+                        .extend(core::iter::repeat_n(None, missing));
+                }
+
                 if let Some(Some(old_message)) = &self.latest_messages.get(index) {
                     let LatestMessage {
                         slot: old_slot,
@@ -5718,9 +6294,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                         if !payload_status_changed {
                             // If nothing changed, it should still update latest message's slot
-                            if index < self.latest_messages.len() {
-                                self.latest_messages[index] = Some(latest_message.clone_arc());
-                            }
+                            self.latest_messages[index] = Some(latest_message.clone_arc());
 
                             continue;
                         }
@@ -5764,9 +6338,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                 // Note that we mutate `Store.latest_messages` as we go along.
                 // This prevents duplicate attestations from being counted more than once.
-                if index < self.latest_messages.len() {
-                    self.latest_messages[index] = Some(latest_message.clone_arc());
-                }
+                self.latest_messages[index] = Some(latest_message.clone_arc());
             }
         }
 
@@ -6385,7 +6957,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.head_segment_id = best.map(|(_, segment_id)| segment_id);
     }
 
-    fn active_balances(state: &BeaconState<P>) -> Arc<[Gwei]> {
+    pub(crate) fn active_balances(state: &BeaconState<P>) -> Arc<[Gwei]> {
         let epoch = accessors::get_current_epoch(state);
 
         state
@@ -6771,15 +7343,48 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         Some((parent.block_root, full))
     }
 
-    // Status of the latest payload under the block's empty node.
+    // The root of the block whose own payload is `block_hash`, out of the block with `block_root`
+    // and the block whose payload is under its empty node.
+    // That is the block the payload was sent with in `engine_newPayload`.
+    // `None` if neither is, as for the terminal PoW block or the genesis payload.
+    #[must_use]
+    pub fn block_root_with_payload(
+        &self,
+        block_root: H256,
+        block_hash: ExecutionBlockHash,
+    ) -> Option<H256> {
+        let block = self.chain_link(block_root)?;
+
+        if block.execution_block_hash() == Some(block_hash) {
+            return Some(block_root);
+        }
+
+        self.block_with_payload_under_empty_node(block_root)
+            .filter(|block| block.execution_block_hash() == Some(block_hash))
+            .map(|block| block.block_root)
+    }
+
+    // The block whose payload is the latest one under the block's empty node.
     // That is the latest payload in the block's execution chain, leaving its own payload out.
     //
-    // Walked as (child, parent) pairs, from the block downwards.
+    // Walked as (child, parent) pairs, from the block downwards, into finalized blocks too.
     // A child on its parent's empty node leaves that payload out, so the walk goes past it.
-    // A child on its parent's full node needs that payload delivered,
-    // so the parent's status is the verdict on it.
+    // A child on its parent's full node needs that payload delivered, so the parent is the answer.
     // Pre-Gloas every presence is `Pending`, so a pre-Gloas parent always ends the walk.
-    // Finalized blocks all share one status.
+    // `None` if the walk runs past the blocks fork choice holds.
+    fn block_with_payload_under_empty_node(&self, block_root: H256) -> Option<&ChainLink<P>> {
+        self.chain_ending_with(block_root)
+            .tuple_windows()
+            .find(|(child, _)| !child.parent_payload_presence.is_empty())
+            .map(|(_, parent)| parent)
+    }
+
+    // Status of the latest payload under the block's empty node.
+    //
+    // Walked like `block_with_payload_under_empty_node`, except that the walk stops at the
+    // finalized boundary and takes the last finalized block's status.
+    // Verdicts update finalized blocks only as a group, when the last finalized block's status
+    // changes, so older finalized blocks can hold stale statuses.
     fn empty_node_payload_status(&self, block_root: H256) -> PayloadStatus {
         self.memoized_empty_node_payload_status(block_root, &mut StdHashMap::new())
     }
@@ -7479,4 +8084,206 @@ fn is_builder_exiting<P: Preset>(
 
         pubkey == builder.pubkey && source_address == builder.execution_address
     })
+}
+
+type BidsAtSlot<P> = HashMap<(BuilderIndex, ExecutionBlockHash, H256), BuilderBids<P>>;
+
+fn builder_bids_for_parent<P: Preset>(
+    bids: &BidsAtSlot<P>,
+    parent_block_hash: ExecutionBlockHash,
+    parent_block_root: H256,
+) -> impl Iterator<Item = &BuilderBids<P>> {
+    bids.iter()
+        .filter(
+            move |((_, bid_parent_block_hash, bid_parent_block_root), _)| {
+                *bid_parent_block_hash == parent_block_hash
+                    && *bid_parent_block_root == parent_block_root
+            },
+        )
+        .map(|(_, builder_bids)| builder_bids)
+}
+
+/// > [IGNORE] This is the highest value bid seen for the slot and parent
+///
+/// Only bids counted against a bid limit are compared, like in `consensus-specs`.
+/// Bids kept only for the proposer are not.
+fn is_bid_value_not_highest<P: Preset>(bids: &BidsAtSlot<P>, bid: &ExecutionPayloadBid<P>) -> bool {
+    builder_bids_for_parent(bids, bid.parent_block_hash, bid.parent_block_root)
+        .filter_map(|builder_bids| builder_bids.counted.as_ref())
+        .map(|counted| counted.message.value)
+        .max()
+        .is_some_and(|highest_value| bid.value <= highest_value)
+}
+
+/// See [`Store::apply_execution_payload_bid`].
+fn apply_payload_bid<P: Preset>(
+    bids: &mut BidsAtSlot<P>,
+    payload_bid: Arc<SignedExecutionPayloadBid<P>>,
+    bid_limit: u64,
+) -> ExecutionPayloadBidOutcome {
+    let bid = &payload_bid.message;
+
+    // > [IGNORE] This is the highest value bid seen for the slot and parent
+    if is_bid_value_not_highest(bids, bid) {
+        return ExecutionPayloadBidOutcome::Ignored(BID_NOT_HIGHEST_VALUE);
+    }
+
+    let key = (
+        bid.builder_index,
+        bid.parent_block_hash,
+        bid.parent_block_root,
+    );
+
+    let Some(builder_bids) = bids.get_mut(&key) else {
+        // > [IGNORE] The builder has not reached its bid limit for this slot and parent
+        let (count, counted, outcome) = if bid_limit > 0 {
+            (
+                1,
+                Some(payload_bid.clone_arc()),
+                ExecutionPayloadBidOutcome::Accepted,
+            )
+        } else {
+            (
+                0,
+                None,
+                ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED),
+            )
+        };
+
+        let builder_bids = BuilderBids {
+            count,
+            counted,
+            best: payload_bid,
+        };
+
+        bids.insert(key, builder_bids);
+
+        return outcome;
+    };
+
+    // > [IGNORE] The builder has not reached its bid limit for this slot and parent
+    //
+    // > A bid past the builder's bid limit is still ignored for gossip,
+    // > so the proposer does not forward it.
+    if builder_bids.count >= bid_limit {
+        if bid.value <= builder_bids.best.message.value {
+            return ExecutionPayloadBidOutcome::Ignored(BID_LIMIT_REACHED);
+        }
+
+        builder_bids.best = payload_bid;
+
+        return ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED);
+    }
+
+    // > Count this bid and update the highest-value bid for this slot/parent
+    //
+    // Bids are only kept for the proposer once the limit is reached, so `best` is normally the
+    // highest counted bid, which this one exceeds. Values are compared anyway to be safe.
+    builder_bids.count = builder_bids.count.saturating_add(1);
+
+    if bid.value > builder_bids.best.message.value {
+        builder_bids.best = payload_bid.clone_arc();
+    }
+
+    builder_bids.counted = Some(payload_bid);
+
+    ExecutionPayloadBidOutcome::Accepted
+}
+
+#[cfg(test)]
+mod payload_bid_tests {
+    use types::{gloas::containers::ExecutionPayloadBid, preset::Minimal};
+
+    use super::*;
+
+    const PARENT_BLOCK_HASH: ExecutionBlockHash = H256::repeat_byte(1);
+    const PARENT_BLOCK_ROOT: H256 = H256::repeat_byte(2);
+
+    fn bid(builder_index: BuilderIndex, value: Gwei) -> Arc<SignedExecutionPayloadBid<Minimal>> {
+        Arc::new(SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid {
+                builder_index,
+                parent_block_hash: PARENT_BLOCK_HASH,
+                parent_block_root: PARENT_BLOCK_ROOT,
+                value,
+                ..ExecutionPayloadBid::default()
+            },
+            ..SignedExecutionPayloadBid::default()
+        })
+    }
+
+    fn best_value(bids: &BidsAtSlot<Minimal>, builder_index: BuilderIndex) -> Option<Gwei> {
+        bids.get(&(builder_index, PARENT_BLOCK_HASH, PARENT_BLOCK_ROOT))
+            .map(|builder_bids| builder_bids.best.message.value)
+    }
+
+    // Bids validated concurrently may be applied in any order. A lower bid validated before a
+    // higher one was applied must not be counted or replace it.
+    #[test]
+    fn lower_bid_applied_after_higher_one_is_ignored() {
+        let mut bids = BidsAtSlot::default();
+
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 20), 32),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 10), 32),
+            ExecutionPayloadBidOutcome::Ignored(BID_NOT_HIGHEST_VALUE),
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(1, 15), 32),
+            ExecutionPayloadBidOutcome::Ignored(BID_NOT_HIGHEST_VALUE),
+        );
+        assert_eq!(best_value(&bids, 0), Some(20));
+        assert_eq!(best_value(&bids, 1), None);
+    }
+
+    // Bids that every validation passed against the same count must not exceed the limit.
+    #[test]
+    fn bids_past_the_limit_are_kept_for_the_proposer_but_not_counted() {
+        let mut bids = BidsAtSlot::default();
+
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 1), 2),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 2), 2),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 5), 2),
+            ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED),
+        );
+        assert_eq!(best_value(&bids, 0), Some(5));
+
+        // Lower bids past the limit do not replace the kept bid.
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 4), 2),
+            ExecutionPayloadBidOutcome::Ignored(BID_LIMIT_REACHED),
+        );
+        assert_eq!(best_value(&bids, 0), Some(5));
+
+        // The kept bid is not counted, so other builders only have to beat the counted bids.
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(1, 3), 2),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+    }
+
+    #[test]
+    fn builder_without_bid_limit_has_its_bid_kept_for_the_proposer() {
+        let mut bids = BidsAtSlot::default();
+
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(0, 0), 0),
+            ExecutionPayloadBidOutcome::KeptForProposer(BID_LIMIT_REACHED),
+        );
+        assert_eq!(best_value(&bids, 0), Some(0));
+        assert_eq!(
+            apply_payload_bid(&mut bids, bid(1, 0), 1),
+            ExecutionPayloadBidOutcome::Accepted,
+        );
+    }
 }

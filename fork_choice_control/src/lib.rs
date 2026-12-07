@@ -14,7 +14,9 @@
 
 pub use crate::{
     controller::Controller,
+    derived_fields::{AttestationRewardColumns, ValidatorRecords},
     events::{DEFAULT_MAX_EVENTS, Event, EventChannels, Topic},
+    hierarchy::Hierarchy,
     messages::{
         AttestationVerifierMessage, P2pMessage, PoolMessage, SubnetMessage, SyncMessage,
         ValidatorMessage,
@@ -23,15 +25,19 @@ pub use crate::{
         MutatorIgnoreReason, MutatorRejectionReason, SidecarsPendingReconstruction,
         VerifyAggregateAndProofResult, VerifyAttestationResult, VerifyPayloadAttestationResult,
     },
-    queries::{BlockError, BlockWithRoot, ForkChoiceContext, ForkTip, Snapshot},
+    queries::{
+        BlockError, BlockWithRoot, FinalityCheckpoints, ForkChoiceContext, ForkTip, Snapshot,
+    },
     specialized::{AdHocBenchController, BenchController},
+    state_storage_config::StateStorageConfig,
     storage::{
-        BlobSidecarByBlobId, BlockCheckpoint, BlockRootBySlot, DEFAULT_ARCHIVAL_EPOCH_INTERVAL,
-        DEFAULT_ZSTD_COMPRESSION_LEVEL, DataColumnSidecarByColumnId, EnvelopeByBlockRoot,
-        EnvelopeRootBySlot, ExecutionPayloadBySlotAndRoot, FinalizedBlockByRoot,
-        FinalizedValidatorCount, FinalizedValidators, SlotBlobId, SlotByStateRoot, SlotColumnId,
-        StateByBlockRoot, StateCheckpoint, StateLoadStrategy, Storage, StoredBlock, StoredEnvelope,
-        UnfinalizedBlockByRoot, get, print_beacon_database_info, save,
+        BlobSidecarByBlobId, BlockCheckpoint, BlockRootBySlot, DEFAULT_ZSTD_COMPRESSION_LEVEL,
+        DataColumnSidecarByColumnId, EnvelopeByBlockRoot, EnvelopeRootBySlot,
+        Error as StorageError, ExecutionPayloadBySlotAndRoot, FastConfirmedRoot,
+        FinalizedBlockByRoot, FinalizedValidatorCount, FinalizedValidators, SlotBlobId,
+        SlotByStateRoot, SlotColumnId, StateByBlockRoot, StateCheckpoint, StateLoadStrategy,
+        Storage, StoredBlock, StoredEnvelope, UnfinalizedBlockByRoot, get,
+        print_beacon_database_info, save,
     },
     storage_tool::{export_state_and_blocks, replay_blocks},
     wait::Wait,
@@ -40,14 +46,19 @@ pub use crate::{
 pub mod checkpoint_sync;
 pub mod controller;
 
+mod archival_pool;
 mod block_processor;
+mod derived_fields;
 mod events;
+mod frame_cache;
+mod hierarchy;
 mod messages;
 mod misc;
 mod mutator;
 mod queries;
 mod specialized;
-mod state_at_slot_cache;
+mod spine;
+mod state_storage_config;
 mod storage;
 mod storage_back_sync;
 mod storage_tool;

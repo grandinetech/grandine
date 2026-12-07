@@ -6,7 +6,7 @@ use helper_functions::{accessors, misc};
 use itertools::Itertools as _;
 use logging::debug_with_peers;
 use prometheus_metrics::Metrics;
-use std_ext::ArcExt as _;
+use std_ext::ArcExt;
 use tokio::sync::RwLock;
 use types::{
     altair::{
@@ -114,7 +114,7 @@ impl<P: Preset> Pool<P> {
             .ok_or_else(|| anyhow!("Pool::aggregate_messages called with a Phase 0 BeaconState"))?;
 
         let subcommittee_pubkeys =
-            accessors::get_sync_subcommittee_pubkeys(state, subcommittee_index)?;
+            accessors::get_sync_subcommittee_pubkeys(state, contribution.slot, subcommittee_index)?;
 
         let mut aggregate = Aggregate {
             aggregation_bits,
@@ -191,8 +191,11 @@ impl<P: Preset> Pool<P> {
             .post_altair()
             .ok_or_else(|| anyhow!("Pool::aggregate_messages called with a Phase 0 BeaconState"))?;
 
-        let subcommittee_pubkeys =
-            accessors::get_sync_subcommittee_pubkeys(state, contribution_data.subcommittee_index)?;
+        let subcommittee_pubkeys = accessors::get_sync_subcommittee_pubkeys(
+            state,
+            contribution_data.slot,
+            contribution_data.subcommittee_index,
+        )?;
 
         let pool_aggregates = self.aggregates(contribution_data).await;
         let mut pool_aggregates = pool_aggregates.write().await;
@@ -252,15 +255,23 @@ impl<P: Preset> Pool<P> {
             subcommittee_index,
         };
 
-        let aggregate = self
-            .aggregates(data)
-            .await
+        let aggregates = self
+            .aggregates
             .read()
             .await
-            .iter()
-            .max_by_key(|aggregate| aggregate.aggregation_bits.count_ones())
-            .copied()
-            .unwrap_or_default();
+            .get(&data)
+            .map(ArcExt::clone_arc);
+
+        let aggregate = match aggregates {
+            Some(aggregates) => aggregates
+                .read()
+                .await
+                .iter()
+                .max_by_key(|aggregate| aggregate.aggregation_bits.count_ones())
+                .copied()
+                .unwrap_or_default(),
+            None => Aggregate::default(),
+        };
 
         SyncCommitteeContribution {
             slot,
@@ -291,16 +302,22 @@ impl<P: Preset> Pool<P> {
     pub async fn is_subset(&self, contribution: SyncCommitteeContribution<P>) -> bool {
         let contribution_data = ContributionData::from(contribution);
 
-        self.aggregates(contribution_data)
-            .await
+        let aggregates = self
+            .aggregates
             .read()
             .await
-            .iter()
-            .any(|aggregate| {
+            .get(&contribution_data)
+            .map(ArcExt::clone_arc);
+
+        if let Some(aggregates) = aggregates {
+            return aggregates.read().await.iter().any(|aggregate| {
                 contribution
                     .aggregation_bits
                     .is_subset_of(&aggregate.aggregation_bits)
-            })
+            });
+        }
+
+        false
     }
 
     pub async fn sync_committee_message_exists(
@@ -334,5 +351,34 @@ impl<P: Preset> Pool<P> {
             .entry(data)
             .or_default()
             .clone_arc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use types::preset::Minimal;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn lookups_do_not_create_aggregate_entries() {
+        let pool = Pool::<Minimal>::new(None);
+
+        let contribution = SyncCommitteeContribution {
+            slot: Slot::MAX,
+            beacon_block_root: H256::repeat_byte(1),
+            ..SyncCommitteeContribution::default()
+        };
+
+        assert!(!pool.is_subset(contribution).await);
+
+        pool.best_subcommittee_contribution(
+            contribution.slot,
+            contribution.beacon_block_root,
+            contribution.subcommittee_index,
+        )
+        .await;
+
+        assert!(pool.aggregates.read().await.is_empty());
     }
 }

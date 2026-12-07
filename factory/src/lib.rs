@@ -140,6 +140,37 @@ pub fn block_justifying_previous_epoch<P: Preset>(
     )
 }
 
+// Unlike `block_justifying_current_epoch`, this leaves room for blocks later in the epoch.
+// Enough slots must have passed for the attestations to justify the epoch.
+pub fn block_with_attestations_from_current_epoch<P: Preset>(
+    config: &Config,
+    pubkey_cache: &PubkeyCache,
+    pre_state: Arc<BeaconState<P>>,
+    block_slot: Slot,
+    graffiti: H256,
+) -> Result<BlockWithState<P>> {
+    let advanced_state = advance_state(config, pubkey_cache, pre_state, block_slot)?;
+    let eth1_data = advanced_state.eth1_data();
+    let epoch = misc::compute_epoch_at_slot::<P>(block_slot);
+    let attestation_slots = misc::compute_start_slot_at_epoch::<P>(epoch)..block_slot;
+    let attestations = full_block_attestations(config, &advanced_state, attestation_slots)?;
+    let deposits = ContiguousList::default();
+    let sync_aggregate = SyncAggregate::empty();
+    let execution_payload = None;
+
+    block(
+        config,
+        pubkey_cache,
+        advanced_state,
+        eth1_data,
+        graffiti,
+        attestations,
+        deposits,
+        sync_aggregate,
+        execution_payload,
+    )
+}
+
 pub fn block_justifying_current_epoch<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
@@ -377,6 +408,18 @@ pub fn full_blocks_up_to_epoch<P: Preset>(
     genesis_state: Arc<BeaconState<P>>,
     end_epoch: Epoch,
 ) -> Result<Vec<Arc<SignedBeaconBlock<P>>>> {
+    full_blocks_up_to_epoch_with_empty_slots(config, pubkey_cache, genesis_state, end_epoch, &[])
+}
+
+// Attestations from empty slots are included in the next block
+// as long as they are within the inclusion range and fit in it.
+pub fn full_blocks_up_to_epoch_with_empty_slots<P: Preset>(
+    config: &Config,
+    pubkey_cache: &PubkeyCache,
+    genesis_state: Arc<BeaconState<P>>,
+    end_epoch: Epoch,
+    empty_slots: &[Slot],
+) -> Result<Vec<Arc<SignedBeaconBlock<P>>>> {
     let start_slot = GENESIS_SLOT + 1;
     let end_slot = misc::compute_start_slot_at_epoch::<P>(end_epoch);
 
@@ -384,12 +427,28 @@ pub fn full_blocks_up_to_epoch<P: Preset>(
     let mut blocks = vec![];
 
     // This has to be a loop because it moves out of `pre_state`.
-    for slot in start_slot..=end_slot {
+    for slot in (start_slot..=end_slot).filter(|slot| !empty_slots.contains(slot)) {
+        // Phases before Deneb only allow attestations from the last `SLOTS_PER_EPOCH` slots.
+        // That is also enough to keep all attestations in the current or previous epoch.
+        let first_attestation_slot = pre_state
+            .slot()
+            .max(slot.saturating_sub(P::SlotsPerEpoch::U64));
+
         let advanced_state = advance_state(config, pubkey_cache, pre_state, slot)?;
         let eth1_data = advanced_state.eth1_data();
         let graffiti = H256::zero();
-        let attestations =
-            full_block_attestations(config, &advanced_state, slot.saturating_sub(1)..slot)?;
+
+        let mut attestations =
+            full_block_attestations(config, &advanced_state, first_attestation_slot..slot)?;
+
+        let max_attestations = if advanced_state.phase() < Phase::Electra {
+            P::MaxAttestations::USIZE
+        } else {
+            P::MaxAttestationsElectra::USIZE
+        };
+
+        // Keep the most recent attestations.
+        attestations.drain(..attestations.len().saturating_sub(max_attestations));
 
         let deposits = ContiguousList::default();
         let sync_aggregate = full_sync_aggregate(config, &advanced_state);

@@ -17,8 +17,8 @@ use eth1_api::{Eth1Api, Eth1ExecutionEngine, ExecutionService};
 use eth2_cache_utils::mainnet;
 use features::Feature;
 use fork_choice_control::{
-    Controller, DEFAULT_ARCHIVAL_EPOCH_INTERVAL, DEFAULT_ZSTD_COMPRESSION_LEVEL, EventChannels,
-    StateLoadStrategy, Storage,
+    Controller, DEFAULT_ZSTD_COMPRESSION_LEVEL, EventChannels, StateLoadStrategy,
+    StateStorageConfig, Storage,
 };
 use fork_choice_store::StoreConfig;
 use futures::{future::FutureExt as _, lock::Mutex, select_biased};
@@ -153,11 +153,11 @@ impl<P: Preset> Context<P> {
             chain_config.clone_arc(),
             pubkey_cache.clone_arc(),
             Database::in_memory(),
-            DEFAULT_ARCHIVAL_EPOCH_INTERVAL,
             StorageMode::default(),
             true,
             DEFAULT_ZSTD_COMPRESSION_LEVEL,
-        ));
+            StateStorageConfig::default_for_mode(StorageMode::default()),
+        )?);
 
         let state_load_strategy = StateLoadStrategy::Anchor {
             block: anchor_block,
@@ -585,6 +585,40 @@ impl Context<Minimal> {
         let extra_blocks =
             factory::full_blocks_up_to_epoch(&chain_config, &pubkey_cache, genesis_state, 4)
                 .expect("blocks should be constructed successfully");
+
+        let FinalizedCheckpoint {
+            block: anchor_block,
+            state: anchor_state,
+        } = anchor_checkpoint_provider.checkpoint().value;
+
+        Self {
+            chain_config,
+            anchor_checkpoint_provider,
+            anchor_block,
+            anchor_state,
+            deposit_tree: Some(deposit_tree),
+            extra_blocks,
+            validator_keys: vec![],
+        }
+    }
+
+    // Slots 3, 4 and 10 are finalized, archived and too old to be in `state_roots` of the head state.
+    // Slot 90 is not finalized.
+    pub fn minimal_minimal_12_epochs_with_empty_slots() -> Self {
+        let chain_config = ChainConfig::minimal();
+        let pubkey_cache = PubkeyCache::default();
+        let (genesis_state, deposit_tree) = Self::min_genesis_state(&chain_config, &pubkey_cache);
+        let anchor_checkpoint_provider =
+            AnchorCheckpointProvider::custom_from_genesis(genesis_state.clone_arc());
+
+        let extra_blocks = factory::full_blocks_up_to_epoch_with_empty_slots(
+            &chain_config,
+            &pubkey_cache,
+            genesis_state,
+            12,
+            &[3, 4, 10, 90],
+        )
+        .expect("blocks should be constructed successfully");
 
         let FinalizedCheckpoint {
             block: anchor_block,
