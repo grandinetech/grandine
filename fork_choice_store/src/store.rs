@@ -1090,13 +1090,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     // Before Gloas the execution payload is embedded in the block, so it is always full.
+    // The phase of the head block decides, not the current slot.
+    // A pre-Gloas head stays full after the clock enters Gloas.
     #[must_use]
     pub fn head_payload_status(&self) -> ExecutionPayloadStatus {
-        if self.phase() < Phase::Gloas {
+        let (head, payload_status) = self.head_with_payload_status();
+
+        if head.block.phase() < Phase::Gloas {
             return PAYLOAD_STATUS_FULL;
         }
 
-        self.head_with_payload_status().1
+        payload_status
     }
 
     // Status of the payload the head rests on.
