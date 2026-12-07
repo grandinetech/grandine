@@ -371,6 +371,7 @@ where
         self.spawn_execution_payload_envelope_task(
             execution_payload_envelope,
             ExecutionPayloadEnvelopeOrigin::Own,
+            ExecutionPayloadEnvelopeVerificationStatus::Unverified,
         );
     }
 
@@ -420,14 +421,17 @@ where
         self.spawn_execution_payload_bid_task(payload_bid, ExecutionPayloadBidOrigin::Api(sender))
     }
 
+    /// Pass `Verified` only if the envelope has already passed the gossip checks.
     pub fn on_api_execution_payload_envelope(
         &self,
         execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
         sender: MultiSender<Result<ValidationOutcome>>,
     ) {
         self.spawn_execution_payload_envelope_task(
             execution_payload_envelope,
             ExecutionPayloadEnvelopeOrigin::Api(Some(sender)),
+            verification_status,
         );
     }
 
@@ -503,6 +507,7 @@ where
         self.spawn_execution_payload_envelope_task(
             execution_payload_envelope,
             ExecutionPayloadEnvelopeOrigin::Gossip(gossip_id),
+            ExecutionPayloadEnvelopeVerificationStatus::Unverified,
         );
     }
 
@@ -514,6 +519,7 @@ where
         self.spawn_execution_payload_envelope_task(
             execution_payload_envelope,
             ExecutionPayloadEnvelopeOrigin::Test(bls_setting),
+            ExecutionPayloadEnvelopeVerificationStatus::Unverified,
         );
     }
 
@@ -780,6 +786,7 @@ where
         self.spawn_execution_payload_envelope_task(
             execution_payload_envelope,
             ExecutionPayloadEnvelopeOrigin::Requested(peer_id),
+            ExecutionPayloadEnvelopeVerificationStatus::Unverified,
         );
     }
 
@@ -1064,6 +1071,7 @@ where
         &self,
         execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
         origin: ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
     ) {
         let store_snapshot = self.owned_store_snapshot();
 
@@ -1091,7 +1099,7 @@ where
             wait_group: self.owned_wait_group(),
             execution_payload_envelope,
             origin,
-            verification_status: ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+            verification_status,
             gossip_outcome_reported: false,
             seen_before_deadline,
             processing_timings: ProcessingTimings::new(),

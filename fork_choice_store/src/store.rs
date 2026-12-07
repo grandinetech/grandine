@@ -4487,7 +4487,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         )
     }
 
-    pub fn validate_execution_payload_envelope_for_gossip_rules<E>(
+    fn check_execution_payload_for_quick_ignore<E>(
         &self,
         envelope: &Arc<E>,
         origin: &ExecutionPayloadEnvelopeOrigin,
@@ -4526,7 +4526,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         None
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn validate_execution_payload_envelope_with_state<E>(
         &self,
         envelope: Arc<E>,
@@ -4541,13 +4540,138 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     {
         let slot = envelope.message().slot();
         let beacon_block_root = envelope.message().block_root();
-        let builder_index = envelope.message().builder_index();
 
         if let Some(payload_action) =
-            self.validate_execution_payload_envelope_for_gossip_rules(&envelope, origin)
+            self.check_execution_payload_for_quick_ignore(&envelope, origin)
         {
             return Ok(payload_action);
         }
+
+        let block = block_info();
+
+        let (block, bid, state) = match self
+            .validate_execution_payload_envelope_fields_and_signature(
+                &envelope,
+                origin,
+                verification_status,
+                block.as_ref(),
+                state_fn,
+            )? {
+            Either::Left(checked) => checked,
+            Either::Right(action) => return Ok(action),
+        };
+
+        // > Check if blob data is available
+        // > If not, this payload MAY be queued and subsequently considered when blob data becomes available
+        //
+        // This must come after the checks above. Delayed envelopes are forwarded to other peers and
+        // only one is kept for each block, so an unsigned one must never be delayed.
+        if self.should_check_data_availability_at_slot(slot)
+            && !self.indices_of_missing_data_columns(block).is_empty()
+        {
+            return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
+                envelope,
+                block.clone_arc(),
+            ));
+        }
+
+        let parent_beacon_block_root = state.latest_block_header().parent_root;
+
+        // A blinded envelope comes from storage, so its payload was already sent to the EL.
+        if let Some(payload) = envelope.message().execution_payload() {
+            let versioned_hashes = bid
+                .blob_kzg_commitments
+                .iter()
+                .copied()
+                .map(misc::kzg_commitment_to_versioned_hash)
+                .collect();
+
+            let params = Some(ExecutionPayloadParams::Gloas {
+                versioned_hashes,
+                parent_beacon_block_root,
+                execution_requests: envelope.message().execution_requests().clone(),
+            });
+
+            // TODO(Gloas): review envelope validation for HTTP API
+            execution_engine.notify_new_payload(
+                beacon_block_root,
+                payload.clone().into(),
+                params,
+                None,
+            )?;
+        }
+
+        Ok(ExecutionPayloadEnvelopeAction::Accept(envelope))
+    }
+
+    /// Gossip validation without the data availability and execution checks.
+    pub fn validate_execution_payload_envelope_for_gossip<E>(
+        &self,
+        envelope: &Arc<E>,
+        origin: &ExecutionPayloadEnvelopeOrigin,
+    ) -> Result<ExecutionPayloadEnvelopeAction<P, E>>
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let beacon_block_root = envelope.message().block_root();
+
+        if let Some(payload_action) =
+            self.check_execution_payload_for_quick_ignore(envelope, origin)
+        {
+            // Only an identical envelope is safe to publish without validating it again.
+            if matches!(payload_action, ExecutionPayloadEnvelopeAction::Ignore(true)) {
+                let identical = self
+                    .cached_execution_payload_envelope_by_root(beacon_block_root)
+                    .is_some_and(|accepted| {
+                        accepted.signature == envelope.signature()
+                            && accepted.message.hash_tree_root()
+                                == envelope.message().hash_tree_root()
+                    });
+
+                return Ok(ExecutionPayloadEnvelopeAction::Ignore(identical));
+            }
+
+            return Ok(payload_action);
+        }
+
+        let chain_link = self.chain_link(beacon_block_root);
+
+        let checked = self.validate_execution_payload_envelope_fields_and_signature(
+            envelope,
+            origin,
+            ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+            chain_link.map(|chain_link| &chain_link.block),
+            || chain_link.map(|chain_link| chain_link.state(self)),
+        )?;
+
+        Ok(match checked {
+            Either::Left(_) => ExecutionPayloadEnvelopeAction::Accept(envelope.clone_arc()),
+            Either::Right(action) => action,
+        })
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn validate_execution_payload_envelope_fields_and_signature<'block, E>(
+        &self,
+        envelope: &Arc<E>,
+        origin: &ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
+        block: Option<&'block Arc<SignedBeaconBlock<P>>>,
+        state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
+    ) -> Result<
+        Either<
+            (
+                &'block Arc<SignedBeaconBlock<P>>,
+                &'block ExecutionPayloadBid<P>,
+                Arc<BeaconState<P>>,
+            ),
+            ExecutionPayloadEnvelopeAction<P, E>,
+        >,
+    >
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let beacon_block_root = envelope.message().block_root();
 
         // [REJECT] block passes validation.
         ensure!(
@@ -4559,13 +4683,48 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // [IGNORE] The envelope's beacon_block_root has been seen (via gossip or non-gossip sources)
         // (a client MAY queue envelope for processing once the block is retrieved)
-        let Some(block) = block_info() else {
-            // Block not available yet, delay until it arrives
-            return Ok(ExecutionPayloadEnvelopeAction::DelayUntilBeaconBlock(
-                envelope,
-                beacon_block_root,
+        let Some(block) = block else {
+            return Ok(Either::Right(
+                ExecutionPayloadEnvelopeAction::DelayUntilBeaconBlock(
+                    envelope.clone_arc(),
+                    beacon_block_root,
+                ),
             ));
         };
+
+        let bid = Self::validate_execution_payload_envelope_against_bid(envelope.as_ref(), block)?;
+
+        let Some(state) = state_fn() else {
+            return Ok(Either::Right(
+                ExecutionPayloadEnvelopeAction::DelayUntilState(
+                    envelope.clone_arc(),
+                    beacon_block_root,
+                ),
+            ));
+        };
+
+        self.validate_execution_payload_envelope_against_state(
+            envelope.as_ref(),
+            origin,
+            verification_status,
+            block,
+            bid,
+            &state,
+        )?;
+
+        Ok(Either::Left((block, bid, state)))
+    }
+
+    fn validate_execution_payload_envelope_against_bid<'block, E>(
+        envelope: &E,
+        block: &'block SignedBeaconBlock<P>,
+    ) -> Result<&'block ExecutionPayloadBid<P>>
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let slot = envelope.message().slot();
+        let beacon_block_root = envelope.message().block_root();
+        let builder_index = envelope.message().builder_index();
 
         let Some(bid) = block
             .message()
@@ -4645,12 +4804,25 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
-        let Some(state) = state_fn() else {
-            return Ok(ExecutionPayloadEnvelopeAction::DelayUntilState(
-                envelope,
-                beacon_block_root,
-            ));
-        };
+        Ok(bid)
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn validate_execution_payload_envelope_against_state<E>(
+        &self,
+        envelope: &E,
+        origin: &ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
+        block: &SignedBeaconBlock<P>,
+        bid: &ExecutionPayloadBid<P>,
+        state: &BeaconState<P>,
+    ) -> Result<()>
+    where
+        E: traits::SignedExecutionPayloadEnvelope<P>,
+    {
+        let slot = envelope.message().slot();
+        let beacon_block_root = envelope.message().block_root();
+        let builder_index = envelope.message().builder_index();
 
         ensure!(
             state.slot() == slot,
@@ -4661,7 +4833,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         );
 
         let expected_timestamp =
-            misc::compute_timestamp_at_slot(&self.chain_config, &state, state.slot())?;
+            misc::compute_timestamp_at_slot(&self.chain_config, state, state.slot())?;
 
         ensure!(
             envelope.message().timestamp() == expected_timestamp,
@@ -4762,14 +4934,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         if origin.verify_signatures() && !verification_status.is_verified() {
             // Verify signature with proposer key if proposer choose to self-build
             let pubkey = if builder_index == BUILDER_INDEX_SELF_BUILD {
-                *accessors::public_key(&state, block.message().proposer_index())?
+                *accessors::public_key(state, block.message().proposer_index())?
             } else {
                 post_gloas_state.builders().get(builder_index)?.pubkey
             };
 
             // [REJECT] The builder signature envelope.signature is valid
             SingleVerifier.verify_singular(
-                envelope.message().signing_root(&self.chain_config, &state),
+                envelope.message().signing_root(&self.chain_config, state),
                 envelope.signature(),
                 self.pubkey_cache.get_or_insert(pubkey)?,
                 SignatureKind::ExecutionPayloadEnvelope,
@@ -4798,45 +4970,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             );
         }
 
-        // > Check if blob data is available
-        // > If not, this payload MAY be queued and subsequently considered when blob data becomes available
-        //
-        // This must come after the checks above. Delayed envelopes are forwarded to other peers and
-        // only one is kept for each block, so an unsigned one must never be delayed.
-        if self.should_check_data_availability_at_slot(slot)
-            && !self.indices_of_missing_data_columns(&block).is_empty()
-        {
-            return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
-                envelope,
-                block.clone_arc(),
-            ));
-        }
-
-        // A blinded envelope comes from storage, so its payload was already sent to the EL.
-        if let Some(payload) = envelope.message().execution_payload() {
-            let versioned_hashes = bid
-                .blob_kzg_commitments
-                .iter()
-                .copied()
-                .map(misc::kzg_commitment_to_versioned_hash)
-                .collect();
-
-            let params = Some(ExecutionPayloadParams::Gloas {
-                versioned_hashes,
-                parent_beacon_block_root,
-                execution_requests: envelope.message().execution_requests().clone(),
-            });
-
-            // TODO(Gloas): review envelope validation for HTTP API
-            execution_engine.notify_new_payload(
-                beacon_block_root,
-                payload.clone().into(),
-                params,
-                None,
-            )?;
-        }
-
-        Ok(ExecutionPayloadEnvelopeAction::Accept(envelope))
+        Ok(())
     }
 
     /// [`get_max_payload_gas_limit`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/gloas/p2p-interface.md#new-get_max_payload_gas_limit)

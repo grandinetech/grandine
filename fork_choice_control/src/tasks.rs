@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use eth2_libp2p::GossipId;
 use execution_engine::{ExecutionEngine, NullExecutionEngine};
 use features::Feature;
@@ -268,19 +268,26 @@ impl<P: Preset, W> Run for ExecutionPayloadEnvelopeVerifyForGossipTask<P, W> {
         } = self;
 
         let validation_outcome = store_snapshot
-            .validate_execution_payload_envelope_for_gossip_rules(
+            .validate_execution_payload_envelope_for_gossip(
                 &execution_payload_envelope,
                 &ExecutionPayloadEnvelopeOrigin::Api(None),
             )
-            .map(|action| match action {
+            .and_then(|action| match action {
+                ExecutionPayloadEnvelopeAction::Accept(_) => Ok(ValidationOutcome::Accept),
                 ExecutionPayloadEnvelopeAction::Ignore(publishable) => {
-                    ValidationOutcome::Ignore(publishable)
+                    Ok(ValidationOutcome::Ignore(publishable))
                 }
-                _ => ValidationOutcome::Ignore(false),
-            })
-            .unwrap_or(ValidationOutcome::Accept);
+                ExecutionPayloadEnvelopeAction::DelayUntilBeaconBlock(_, block_root) => {
+                    Err(anyhow!(
+                        "execution payload envelope block is unknown (block root: {block_root:?})"
+                    ))
+                }
+                _ => Err(anyhow!(
+                    "execution payload envelope cannot be validated yet"
+                )),
+            });
 
-        if let Err(reply) = sender.try_send(Ok(validation_outcome)) {
+        if let Err(reply) = sender.try_send(validation_outcome) {
             debug_with_peers!(
                 "reply to HTTP API failed because the receiver was dropped: {reply:?}"
             );

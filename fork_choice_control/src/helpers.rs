@@ -44,7 +44,7 @@ use types::{
         },
         primitives::PayloadStatus as ExecutionPayloadStatus,
     },
-    nonstandard::{PayloadStatus, Phase, TimedPowBlock},
+    nonstandard::{PayloadStatus, Phase, TimedPowBlock, ValidationOutcome},
     phase0::{
         consts::GENESIS_SLOT,
         containers::Checkpoint,
@@ -990,6 +990,23 @@ impl<P: Preset> Context<P> {
                 },
             )) if payload_envelope_identifier.beacon_block_root == expected_block_root,
         ));
+    }
+
+    // The checks the HTTP API runs before it publishes an envelope.
+    pub fn validate_api_execution_payload_for_gossip(
+        &self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+    ) -> Result<ValidationOutcome> {
+        let (sender, mut receiver) = futures::channel::mpsc::channel(1);
+
+        self.controller()
+            .on_api_execution_payload_envelope_for_gossip(envelope.clone_arc(), sender);
+
+        self.controller().wait_for_tasks();
+
+        receiver
+            .try_recv()
+            .expect("gossip validation task should reply before it finishes")
     }
 
     pub fn on_ignorable_execution_payload(
