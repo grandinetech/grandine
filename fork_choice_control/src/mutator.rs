@@ -16,7 +16,7 @@
 
 use core::panic::AssertUnwindSafe;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     sync::{
         Arc, Mutex,
         mpsc::{Receiver, Sender},
@@ -39,9 +39,10 @@ use fork_choice_store::{
     BlobSidecarAction, BlobSidecarOrigin, BlockAction, BlockItem, BlockOrigin, ChainLink,
     DataColumnSidecarAction, DataColumnSidecarOrigin, Error, ExecutionPayloadBidAction,
     ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
-    ExecutionPayloadEnvelopeOrigin, PayloadAction, PayloadAttestationAction,
-    PayloadAttestationItem, PayloadPresence, ProposerPreferencesAction, ProposerPreferencesOrigin,
-    StateCacheProcessor, Store, ValidAttestation, ValidPayloadAttestation,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadAction,
+    PayloadAttestationAction, PayloadAttestationItem, PayloadPresence, ProposerPreferencesAction,
+    ProposerPreferencesOrigin, StateCacheProcessor, Store, ValidAttestation,
+    ValidPayloadAttestation,
 };
 use futures::channel::{mpsc::Sender as MultiSender, oneshot::Sender as OneshotSender};
 use helper_functions::{accessors, misc, predicates, verifier::NullVerifier};
@@ -391,6 +392,7 @@ where
                     wait_group,
                     result,
                     origin,
+                    gossip_outcome_reported,
                     payload_envelope_identifier,
                     seen_before_deadline,
                     processing_timings,
@@ -399,6 +401,7 @@ where
                     wait_group,
                     result,
                     origin,
+                    gossip_outcome_reported,
                     payload_envelope_identifier,
                     seen_before_deadline,
                     processing_timings,
@@ -458,6 +461,10 @@ where
                 MutatorMessage::StoreSamplingColumns { sampling_columns } => {
                     self.handle_store_sampling_columns(sampling_columns)
                 }
+                MutatorMessage::FailedToReconstructMissingColumns {
+                    wait_group,
+                    block_root,
+                } => self.handle_failed_reconstruction(&wait_group, block_root),
                 MutatorMessage::ReconstructedMissingColumns {
                     wait_group,
                     block_root,
@@ -2506,6 +2513,7 @@ where
         wait_group: W,
         result: Result<ExecutionPayloadEnvelopeAction<P>>,
         origin: ExecutionPayloadEnvelopeOrigin,
+        gossip_outcome_reported: bool,
         payload_envelope_identifier: PayloadEnvelopeIdentifier,
         seen_before_deadline: bool,
         processing_timings: ProcessingTimings,
@@ -2557,7 +2565,9 @@ where
 
                 let (gossip_id, sender) = origin.split();
 
-                if let Some(gossip_id) = gossip_id {
+                if let Some(gossip_id) = gossip_id
+                    && !gossip_outcome_reported
+                {
                     self.send_to_p2p(P2pMessage::Accept(gossip_id));
                 }
 
@@ -2622,6 +2632,7 @@ where
                 }
 
                 let (gossip_id, sender) = origin.split();
+                let gossip_id = gossip_id.filter(|_| !gossip_outcome_reported);
 
                 if let Some(gossip_id) = gossip_id {
                     self.send_to_p2p(P2pMessage::Ignore(gossip_id));
@@ -2645,6 +2656,8 @@ where
                     PendingExecutionPayloadEnvelope {
                         execution_payload_envelope,
                         origin,
+                        verification_status: ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+                        gossip_outcome_reported,
                         seen_before_deadline,
                         processing_timings,
                         tracing_span,
@@ -2652,7 +2665,11 @@ where
                     Ok(ValidationOutcome::Ignore(false)),
                 );
 
-                let gossip_id = pending_envelope.origin.gossip_id_ref().cloned();
+                let gossip_id = pending_envelope
+                    .origin
+                    .gossip_id_ref()
+                    .filter(|_| !gossip_outcome_reported)
+                    .cloned();
 
                 if let Err(error) = self.try_delay_execution_payload_envelope_until_block(
                     wait_group,
@@ -2685,6 +2702,8 @@ where
                 let pending_envelope = PendingExecutionPayloadEnvelope {
                     execution_payload_envelope,
                     origin,
+                    verification_status: ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+                    gossip_outcome_reported,
                     seen_before_deadline,
                     processing_timings,
                     tracing_span,
@@ -2724,9 +2743,12 @@ where
                 let slot = execution_payload_envelope.slot();
                 let block_root = execution_payload_envelope.block_root();
                 let processing_timings = processing_timings.delayed();
-                let pending_payload_envelope = PendingExecutionPayloadEnvelope {
+                let mut pending_payload_envelope = PendingExecutionPayloadEnvelope {
                     execution_payload_envelope,
                     origin,
+                    // The data check comes after the signature and block hash checks.
+                    verification_status: ExecutionPayloadEnvelopeVerificationStatus::Verified,
+                    gossip_outcome_reported,
                     seen_before_deadline,
                     processing_timings,
                     tracing_span,
@@ -2779,9 +2801,10 @@ where
                     BlockDataColumnAvailability::CompleteWithReconstruction {
                         import_block: import_envelope,
                     } => {
-                        if let Some(gossip_id) = pending_payload_envelope.origin.gossip_id() {
-                            self.send_to_p2p(P2pMessage::Accept(gossip_id));
-                        }
+                        self.accept_unless_already_delayed_until_data(
+                            block_root,
+                            &mut pending_payload_envelope,
+                        );
 
                         let missing_indices = self.store.indices_of_missing_data_columns(&block);
 
@@ -2791,51 +2814,35 @@ where
                                 pending_payload_envelope,
                             );
                         } else {
-                            if !matches!(
-                                pending_payload_envelope.origin,
-                                ExecutionPayloadEnvelopeOrigin::Own
-                            ) && !self.store.is_sidecars_construction_started(&block_root)
-                            {
-                                self.store
-                                    .mark_sidecar_construction_started(block_root, slot);
+                            self.reconstruct_data_columns_for_envelope(
+                                &wait_group,
+                                block_root,
+                                block,
+                                slot,
+                                missing_indices,
+                                import_envelope,
+                                &pending_payload_envelope.origin,
+                            );
 
-                                if import_envelope {
-                                    for index in missing_indices {
-                                        self.mark_sidecar_as_being_reconstructed(
-                                            DataColumnIdentifier { block_root, index },
-                                            slot,
-                                        );
-                                    }
-                                }
-
-                                self.send_to_pool(PoolMessage::ReconstructDataColumns {
-                                    wait_group: wait_group.clone(),
-                                    block_root,
-                                    block,
-                                    slot,
-                                    is_from_requested: pending_payload_envelope
-                                        .origin
-                                        .is_requested(),
-                                })
-                            }
-
-                            if import_envelope {
-                                self.retry_execution_payload_envelope(
-                                    wait_group,
-                                    pending_payload_envelope,
-                                );
+                            // The envelope is retried once all sampling columns are accepted.
+                            // Retrying it now would only have it delayed again.
+                            //
+                            // The columns should be reconstructed soon if forward synced, so
+                            // HTTP API is not answered until then. After `Ignore(false)` it would
+                            // only publish the envelope if gossip validation alone was requested.
+                            let pending_payload_envelope = if import_envelope {
+                                pending_payload_envelope
                             } else {
-                                let pending_payload_envelope =
-                                    reply_delayed_payload_envelope_validation_result(
-                                        pending_payload_envelope,
-                                        Ok(ValidationOutcome::Ignore(false)),
-                                    );
-
-                                self.delay_execution_payload_envelope_until_data(
-                                    block_root,
+                                reply_delayed_payload_envelope_validation_result(
                                     pending_payload_envelope,
-                                );
-                            }
+                                    Ok(ValidationOutcome::Ignore(false)),
+                                )
+                            };
+
+                            self.delay_execution_payload_envelope_until_data(
+                                block_root,
+                                pending_payload_envelope,
+                            );
                         }
                     }
                     BlockDataColumnAvailability::Missing(missing_column_indices) => {
@@ -2844,9 +2851,10 @@ where
                              (missing columns: {missing_column_indices:?}, block root: {block_root:?})",
                         );
 
-                        if let Some(gossip_id) = pending_payload_envelope.origin.gossip_id() {
-                            self.send_to_p2p(P2pMessage::Accept(gossip_id));
-                        }
+                        self.accept_unless_already_delayed_until_data(
+                            block_root,
+                            &mut pending_payload_envelope,
+                        );
 
                         let pending_payload_envelope =
                             reply_delayed_payload_envelope_validation_result(
@@ -2902,7 +2910,7 @@ where
                 let (gossip_id, sender) = origin.split();
 
                 self.send_to_p2p(P2pMessage::Reject(
-                    gossip_id,
+                    gossip_id.filter(|_| !gossip_outcome_reported),
                     MutatorRejectionReason::InvalidExecutionPayloadEnvelope {
                         payload_envelope_identifier,
                     },
@@ -3395,6 +3403,86 @@ where
                 self.send_to_p2p(P2pMessage::PublishDataColumnSidecar(data_column_sidecar));
             }
         }
+    }
+
+    fn handle_failed_reconstruction(&self, wait_group: &W, block_root: H256) {
+        // If forward synced, the delayed envelope waits for the reconstructed columns.
+        // No more columns may arrive to start reconstruction again.
+        if self.store.is_forward_synced() {
+            self.reconstruct_data_columns_for_delayed_envelope(wait_group, block_root);
+        }
+    }
+
+    // Reconstruction is otherwise only started when an envelope is handled.
+    // An envelope may have been delayed before enough columns were accepted for it.
+    fn reconstruct_data_columns_for_delayed_envelope(&self, wait_group: &W, block_root: H256) {
+        let Some(pending_payload_envelope) = self.delayed_until_data.get(&block_root) else {
+            return;
+        };
+
+        if self.store.is_sidecars_construction_started(&block_root) {
+            return;
+        }
+
+        let Some(chain_link) = self.store.chain_link(block_root) else {
+            return;
+        };
+
+        let block = chain_link.block.clone_arc();
+
+        if let BlockDataColumnAvailability::CompleteWithReconstruction {
+            import_block: import_envelope,
+        } = self.block_data_column_availability(&block, core::iter::empty())
+        {
+            let slot = block.message().slot();
+            let missing_indices = self.store.indices_of_missing_data_columns(&block);
+
+            self.reconstruct_data_columns_for_envelope(
+                wait_group,
+                block_root,
+                block,
+                slot,
+                missing_indices,
+                import_envelope,
+                &pending_payload_envelope.origin,
+            );
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn reconstruct_data_columns_for_envelope(
+        &self,
+        wait_group: &W,
+        block_root: H256,
+        block: Arc<SignedBeaconBlock<P>>,
+        slot: Slot,
+        missing_indices: Vec<ColumnIndex>,
+        import_envelope: bool,
+        origin: &ExecutionPayloadEnvelopeOrigin,
+    ) {
+        if origin.is_own() || self.store.is_sidecars_construction_started(&block_root) {
+            return;
+        }
+
+        self.store
+            .mark_sidecar_construction_started(block_root, slot);
+
+        if import_envelope {
+            for index in missing_indices {
+                self.mark_sidecar_as_being_reconstructed(
+                    DataColumnIdentifier { block_root, index },
+                    slot,
+                );
+            }
+        }
+
+        self.send_to_pool(PoolMessage::ReconstructDataColumns {
+            wait_group: wait_group.clone(),
+            block_root,
+            block,
+            slot,
+            is_from_requested: origin.is_requested(),
+        })
     }
 
     fn handle_notified_forkchoice_update_result(
@@ -4268,10 +4356,12 @@ where
         }
 
         // Once all sampling columns are available, retry pending payload envelope.
-        if all_sampling_columns_available
-            && let Some(pending_payload_envelope) = self.take_delayed_until_data(block_root)
-        {
-            self.retry_execution_payload_envelope(wait_group.clone(), pending_payload_envelope);
+        if all_sampling_columns_available {
+            if let Some(pending_payload_envelope) = self.take_delayed_until_data(block_root) {
+                self.retry_execution_payload_envelope(wait_group.clone(), pending_payload_envelope);
+            }
+        } else if reconstruction_or_early_import_available {
+            self.reconstruct_data_columns_for_delayed_envelope(wait_group, block_root);
         }
 
         self.event_channels
@@ -4635,7 +4725,10 @@ where
             );
 
             self.send_to_p2p(P2pMessage::IgnoreWithReason(
-                evicted.origin.gossip_id(),
+                evicted
+                    .origin
+                    .gossip_id()
+                    .filter(|_| !evicted.gossip_outcome_reported),
                 MutatorIgnoreReason::ExecutionPayloadEnvelopeQueueFull {
                     payload_envelope_identifier: evicted.execution_payload_envelope.as_ref().into(),
                 },
@@ -4662,13 +4755,86 @@ where
         Ok(())
     }
 
+    // Must be called before `Mutator::delay_execution_payload_envelope_until_data`.
+    // That reports the outcome of a duplicate, which would otherwise be reported twice.
+    fn accept_unless_already_delayed_until_data(
+        &self,
+        beacon_block_root: H256,
+        pending_execution_payload_envelope: &mut PendingExecutionPayloadEnvelope<P>,
+    ) {
+        if self.delayed_until_data.contains_key(&beacon_block_root)
+            || pending_execution_payload_envelope.gossip_outcome_reported
+        {
+            return;
+        }
+
+        if let Some(gossip_id) = pending_execution_payload_envelope.origin.gossip_id() {
+            self.send_to_p2p(P2pMessage::Accept(gossip_id));
+            pending_execution_payload_envelope.gossip_outcome_reported = true;
+        }
+    }
+
     fn delay_execution_payload_envelope_until_data(
         &mut self,
         beacon_block_root: H256,
         pending_execution_payload_envelope: PendingExecutionPayloadEnvelope<P>,
     ) {
-        self.delayed_until_data
-            .insert(beacon_block_root, pending_execution_payload_envelope);
+        match self.delayed_until_data.entry(beacon_block_root) {
+            // Envelopes are only delayed after they have been validated, so this is a duplicate.
+            // The first one is kept because it may have been seen before the deadline.
+            Entry::Occupied(mut entry) => {
+                debug_with_peers!(
+                    "duplicate execution payload envelope is already delayed until data \
+                     (beacon_block_root: {beacon_block_root:?})"
+                );
+
+                let delayed = entry.get_mut();
+
+                // Events are only sent for envelopes from some origins, such as gossip.
+                // An envelope fetched by root does not send them, so it takes the duplicate's
+                // origin. The duplicate is accepted at once, as it would be if it had come first.
+                if !delayed.origin.should_generate_event()
+                    && pending_execution_payload_envelope
+                        .origin
+                        .should_generate_event()
+                {
+                    let PendingExecutionPayloadEnvelope {
+                        origin,
+                        gossip_outcome_reported,
+                        ..
+                    } = pending_execution_payload_envelope;
+
+                    let gossip_id = origin.gossip_id().filter(|_| !gossip_outcome_reported);
+
+                    delayed.origin = origin;
+                    delayed.gossip_outcome_reported =
+                        gossip_outcome_reported || gossip_id.is_some();
+
+                    if let Some(gossip_id) = gossip_id {
+                        self.send_to_p2p(P2pMessage::Accept(gossip_id));
+                    }
+
+                    return;
+                }
+
+                let (gossip_id, sender) = pending_execution_payload_envelope.origin.split();
+
+                if let Some(gossip_id) = gossip_id
+                    && !pending_execution_payload_envelope.gossip_outcome_reported
+                {
+                    self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                }
+
+                // A valid envelope is already known, so this one may be published.
+                reply_payload_envelope_validation_result_to_http_api(
+                    sender,
+                    Ok(ValidationOutcome::Ignore(true)),
+                );
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(pending_execution_payload_envelope);
+            }
+        }
     }
 
     fn delay_proposer_preferences_until_block(
@@ -5157,6 +5323,8 @@ where
         let PendingExecutionPayloadEnvelope {
             execution_payload_envelope,
             origin,
+            verification_status,
+            gossip_outcome_reported,
             seen_before_deadline,
             processing_timings,
             tracing_span,
@@ -5169,6 +5337,8 @@ where
             wait_group,
             execution_payload_envelope,
             origin,
+            verification_status,
+            gossip_outcome_reported,
             seen_before_deadline,
             processing_timings,
             metrics: self.metrics.clone(),
@@ -5407,6 +5577,7 @@ where
                             .saturating_sub(1)
                             <= finalized_slot
                     })
+                    .filter(|pending| !pending.gossip_outcome_reported)
                     .filter_map(|pending| pending.origin.gossip_id()),
             );
 
@@ -5524,7 +5695,9 @@ where
                     return true;
                 }
 
-                if let Some(gossip_id) = pending_payload_envelope.origin.gossip_id_ref() {
+                if let Some(gossip_id) = pending_payload_envelope.origin.gossip_id_ref()
+                    && !pending_payload_envelope.gossip_outcome_reported
+                {
                     gossip_ids.push(gossip_id.clone());
                 }
 
@@ -6649,6 +6822,8 @@ fn reply_delayed_payload_envelope_validation_result<P: Preset>(
     let PendingExecutionPayloadEnvelope {
         execution_payload_envelope,
         origin,
+        verification_status,
+        gossip_outcome_reported,
         seen_before_deadline,
         processing_timings,
         tracing_span,
@@ -6660,6 +6835,8 @@ fn reply_delayed_payload_envelope_validation_result<P: Preset>(
         PendingExecutionPayloadEnvelope {
             execution_payload_envelope,
             origin: ExecutionPayloadEnvelopeOrigin::Api(None),
+            verification_status,
+            gossip_outcome_reported,
             seen_before_deadline,
             processing_timings,
             tracing_span,
@@ -6668,6 +6845,8 @@ fn reply_delayed_payload_envelope_validation_result<P: Preset>(
         PendingExecutionPayloadEnvelope {
             execution_payload_envelope,
             origin,
+            verification_status,
+            gossip_outcome_reported,
             seen_before_deadline,
             processing_timings,
             tracing_span,
@@ -6774,6 +6953,8 @@ mod tests {
         PendingExecutionPayloadEnvelope {
             execution_payload_envelope: Arc::new(envelope),
             origin,
+            verification_status: ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+            gossip_outcome_reported: false,
             seen_before_deadline: false,
             processing_timings: ProcessingTimings::new(),
             tracing_span: Span::none(),

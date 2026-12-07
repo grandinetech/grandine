@@ -11,16 +11,14 @@
 #![expect(clippy::similar_names)]
 #![expect(clippy::too_many_lines)]
 
-use core::time::Duration;
+use core::{ops::Range, time::Duration};
 use std::sync::Arc;
 
 use bls::SignatureBytes;
 use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
-#[cfg(feature = "eth2-cache")]
-use eth2_libp2p::GossipId;
-use eth2_libp2p::PeerId;
+use eth2_libp2p::{GossipId, PeerId};
 use helper_functions::{accessors, misc};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
@@ -28,17 +26,21 @@ use spec_test_utils::BlsSetting;
 use ssz::{BitVector, ContiguousList, ProgressiveList};
 #[cfg(feature = "eth2-cache")]
 use std_ext::ArcExt as _;
+use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, DataColumnSidecar},
+    combined::{Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock},
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
         AggregateAndProof as ElectraAggregateAndProof, Attestation as ElectraAttestation,
         SignedAggregateAndProof as ElectraSignedAggregateAndProof,
     },
-    fulu::containers::{DataColumnIdentifier, DataColumnSidecar as FuluDataColumnSidecar},
+    fulu::{
+        containers::{DataColumnIdentifier, DataColumnSidecar as FuluDataColumnSidecar},
+        primitives::ColumnIndex,
+    },
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::DataColumnSidecar as GloasDataColumnSidecar,
@@ -52,11 +54,14 @@ use types::{
         },
         primitives::{H256, Slot},
     },
-    preset::Minimal,
+    preset::{Minimal, Preset},
     traits::{BeaconState as _, SignedBeaconBlock as _},
 };
 
-use fork_choice_store::{PayloadPresence, StoreConfig};
+use fork_choice_store::{
+    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
+    ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence, StoreConfig,
+};
 
 use crate::{
     helpers::{Context, Status, epoch_at_slot, is_at_start_of_epoch, start_of_epoch},
@@ -3959,6 +3964,316 @@ fn gloas_envelope_from_far_future_is_ignored_before_looking_up_its_block() {
     context.on_slot(block_1.message().slot());
 
     context.on_ignorable_execution_payload(&envelope_10, BlsSetting::Required);
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1 has a blob, and its columns have not arrived yet.
+// Copies of 1's envelope with invalid signatures are rejected, not delayed until the columns.
+// They do not replace the genuine envelope, whether they arrive before it or after.
+// Neither does a signed envelope whose payload does not match its block hash.
+// Once the columns arrive, the genuine envelope is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_invalid_envelopes_do_not_replace_envelope_delayed_until_data() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let mut unsigned_envelope = envelope_1.as_ref().clone();
+    unsigned_envelope.signature = block_1.signature();
+
+    let mut forged_envelope = envelope_1.as_ref().clone();
+    forged_envelope.message.payload.gas_used += 1;
+
+    let unsigned_envelope = Arc::new(unsigned_envelope);
+    let forged_envelope = Arc::new(forged_envelope);
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    context.on_rejected_execution_payload(&unsigned_envelope, BlsSetting::Required);
+    context.on_rejected_execution_payload(&forged_envelope, BlsSetting::Required);
+
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    context.on_rejected_execution_payload(&unsigned_envelope, BlsSetting::Required);
+    context.on_rejected_execution_payload(&forged_envelope, BlsSetting::Required);
+    context.on_gossip_execution_payload_with_invalid_block_hash(&envelope_1);
+
+    context.on_duplicate_of_delayed_execution_payload(&envelope_1, BlsSetting::Required);
+
+    accept_columns_of_zero_blob(
+        &mut context,
+        &block_1,
+        0..<Minimal as Preset>::NumberOfColumns::U64,
+    )
+    .await;
+
+    context.assert_retried_execution_payload_outcome_not_reported();
+    context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1 has a blob, and enough of its columns for reconstruction have arrived before its envelope.
+// The envelope is delayed, not validated over and over until the columns are reconstructed.
+// `Controller::wait_for_tasks` would never return if it were.
+// Its outcome is reported once, and so is that of its duplicate.
+// It is not reported again when the envelope is retried.
+// Reconstruction is started again if it fails.
+// Once the other columns arrive, the envelope is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_envelope_is_delayed_until_data_columns_are_reconstructed() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    let block_1_root = block_1.message().hash_tree_root();
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+    let column_count = <Minimal as Preset>::NumberOfColumns::U64;
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+    context.assert_forward_synced(true);
+
+    accept_columns_of_zero_blob(&mut context, &block_1, 0..column_count / 2).await;
+
+    assert!(!context.is_sidecars_construction_started(block_1_root));
+
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    assert!(context.is_sidecars_construction_started(block_1_root));
+
+    context.on_duplicate_of_delayed_execution_payload(&envelope_1, BlsSetting::Required);
+
+    context.on_failed_reconstruction(block_1_root).await;
+
+    assert!(context.is_sidecars_construction_started(block_1_root));
+
+    accept_columns_of_zero_blob(&mut context, &block_1, column_count / 2..column_count).await;
+
+    context.assert_retried_execution_payload_outcome_not_reported();
+    context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+
+    // There is nothing left to reconstruct.
+    context.on_failed_reconstruction(block_1_root).await;
+
+    assert!(!context.is_sidecars_construction_started(block_1_root));
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1 has a blob, and its columns have not arrived yet.
+// An envelope is rejected if its signature or block hash is invalid.
+// Neither is checked again for an envelope that has already passed verification.
+// Its data is still checked.
+#[test]
+fn gloas_verified_envelope_is_not_verified_again() {
+    use ExecutionPayloadEnvelopeVerificationStatus::{Unverified, Verified};
+
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let mut unsigned_envelope = envelope_1.as_ref().clone();
+    unsigned_envelope.signature = block_1.signature();
+
+    let unsigned_envelope = Arc::new(unsigned_envelope);
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    // The block hashes of factory envelopes are only checked for origins like these.
+    let gossip = ExecutionPayloadEnvelopeOrigin::Gossip(GossipId::default());
+    let test = ExecutionPayloadEnvelopeOrigin::Test(BlsSetting::Required);
+
+    for (envelope, origin) in [(&unsigned_envelope, &test), (&envelope_1, &gossip)] {
+        context
+            .validate_execution_payload(envelope, origin, Unverified)
+            .expect_err("unverified envelope should be rejected");
+
+        assert!(matches!(
+            context.validate_execution_payload(envelope, origin, Verified),
+            Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(_, _)),
+        ));
+    }
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1 has a blob. Its envelope arrives before any of its columns and is delayed until data.
+// Reconstruction is started once enough columns for it arrive, not only when an envelope does.
+// Once the other columns arrive, the envelope is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_reconstruction_starts_when_enough_columns_arrive_for_delayed_envelope() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    let block_1_root = block_1.message().hash_tree_root();
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+    let column_count = <Minimal as Preset>::NumberOfColumns::U64;
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+    context.assert_forward_synced(true);
+
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+
+    accept_columns_of_zero_blob(&mut context, &block_1, 0..column_count / 2 - 1).await;
+
+    assert!(!context.is_sidecars_construction_started(block_1_root));
+
+    accept_columns_of_zero_blob(
+        &mut context,
+        &block_1,
+        column_count / 2 - 1..column_count / 2,
+    )
+    .await;
+
+    assert!(context.is_sidecars_construction_started(block_1_root));
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    accept_columns_of_zero_blob(&mut context, &block_1, column_count / 2..column_count).await;
+
+    context.assert_retried_execution_payload_outcome_not_reported();
+    context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1 has a blob, and its columns have not arrived yet.
+// Its envelope arrives from an origin that sends no events and is delayed until data.
+// Envelopes from tests stand in for ones fetched by root, whose block hashes the factory can't fake.
+// The same envelope then arrives from an origin that sends events, our own in this case.
+// The delayed envelope takes that origin, so events are sent once it is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_envelope_delayed_until_data_takes_origin_of_duplicate_that_sends_events() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    let block_1_root = block_1.message().hash_tree_root();
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+    context.assert_head_v2_events(&[(block_1_root, PayloadPresence::Empty, false)]);
+
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_own_execution_payload(&envelope_1);
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+    context.assert_head_v2_events(&[]);
+
+    accept_columns_of_zero_blob(
+        &mut context,
+        &block_1,
+        0..<Minimal as Preset>::NumberOfColumns::U64,
+    )
+    .await;
+
+    context.assert_retried_execution_payload_outcome_not_reported();
+    context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+    context.assert_head_v2_events(&[(block_1_root, PayloadPresence::Full, true)]);
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1's envelope has an invalid signature and arrives before 1, so it is delayed until 1 arrives.
+// Its signature has not been checked yet, so the envelope is rejected once 1 arrives.
+// The genuine envelope is still accepted after that.
+#[test]
+fn gloas_envelope_delayed_until_block_is_verified_when_retried() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let mut unsigned_envelope = envelope_1.as_ref().clone();
+    unsigned_envelope.signature = block_1.signature();
+
+    let unsigned_envelope = Arc::new(unsigned_envelope);
+
+    context.on_slot(block_1.message().slot());
+
+    context.on_execution_payload_delayed_until_block(&unsigned_envelope, BlsSetting::Required);
+    context.on_acceptable_block(&block_1);
+    context.assert_delayed_execution_payload_rejected(&unsigned_envelope);
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+}
+
+fn zero_blob_kzg_commitment() -> KzgCommitment {
+    // The commitment and proof of an all-zero blob are both the point at infinity.
+    let mut point_at_infinity = KzgCommitment::zero();
+    point_at_infinity.as_bytes_mut()[0] = 0xc0;
+    point_at_infinity
+}
+
+fn gloas_block_with_zero_blob(
+    context: &Context<Minimal>,
+    pre_state: &Arc<BeaconState<Minimal>>,
+    slot: Slot,
+) -> (Arc<SignedBeaconBlock<Minimal>>, Arc<BeaconState<Minimal>>) {
+    let blob_kzg_commitments = ProgressiveList::try_from(vec![zero_blob_kzg_commitment()])
+        .expect("progressive lists have no practical limit");
+
+    context.empty_block_with_blob_kzg_commitments(
+        pre_state,
+        slot,
+        H256::default(),
+        blob_kzg_commitments,
+    )
+}
+
+async fn accept_columns_of_zero_blob(
+    context: &mut Context<Minimal>,
+    block: &SignedBeaconBlock<Minimal>,
+    indices: Range<ColumnIndex>,
+) {
+    for index in indices {
+        let data_column_sidecar = DataColumnSidecar::Gloas(GloasDataColumnSidecar {
+            index,
+            column: ProgressiveList::try_from(vec![Box::default()])
+                .expect("progressive lists have no practical limit"),
+            kzg_proofs: ProgressiveList::try_from(vec![zero_blob_kzg_commitment()])
+                .expect("progressive lists have no practical limit"),
+            slot: block.message().slot(),
+            beacon_block_root: block.message().hash_tree_root(),
+        });
+
+        assert!(matches!(
+            context.on_data_column_sidecar(data_column_sidecar).await,
+            Some(P2pMessage::Accept(_)),
+        ));
+    }
 }
 
 // ```text

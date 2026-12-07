@@ -24,8 +24,9 @@ use execution_engine::{ExecutionEngine, PayloadStatusV1};
 use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
     BlobSidecarOrigin, BlockItem, BlockOrigin, DataColumnSidecarOrigin, ExecutionPayloadBidOrigin,
-    ExecutionPayloadEnvelopeOrigin, PayloadAttestationItem, PayloadAttestationOrigin,
-    ProposerPreferencesOrigin, StateCacheProcessor, Store, StoreConfig,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus,
+    PayloadAttestationItem, PayloadAttestationOrigin, ProposerPreferencesOrigin,
+    StateCacheProcessor, Store, StoreConfig,
 };
 use futures::channel::{mpsc::Sender as MultiSender, oneshot::Sender as OneshotSender};
 use genesis::AnchorCheckpointProvider;
@@ -846,6 +847,15 @@ where
         .send(&self.mutator_tx)
     }
 
+    // `Controller::mark_sidecar_construction_failed` should be called first.
+    pub fn on_failed_reconstruction(&self, wait_group: W, block_root: H256) {
+        MutatorMessage::FailedToReconstructMissingColumns {
+            wait_group,
+            block_root,
+        }
+        .send(&self.mutator_tx)
+    }
+
     pub fn store_back_sync_blob_sidecars(
         &self,
         blob_sidecars: impl IntoIterator<Item = Arc<BlobSidecar<P>>>,
@@ -1081,6 +1091,8 @@ where
             wait_group: self.owned_wait_group(),
             execution_payload_envelope,
             origin,
+            verification_status: ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+            gossip_outcome_reported: false,
             seen_before_deadline,
             processing_timings: ProcessingTimings::new(),
             metrics: self.metrics.clone(),

@@ -171,6 +171,7 @@ pub enum MutatorMessage<P: Preset, W> {
         wait_group: W,
         result: Result<ExecutionPayloadEnvelopeAction<P>>,
         origin: ExecutionPayloadEnvelopeOrigin,
+        gossip_outcome_reported: bool,
         payload_envelope_identifier: PayloadEnvelopeIdentifier,
         seen_before_deadline: bool,
         processing_timings: ProcessingTimings,
@@ -241,6 +242,10 @@ pub enum MutatorMessage<P: Preset, W> {
         block_root: H256,
         block: Arc<SignedBeaconBlock<P>>,
         data_column_sidecars: Vec<Arc<DataColumnSidecar<P>>>,
+    },
+    FailedToReconstructMissingColumns {
+        wait_group: W,
+        block_root: H256,
     },
     OverrideFinalizedCheckpoint {
         wait_group: W,

@@ -14,13 +14,15 @@ use execution_engine::{
 };
 use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
-    FastConfirmationStore, PayloadPresence, StoreConfig,
+    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
+    ExecutionPayloadEnvelopeVerificationStatus, FastConfirmationStore, PayloadPresence,
+    StoreConfig,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use helper_functions::{misc, signing::SignForSingleFork as _};
+use helper_functions::{misc, signing::SignForSingleFork as _, verifier::NullVerifier};
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::{BitVector, SszHash as _};
+use ssz::{BitVector, ProgressiveList, SszHash as _};
 use std_ext::ArcExt as _;
 use tokio::sync::broadcast::Receiver;
 use typenum::Unsigned as _;
@@ -30,11 +32,15 @@ use types::{
         SignedBeaconBlock,
     },
     config::Config,
-    deneb::containers::{BlobIdentifier, BlobSidecar},
+    deneb::{
+        containers::{BlobIdentifier, BlobSidecar},
+        primitives::KzgCommitment,
+    },
     electra::containers::SingleAttestation,
     gloas::{
         containers::{
-            CombinedPayloadAttestation, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
+            CombinedPayloadAttestation, PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+            SignedExecutionPayloadEnvelope,
         },
         primitives::PayloadStatus as ExecutionPayloadStatus,
     },
@@ -345,6 +351,26 @@ impl<P: Preset> Context<P> {
             pre_state.clone_arc(),
             slot,
             graffiti,
+        )
+        .expect("block should be constructed successfully")
+    }
+
+    // Post-Gloas only. The block's data is unavailable until columns for the commitments arrive.
+    #[must_use]
+    pub fn empty_block_with_blob_kzg_commitments(
+        &self,
+        pre_state: &Arc<BeaconState<P>>,
+        slot: Slot,
+        graffiti: H256,
+        blob_kzg_commitments: ProgressiveList<KzgCommitment>,
+    ) -> (Arc<SignedBeaconBlock<P>>, Arc<BeaconState<P>>) {
+        factory::empty_block_with_blob_kzg_commitments(
+            self.config(),
+            &self.pubkey_cache,
+            pre_state.clone_arc(),
+            slot,
+            graffiti,
+            blob_kzg_commitments,
         )
         .expect("block should be constructed successfully")
     }
@@ -860,6 +886,54 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    // An accepted envelope may still be delayed until data.
+    pub fn on_acceptable_execution_payload(
+        &mut self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        bls_setting: BlsSetting,
+    ) {
+        assert!(matches!(
+            self.on_execution_payload(envelope, bls_setting),
+            Some(P2pMessage::Accept(_)),
+        ));
+    }
+
+    // An envelope delayed until data has `Accept` reported once, before it is retried.
+    pub fn assert_retried_execution_payload_outcome_not_reported(&mut self) {
+        self.next_p2p_message().unwrap_none();
+    }
+
+    pub fn on_execution_payload_delayed_until_block(
+        &mut self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        bls_setting: BlsSetting,
+    ) {
+        let expected_block_root = envelope.message.beacon_block_root;
+
+        assert!(matches!(
+            self.on_execution_payload(envelope, bls_setting),
+            Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == expected_block_root,
+        ));
+    }
+
+    pub fn on_rejected_execution_payload(
+        &mut self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        bls_setting: BlsSetting,
+    ) {
+        let message = self.on_execution_payload(envelope, bls_setting);
+        assert_execution_payload_rejected(message.as_ref(), envelope);
+    }
+
+    // A delayed envelope is validated when it is retried.
+    pub fn assert_delayed_execution_payload_rejected(
+        &mut self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+    ) {
+        let message = self.next_p2p_message();
+        assert_execution_payload_rejected(message.as_ref(), envelope);
+    }
+
     // Unlike envelopes from tests, own envelopes generate events.
     // Gossip would too, but it checks block hashes, and the factory's are placeholders.
     pub fn on_own_execution_payload(&self, envelope: &Arc<SignedExecutionPayloadEnvelope<P>>) {
@@ -901,6 +975,53 @@ impl<P: Preset> Context<P> {
             self.on_execution_payload(envelope, bls_setting),
             Some(P2pMessage::Ignore(_)),
         ));
+    }
+
+    // Duplicates of delayed envelopes have a single outcome reported.
+    pub fn on_duplicate_of_delayed_execution_payload(
+        &mut self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        bls_setting: BlsSetting,
+    ) {
+        assert!(matches!(
+            self.on_execution_payload(envelope, bls_setting),
+            Some(P2pMessage::Ignore(_)),
+        ));
+
+        self.next_p2p_message().unwrap_none();
+    }
+
+    pub fn validate_execution_payload(
+        &self,
+        envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
+        origin: &ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
+    ) -> Result<ExecutionPayloadEnvelopeAction<P>> {
+        self.controller()
+            .store_snapshot()
+            .validate_execution_payload_envelope(
+                envelope,
+                origin,
+                verification_status,
+                &self.execution_engine,
+                NullVerifier,
+            )
+    }
+
+    pub fn is_sidecars_construction_started(&self, block_root: H256) -> bool {
+        self.controller()
+            .is_sidecars_construction_started(&block_root)
+    }
+
+    pub async fn on_failed_reconstruction(&self, block_root: H256) {
+        self.controller()
+            .mark_sidecar_construction_failed(&block_root)
+            .await;
+
+        self.controller()
+            .on_failed_reconstruction(self.controller().owned_wait_group(), block_root);
+
+        self.controller().wait_for_tasks();
     }
 
     pub fn on_invalid_execution_payload(
@@ -1996,6 +2117,23 @@ impl<P: Preset> Context<P> {
             .execution_block_hash()
             .expect("block should be post-Bellatrix")
     }
+}
+
+fn assert_execution_payload_rejected<P: Preset>(
+    message: Option<&P2pMessage<P>>,
+    envelope: &SignedExecutionPayloadEnvelope<P>,
+) {
+    let expected_identifier = PayloadEnvelopeIdentifier::from(envelope);
+
+    assert!(matches!(
+        message,
+        Some(P2pMessage::Reject(
+            _,
+            MutatorRejectionReason::InvalidExecutionPayloadEnvelope {
+                payload_envelope_identifier,
+            },
+        )) if *payload_envelope_identifier == expected_identifier,
+    ));
 }
 
 fn decode_ptc_votes<P: Preset>(

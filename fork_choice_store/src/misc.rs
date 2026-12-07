@@ -1460,6 +1460,22 @@ impl ProposerPreferencesOrigin {
     }
 }
 
+/// Whether the signature and block hash of an envelope have already passed verification.
+///
+/// Only what the [origin](ExecutionPayloadEnvelopeOrigin) of the envelope requires is verified.
+#[derive(Clone, Copy, Debug)]
+pub enum ExecutionPayloadEnvelopeVerificationStatus {
+    Verified,
+    Unverified,
+}
+
+impl ExecutionPayloadEnvelopeVerificationStatus {
+    #[must_use]
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
 #[derive(Debug)]
 pub enum ExecutionPayloadEnvelopeAction<P: Preset, E = SignedExecutionPayloadEnvelope<P>> {
     Accept(Arc<E>),
