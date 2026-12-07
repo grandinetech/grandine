@@ -38,8 +38,8 @@ use fork_choice_control::{
     ValidatorRecords, Wait,
 };
 use fork_choice_store::{
-    AttestationItem, AttestationOrigin, PayloadAttestationItem, PayloadAttestationOrigin,
-    StateCacheError,
+    AttestationItem, AttestationOrigin, ExecutionPayloadEnvelopeVerificationStatus,
+    PayloadAttestationItem, PayloadAttestationOrigin, StateCacheError,
 };
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot::Receiver as OneshotReceiver},
@@ -7145,92 +7145,70 @@ async fn publish_signed_execution_payload_envelope<P: Preset, W: Wait>(
     signed_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
     broadcast_validation: BroadcastValidation,
 ) -> Result<StatusCode, Error> {
-    if broadcast_validation == BroadcastValidation::Gossip {
-        let (sender, mut receiver) = futures::channel::mpsc::channel(1);
+    let (sender, mut receiver) = futures::channel::mpsc::channel(1);
 
-        controller
-            .on_api_execution_payload_envelope_for_gossip(signed_envelope.clone_arc(), sender);
+    controller.on_api_execution_payload_envelope_for_gossip(signed_envelope.clone_arc(), sender);
 
-        // The gossip checks only answer; publishing and importing are still to be done.
-        match receiver.next().await.transpose() {
-            Ok(Some(ValidationOutcome::Accept)) => {
-                ApiToP2p::PublishExecutionPayloadEnvelope(signed_envelope.clone_arc())
-                    .send(api_to_p2p_tx);
-            }
-            Ok(Some(ValidationOutcome::Ignore(publishable))) => {
-                if publishable {
-                    ApiToP2p::PublishExecutionPayloadEnvelope(signed_envelope.clone_arc())
-                        .send(api_to_p2p_tx);
-                }
-
-                return Ok(StatusCode::ACCEPTED);
-            }
-            Ok(None) => {
+    // Every validation level includes the gossip checks.
+    match receiver.next().await.transpose() {
+        Ok(Some(outcome @ (ValidationOutcome::Accept | ValidationOutcome::Ignore(true)))) => {
+            if broadcast_validation == BroadcastValidation::ConsensusAndEquivocation
+                && controller.exhibits_equivocation_on_execution_payload_envelope(&signed_envelope)
+            {
                 return Err(Error::InvalidPayloadEnvelope(anyhow!(
-                    "received no envelope validation response",
+                    "execution payload envelope exhibits equivocation"
                 )));
             }
-            Err(error) => return Err(Error::InvalidPayloadEnvelope(error)),
+
+            ApiToP2p::PublishExecutionPayloadEnvelope(signed_envelope.clone_arc())
+                .send(api_to_p2p_tx);
+
+            // An already accepted envelope is not imported again.
+            if outcome != ValidationOutcome::Accept {
+                return Ok(StatusCode::ACCEPTED);
+            }
         }
+        Ok(Some(ValidationOutcome::Ignore(false))) => {
+            return Err(Error::InvalidPayloadEnvelope(anyhow!(
+                "execution payload envelope ignored by gossip validation",
+            )));
+        }
+        Ok(None) => {
+            return Err(Error::Internal(anyhow!(
+                "received no envelope validation response",
+            )));
+        }
+        Err(error) => return Err(Error::InvalidPayloadEnvelope(error)),
     }
 
     let (sender, mut receiver) = futures::channel::mpsc::channel(1);
 
-    controller.on_api_execution_payload_envelope(signed_envelope.clone_arc(), sender);
+    // Only envelopes accepted by the gossip checks get here.
+    controller.on_api_execution_payload_envelope(
+        signed_envelope.clone_arc(),
+        ExecutionPayloadEnvelopeVerificationStatus::Verified,
+        sender,
+    );
 
+    // The envelope is already published, so anything but `Accept` is a failed integration.
     let status_code = match receiver.next().await.transpose() {
-        Ok(Some(ValidationOutcome::Accept)) => match broadcast_validation {
-            // Published above once the gossip checks passed.
-            BroadcastValidation::Gossip => StatusCode::OK,
-            BroadcastValidation::Consensus => {
-                ApiToP2p::PublishExecutionPayloadEnvelope(signed_envelope).send(api_to_p2p_tx);
-                StatusCode::OK
-            }
-            BroadcastValidation::ConsensusAndEquivocation => {
-                if controller.exhibits_equivocation_on_execution_payload_envelope(&signed_envelope)
-                {
-                    return Err(Error::InvalidPayloadEnvelope(anyhow!(
-                        "execution payload envelope exhibits equivocation"
-                    )));
-                }
-
-                ApiToP2p::PublishExecutionPayloadEnvelope(signed_envelope).send(api_to_p2p_tx);
-                StatusCode::OK
-            }
-        },
-        Ok(Some(ValidationOutcome::Ignore(publishable))) => {
-            if broadcast_validation != BroadcastValidation::Gossip && publishable {
-                ApiToP2p::PublishExecutionPayloadEnvelope(signed_envelope).send(api_to_p2p_tx);
-            }
+        Ok(Some(ValidationOutcome::Accept)) => StatusCode::OK,
+        Ok(Some(ValidationOutcome::Ignore(_))) => StatusCode::ACCEPTED,
+        Ok(None) => {
+            warn_with_peers!(
+                "received no envelope validation response for HTTP API \
+                 (envelope: {signed_envelope:?})"
+            );
 
             StatusCode::ACCEPTED
         }
-        Ok(None) => {
-            // Under gossip validation the envelope is already on the wire.
-            if broadcast_validation == BroadcastValidation::Gossip {
-                warn_with_peers!(
-                    "received no envelope validation response for HTTP API \
-                     (envelope: {signed_envelope:?})"
-                );
-
-                StatusCode::ACCEPTED
-            } else {
-                return Err(Error::InvalidPayloadEnvelope(anyhow!(
-                    "received no envelope validation response",
-                )));
-            }
-        }
         Err(error) => {
-            if broadcast_validation == BroadcastValidation::Gossip {
-                warn_with_peers!(
-                    "received invalid envelope through HTTP API \
-                     (envelope: {signed_envelope:?}, error: {error})"
-                );
+            warn_with_peers!(
+                "received invalid envelope through HTTP API \
+                 (envelope: {signed_envelope:?}, error: {error})"
+            );
 
-                StatusCode::ACCEPTED
-            } else {
-                return Err(Error::InvalidPayloadEnvelope(error));
-            }
+            StatusCode::ACCEPTED
         }
     };
 

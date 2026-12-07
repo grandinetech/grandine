@@ -2843,8 +2843,8 @@ where
                             // Retrying it now would only have it delayed again.
                             //
                             // The columns should be reconstructed soon if forward synced, so
-                            // HTTP API is not answered until then. After `Ignore(false)` it would
-                            // only publish the envelope if gossip validation alone was requested.
+                            // HTTP API is not answered until then. It would answer 202 instead
+                            // of 200 after `Ignore(false)`.
                             let pending_payload_envelope = if import_envelope {
                                 pending_payload_envelope
                             } else {
@@ -3979,7 +3979,7 @@ where
         // > Changes in Gloas:
         // > - If `execution_payload` verification of block's execution payload parent by an execution node **is complete**:
         // >   - [REJECT] The block's execution payload parent (defined by `bid.parent_block_hash`) passes all validation.
-        if let Some(body) = block.message().body().with_payload_bid() {
+        let block_api_reply = if let Some(body) = block.message().body().with_payload_bid() {
             let parent_block_hash = body
                 .signed_execution_payload_bid()
                 .message
@@ -4003,10 +4003,7 @@ where
                     self.send_to_p2p(P2pMessage::Ignore(gossip_id));
                 }
 
-                reply_block_validation_result_to_http_api(
-                    sender,
-                    Ok(ValidationOutcome::Ignore(false)),
-                );
+                (sender, ValidationOutcome::Ignore(false))
             } else {
                 let (gossip_id, sender) = origin.split();
 
@@ -4014,7 +4011,7 @@ where
                     self.send_to_p2p(P2pMessage::Accept(gossip_id));
                 }
 
-                reply_block_validation_result_to_http_api(sender, Ok(ValidationOutcome::Accept));
+                (sender, ValidationOutcome::Accept)
             }
         } else if self
             .store
@@ -4027,7 +4024,7 @@ where
                 self.send_to_p2p(P2pMessage::Ignore(gossip_id));
             }
 
-            reply_block_validation_result_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
+            (sender, ValidationOutcome::Ignore(false))
         } else {
             let (gossip_id, sender) = origin.split();
 
@@ -4035,8 +4032,8 @@ where
                 self.send_to_p2p(P2pMessage::Accept(gossip_id));
             }
 
-            reply_block_validation_result_to_http_api(sender, Ok(ValidationOutcome::Accept));
-        }
+            (sender, ValidationOutcome::Accept)
+        };
 
         self.maybe_spawn_block_attestations_task(wait_group, block_root, &block, from_test_block);
         self.maybe_spawn_block_payload_attestations_task(wait_group, block_root, &block);
@@ -4082,6 +4079,11 @@ where
         // notifying other components to ensure that they cannot observe the store in an
         // inconsistent state.
         self.update_store_snapshot();
+
+        // Reply after the snapshot update so that a block accepted by the API is visible to tasks.
+        let (sender, outcome) = block_api_reply;
+
+        reply_block_validation_result_to_http_api(sender, Ok(outcome));
 
         // Pre-Gloas, do not send API events about optimistic blocks.
         // Clients treat all head events as non-optimistic.

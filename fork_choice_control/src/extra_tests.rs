@@ -45,7 +45,7 @@ use types::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::{DataColumnSidecar as GloasDataColumnSidecar, PayloadEnvelopeIdentifier},
     },
-    nonstandard::{PayloadStatus, Phase},
+    nonstandard::{PayloadStatus, Phase, ValidationOutcome},
     phase0::{
         consts::{GENESIS_EPOCH, GENESIS_SLOT},
         containers::{
@@ -59,7 +59,7 @@ use types::{
 };
 
 use fork_choice_store::{
-    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
+    Error as StoreError, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
     ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence, StoreConfig,
 };
 
@@ -4407,6 +4407,107 @@ fn gloas_gossip_envelope_with_invalid_block_hash_is_rejected() {
 
     context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
     context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1's envelope is accepted, then submitted again through the API.
+// The identical envelope may be published again.
+// An envelope for the same slot, block and builder with another signature or message may not.
+#[test]
+fn gloas_api_envelope_seen_before_is_publishable_only_if_identical() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let mut envelope_with_other_signature = envelope_1.as_ref().clone();
+    envelope_with_other_signature.signature = SignatureBytes::default();
+    let envelope_with_other_signature = Arc::new(envelope_with_other_signature);
+
+    let mut envelope_with_other_message = envelope_1.as_ref().clone();
+    envelope_with_other_message.message.parent_beacon_block_root = H256::repeat_byte(1);
+    let envelope_with_other_message = Arc::new(envelope_with_other_message);
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+
+    assert_eq!(
+        context
+            .validate_api_execution_payload_for_gossip(&envelope_1)
+            .ok(),
+        Some(ValidationOutcome::Ignore(true)),
+    );
+
+    assert_eq!(
+        context
+            .validate_api_execution_payload_for_gossip(&envelope_with_other_signature)
+            .ok(),
+        Some(ValidationOutcome::Ignore(false)),
+    );
+
+    assert_eq!(
+        context
+            .validate_api_execution_payload_for_gossip(&envelope_with_other_message)
+            .ok(),
+        Some(ValidationOutcome::Ignore(false)),
+    );
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1's envelope reaches the API before 1 does.
+// It is not published, so the API must not report success.
+#[test]
+fn gloas_api_envelope_for_unknown_block_fails_gossip_validation() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    context.on_slot(block_1.message().slot());
+
+    context
+        .validate_api_execution_payload_for_gossip(&envelope_1)
+        .expect_err("envelope for unknown block should fail gossip validation");
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1's envelope reaches the API with a block hash that does not match its payload.
+// The factory's block hashes are placeholders, so its envelopes are exactly that.
+// The checks before publishing include the block hash, so the envelope fails them.
+#[test]
+fn gloas_api_envelope_with_invalid_block_hash_fails_gossip_validation() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    let error = context
+        .validate_api_execution_payload_for_gossip(&envelope_1)
+        .expect_err("envelope with invalid block hash should fail gossip validation");
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StoreError::<Minimal>::ExecutionPayloadBlockHashInvalid { .. }),
+    ));
 }
 
 // ```text
