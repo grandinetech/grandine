@@ -64,6 +64,7 @@ pub struct BeaconCommitteeSubscription {
 #[derive(Debug, IntoStaticStr)]
 pub enum PeerReportReason {
     ExpiredSyncBatch,
+    UnrequestedExecutionPayloadEnvelope,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
