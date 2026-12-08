@@ -3123,10 +3123,6 @@ where
                 reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
             }
             Ok(PayloadAttestationAction::DelayUntilBlock(payload_attestation, block_root)) => {
-                if let Some(metrics) = self.metrics.as_ref() {
-                    metrics.register_mutator_payload_attestation(&["delayed_until_block"]);
-                }
-
                 self.delay_payload_attestation_until_block(
                     wait_group,
                     payload_attestation,
@@ -4954,6 +4950,11 @@ where
                 }
 
                 return;
+            }
+
+            // Messages are counted here, after the cap check. Votes from blocks are not.
+            if request_envelope && let Some(metrics) = self.metrics.as_ref() {
+                metrics.register_mutator_payload_attestation(&["delayed_until_block"]);
             }
 
             if request_envelope {
