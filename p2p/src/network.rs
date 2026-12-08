@@ -2207,12 +2207,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
         self.dedicated_executor
             .spawn(async move {
                 // > Clients MAY limit the number of blocks and sidecars in the response.
-                let sampling_columns = controller.sampling_columns();
-                let data_column_ids = data_column_ids
-                    .into_iter()
-                    .flat_map(Into::<Vec<DataColumnIdentifier>>::into)
-                    .filter(|column_identifier| sampling_columns.contains(&column_identifier.index))
-                    .take(max_request_data_column_sidecars.try_into()?);
+                let data_column_ids = requested_data_column_ids(
+                    data_column_ids,
+                    &controller.sampling_columns(),
+                    max_request_data_column_sidecars.try_into()?,
+                );
 
                 let mut data_column_sidecars = controller
                     .data_column_sidecars_by_ids(data_column_ids)
@@ -3280,6 +3279,23 @@ fn compute_enr_fork_id<P: Preset>(
     }
 }
 
+// A request may repeat a column.
+// Each copy would be loaded and queued for the peer separately.
+// So duplicates are dropped before the limit is applied.
+fn requested_data_column_ids<P: Preset>(
+    data_column_ids: impl IntoIterator<Item = DataColumnsByRootIdentifier<P>>,
+    sampling_columns: &HashSet<ColumnIndex>,
+    limit: usize,
+) -> Vec<DataColumnIdentifier> {
+    data_column_ids
+        .into_iter()
+        .flat_map(Into::<Vec<DataColumnIdentifier>>::into)
+        .filter(|column_identifier| sampling_columns.contains(&column_identifier.index))
+        .unique()
+        .take(limit)
+        .collect()
+}
+
 fn message_debug_info(message: &(impl core::fmt::Debug + ?Sized)) -> Option<MessageDebugInfo> {
     if !Feature::DebugP2pMessages.is_enabled() {
         return None;
@@ -3420,13 +3436,19 @@ fn run_network_service<P: Preset>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashSet, sync::Arc};
 
     use eth2_libp2p::types::ForkContext;
     use helper_functions::misc;
+    use ssz::ContiguousList;
     use test_case::test_case;
+    use try_from_iterator::TryFromIterator as _;
     use types::{
         config::{BlobScheduleEntry, Config},
+        fulu::{
+            containers::{DataColumnIdentifier, DataColumnsByRootIdentifier},
+            primitives::ColumnIndex,
+        },
         nonstandard::Phase,
         phase0::{
             consts::FAR_FUTURE_EPOCH,
@@ -3435,7 +3457,52 @@ mod tests {
         preset::Mainnet,
     };
 
-    use crate::network::{MAX_FOR_DOS_PREVENTION, compute_enr_fork_id};
+    use crate::network::{MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, requested_data_column_ids};
+
+    fn by_root_identifier(
+        block_root: H256,
+        columns: impl IntoIterator<Item = ColumnIndex>,
+    ) -> DataColumnsByRootIdentifier<Mainnet> {
+        DataColumnsByRootIdentifier {
+            block_root,
+            columns: ContiguousList::try_from_iter(columns).expect("columns fit in the list"),
+        }
+    }
+
+    // A peer can repeat one column to make the node load it many times.
+    #[test]
+    fn requested_data_column_ids_drops_duplicates_before_limit() {
+        let root_a = H256::repeat_byte(1);
+        let root_b = H256::repeat_byte(2);
+        let sampling_columns = HashSet::from([3, 5]);
+
+        let request = [
+            by_root_identifier(root_a, core::iter::repeat_n(3, 100)),
+            by_root_identifier(root_a, [3, 4, 3]),
+            by_root_identifier(root_b, [5, 5]),
+        ];
+
+        let expected = [
+            DataColumnIdentifier {
+                block_root: root_a,
+                index: 3,
+            },
+            DataColumnIdentifier {
+                block_root: root_b,
+                index: 5,
+            },
+        ];
+
+        assert_eq!(
+            requested_data_column_ids(request.clone(), &sampling_columns, 2),
+            expected,
+        );
+
+        assert_eq!(
+            requested_data_column_ids(request, &sampling_columns, 1),
+            expected[..1],
+        );
+    }
 
     #[test]
     fn ensure_constant_sanity() {
