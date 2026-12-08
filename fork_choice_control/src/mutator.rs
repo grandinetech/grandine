@@ -14,7 +14,7 @@
 // tasks as well, but that would complicate code and would most likely not improve performance much
 // (in fact, the opposite may be true because `p2p_tx` would have to be cloned for each task).
 
-use core::panic::AssertUnwindSafe;
+use core::{hash::Hash, panic::AssertUnwindSafe};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     sync::{
@@ -110,7 +110,7 @@ use crate::{
 
 const DATA_COLUMN_RETAIN_DURATION_IN_SLOTS: Slot = 2;
 const MAX_DELAYED_FUTURE_BLOCKS_PER_SLOT: usize = 16;
-const MAX_DELAYED_BLOCKS_UNTIL_BLOCK: usize = 64;
+pub const MAX_DELAYED_BLOCKS_UNTIL_BLOCK: usize = 64;
 // Failed archives keep their blocks in memory, so a persistent failure must not keep them forever.
 const MAX_CONSECUTIVE_FAILED_ARCHIVES: u8 = 2;
 // Room for requested envelopes waiting for their blocks.
@@ -2377,10 +2377,26 @@ where
                             Ok(ValidationOutcome::Ignore(false)),
                         );
 
-                    self.delay_data_column_sidecar_until_state(
+                    let gossip_id = pending_data_column_sidecar.origin.gossip_id_ref().cloned();
+
+                    if let Err(error) = self.try_delay_data_column_sidecar_until_state(
                         pending_data_column_sidecar,
                         block_root,
-                    );
+                    ) {
+                        debug_with_peers!(
+                            "failed to delay data column sidecar until state: \
+                            (identifier: {data_column_identifier:?}) {error}"
+                        );
+
+                        self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                            gossip_id,
+                            MutatorIgnoreReason::DataColumnQueueFull {
+                                data_column_identifier,
+                            },
+                        ));
+
+                        return;
+                    }
 
                     // During block validation the necessary beacon state should have been built
                     // and stored in state cache despite block being delayed due to incomplete data availability.
@@ -5097,11 +5113,34 @@ where
         Ok(())
     }
 
-    fn delay_data_column_sidecar_until_state(
+    fn try_delay_data_column_sidecar_until_state(
         &mut self,
         pending_data_column_sidecar: PendingDataColumnSidecar<P>,
         block_root: H256,
-    ) {
+    ) -> Result<()> {
+        let evicted = make_room_for_delayed_data_column_sidecar(
+            &mut self.delayed_until_state,
+            &pending_data_column_sidecar,
+            self.store.sampling_columns_count(),
+        )?;
+
+        if let Some(((evicted_block_root, evicted_slot), evicted)) = evicted {
+            let slot = pending_data_column_sidecar.data_column_sidecar.slot();
+
+            debug_with_peers!(
+                "evicted data column sidecar delayed until state \
+                 (block_root: {evicted_block_root:?}, slot: {evicted_slot}) \
+                 to make room for data column sidecar at slot {slot}"
+            );
+
+            self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                evicted.origin.gossip_id(),
+                MutatorIgnoreReason::DataColumnQueueFull {
+                    data_column_identifier: evicted.data_column_sidecar.as_ref().into(),
+                },
+            ));
+        }
+
         let slot = pending_data_column_sidecar.data_column_sidecar.slot();
 
         self.delayed_until_state
@@ -5109,6 +5148,8 @@ where
             .or_default()
             .data_column_sidecars
             .push(pending_data_column_sidecar);
+
+        Ok(())
     }
 
     fn try_delay_data_column_sidecar_until_parent(
@@ -5486,11 +5527,50 @@ where
         gossip_ids
     }
 
+    // Entries are only taken when a block with their root arrives.
+    // Ones that name a block that never comes are dropped once they are older than finality.
+    fn prune_delayed_until_state(&mut self) -> Vec<GossipId> {
+        let finalized_slot = self.store.finalized_slot();
+
+        let mut gossip_ids = vec![];
+
+        self.delayed_until_state.retain(|(_, slot), delayed| {
+            // Post-Gloas the finalized block's columns are still accepted.
+            if *slot >= finalized_slot {
+                return true;
+            }
+
+            let Delayed {
+                data_column_sidecars,
+                execution_payload_envelopes,
+                ..
+            } = core::mem::take(delayed);
+
+            gossip_ids.extend(
+                data_column_sidecars
+                    .into_iter()
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
+                execution_payload_envelopes
+                    .into_iter()
+                    .filter(|pending| !pending.gossip_outcome_reported)
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            false
+        });
+
+        gossip_ids
+    }
+
     fn prune_delayed_after_finalization(&mut self) {
         let delayed = self.prune_delayed_until_block();
         let delayed_until_envelope = self.prune_delayed_until_envelope();
         let delayed_until_blobs = self.prune_delayed_until_blobs();
         let delayed_until_data = self.prune_delayed_until_data();
+        let delayed_until_state = self.prune_delayed_until_state();
         let waiting = self.prune_waiting_for_checkpoint_states();
 
         for gossip_id in delayed
@@ -5498,6 +5578,7 @@ where
             .chain(delayed_until_envelope)
             .chain(delayed_until_blobs)
             .chain(delayed_until_data)
+            .chain(delayed_until_state)
             .chain(waiting)
         {
             self.send_to_p2p(P2pMessage::Ignore(gossip_id));
@@ -6746,11 +6827,11 @@ fn evict_delayed_execution_payload_envelope_until_block<P: Preset>(
     Some((block_root, evicted))
 }
 
-fn count_delayed_data_column_sidecars_until_block<P: Preset>(
-    delayed_until_block: &HashMap<H256, Delayed<P>>,
+fn count_delayed_data_column_sidecars<P: Preset, K>(
+    delayed: &HashMap<K, Delayed<P>>,
     from_sync: bool,
 ) -> usize {
-    delayed_until_block
+    delayed
         .values()
         .flat_map(|delayed| &delayed.data_column_sidecars)
         .filter(|pending| pending.origin.is_from_sync() == from_sync)
@@ -6773,11 +6854,13 @@ const fn delayed_data_column_sidecars_until_block_limit<P: Preset>(
 }
 
 // Same policy as `make_room_for_delayed_execution_payload_envelope`.
-fn make_room_for_delayed_data_column_sidecar<P: Preset>(
-    delayed_until_block: &mut HashMap<H256, Delayed<P>>,
+// Used for sidecars waiting for their block and for those waiting for a state.
+// They are queued before their signatures are checked, so both queues need a limit.
+fn make_room_for_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
+    delayed: &mut HashMap<K, Delayed<P>>,
     pending: &PendingDataColumnSidecar<P>,
     sampling_columns_count: usize,
-) -> Result<Option<(H256, PendingDataColumnSidecar<P>)>> {
+) -> Result<Option<(K, PendingDataColumnSidecar<P>)>> {
     // Data columns produced by the application itself should never be dropped.
     if matches!(pending.origin, DataColumnSidecarOrigin::Own) {
         return Ok(None);
@@ -6787,47 +6870,47 @@ fn make_room_for_delayed_data_column_sidecar<P: Preset>(
     let limit =
         delayed_data_column_sidecars_until_block_limit::<P>(from_sync, sampling_columns_count);
 
-    if count_delayed_data_column_sidecars_until_block(delayed_until_block, from_sync) < limit {
+    if count_delayed_data_column_sidecars(delayed, from_sync) < limit {
         return Ok(None);
     }
 
     let slot = pending.data_column_sidecar.slot();
 
-    evict_delayed_data_column_sidecar_until_block(delayed_until_block, from_sync, slot)
+    evict_delayed_data_column_sidecar(delayed, from_sync, slot)
         .map(Some)
         .ok_or_else(|| Error::<P>::DelayedUntilBlockQueueFull.into())
 }
 
-fn evict_delayed_data_column_sidecar_until_block<P: Preset>(
-    delayed_until_block: &mut HashMap<H256, Delayed<P>>,
+fn evict_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
+    delayed_map: &mut HashMap<K, Delayed<P>>,
     from_sync: bool,
     slot: Slot,
-) -> Option<(H256, PendingDataColumnSidecar<P>)> {
-    let (block_root, index, _) = delayed_until_block
+) -> Option<(K, PendingDataColumnSidecar<P>)> {
+    let (key, index, _) = delayed_map
         .iter()
-        .flat_map(|(block_root, delayed)| {
+        .flat_map(|(key, delayed)| {
             delayed
                 .data_column_sidecars
                 .iter()
                 .enumerate()
-                .map(move |(index, pending)| (*block_root, index, pending))
+                .map(move |(index, pending)| (*key, index, pending))
         })
         .filter(|(_, _, pending)| {
             pending.origin.is_from_sync() == from_sync
                 && !matches!(pending.origin, DataColumnSidecarOrigin::Own)
         })
-        .map(|(block_root, index, pending)| (block_root, index, pending.data_column_sidecar.slot()))
+        .map(|(key, index, pending)| (key, index, pending.data_column_sidecar.slot()))
         .filter(|(_, _, evicted_slot)| *evicted_slot > slot)
         .max_by_key(|(_, _, evicted_slot)| *evicted_slot)?;
 
-    let delayed = delayed_until_block.get_mut(&block_root)?;
+    let delayed = delayed_map.get_mut(&key)?;
     let evicted = delayed.data_column_sidecars.swap_remove(index);
 
     if delayed.is_empty() {
-        delayed_until_block.remove(&block_root);
+        delayed_map.remove(&key);
     }
 
-    Some((block_root, evicted))
+    Some((key, evicted))
 }
 
 fn reply_delayed_payload_envelope_validation_result<P: Preset>(
