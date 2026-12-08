@@ -584,6 +584,13 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
+    pub fn assert_block_needed_for_any_root(&mut self) {
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::BlockNeeded(..)),
+        ));
+    }
+
     // A retried column whose block is unknown asks sync for that block.
     pub fn assert_block_needed(&mut self, expected_root: H256, expected_peer_id: PeerId) {
         assert!(matches!(

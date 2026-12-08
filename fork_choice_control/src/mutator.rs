@@ -2379,10 +2379,12 @@ where
 
                     let gossip_id = pending_data_column_sidecar.origin.gossip_id_ref().cloned();
 
-                    if let Err(error) = self.try_delay_data_column_sidecar_until_state(
+                    let delayed = self.try_delay_data_column_sidecar_until_state(
                         pending_data_column_sidecar,
                         block_root,
-                    ) {
+                    );
+
+                    if let Err(error) = &delayed {
                         debug_with_peers!(
                             "failed to delay data column sidecar until state: \
                             (identifier: {data_column_identifier:?}) {error}"
@@ -2394,17 +2396,16 @@ where
                                 data_column_identifier,
                             },
                         ));
-
-                        return;
                     }
 
                     // During block validation the necessary beacon state should have been built
                     // and stored in state cache despite block being delayed due to incomplete data availability.
                     // If there is a delayed until blobs block and no corresponding state in state cache,
                     // it means cache got pruned and it needs to rebuild necessary beacon state.
+                    // That is needed even if this sidecar was refused.
                     if let Some(delayed_block) = self.take_delayed_until_blobs(block_root) {
                         self.retry_block(wait_group, delayed_block);
-                    } else {
+                    } else if delayed.is_ok() {
                         self.send_to_p2p(P2pMessage::BlockNeeded(block_root, peer_id));
                     }
                 }
@@ -5118,11 +5119,16 @@ where
         pending_data_column_sidecar: PendingDataColumnSidecar<P>,
         block_root: H256,
     ) -> Result<()> {
+        // Unlike sidecars waiting for a block, these are evicted oldest first.
+        // Sidecars for a block that has not arrived within a few slots are rarely needed,
+        // and fake ones at a low slot must not hold the queue until finalization.
         let evicted = make_room_for_delayed_data_column_sidecar(
             &mut self.delayed_until_state,
             &pending_data_column_sidecar,
             self.store.sampling_columns_count(),
-        )?;
+            Eviction::LowestSlot,
+        )
+        .map_err(|_| Error::<P>::DelayedUntilStateQueueFull)?;
 
         if let Some(((evicted_block_root, evicted_slot), evicted)) = evicted {
             let slot = pending_data_column_sidecar.data_column_sidecar.slot();
@@ -5177,6 +5183,7 @@ where
             &mut self.delayed_until_block,
             &pending_data_column_sidecar,
             self.store.sampling_columns_count(),
+            Eviction::HighestSlot,
         )?;
 
         if let Some((evicted_block_root, evicted)) = evicted {
@@ -5541,13 +5548,57 @@ where
             }
 
             let Delayed {
+                blocks,
+                unverified_blocks,
+                payload_status: _,
+                aggregates,
+                attestations,
+                payload_attestations,
+                blob_sidecars,
                 data_column_sidecars,
                 execution_payload_envelopes,
-                ..
+                proposer_preferences,
             } = core::mem::take(delayed);
 
             gossip_ids.extend(
+                blocks
+                    .into_iter()
+                    .chain(unverified_blocks)
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
+                aggregates
+                    .into_iter()
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
+                attestations
+                    .into_iter()
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
+                payload_attestations
+                    .into_iter()
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
+                blob_sidecars
+                    .into_iter()
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
                 data_column_sidecars
+                    .into_iter()
+                    .filter_map(|pending| pending.origin.gossip_id()),
+            );
+
+            gossip_ids.extend(
+                proposer_preferences
                     .into_iter()
                     .filter_map(|pending| pending.origin.gossip_id()),
             );
@@ -6856,10 +6907,19 @@ const fn delayed_data_column_sidecars_until_block_limit<P: Preset>(
 // Same policy as `make_room_for_delayed_execution_payload_envelope`.
 // Used for sidecars waiting for their block and for those waiting for a state.
 // They are queued before their signatures are checked, so both queues need a limit.
+#[derive(Clone, Copy)]
+enum Eviction {
+    // Evict the highest-slot sidecar above the incoming one. The head needs the lowest slots.
+    HighestSlot,
+    // Evict the lowest-slot sidecar below the incoming one. Old ones are least likely needed.
+    LowestSlot,
+}
+
 fn make_room_for_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
     delayed: &mut HashMap<K, Delayed<P>>,
     pending: &PendingDataColumnSidecar<P>,
     sampling_columns_count: usize,
+    eviction: Eviction,
 ) -> Result<Option<(K, PendingDataColumnSidecar<P>)>> {
     // Data columns produced by the application itself should never be dropped.
     if matches!(pending.origin, DataColumnSidecarOrigin::Own) {
@@ -6876,7 +6936,7 @@ fn make_room_for_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
 
     let slot = pending.data_column_sidecar.slot();
 
-    evict_delayed_data_column_sidecar(delayed, from_sync, slot)
+    evict_delayed_data_column_sidecar(delayed, from_sync, slot, eviction)
         .map(Some)
         .ok_or_else(|| Error::<P>::DelayedUntilBlockQueueFull.into())
 }
@@ -6885,8 +6945,9 @@ fn evict_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
     delayed_map: &mut HashMap<K, Delayed<P>>,
     from_sync: bool,
     slot: Slot,
+    eviction: Eviction,
 ) -> Option<(K, PendingDataColumnSidecar<P>)> {
-    let (key, index, _) = delayed_map
+    let candidates = delayed_map
         .iter()
         .flat_map(|(key, delayed)| {
             delayed
@@ -6899,9 +6960,16 @@ fn evict_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
             pending.origin.is_from_sync() == from_sync
                 && !matches!(pending.origin, DataColumnSidecarOrigin::Own)
         })
-        .map(|(key, index, pending)| (key, index, pending.data_column_sidecar.slot()))
-        .filter(|(_, _, evicted_slot)| *evicted_slot > slot)
-        .max_by_key(|(_, _, evicted_slot)| *evicted_slot)?;
+        .map(|(key, index, pending)| (key, index, pending.data_column_sidecar.slot()));
+
+    let (key, index, _) = match eviction {
+        Eviction::HighestSlot => candidates
+            .filter(|(_, _, evicted_slot)| *evicted_slot > slot)
+            .max_by_key(|(_, _, evicted_slot)| *evicted_slot)?,
+        Eviction::LowestSlot => candidates
+            .filter(|(_, _, evicted_slot)| *evicted_slot < slot)
+            .min_by_key(|(_, _, evicted_slot)| *evicted_slot)?,
+    };
 
     let delayed = delayed_map.get_mut(&key)?;
     let evicted = delayed.data_column_sidecars.swap_remove(index);
@@ -7404,6 +7472,7 @@ mod tests {
             &mut queue,
             &pending_data_column_sidecar(gossip_data_column(), 50),
             SAMPLING_COLUMNS_COUNT,
+            Eviction::HighestSlot,
         )?
         .expect("a data column sidecar should be evicted");
 
@@ -7427,6 +7496,7 @@ mod tests {
             &mut queue,
             &pending_data_column_sidecar(gossip_data_column(), 100 + limit as Slot),
             SAMPLING_COLUMNS_COUNT,
+            Eviction::HighestSlot,
         );
 
         let error = result.expect_err("data column sidecar should be rejected");
@@ -7452,6 +7522,7 @@ mod tests {
             &mut queue,
             &pending_data_column_sidecar(gossip_data_column(), 10_000),
             SAMPLING_COLUMNS_COUNT,
+            Eviction::HighestSlot,
         )?;
 
         assert!(evicted.is_none());
@@ -7495,6 +7566,7 @@ mod tests {
             &mut queue,
             &pending_data_column_sidecar(gossip_data_column(), 50),
             SAMPLING_COLUMNS_COUNT,
+            Eviction::HighestSlot,
         )?
         .expect("a data column sidecar should be evicted");
 
