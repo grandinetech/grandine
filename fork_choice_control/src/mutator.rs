@@ -3052,6 +3052,30 @@ where
                 payload_attestation,
                 attesting_indices_positions,
             }) => {
+                // > [IGNORE] This is the first valid payload attestation from this validator index
+                // Two messages from one validator may pass validation in parallel.
+                // Only the first one to get here counts.
+                if payload_attestation.origin.must_be_first_from_validator()
+                    && let Some(message) = payload_attestation.item.message()
+                    && !self
+                        .store
+                        .observe_payload_attester(message.validator_index, message.data.slot)
+                {
+                    if let Some(metrics) = self.metrics.as_ref() {
+                        metrics.register_mutator_payload_attestation(&["ignored"]);
+                    }
+
+                    let (gossip_id, sender) = payload_attestation.origin.split();
+
+                    if let Some(gossip_id) = gossip_id {
+                        self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                    }
+
+                    reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
+
+                    return None;
+                }
+
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_mutator_payload_attestation(&["accepted"]);
                 }
@@ -3067,26 +3091,6 @@ where
                 } = payload_attestation;
                 let data = payload_attestation.data();
                 let is_from_block = origin.is_from_block();
-
-                // > [IGNORE] This is the first valid payload attestation from this validator index
-                // Two messages from one validator may pass validation in parallel.
-                // Only the first one to get here counts.
-                if origin.must_be_first_from_validator()
-                    && let Some(message) = payload_attestation.message()
-                    && !self
-                        .store
-                        .observe_payload_attester(message.validator_index, data.slot)
-                {
-                    let (gossip_id, sender) = origin.split();
-
-                    if let Some(gossip_id) = gossip_id {
-                        self.send_to_p2p(P2pMessage::Ignore(gossip_id));
-                    }
-
-                    reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
-
-                    return None;
-                }
 
                 if let Some(payload_attestation_message) = payload_attestation.message() {
                     if origin.should_generate_event() {
