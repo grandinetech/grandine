@@ -75,6 +75,8 @@ pub enum Error {
         aggregation_bitlist_length: usize,
         participants_count: usize,
     },
+    #[error("proof chunks are not the canonical split of a proof")]
+    ProofChunksNotCanonical,
     #[error("permutated prefix maximum overflowed")]
     PermutatedPrefixMaximumOverflow,
     #[error("slot {slot} is before the Gloas fork")]

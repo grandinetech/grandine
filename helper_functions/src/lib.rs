@@ -13,6 +13,7 @@ pub mod par_utils;
 pub mod phase0;
 pub mod pq;
 pub mod predicates;
+pub mod proof_chunks;
 pub mod signing;
 pub mod slot_report;
 pub mod verifier;

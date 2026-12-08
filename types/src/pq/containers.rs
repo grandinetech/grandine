@@ -2,7 +2,10 @@ use core::marker::PhantomData;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use ssz::{BitVector, ContiguousList, Hc, ProgressiveBitList, ProgressiveList, Ssz};
+use ssz::{
+    BitVector, ContiguousList, ContiguousVector, Hc, ProgressiveBitList, ProgressiveList, Ssz,
+};
+use typenum::U1;
 use xmss::{XmssPublicKey, XmssSignature};
 
 use crate::{
@@ -19,7 +22,10 @@ use crate::{
         containers::{AttestationData, BeaconBlockHeader, Deposit, Eth1Data},
         primitives::{CommitteeIndex, Epoch, ExecutionAddress, Gwei, H256, Slot, ValidatorIndex},
     },
-    pq::primitives::{AttestationProof, VrfProof},
+    pq::primitives::{
+        AttestationProof, Chunk, ChunkIndex, ProofChunkInclusionProofDepth, TotalProofChunks,
+        VrfProof,
+    },
     preset::Preset,
 };
 
@@ -37,6 +43,58 @@ pub struct AggregateAndProof<P: Preset> {
 pub struct SignedAggregateAndProof<P: Preset> {
     pub message: AggregateAndProof<P>,
     pub signature: XmssSignature,
+}
+
+/// [`AggregateHeader`](https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md#commitment)
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize, Ssz)]
+#[serde(bound = "", deny_unknown_fields)]
+pub struct AggregateHeader<P: Preset> {
+    #[serde(with = "serde_utils::string_or_native")]
+    pub aggregator_index: ValidatorIndex,
+    pub aggregate: Attestation<P>,
+    pub proof_chunks_root: H256,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize, Ssz)]
+#[serde(bound = "", deny_unknown_fields)]
+pub struct SignedAggregateHeader<P: Preset> {
+    pub message: AggregateHeader<P>,
+    pub signature: XmssSignature,
+}
+
+/// [`ProofChunk`](https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md#chunking)
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize, Ssz)]
+#[serde(deny_unknown_fields)]
+pub struct ProofChunk {
+    #[serde(with = "serde_utils::string_or_native")]
+    pub index: ChunkIndex,
+    pub chunk: Chunk,
+    pub chunk_inclusion_proof: ContiguousVector<H256, ProofChunkInclusionProofDepth>,
+}
+
+/// [`AggregateID`](https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md#messages)
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Ssz)]
+#[ssz(derive_hash = false)]
+pub struct AggregateId {
+    pub slot: Slot,
+    pub aggregator_index: ValidatorIndex,
+    pub header_root: H256,
+}
+
+/// [`ProofChunkMetadata`](https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md#messages)
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Ssz)]
+#[ssz(derive_hash = false)]
+pub struct ProofChunkMetadata {
+    pub have: BitVector<TotalProofChunks>,
+    pub request: BitVector<TotalProofChunks>,
+}
+
+/// [`AggregatePiece`](https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md#messages)
+#[derive(Clone, PartialEq, Eq, Debug, Ssz)]
+#[ssz(derive_hash = false)]
+pub struct AggregatePiece<P: Preset> {
+    pub signed_header: ContiguousList<SignedAggregateHeader<P>, U1>,
+    pub chunk: ProofChunk,
 }
 
 #[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]

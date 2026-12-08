@@ -30,3 +30,9 @@ pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
 pub const VALIDATOR_PREREGISTRATION_REQUEST_TYPE: u8 = 0x07;
 pub const BUILDER_PREREGISTRATION_REQUEST_TYPE: u8 = 0x08;
 pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x09;
+
+// Aggregate proof dissemination (EIP-8529)
+pub const TOTAL_PROOF_CHUNKS: usize = 64;
+pub const MAX_SIGNED_AGGREGATE_HEADER_SIZE: usize = 6683;
+/// `max_piece_length`: an `AggregatePiece` with the largest header and the largest chunk.
+pub const MAX_AGGREGATE_PIECE_SIZE: usize = 23_276;

@@ -1,5 +1,5 @@
 use ssz::{ByteList, ContiguousVector, ProgressiveList};
-use typenum::U32;
+use typenum::{U6, U32, U64, U16384};
 
 use crate::{
     phase0::primitives::{H256, ValidatorIndex},
@@ -12,6 +12,21 @@ pub type VrfProof = ContiguousVector<H256, U32>;
 
 /// A STARK proof of the XMSS signatures of attestations.
 pub type AttestationProof<P> = ByteList<<P as Preset>::MaxStarkProofSize>;
+
+/// `TOTAL_PROOF_CHUNKS`.
+pub type TotalProofChunks = U64;
+
+/// `PROOF_CHUNK_INCLUSION_PROOF_DEPTH`.
+pub type ProofChunkInclusionProofDepth = U6;
+
+/// `MAX_PROOF_CHUNK_SIZE`: `MAX_STARK_PROOF_SIZE // TOTAL_PROOF_CHUNKS`.
+pub type MaxProofChunkSize = U16384;
+
+/// `ChunkIndex`.
+pub type ChunkIndex = u8;
+
+/// `Chunk`: a contiguous slice of a serialized [`AttestationProof`].
+pub type Chunk = ByteList<MaxProofChunkSize>;
 
 /// The aggregators of a beacon committee.
 pub type AggregationCommittee = ProgressiveList<ValidatorIndex>;
