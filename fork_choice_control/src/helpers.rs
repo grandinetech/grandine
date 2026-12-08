@@ -1101,47 +1101,6 @@ impl<P: Preset> Context<P> {
         }
     }
 
-    pub fn on_valid_payload_attestation_message(
-        &mut self,
-        payload_attestation: Arc<PayloadAttestationMessage>,
-    ) {
-        assert!(matches!(
-            self.on_payload_attestation_message(payload_attestation),
-            Some(P2pMessage::Accept(_) | P2pMessage::Ignore(_)),
-        ));
-    }
-
-    pub fn on_invalid_payload_attestation_message(
-        &mut self,
-        payload_attestation: Arc<PayloadAttestationMessage>,
-    ) {
-        let expected_block_root = payload_attestation.data.beacon_block_root;
-        let next_message = self.on_payload_attestation_message(payload_attestation);
-
-        match next_message {
-            Some(P2pMessage::PayloadEnvelopeNeeded(actual_block_root, _peer_id)) => {
-                assert_eq!(actual_block_root, expected_block_root);
-
-                // When the referenced block is unknown, `BlockNeeded` is emitted
-                // after `PayloadEnvelopeNeeded`; drain it so it does not trigger
-                // the `next_p2p_message().unwrap_none()` check in `Drop::drop`.
-                if let Some(P2pMessage::BlockNeeded(actual_block_root, _)) = self.next_p2p_message()
-                {
-                    assert_eq!(actual_block_root, expected_block_root);
-                }
-            }
-            Some(P2pMessage::BlockNeeded(actual_block_root, _peer_id)) => {
-                assert_eq!(actual_block_root, expected_block_root)
-            }
-            message => {
-                assert!(matches!(
-                    message,
-                    Some(P2pMessage::Ignore(_) | P2pMessage::Reject(_, _)),
-                ));
-            }
-        }
-    }
-
     pub fn on_acceptable_singular_attestation(
         &mut self,
         state: &Arc<BeaconState<P>>,
@@ -1244,7 +1203,7 @@ impl<P: Preset> Context<P> {
         // whose payload is not yet locally verified (`DelayUntilPayload`) rather than reject
         // it. Either outcome keeps the attestation out of fork choice, which is what matters;
         // the only forbidden outcome is `Accept`. This mirrors the leniency of
-        // `on_invalid_payload_attestation_message`.
+        // `on_invalid_payload_attestation`.
         // let action = self.controller().store_snapshot().validate_attestation(
         //     AttestationItem::<P, GossipId>::unverified(
         //         Arc::new(attestation),
@@ -2031,7 +1990,7 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    fn on_payload_attestation_message(
+    pub fn on_payload_attestation_message(
         &mut self,
         payload_attestation: Arc<PayloadAttestationMessage>,
     ) -> Option<P2pMessage<P>> {

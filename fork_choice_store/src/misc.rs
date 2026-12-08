@@ -935,6 +935,13 @@ impl PayloadAttestationOrigin {
         }
     }
 
+    // > [IGNORE] This is the first valid payload attestation from this validator index
+    // Blocks and spec tests carry votes that are not gossip messages.
+    #[must_use]
+    pub const fn must_be_first_from_validator(&self) -> bool {
+        matches!(self, Self::Gossip(_) | Self::Api(_) | Self::Own)
+    }
+
     #[must_use]
     pub const fn is_from_block(&self) -> bool {
         matches!(self, Self::Block(_))

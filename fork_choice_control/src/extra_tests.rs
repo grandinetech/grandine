@@ -19,7 +19,7 @@ use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
 use eth2_libp2p::{GossipId, PeerId};
-use helper_functions::{accessors, misc};
+use helper_functions::{accessors, misc, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
@@ -43,7 +43,10 @@ use types::{
     },
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
-        containers::{DataColumnSidecar as GloasDataColumnSidecar, PayloadEnvelopeIdentifier},
+        containers::{
+            DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
+            PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+        },
     },
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},
     phase0::{
@@ -5851,6 +5854,54 @@ fn justification_preserves_score_of_block_voted_for_in_its_own_slot() {
     context.on_acceptable_block(last_block);
 
     assert_eq!(context.stored_attestation_score(voted_root), Some(balance));
+}
+
+// > [IGNORE] This is the first valid payload attestation from this validator index
+// A second message from the same PTC member must not replace the first vote.
+#[test]
+fn second_payload_attestation_from_validator_is_ignored() {
+    let config = Config::minimal().start_and_stay_in(Phase::Gloas);
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let block_root = block_1.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+
+    let validator_index = *accessors::get_ptc(&config, &*state_1, 1)
+        .expect("Gloas state has a PTC")
+        .iter()
+        .next()
+        .expect("PTC is not empty");
+
+    let message = |payload_present| {
+        let data = PayloadAttestationData {
+            beacon_block_root: block_root,
+            slot: 1,
+            payload_present,
+            blob_data_available: false,
+        };
+
+        Arc::new(PayloadAttestationMessage {
+            validator_index,
+            data,
+            signature: data
+                .sign(&config, &*state_1, &interop::secret_key(validator_index))
+                .into(),
+        })
+    };
+
+    assert!(matches!(
+        context.on_payload_attestation_message(message(false)),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    assert!(matches!(
+        context.on_payload_attestation_message(message(true)),
+        Some(P2pMessage::Ignore(_)),
+    ));
 }
 
 #[test]
