@@ -43,7 +43,10 @@ use types::{
     },
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
-        containers::{DataColumnSidecar as GloasDataColumnSidecar, PayloadEnvelopeIdentifier},
+        containers::{
+            DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
+            PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+        },
     },
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},
     phase0::{
@@ -4251,6 +4254,55 @@ fn zero_blob_kzg_commitment() -> KzgCommitment {
     let mut point_at_infinity = KzgCommitment::zero();
     point_at_infinity.as_bytes_mut()[0] = 0xc0;
     point_at_infinity
+}
+
+// Payload attestation messages for an unknown block are queued before their signatures are checked.
+// The queue is capped, and messages from earlier slots are dropped every slot.
+#[test]
+fn gloas_payload_attestation_messages_delayed_until_block_are_capped() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, _) = context.genesis();
+
+    context.on_slot(1);
+
+    let message = |slot, validator_index| {
+        Arc::new(PayloadAttestationMessage {
+            validator_index,
+            data: PayloadAttestationData {
+                beacon_block_root: H256::repeat_byte(1),
+                slot,
+                ..PayloadAttestationData::default()
+            },
+            ..PayloadAttestationMessage::default()
+        })
+    };
+
+    let limit = 2 * <Minimal as Preset>::PtcSize::U64;
+
+    for validator_index in 0..limit {
+        assert!(matches!(
+            context.on_payload_attestation_message(message(1, validator_index)),
+            Some(P2pMessage::PayloadEnvelopeNeeded(..)),
+        ));
+
+        context.drain_p2p_messages();
+    }
+
+    assert!(matches!(
+        context.on_payload_attestation_message(message(1, limit)),
+        Some(P2pMessage::Ignore(_)),
+    ));
+
+    context.on_slot(2);
+    context.drain_p2p_messages();
+
+    assert!(matches!(
+        context.on_payload_attestation_message(message(2, 0)),
+        Some(P2pMessage::PayloadEnvelopeNeeded(..)),
+    ));
+
+    context.drain_p2p_messages();
 }
 
 fn gloas_block_with_zero_blob(

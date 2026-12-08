@@ -2015,7 +2015,7 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    fn drain_p2p_messages(&mut self) {
+    pub fn drain_p2p_messages(&mut self) {
         while self.next_p2p_message().is_some() {}
     }
 
@@ -2031,7 +2031,7 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    fn on_payload_attestation_message(
+    pub fn on_payload_attestation_message(
         &mut self,
         payload_attestation: Arc<PayloadAttestationMessage>,
     ) -> Option<P2pMessage<P>> {
