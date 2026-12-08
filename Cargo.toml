@@ -433,6 +433,7 @@ serde_yaml = { package = 'serde_norway', version = '0.9' }
 sha2 = { version = '0.10.9', features = ['compress'] }
 smallvec = { version = '1', features = ['serde', 'union'] }
 snap = '1'
+sonic-rs = '0.5.12'
 sse-stream = '0.2'
 static_assertions = '1'
 strum = { version = '0.28', features = ['derive'] }

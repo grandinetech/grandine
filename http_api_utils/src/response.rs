@@ -2,8 +2,11 @@ use core::fmt::Display;
 
 use anyhow::Result;
 use axum::{
-    Json,
-    http::{HeaderMap, HeaderValue, header::ACCEPT},
+    body::Body,
+    http::{
+        HeaderMap, HeaderValue,
+        header::{ACCEPT, CONTENT_TYPE},
+    },
     response::{IntoResponse, Response},
 };
 use logging::warn_with_peers;
@@ -73,7 +76,7 @@ impl<T: Serialize, M: Serialize> IntoResponse for EthResponse<T, M, AlwaysJson> 
     fn into_response(self) -> Response {
         let run = || {
             let response_headers = self.response_headers()?;
-            let response_body = self.into_json();
+            let response_body = self.into_json()?;
             Ok((response_headers, response_body))
         };
 
@@ -88,7 +91,7 @@ impl<T: SszWrite + Serialize, M: Serialize> IntoResponse for EthResponse<T, M, J
             let response_headers = self.response_headers()?;
 
             let response_body = match self.format {
-                JsonOrSsz::Json => self.into_json().into_response(),
+                JsonOrSsz::Json => self.into_json()?,
                 JsonOrSsz::Ssz => self.data.to_ssz()?.into_response(),
             };
 
@@ -230,7 +233,11 @@ impl<T, M, F> EthResponse<T, M, F> {
         Ok(response_headers)
     }
 
-    fn into_json(self) -> Json<EthResponse<T, M, AlwaysJson>> {
+    fn into_json(self) -> Result<Response>
+    where
+        T: Serialize,
+        M: Serialize,
+    {
         let Self {
             data,
             version,
@@ -261,7 +268,12 @@ impl<T, M, F> EthResponse<T, M, F> {
             format: AlwaysJson,
         };
 
-        Json(response_body)
+        let body = sonic_rs::to_vec(&response_body)?;
+
+        Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .map_err(Into::into)
     }
 }
 

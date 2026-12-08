@@ -23,6 +23,7 @@ parse-display = { workspace = true }
 prometheus_metrics = { workspace = true }
 serde = { workspace = true }
 serde_utils = { workspace = true }
+sonic-rs = { workspace = true }
 ssz = { workspace = true }
 tap = { workspace = true }
 thiserror = { workspace = true }
