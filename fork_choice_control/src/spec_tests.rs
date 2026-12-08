@@ -515,10 +515,14 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     payload_attestation_message,
                 );
 
+                // These steps test fork choice, not gossip.
+                // Gossip ignores a second message from the same validator, but fork choice applies it.
+                let payload_attestation = Arc::new(message.into());
+
                 if valid {
-                    context.on_valid_payload_attestation_message(message);
+                    context.on_valid_payload_attestation(payload_attestation, meta.bls_setting);
                 } else {
-                    context.on_invalid_payload_attestation_message(message);
+                    context.on_invalid_payload_attestation(payload_attestation, meta.bls_setting);
                 }
             }
             Step::PayloadStatus(payload_status_with_block_hash) => {

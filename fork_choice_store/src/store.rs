@@ -150,6 +150,7 @@ struct BuilderBids<P: Preset> {
 struct SeenGossipAttestations {
     attesters: BTreeMap<Epoch, BitVec>,
     aggregators: BTreeMap<Epoch, StdHashSet<ValidatorIndex>>,
+    payload_attesters: BTreeMap<Slot, StdHashSet<ValidatorIndex>>,
 }
 
 /// [`Store`] from the Fork Choice specification.
@@ -5019,6 +5020,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             );
         }
 
+        // [IGNORE] This is the first valid payload attestation from this validator index
+        // The mutator checks again when it accepts one, since messages are validated in parallel.
+        if payload_attestation.origin.must_be_first_from_validator()
+            && let Some(message) = payload_attestation.item.message()
+            && self.is_payload_attester_known(message.validator_index, data.slot)
+        {
+            return Ok(PayloadAttestationAction::Ignore(payload_attestation));
+        }
+
         if !payload_attestation.origin.is_from_block() {
             // [IGNORE] The message's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. data.slot == current_slot
             if data.slot != self.slot() {
@@ -5105,20 +5115,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 });
             }
         };
-
-        // TODO: need rough consensus from implementors whether override vote is allowed, or
-        // preventing it as the commented code.
-        //
-        // [IGNORE] The payload_attestation_message is the first valid message received from the
-        // validator with index payload_attestation_message.validate_index
-        // if let Some(votes) = self.payload_vote.get(&block_root)
-        //     && attesting_indices_positions
-        //         .iter()
-        //         .flat_map(|(_, positions)| positions)
-        //         .any(|&pos| votes[pos])
-        // {
-        //     return Ok(PayloadAttestationAction::Ignore(payload_attestation));
-        // }
 
         Ok(PayloadAttestationAction::Accept {
             payload_attestation,
@@ -6184,6 +6180,24 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .is_some_and(|bitfield| bitfield.get(index).is_some_and(|bit| *bit))
     }
 
+    /// Returns `false` if a payload attestation from the validator was already seen for the slot.
+    pub fn observe_payload_attester(&self, validator_index: ValidatorIndex, slot: Slot) -> bool {
+        self.seen_gossip_attestations
+            .lock()
+            .payload_attesters
+            .entry(slot)
+            .or_default()
+            .insert(validator_index)
+    }
+
+    pub fn is_payload_attester_known(&self, validator_index: ValidatorIndex, slot: Slot) -> bool {
+        self.seen_gossip_attestations
+            .lock()
+            .payload_attesters
+            .get(&slot)
+            .is_some_and(|set| set.contains(&validator_index))
+    }
+
     pub fn observe_gossip_aggregator(&self, aggregator_index: ValidatorIndex, epoch: Epoch) {
         self.seen_gossip_attestations
             .lock()
@@ -6224,6 +6238,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         seen_gossip_attestations
             .aggregators
             .retain(|&epoch, _| epoch >= oldest_retained_epoch);
+
+        let oldest_retained_slot = misc::compute_start_slot_at_epoch::<P>(oldest_retained_epoch);
+
+        seen_gossip_attestations
+            .payload_attesters
+            .retain(|&slot, _| slot >= oldest_retained_slot);
     }
 
     // `Vector` has no `resize` method as of `im` version 15.1.0.
