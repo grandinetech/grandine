@@ -542,6 +542,19 @@ where
         .send(&self.attestation_verifier_tx);
     }
 
+    pub fn on_waggle_aggregate_and_proof(
+        &self,
+        aggregate_and_proof: Arc<SignedAggregateAndProof<P>>,
+        sender: OneshotSender<Result<ValidationOutcome>>,
+    ) {
+        AttestationVerifierMessage::AggregateAndProof {
+            wait_group: self.owned_wait_group(),
+            aggregate_and_proof,
+            origin: AggregateAndProofOrigin::Waggle(sender),
+        }
+        .send(&self.attestation_verifier_tx);
+    }
+
     pub fn on_api_singular_attestation(
         &self,
         attestation: Arc<Attestation<P>>,

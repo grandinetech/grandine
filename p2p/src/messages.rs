@@ -10,7 +10,8 @@ use eth2_libp2p::{
     ReportSource, Response, Subnet, SubnetDiscovery,
     rpc::{GoodbyeReason, InboundRequestId, RequestType, RpcErrorResponse, StatusMessage},
     service::api_types::AppRequestId,
-    types::{EnrForkId, GossipKind},
+    types::{EnrForkId, GossipKind, WaggleTopic},
+    waggle::handler::TopicEvent,
 };
 use futures::channel::{mpsc::UnboundedSender, oneshot::Sender};
 use logging::debug_with_peers;
@@ -286,6 +287,11 @@ pub enum ServiceInboundMessage<P: Preset> {
     Subscribe(GossipTopic),
     SubscribeKind(GossipKind),
     SubscribeNewForkTopics(Phase, ForkDigest),
+    /// Replies with the receiver of the topic's events, or `None` if already subscribed.
+    SubscribeWaggle(
+        WaggleTopic,
+        Sender<Option<async_channel::Receiver<TopicEvent>>>,
+    ),
     Unsubscribe(GossipTopic),
     UnsubscribeFromForkTopicsExcept(Vec<ForkDigest>),
     UpdateDataColumnSubnets(u64),

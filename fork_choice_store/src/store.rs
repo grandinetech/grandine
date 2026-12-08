@@ -78,7 +78,8 @@ use types::{
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{
-        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode, WithStatus,
+        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode,
+        ValidationOutcome, WithStatus,
     },
     phase0::{
         consts::{
@@ -92,6 +93,7 @@ use types::{
             LEAF_OFFSET_BEACON_PROPOSER, LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE,
             LEAF_OFFSET_PROPOSER_PREFERENCES, LEAF_OFFSET_PTC_ATTESTER,
         },
+        containers::SignedAggregateHeader,
         validator_list::{padded_pubkey, truncated_pubkey},
     },
     preset::{DataAvailabilityTimelyThreshold, PayloadTimelyThreshold, Preset},
@@ -3298,7 +3300,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > A valid aggregate attestation defined by `hash_tree_root(aggregate.data)` whose
         // > `aggregation_bits` is a non-strict superset has _not_ already been seen.
-        if origin.gossip_id_ref().is_some() && self.is_gossip_aggregate_subset_known(&aggregate) {
+        if origin.is_from_network() && self.is_gossip_aggregate_subset_known(&aggregate) {
             return Ok(AggregateAndProofAction::Ignore);
         }
 
@@ -3427,6 +3429,78 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             aggregate_and_proof,
             attesting_indices,
         })
+    }
+
+    /// The checks of [`Self::validate_aggregate_and_proof`] that a header received before its
+    /// proof is enough for ([EIP-8529]). The proof is checked once all of its chunks are held.
+    ///
+    /// [EIP-8529]: https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md
+    pub fn validate_aggregate_header(
+        &self,
+        signed_header: Arc<SignedAggregateHeader<P>>,
+    ) -> Result<ValidationOutcome> {
+        let header = &signed_header.message;
+        let aggregate = Arc::new(Attestation::Pq(header.aggregate.clone()));
+
+        let AttestationData { slot, target, .. } = aggregate.data();
+
+        if self.is_gossip_aggregate_subset_known(&aggregate)
+            || self.is_gossip_aggregator_known(header.aggregator_index, target.epoch)
+        {
+            return Ok(ValidationOutcome::Ignore(false));
+        }
+
+        self.ensure_single_committee(&aggregate)?;
+
+        if !matches!(
+            self.validate_attestation_internal(&aggregate, false)?,
+            PartialAttestationAction::Accept,
+        ) {
+            return Ok(ValidationOutcome::Ignore(false));
+        }
+
+        ensure!(
+            aggregate.count_aggregation_bits() > 0,
+            Error::AggregateHeaderHasNoAggregationBitsSet { signed_header },
+        );
+
+        let target_state = if Feature::CacheTargetStates.is_enabled() {
+            self.checkpoint_states.get(&target).cloned()
+        } else {
+            self.state_before_or_at_slot(
+                target.root,
+                misc::compute_start_slot_at_epoch::<P>(target.epoch),
+            )
+        };
+
+        let Some(target_state) = target_state else {
+            return Ok(ValidationOutcome::Ignore(false));
+        };
+
+        let BeaconState::Pq(pq_state) = target_state.as_ref() else {
+            return Ok(ValidationOutcome::Ignore(false));
+        };
+
+        if accessors::relative_epoch(pq_state, target.epoch).is_err() {
+            return Ok(ValidationOutcome::Ignore(false));
+        }
+
+        let index = misc::committee_index(&aggregate);
+
+        ensure!(
+            pq::is_aggregator(pq_state, slot, index, header.aggregator_index)?,
+            Error::AggregateHeaderNotFromAggregator { signed_header },
+        );
+
+        self.attesting_indices(&target_state, &aggregate, false)?;
+
+        if let Err(error) =
+            pq::verify_aggregate_header(&self.chain_config, pq_state, &signed_header)
+        {
+            bail!(error.context(Error::AggregateHeaderInvalidSignature { signed_header }));
+        }
+
+        Ok(ValidationOutcome::Accept)
     }
 
     #[expect(clippy::too_many_lines)]

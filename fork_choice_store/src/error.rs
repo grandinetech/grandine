@@ -13,6 +13,7 @@ use types::{
     phase0::primitives::{
         Epoch, ExecutionBlockHash, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
     },
+    pq::containers::SignedAggregateHeader,
     preset::{Mainnet, Preset},
 };
 
@@ -26,6 +27,18 @@ pub enum Error<P: Preset> {
     AttestationDataPayloadPresenceForCurrentSlot { attestation: Arc<Attestation<P>> },
     #[error("attestation with multiple committee bits")]
     AttestationFromMultipleCommittees { attestation: Arc<Attestation<P>> },
+    #[error("aggregate header has no aggregation bits set: {signed_header:?}")]
+    AggregateHeaderHasNoAggregationBitsSet {
+        signed_header: Arc<SignedAggregateHeader<P>>,
+    },
+    #[error("aggregate header has invalid signature: {signed_header:?}")]
+    AggregateHeaderInvalidSignature {
+        signed_header: Arc<SignedAggregateHeader<P>>,
+    },
+    #[error("aggregate header is not from an aggregator of its committee: {signed_header:?}")]
+    AggregateHeaderNotFromAggregator {
+        signed_header: Arc<SignedAggregateHeader<P>>,
+    },
     #[error("aggregate attestation has no aggregation bits set: {aggregate_and_proof:?}")]
     AggregateAttestationHasNoAggregationBitsSet {
         aggregate_and_proof: Arc<SignedAggregateAndProof<P>>,

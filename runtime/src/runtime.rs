@@ -227,6 +227,7 @@ async fn build_local_node<P: Preset>(
                 track_liveness,
                 blacklisted_blocks,
                 backfill_custody_groups,
+                waggle_timing,
                 builder_config,
                 ..
             },
@@ -706,6 +707,7 @@ async fn build_local_node<P: Preset>(
         metrics_registry.as_mut(),
         data_dumper.clone_arc(),
         backfill_custody_groups,
+        waggle_timing,
         validator_config.custody_mode,
         storage_mode,
     )

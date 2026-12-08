@@ -13,7 +13,7 @@ use keymanager::{
     BuilderSettings, GRANDINE_DONATION_ADDRESS, ValidatorDefinitions,
     ValidatorDefinitionsWithStorage,
 };
-use p2p::NetworkConfig;
+use p2p::{NetworkConfig, WaggleTiming};
 use signer::Web3SignerConfig;
 use slasher::SlasherConfig;
 use ssz::Uint256;
@@ -112,6 +112,7 @@ pub struct BeaconNodeConfig {
     pub track_liveness: bool,
     pub blacklisted_blocks: HashSet<H256>,
     pub backfill_custody_groups: bool,
+    pub waggle_timing: WaggleTiming,
     pub custody_mode: CustodyMode,
     pub builder_config: Option<BuilderConfig>,
 }

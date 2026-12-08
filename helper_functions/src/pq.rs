@@ -24,7 +24,10 @@ use types::{
             LEGACY_XMSS_PUBKEY_DOMAIN, VRF_LEAF_DOMAIN, XMSS_ATTESTATION_LEAVES,
             XMSS_BUILDER_BID_LEAVES, XMSS_LEAVES_PER_SLOT, XMSS_RESERVED_LEAVES,
         },
-        containers::{Attestation, AttesterSlashing, SignedAggregateAndProof, SingleAttestation},
+        containers::{
+            AggregateAndProof, AggregateHeader, Attestation, AttesterSlashing,
+            SignedAggregateAndProof, SignedAggregateHeader, SingleAttestation,
+        },
         primitives::{AggregationCommittee, AggregationCommittees, VrfProof},
         validator_list::unpadded_pubkey,
     },
@@ -36,7 +39,7 @@ use xmss::{XmssPublicKey, XmssSignature};
 use crate::{
     accessors,
     error::{Error, SignatureKind},
-    misc,
+    misc, proof_chunks,
 };
 
 /// [`compute_xmss_attestation_leaf_index`](https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/beacon-chain.md#new-compute_xmss_attestation_leaf_index)
@@ -444,6 +447,105 @@ pub fn is_aggregator<P: Preset>(
     Ok(get_aggregation_committee(state, slot, index)?.contains(&validator_index))
 }
 
+/// Whether `validator_index` is an aggregator of any committee of `slot` ([EIP-8529]).
+///
+/// [EIP-8529]: https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md
+pub fn is_aggregator_at_slot<P: Preset>(
+    state: &PqBeaconState<P>,
+    slot: Slot,
+    validator_index: ValidatorIndex,
+) -> Result<bool> {
+    let relative_epoch = accessors::relative_epoch(state, misc::compute_epoch_at_slot::<P>(slot))?;
+    let committees_per_slot = accessors::get_committee_count_per_slot(state, relative_epoch)?;
+
+    for index in 0..committees_per_slot {
+        if is_aggregator(state, slot, index, validator_index)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// [Modified in EIP-8529] The aggregator signs the `AggregateHeader`, which commits to the
+/// chunks of the proof.
+pub fn aggregate_and_proof_signing_root<P: Preset>(
+    config: &Config,
+    state: &impl BeaconState<P>,
+    aggregate_and_proof: &AggregateAndProof<P>,
+) -> Result<H256> {
+    let proof_chunks_root =
+        proof_chunks::compute_proof_chunks_root(aggregate_and_proof.proof.as_bytes())?;
+
+    let header = aggregate_header(aggregate_and_proof, proof_chunks_root);
+
+    Ok(aggregate_header_signing_root(config, state, &header))
+}
+
+#[must_use]
+pub fn aggregate_header<P: Preset>(
+    aggregate_and_proof: &AggregateAndProof<P>,
+    proof_chunks_root: H256,
+) -> AggregateHeader<P> {
+    AggregateHeader {
+        aggregator_index: aggregate_and_proof.aggregator_index,
+        aggregate: aggregate_and_proof.aggregate.clone(),
+        proof_chunks_root,
+    }
+}
+
+fn aggregate_header_signing_root<P: Preset>(
+    config: &Config,
+    state: &impl BeaconState<P>,
+    header: &AggregateHeader<P>,
+) -> H256 {
+    let domain = accessors::get_domain(
+        config,
+        state,
+        DOMAIN_AGGREGATE_AND_PROOF,
+        Some(header.aggregate.data.target.epoch),
+    );
+
+    misc::compute_signing_root(header, domain)
+}
+
+/// The aggregator signature check of [`verify_aggregate_and_proof`], for a header received
+/// before its proof ([EIP-8529]).
+///
+/// [EIP-8529]: https://github.com/ethereum/EIPs/blob/d8b7046df4a344907247bcc3c0c5fd82834cbf41/EIPS/eip-8529.md
+pub fn verify_aggregate_header<P: Preset>(
+    config: &Config,
+    state: &impl BeaconState<P>,
+    signed_header: &SignedAggregateHeader<P>,
+) -> Result<()> {
+    let header = &signed_header.message;
+
+    verify_aggregator_signature(
+        state,
+        header.aggregator_index,
+        header.aggregate.data.slot,
+        aggregate_header_signing_root(config, state, header),
+        &signed_header.signature,
+    )
+}
+
+fn verify_aggregator_signature<P: Preset>(
+    state: &impl BeaconState<P>,
+    aggregator_index: ValidatorIndex,
+    slot: Slot,
+    signing_root: H256,
+    signature: &XmssSignature,
+) -> Result<()> {
+    let leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)?;
+
+    ensure!(
+        verify_validator_signature(state, aggregator_index, leaf_index, signing_root, signature)?,
+        Error::SignatureInvalid(SignatureKind::AggregateAndProof),
+    );
+
+    Ok(())
+}
+
 /// The XMSS signature check of [`validate_beacon_attestation_gossip`].
 ///
 /// [`validate_beacon_attestation_gossip`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/p2p-interface.md#modified-beacon_attestation_subnet_id
@@ -498,26 +600,14 @@ pub fn verify_aggregate_and_proof<P: Preset>(
 ) -> Result<()> {
     let aggregate_and_proof = &signed_aggregate_and_proof.message;
     let aggregate = &aggregate_and_proof.aggregate;
-    let target_epoch = aggregate.data.target.epoch;
-    let domain = accessors::get_domain(
-        config,
-        state,
-        DOMAIN_AGGREGATE_AND_PROOF,
-        Some(target_epoch),
-    );
-    let signing_root = misc::compute_signing_root(aggregate_and_proof, domain);
-    let leaf_index = compute_xmss_leaf_index(aggregate.data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)?;
 
-    ensure!(
-        verify_validator_signature(
-            state,
-            aggregate_and_proof.aggregator_index,
-            leaf_index,
-            signing_root,
-            &signed_aggregate_and_proof.signature,
-        )?,
-        Error::SignatureInvalid(SignatureKind::AggregateAndProof),
-    );
+    verify_aggregator_signature(
+        state,
+        aggregate_and_proof.aggregator_index,
+        aggregate.data.slot,
+        aggregate_and_proof_signing_root(config, state, aggregate_and_proof)?,
+        &signed_aggregate_and_proof.signature,
+    )?;
 
     let statements = get_attestation_statements(config, state, aggregate)?;
 

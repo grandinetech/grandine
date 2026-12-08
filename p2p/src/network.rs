@@ -1,6 +1,6 @@
 use core::{cmp::Ordering, time::Duration};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Instant, SystemTime},
 };
@@ -26,14 +26,17 @@ use eth2_libp2p::{
         },
     },
     service::{Network as Service, api_types::AppRequestId},
-    types::{EnrForkId, ForkContext, GossipEncoding, core_topics_to_subscribe},
+    types::{EnrForkId, ForkContext, GossipEncoding, WaggleTopic, core_topics_to_subscribe},
 };
 use features::Feature;
 use fork_choice_control::{
     BlockError, BlockWithRoot, MutatorIgnoreReason, MutatorRejectionReason, P2pMessage, Wait,
 };
 use futures::{
-    channel::mpsc::{Receiver, UnboundedReceiver, UnboundedSender},
+    channel::{
+        mpsc::{Receiver, UnboundedReceiver, UnboundedSender},
+        oneshot,
+    },
     future::FutureExt as _,
     select,
     stream::{FuturesOrdered, FuturesUnordered, StreamExt as _},
@@ -77,6 +80,11 @@ use types::{
 };
 
 use crate::{
+    aggregate_dissemination::{
+        AggregateDisseminationService, NewAggregate, ServiceMessage as WaggleServiceMessage,
+        SystemClock, Timing as WaggleTiming,
+    },
+    aggregate_processor::ControllerAggregateProcessor,
     messages::{
         ApiToP2p, P2pToSlasher, P2pToSync, P2pToValidator, ServiceInboundMessage,
         ServiceOutboundMessage, SubnetServiceToP2p, SyncToP2p, ValidatorToP2p,
@@ -148,6 +156,8 @@ pub struct Network<P: Preset, W: Wait> {
     next_fork_topics_digest: Option<ForkDigest>,
     backfill_custody_groups: bool,
     storage_mode: StorageMode,
+    waggle_timing: WaggleTiming,
+    waggle_services: HashMap<ForkDigest, UnboundedSender<WaggleServiceMessage<P>>>,
 }
 
 impl<P: Preset, W: Wait> Network<P, W> {
@@ -170,6 +180,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         libp2p_registry: Option<&mut Registry>,
         data_dumper: Arc<DataDumper>,
         backfill_custody_groups: bool,
+        waggle_timing: WaggleTiming,
         custody_mode: CustodyMode,
         storage_mode: StorageMode,
     ) -> Result<Self> {
@@ -283,7 +294,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
         run_network_service(service, network_to_service_rx, service_to_network_tx);
 
-        let network = Self {
+        let mut network = Self {
             network_globals,
             controller,
             channels,
@@ -302,7 +313,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
             next_fork_topics_digest: None,
             backfill_custody_groups,
             storage_mode,
+            waggle_timing,
+            waggle_services: HashMap::new(),
         };
+
+        // Aggregates of the first slot are published before its tick reaches `on_slot`.
+        network.start_waggle_services(misc::compute_epoch_at_slot::<P>(slot));
 
         Ok(network)
     }
@@ -787,6 +803,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
             self.next_fork_topics_digest = Some(next_fork_digest);
         }
 
+        self.start_waggle_services(epoch);
+
         if Some(phase_by_slot) > Phase::first() && misc::is_epoch_start::<P>(slot) {
             // Unsubscribe from the topics of previous fork digests.
             if self
@@ -797,12 +815,95 @@ impl<P: Preset, W: Wait> Network<P, W> {
             {
                 info_with_peers!("unsubscribing from old topics");
 
-                ServiceInboundMessage::UnsubscribeFromForkTopicsExcept(
-                    self.required_gossip_fork_digests(epoch),
-                )
-                .send(&self.network_to_service_tx);
+                let required_fork_digests = self.required_gossip_fork_digests(epoch);
+
+                // Dropping the sender stops the service, which unsubscribes from its topic.
+                self.waggle_services
+                    .retain(|fork_digest, _| required_fork_digests.contains(fork_digest));
+
+                ServiceInboundMessage::UnsubscribeFromForkTopicsExcept(required_fork_digests)
+                    .send(&self.network_to_service_tx);
             }
         }
+    }
+
+    /// Starts the aggregate dissemination service of each PQ fork digest whose topics should be
+    /// subscribed to at `epoch`.
+    fn start_waggle_services(&mut self, epoch: Epoch) {
+        for fork_digest in self.required_gossip_fork_digests(epoch) {
+            if self
+                .fork_context
+                .get_fork_from_context_bytes(fork_digest)
+                .is_some_and(WaggleTopic::exists_at)
+            {
+                self.waggle_service(fork_digest);
+            }
+        }
+    }
+
+    /// The aggregate dissemination service of `fork_digest`, started if not running.
+    ///
+    /// A peer can subscribe to a topic before we do. Its sender must reach a service: dropping it
+    /// ends the peer's subscription, which it does not renew on the same connection.
+    fn waggle_service(
+        &mut self,
+        fork_digest: ForkDigest,
+    ) -> &UnboundedSender<WaggleServiceMessage<P>> {
+        let Self {
+            waggle_services,
+            fork_context,
+            controller,
+            dedicated_executor,
+            network_to_service_tx,
+            waggle_timing,
+            ..
+        } = self;
+
+        waggle_services.entry(fork_digest).or_insert_with(|| {
+            let (message_tx, message_rx) = futures::channel::mpsc::unbounded();
+            let (topic_events_tx, topic_events_rx) = oneshot::channel();
+            let topic = WaggleTopic { fork_digest };
+
+            debug_with_peers!("subscribing to Waggle topic {topic}");
+
+            ServiceInboundMessage::SubscribeWaggle(topic, topic_events_tx)
+                .send(network_to_service_tx);
+
+            let fork_context = fork_context.clone_arc();
+            let config = controller.chain_config().clone_arc();
+            let timing = *waggle_timing;
+
+            let clock = SystemClock {
+                genesis_time: controller.genesis_time(),
+            };
+
+            let processor = ControllerAggregateProcessor {
+                controller: controller.clone_arc(),
+                dedicated_executor: dedicated_executor.clone_arc(),
+                network_to_service_tx: network_to_service_tx.clone(),
+            };
+
+            tokio::spawn(async move {
+                let Ok(Some(topic_events)) = topic_events_rx.await else {
+                    return;
+                };
+
+                AggregateDisseminationService::new(
+                    fork_digest,
+                    fork_context,
+                    config,
+                    timing,
+                    clock,
+                    processor,
+                    message_rx,
+                    topic_events,
+                )
+                .run()
+                .await;
+            });
+
+            message_tx
+        })
     }
 
     /// Returns the fork digests whose topics should be subscribed to at `epoch`:
@@ -1045,6 +1146,28 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
 
         trace_with_peers!("publishing aggregate and proof: {aggregate_and_proof:?}");
+
+        if let Some(pq_aggregate_and_proof) = aggregate_and_proof.pq() {
+            let slot = pq_aggregate_and_proof.message.aggregate.data.slot;
+            let epoch = misc::compute_epoch_at_slot::<P>(slot);
+            let fork_digest = self.fork_context.context_bytes(epoch);
+
+            let Some(message_tx) = self.waggle_services.get(&fork_digest) else {
+                warn_with_peers!("no Waggle topic to publish PQ aggregate of slot {slot} on");
+                return;
+            };
+
+            match NewAggregate::new(pq_aggregate_and_proof) {
+                Ok(new_aggregate) => {
+                    message_tx
+                        .unbounded_send(WaggleServiceMessage::Publish(new_aggregate))
+                        .ok();
+                }
+                Err(error) => warn_with_peers!("unable to split PQ aggregate: {error:?}"),
+            }
+
+            return;
+        }
 
         self.publish(PubsubMessage::AggregateAndProofAttestation(
             aggregate_and_proof,
@@ -1362,7 +1485,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         self.earliest_available_slot = slot;
     }
 
-    fn handle_network_event(&self, network_event: NetworkEvent<P>) {
+    fn handle_network_event(&mut self, network_event: NetworkEvent<P>) {
         match network_event {
             NetworkEvent::PeerConnectedIncoming(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected incoming");
@@ -1421,10 +1544,23 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
                 P2pToSync::PeerCgcUpdated(peer_id).send(&self.channels.p2p_to_sync_tx);
             }
-            // TODO(waggle): hand the sender to the aggregate dissemination service.
-            // Dropping it closes the peer's subscription.
-            NetworkEvent::WaggleSubscribed { topic, peer_id, .. } => {
+            // Dropping the sender closes the peer's subscription.
+            NetworkEvent::WaggleSubscribed {
+                topic,
+                peer_id,
+                connection_id,
+                sender,
+            } => {
                 debug_with_peers!("peer {peer_id} subscribed to Waggle topic {topic}");
+
+                // The topic whitelist only admits topics of phases with Waggle.
+                self.waggle_service(topic.fork_digest)
+                    .unbounded_send(WaggleServiceMessage::PeerSubscribed {
+                        peer_id,
+                        connection_id,
+                        sender,
+                    })
+                    .ok();
             }
         }
     }
@@ -3512,6 +3648,9 @@ fn run_network_service<P: Preset>(
                         }
                         ServiceInboundMessage::SubscribeNewForkTopics(phase, fork_digest) => {
                             service.subscribe_new_fork_topics(phase, fork_digest);
+                        }
+                        ServiceInboundMessage::SubscribeWaggle(topic, topic_events_tx) => {
+                            topic_events_tx.send(service.subscribe_waggle(topic)).ok();
                         }
                         ServiceInboundMessage::Unsubscribe(gossip_topic) => {
                             service.unsubscribe(gossip_topic);

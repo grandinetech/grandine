@@ -1,6 +1,7 @@
 pub use eth2_libp2p::{Enr, ListenAddr, Multiaddr, NetworkConfig, metrics};
 
 pub use crate::{
+    aggregate_dissemination::Timing as WaggleTiming,
     block_sync_service::{
         BlockSyncService, Channels as BlockSyncServiceChannels, print_sync_database_info,
     },
@@ -14,8 +15,8 @@ pub use crate::{
     subnet_service::SubnetService,
 };
 
-pub mod aggregate_dissemination;
-
+mod aggregate_dissemination;
+mod aggregate_processor;
 mod attestation_subnets;
 mod back_sync;
 mod beacon_committee_subscriptions;

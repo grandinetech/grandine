@@ -45,13 +45,15 @@ use types::{
     gloas::{consts::PAYLOAD_STATUS_FULL, primitives::PayloadStatus as ExecutionPayloadStatus},
     nonstandard::{
         BlockRewards, EffectiveBalanceList, ExecutionPayloadBody, PartialValidatorList,
-        PayloadStatus, Phase, PubkeyList, RawValidatorList, RelativeEpoch, WithStatus,
+        PayloadStatus, Phase, PubkeyList, RawValidatorList, RelativeEpoch, ValidationOutcome,
+        WithStatus,
     },
     phase0::{
         consts::GENESIS_SLOT,
         containers::Checkpoint,
         primitives::{Epoch, ExecutionBlockHash, Gwei, H256, Slot, UnixSeconds, ValidatorIndex},
     },
+    pq::containers::SignedAggregateHeader,
     preset::Preset,
     traits::{self, BeaconState as _, PostGloasBeaconState, SignedBeaconBlock as _},
 };
@@ -1924,6 +1926,15 @@ where
     pub fn is_aggregate_subset_known(&self, aggregate: &Attestation<P>) -> bool {
         self.store_snapshot()
             .is_gossip_aggregate_subset_known(aggregate)
+    }
+
+    /// See [`Store::validate_aggregate_header`]. May need to compute a target state.
+    pub fn validate_aggregate_header(
+        &self,
+        signed_header: Arc<SignedAggregateHeader<P>>,
+    ) -> Result<ValidationOutcome> {
+        self.store_snapshot()
+            .validate_aggregate_header(signed_header)
     }
 
     pub fn observe_published_aggregate(&self, aggregate: &Attestation<P>) {

@@ -27,7 +27,6 @@ use types::{
     gloas::containers::{PayloadAttestationData, ProposerPreferences},
     nonstandard::{OwnAttestation, RelativeEpoch},
     phase0::{
-        consts::DOMAIN_AGGREGATE_AND_PROOF,
         containers::AttestationData,
         primitives::{CommitteeIndex, H256, Uint256},
     },
@@ -585,13 +584,15 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                         proof,
                     };
 
-                    let domain = accessors::get_domain(
-                        &config,
-                        &state,
-                        DOMAIN_AGGREGATE_AND_PROOF,
-                        Some(message.aggregate.data.target.epoch),
-                    );
-                    let signing_root = misc::compute_signing_root(&message, domain);
+                    let signing_root =
+                        match pq::aggregate_and_proof_signing_root(&config, &state, &message) {
+                            Ok(signing_root) => signing_root,
+                            Err(error) => {
+                                warn_with_peers!("failed to sign PQ aggregate: {error:?}");
+                                end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
+                                return;
+                            }
+                        };
 
                     let signature = match signer
                         .sign_pq(

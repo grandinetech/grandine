@@ -27,7 +27,7 @@ use futures::{
     future::BoxFuture,
     stream::FuturesUnordered,
 };
-use helper_functions::{misc, proof_chunks};
+use helper_functions::{misc, pq, proof_chunks};
 use logging::{debug_with_peers, warn_with_peers};
 use rand::seq::SliceRandom as _;
 use ssz::{BitVector, ContiguousList, SszHash as _, SszReadDefault as _, SszWrite as _};
@@ -160,20 +160,11 @@ pub struct NewAggregate<P: Preset> {
 impl<P: Preset> NewAggregate<P> {
     /// Splits the proof of `aggregate`, whose signature must be over its header.
     pub fn new(aggregate: &SignedAggregateAndProof<P>) -> Result<Self> {
-        let AggregateAndProof {
-            aggregator_index,
-            aggregate: attestation,
-            proof,
-        } = &aggregate.message;
-
-        let (chunks, proof_chunks_root) = proof_chunks::build_proof_chunks(proof.as_bytes())?;
+        let (chunks, proof_chunks_root) =
+            proof_chunks::build_proof_chunks(aggregate.message.proof.as_bytes())?;
 
         let signed_header = SignedAggregateHeader {
-            message: AggregateHeader {
-                aggregator_index: *aggregator_index,
-                aggregate: attestation.clone(),
-                proof_chunks_root,
-            },
+            message: pq::aggregate_header(&aggregate.message, proof_chunks_root),
             signature: aggregate.signature.clone(),
         };
 
@@ -181,11 +172,6 @@ impl<P: Preset> NewAggregate<P> {
             signed_header: Arc::new(signed_header),
             chunks: chunks.into_iter().map(Arc::new).collect(),
         })
-    }
-
-    #[must_use]
-    pub fn slot(&self) -> Slot {
-        self.signed_header.message.aggregate.data.slot
     }
 }
 

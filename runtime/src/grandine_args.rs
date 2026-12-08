@@ -56,7 +56,7 @@ use keymanager::BuilderSettings;
 use kzg_utils::{DEFAULT_KZG_BACKEND, KzgBackend};
 use logging::{info_with_peers, warn_with_peers};
 use metrics::{MetricsServerConfig, MetricsServiceConfig};
-use p2p::{Enr, Multiaddr, NetworkConfig};
+use p2p::{Enr, Multiaddr, NetworkConfig, WaggleTiming};
 use prometheus_metrics::{METRICS, Metrics};
 use reqwest::header::HeaderValue;
 use serde::{Serialize, de::DeserializeOwned};
@@ -419,6 +419,14 @@ pub struct BeaconNodeOptions {
     #[clap(long)]
     no_custody_groups_backfill: bool,
 
+    /// `PUSH_PHASE` of PQ aggregate dissemination over Waggle (EIP-8529), in milliseconds
+    #[clap(long, default_value_t = 0)]
+    waggle_push_phase_ms: u64,
+
+    /// `REQUEST_DELAY` of PQ aggregate dissemination over Waggle (EIP-8529), in milliseconds
+    #[clap(long, default_value_t = 0)]
+    waggle_request_delay_ms: u64,
+
     #[clap(flatten)]
     http_api_options: HttpApiOptions,
 
@@ -528,6 +536,8 @@ impl BeaconNodeOptions {
             semi_supernode,
             subscribe_all_subnets,
             no_custody_groups_backfill,
+            waggle_push_phase_ms,
+            waggle_request_delay_ms,
             http_api_options,
             mut network_config_options,
             slasher_options,
@@ -728,6 +738,10 @@ impl BeaconNodeOptions {
             track_liveness,
             blacklisted_blocks: blacklisted_blocks.into_iter().collect(),
             backfill_custody_groups: !no_custody_groups_backfill,
+            waggle_timing: WaggleTiming {
+                push_phase: Duration::from_millis(waggle_push_phase_ms),
+                request_delay: Duration::from_millis(waggle_request_delay_ms),
+            },
             custody_mode,
             builder_config,
         })

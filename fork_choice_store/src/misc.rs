@@ -455,6 +455,8 @@ impl BlockOrigin {
 pub enum AggregateAndProofOrigin<I> {
     Gossip(I),
     Api(OneshotSender<Result<ValidationOutcome>>),
+    /// Reassembled from chunks received over Waggle (EIP-8529).
+    Waggle(OneshotSender<Result<ValidationOutcome>>),
 }
 
 impl Serialize for AggregateAndProofOrigin<GossipId> {
@@ -471,7 +473,7 @@ impl<I> AggregateAndProofOrigin<I> {
     pub fn split(self) -> (Option<I>, Option<OneshotSender<Result<ValidationOutcome>>>) {
         match self {
             Self::Gossip(gossip_id) => (Some(gossip_id), None),
-            Self::Api(sender) => (None, Some(sender)),
+            Self::Api(sender) | Self::Waggle(sender) => (None, Some(sender)),
         }
     }
 
@@ -479,7 +481,7 @@ impl<I> AggregateAndProofOrigin<I> {
     pub fn gossip_id(self) -> Option<I> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id),
-            Self::Api(_) => None,
+            Self::Api(_) | Self::Waggle(_) => None,
         }
     }
 
@@ -487,21 +489,26 @@ impl<I> AggregateAndProofOrigin<I> {
     pub const fn gossip_id_ref(&self) -> Option<&I> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id),
-            Self::Api(_) => None,
+            Self::Api(_) | Self::Waggle(_) => None,
         }
+    }
+
+    #[must_use]
+    pub const fn is_from_network(&self) -> bool {
+        matches!(self, Self::Gossip(_) | Self::Waggle(_))
     }
 
     #[must_use]
     pub const fn verify_signatures(&self) -> bool {
         match self {
-            Self::Gossip(_) | Self::Api(_) => true,
+            Self::Gossip(_) | Self::Api(_) | Self::Waggle(_) => true,
         }
     }
 
     #[must_use]
     pub const fn send_to_validator(&self) -> bool {
         match self {
-            Self::Gossip(_) | Self::Api(_) => true,
+            Self::Gossip(_) | Self::Api(_) | Self::Waggle(_) => true,
         }
     }
 
@@ -511,6 +518,7 @@ impl<I> AggregateAndProofOrigin<I> {
         match self {
             Self::Gossip(_) => "Gossip",
             Self::Api(_) => "Api",
+            Self::Waggle(_) => "Waggle",
         }
     }
 }
