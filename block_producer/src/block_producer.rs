@@ -738,9 +738,47 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             execution_payload.value
         ));
 
+        // Columns are built from the builder's cell proofs and published as Grandine's own.
+        // Invalid proofs would make every peer reject them.
+        if let SignedBlindedBeaconBlock::Fulu(fulu_block) = block
+            && let Err(error) = self
+                .verify_builder_cell_proofs(
+                    &fulu_block.message.body.blob_kzg_commitments,
+                    &execution_payload,
+                )
+                .await
+        {
+            warn_with_peers!("builder returned blobs that do not match the block: {error:?}");
+            return None;
+        }
+
         Some(BlindedBlockPublication::Payload(Box::new(
             WithClientVersions::none(execution_payload),
         )))
+    }
+
+    async fn verify_builder_cell_proofs(
+        &self,
+        commitments: &[KzgCommitment],
+        execution_payload: &WithBlobsAndMev<ExecutionPayload<P>, P>,
+    ) -> Result<()> {
+        let blobs = execution_payload.blobs.clone().unwrap_or_default();
+
+        let proofs = execution_payload
+            .proofs
+            .clone()
+            .unwrap_or_else(KzgProofs::empty_fulu)
+            .into_iter()
+            .collect_vec();
+
+        eip_7594::verify_cell_proofs_of_blobs::<P>(
+            blobs.into_iter(),
+            &proofs,
+            commitments,
+            self.producer_context.controller.store_config().kzg_backend,
+            self.producer_context.dedicated_executor.clone_arc(),
+        )
+        .await
     }
 
     pub async fn cache_self_built_block_parent(

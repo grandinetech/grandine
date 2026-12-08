@@ -82,3 +82,43 @@ fn run_compute_columns_for_custody_group<P: Preset>(config: &Config, case: Case)
 
     assert_eq!(columns.collect::<Vec<_>>(), result);
 }
+
+// Cell proofs from a builder are checked against the block's commitments before publishing.
+#[test]
+fn verify_cell_proofs_of_blobs_rejects_proofs_for_other_commitments() {
+    use std::sync::Arc;
+
+    use dedicated_executor::DedicatedExecutor;
+    use kzg_utils::KzgBackend;
+    use typenum::Unsigned as _;
+    use types::deneb::primitives::{Blob, KzgCommitment, KzgProof};
+
+    use crate::verify_cell_proofs_of_blobs;
+
+    // The commitment and cell proofs of an all-zero blob are the point at infinity.
+    let mut point_at_infinity = [0; 48];
+    point_at_infinity[0] = 0xc0;
+
+    // The compressed generator of G1 is a valid commitment, but not to the all-zero blob.
+    let generator = hex_literal::hex!(
+        "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+    );
+
+    let proofs =
+        vec![KzgProof::from(point_at_infinity); <Minimal as Preset>::CellsPerExtBlob::USIZE];
+
+    let executor = Arc::new(DedicatedExecutor::new("test", 1, None, None));
+
+    let verify = |commitment: [u8; 48]| {
+        futures::executor::block_on(verify_cell_proofs_of_blobs::<Minimal>(
+            core::iter::once(Blob::<Minimal>::default()),
+            &proofs,
+            &[KzgCommitment::from(commitment)],
+            KzgBackend::Blst,
+            Arc::clone(&executor),
+        ))
+    };
+
+    verify(point_at_infinity).expect("proofs of the all-zero blob are valid");
+    verify(generator).expect_err("proofs do not match the commitment");
+}

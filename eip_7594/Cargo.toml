@@ -25,6 +25,9 @@ prometheus_metrics = { workspace = true }
 
 [dev-dependencies]
 duplicate = { workspace = true }
+hex-literal = { workspace = true }
 serde = { workspace = true }
 spec_test_utils = { workspace = true }
 test-generator = { workspace = true }
+# `dedicated_executor` relies on these features being enabled by its dependents.
+tokio = { workspace = true }

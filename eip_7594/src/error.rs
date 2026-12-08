@@ -26,6 +26,8 @@ pub enum Error {
         blob_count: usize,
         commitments_length: usize,
     },
+    #[error("cell proofs do not match the blobs and their commitments")]
+    InvalidCellProofs,
     #[error(
         "attempted to construct data column sidecars for pre-Fulu block: slot: {slot}, root: {root:?}"
     )]
