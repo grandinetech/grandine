@@ -219,6 +219,10 @@ pub struct Store<P: Preset, S: Storage<P>> {
     // Tracks which validators have produced a valid gossip aggregate and proof per target epoch,
     // implementing the spec rule:
     // [IGNORE] This is the first valid aggregate for this aggregator in this epoch.
+    // And
+    // Tracks which validators have had a valid payload attestation message accepted per slot,
+    // implementing the spec rule:
+    // [IGNORE] This is the first valid payload attestation from this validator index
     seen_gossip_attestations: Arc<Mutex<SeenGossipAttestations>>,
     block_timeliness: HashMap<H256, BlockTimeliness>,
     // `consensus-specs` doesn't explicitly state it, but `Store.checkpoint_states` is effectively a
