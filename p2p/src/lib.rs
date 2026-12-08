@@ -14,6 +14,8 @@ pub use crate::{
     subnet_service::SubnetService,
 };
 
+pub mod aggregate_dissemination;
+
 mod attestation_subnets;
 mod back_sync;
 mod beacon_committee_subscriptions;

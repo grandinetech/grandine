@@ -7085,7 +7085,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "arithmetic",
+ "async-channel",
  "bls",
+ "bytes",
  "cached",
  "data_dumper",
  "database",
@@ -7118,6 +7120,7 @@ dependencies = [
  "serde",
  "serde_utils",
  "serde_with",
+ "snap",
  "ssz",
  "std_ext",
  "strum",
@@ -7134,6 +7137,7 @@ dependencies = [
  "types",
  "validator_statistics",
  "wincode",
+ "xmss",
 ]
 
 [[package]]
