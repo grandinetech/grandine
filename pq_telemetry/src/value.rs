@@ -1,10 +1,12 @@
 use opentelemetry_proto::tonic::common::v1::{
     AnyValue, ArrayValue, KeyValue, KeyValueList, any_value,
 };
+use types::pq::containers::AggregateId;
 
 // JSON integers in the measurement schema stop at 2^53 - 1.
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 
+#[derive(Clone)]
 pub enum Value {
     String(String),
     Integer(i64),
@@ -88,6 +90,16 @@ pub fn message(topic: &str, message_id: &[u8]) -> Value {
 }
 
 /// The PQ aggregate message identity on gossipsub.
+pub fn waggle_message(topic: &str, aggregate_id: &AggregateId) -> Value {
+    Value::Map(vec![
+        ("topic", topic.into()),
+        ("transport", "waggle".into()),
+        ("slot", aggregate_id.slot.into()),
+        ("aggregator_index", aggregate_id.aggregator_index.into()),
+        ("woof_header_root", hex(aggregate_id.header_root).into()),
+    ])
+}
+
 pub fn aggregate_message(topic: &str, message_id: &[u8]) -> Value {
     Value::Map(vec![
         ("topic", topic.into()),

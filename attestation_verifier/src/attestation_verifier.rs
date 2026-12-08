@@ -142,8 +142,8 @@ impl<P: Preset, W: Wait> AttestationVerifier<P, W> {
                             aggregate_and_proof,
                             origin,
                         } => {
-                            if let Some(gossip_id) = origin.gossip_id_ref() {
-                                pq_telemetry::aggregate_queued(&gossip_id.message_id.0);
+                            if let Some(key) = origin.telemetry_key() {
+                                pq_telemetry::aggregate_queued(&key);
                             }
 
                             self.aggregates.push(AggregateWithOrigin {
@@ -339,8 +339,8 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
             .map(|aggregate_wo| {
                 let AggregateWithOrigin { aggregate, origin } = aggregate_wo;
 
-                if let Some(gossip_id) = origin.gossip_id_ref() {
-                    pq_telemetry::aggregate_validation_started(&gossip_id.message_id.0);
+                if let Some(key) = origin.telemetry_key() {
+                    pq_telemetry::aggregate_validation_started(&key);
                 }
 
                 snapshot.prevalidate_verifier_aggregate_and_proof(aggregate, origin)
@@ -440,9 +440,9 @@ impl<P: Preset, W: Wait> VerifyAggregateBatchTask<P, W> {
                     let verify_ns = pq_backend.take_verify_ns();
 
                     if verify_ns > 0
-                        && let Some(gossip_id) = origin.gossip_id_ref()
+                        && let Some(key) = origin.telemetry_key()
                     {
-                        pq_telemetry::aggregate_proof_verified(&gossip_id.message_id.0, verify_ns);
+                        pq_telemetry::aggregate_proof_verified(&key, verify_ns);
                     }
 
                     verification?;

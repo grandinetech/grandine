@@ -80,20 +80,28 @@ impl<P: Preset> AggregateProcessor<P> for ControllerAggregateProcessor<P> {
         let aggregate = SignedAggregateAndProof::Pq(Arc::unwrap_or_clone(aggregate));
 
         self.controller
-            .on_waggle_aggregate_and_proof(Arc::new(aggregate), sender);
+            .on_waggle_aggregate_and_proof(Arc::new(aggregate), id, sender);
 
         tokio::spawn(async move {
-            let outcome = match receiver.await {
-                Ok(Ok(ValidationOutcome::Accept)) => AggregateOutcome::Valid,
-                Ok(Ok(ValidationOutcome::Ignore(_))) => AggregateOutcome::Ignored,
+            let (outcome, verdict) = match receiver.await {
+                Ok(Ok(ValidationOutcome::Accept)) => {
+                    (AggregateOutcome::Valid, pq_telemetry::Verdict::Accept)
+                }
+                Ok(Ok(ValidationOutcome::Ignore(_))) => {
+                    (AggregateOutcome::Ignored, pq_telemetry::Verdict::Ignore)
+                }
                 Ok(Err(error)) => {
                     debug_with_peers!(
                         "aggregate {id:?} reassembled from chunks of {peer_id} rejected: {error:?}",
                     );
-                    AggregateOutcome::Invalid
+                    (AggregateOutcome::Invalid, pq_telemetry::Verdict::Reject)
                 }
                 Err(_) => return,
             };
+
+            if pq_telemetry::enabled() {
+                pq_telemetry::aggregate_verdict(&pq_telemetry::waggle_key(&id), verdict);
+            }
 
             outcome_tx.send(outcome).ok();
         });

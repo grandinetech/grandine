@@ -18,7 +18,7 @@ use bytes::Bytes;
 use eth2_libp2p::{
     PeerAction, PeerId,
     libp2p::swarm::ConnectionId,
-    types::ForkContext,
+    types::{ForkContext, WaggleTopic},
     waggle::handler::{ObjectPieces, PieceSender, TopicEvent},
 };
 use futures::{
@@ -29,6 +29,7 @@ use futures::{
 };
 use helper_functions::{misc, pq, proof_chunks};
 use logging::{debug_with_peers, warn_with_peers};
+use pq_telemetry::{PublishFailure, WaggleIncomplete, WaggleTracking};
 use rand::seq::SliceRandom as _;
 use ssz::{BitVector, ContiguousList, SszHash as _, SszReadDefault as _, SszWrite as _};
 use std_ext::ArcExt as _;
@@ -181,6 +182,7 @@ impl<P: Preset> NewAggregate<P> {
 /// unsubscribes from the topic.
 pub struct AggregateDisseminationService<P: Preset, R: AggregateProcessor<P>, C: Clock> {
     fork_digest: ForkDigest,
+    topic: String,
     fork_context: Arc<ForkContext>,
     config: Arc<Config>,
     timing: Timing,
@@ -285,6 +287,7 @@ fn peer_on_connection(
 struct Aggregate<P: Preset> {
     id: AggregateId,
     object_id: Bytes,
+    tracking: Option<WaggleTracking>,
     header: Header<P>,
     chunks: Vec<Chunk>,
     tracked_since: Instant,
@@ -441,6 +444,7 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
     ) -> Self {
         Self {
             fork_digest,
+            topic: WaggleTopic { fork_digest }.to_string(),
             fork_context,
             config,
             timing,
@@ -538,8 +542,38 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
                 }
             }
             ServiceMessage::Publish(new_aggregate) => {
-                if let Err(error) = self.publish(new_aggregate) {
+                let telemetry = pq_telemetry::enabled()
+                    .then(pq_telemetry::now)
+                    .flatten()
+                    .map(|invoked| {
+                        let proof_bytes = new_aggregate
+                            .chunks
+                            .iter()
+                            .map(|chunk| chunk.chunk.as_bytes().len())
+                            .sum::<usize>();
+
+                        (
+                            invoked,
+                            new_aggregate.signed_header.clone_arc(),
+                            proof_bytes,
+                        )
+                    });
+
+                let result = self.publish(new_aggregate);
+
+                if let Err(error) = &result {
                     warn_with_peers!("unable to publish aggregate over Waggle: {error:?}");
+                }
+
+                if let Some((invoked, signed_header, proof_bytes)) = telemetry {
+                    pq_telemetry::waggle_aggregate_published(
+                        &self.topic,
+                        &aggregate_id(&signed_header.message),
+                        &signed_header.message,
+                        proof_bytes,
+                        invoked,
+                        result.map_err(|_| PublishFailure::Other),
+                    );
                 }
             }
         }
@@ -553,10 +587,10 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
 
         let id = aggregate_id(&signed_header.message);
 
-        if !self.is_tracked_slot(id.slot) || !self.is_topic_of(id.slot) {
-            debug_with_peers!("not publishing aggregate outside its tracking window: {id:?}");
-            return Ok(());
-        }
+        ensure!(
+            self.is_tracked_slot(id.slot) && self.is_topic_of(id.slot),
+            "aggregate is outside its tracking window: {id:?}",
+        );
 
         ensure!(
             chunks.len() == TOTAL_PROOF_CHUNKS
@@ -1009,8 +1043,10 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
         aggregator.held = Some(id.header_root);
 
         for header_root in core::mem::take(&mut aggregator.announced) {
-            if header_root != id.header_root {
-                self.aggregates.remove(&AggregateId { header_root, ..id });
+            if header_root != id.header_root
+                && let Some(aggregate) = self.aggregates.remove(&AggregateId { header_root, ..id })
+            {
+                aggregate.end_tracking(&self.topic, WaggleIncomplete::Cancelled);
             }
         }
     }
@@ -1072,6 +1108,16 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
                         "chunks of aggregate {id:?} do not form its proof: {error:?}"
                     );
                     aggregate.invalid = true;
+
+                    if let Some(tracking) = &aggregate.tracking {
+                        pq_telemetry::waggle_receive_incomplete(
+                            &self.topic,
+                            &id,
+                            tracking,
+                            WaggleIncomplete::AssemblyError,
+                        );
+                    }
+
                     return;
                 }
             };
@@ -1086,6 +1132,15 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
             },
             signature,
         };
+
+        if let Some(tracking) = &aggregate.tracking {
+            pq_telemetry::waggle_aggregate_received(
+                &self.topic,
+                &id,
+                tracking,
+                &signed_aggregate_and_proof,
+            );
+        }
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
 
@@ -1248,7 +1303,17 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
                 .is_some_and(|tracked_slots| tracked_slots.contains(slot))
         };
 
-        self.aggregates.retain(|id, _| is_tracked(&id.slot));
+        let topic = &self.topic;
+
+        self.aggregates.retain(|id, aggregate| {
+            let keep = is_tracked(&id.slot);
+
+            if !keep {
+                aggregate.end_tracking(topic, WaggleIncomplete::Expired);
+            }
+
+            keep
+        });
         self.aggregators.retain(|(slot, _), _| is_tracked(slot));
 
         self.peers.retain(|_, peer| peer.keep());
@@ -1332,10 +1397,20 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
 }
 
 impl<P: Preset> Aggregate<P> {
+    /// Records that tracking ended before the aggregate was complete.
+    fn end_tracking(&self, topic: &str, incomplete: WaggleIncomplete) {
+        if !self.complete
+            && let Some(tracking) = &self.tracking
+        {
+            pq_telemetry::waggle_receive_incomplete(topic, &self.id, tracking, incomplete);
+        }
+    }
+
     fn new(id: AggregateId) -> Self {
         Self {
             id,
             object_id: Bytes::from(id.to_ssz().unwrap_or_default()),
+            tracking: WaggleTracking::new(),
             header: Header::Unknown,
             chunks: vec![Chunk::unknown(); TOTAL_PROOF_CHUNKS],
             tracked_since: Instant::now(),
@@ -1435,6 +1510,10 @@ impl<P: Preset> Aggregate<P> {
         self.first_chunk_at.get_or_insert_with(Instant::now);
 
         let completes = !self.complete && self.chunks.iter().all(Chunk::is_valid);
+
+        if completes && let Some(tracking) = &mut self.tracking {
+            tracking.reconstruction_ready();
+        }
 
         self.push_chunks(vec![index], peers, timing);
         self.announcement_pending = true;

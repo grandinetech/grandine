@@ -2,7 +2,7 @@ use core::{
     fmt::{Debug as FmtDebug, Formatter, Result as FmtResult},
     num::NonZeroUsize,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use anyhow::{Error as AnyhowError, Result, bail};
 use derivative::Derivative;
@@ -39,6 +39,7 @@ use types::{
         containers::{AttestationData, Checkpoint},
         primitives::{ExecutionBlockHash, Gwei, H256, Slot, SubnetId, ValidatorIndex},
     },
+    pq::containers::AggregateId,
     preset::Preset,
     traits::{self, SignedBeaconBlock as _, SszValidatorList},
 };
@@ -456,7 +457,21 @@ pub enum AggregateAndProofOrigin<I> {
     Gossip(I),
     Api(OneshotSender<Result<ValidationOutcome>>),
     /// Reassembled from chunks received over Waggle (EIP-8529).
-    Waggle(OneshotSender<Result<ValidationOutcome>>),
+    Waggle(AggregateId, OneshotSender<Result<ValidationOutcome>>),
+}
+
+impl AggregateAndProofOrigin<GossipId> {
+    /// The key of this attempt in PQ telemetry.
+    #[must_use]
+    pub fn telemetry_key(&self) -> Option<Cow<'_, [u8]>> {
+        match self {
+            Self::Gossip(gossip_id) => Some(Cow::Borrowed(&gossip_id.message_id.0)),
+            Self::Api(_) => None,
+            Self::Waggle(aggregate_id, _) => {
+                pq_telemetry::enabled().then(|| Cow::Owned(pq_telemetry::waggle_key(aggregate_id)))
+            }
+        }
+    }
 }
 
 impl Serialize for AggregateAndProofOrigin<GossipId> {
@@ -473,7 +488,7 @@ impl<I> AggregateAndProofOrigin<I> {
     pub fn split(self) -> (Option<I>, Option<OneshotSender<Result<ValidationOutcome>>>) {
         match self {
             Self::Gossip(gossip_id) => (Some(gossip_id), None),
-            Self::Api(sender) | Self::Waggle(sender) => (None, Some(sender)),
+            Self::Api(sender) | Self::Waggle(_, sender) => (None, Some(sender)),
         }
     }
 
@@ -481,7 +496,7 @@ impl<I> AggregateAndProofOrigin<I> {
     pub fn gossip_id(self) -> Option<I> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id),
-            Self::Api(_) | Self::Waggle(_) => None,
+            Self::Api(_) | Self::Waggle(..) => None,
         }
     }
 
@@ -489,26 +504,26 @@ impl<I> AggregateAndProofOrigin<I> {
     pub const fn gossip_id_ref(&self) -> Option<&I> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id),
-            Self::Api(_) | Self::Waggle(_) => None,
+            Self::Api(_) | Self::Waggle(..) => None,
         }
     }
 
     #[must_use]
     pub const fn is_from_network(&self) -> bool {
-        matches!(self, Self::Gossip(_) | Self::Waggle(_))
+        matches!(self, Self::Gossip(_) | Self::Waggle(..))
     }
 
     #[must_use]
     pub const fn verify_signatures(&self) -> bool {
         match self {
-            Self::Gossip(_) | Self::Api(_) | Self::Waggle(_) => true,
+            Self::Gossip(_) | Self::Api(_) | Self::Waggle(..) => true,
         }
     }
 
     #[must_use]
     pub const fn send_to_validator(&self) -> bool {
         match self {
-            Self::Gossip(_) | Self::Api(_) | Self::Waggle(_) => true,
+            Self::Gossip(_) | Self::Api(_) | Self::Waggle(..) => true,
         }
     }
 
@@ -518,7 +533,7 @@ impl<I> AggregateAndProofOrigin<I> {
         match self {
             Self::Gossip(_) => "Gossip",
             Self::Api(_) => "Api",
-            Self::Waggle(_) => "Waggle",
+            Self::Waggle(..) => "Waggle",
         }
     }
 }

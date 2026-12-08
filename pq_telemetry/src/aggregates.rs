@@ -1,6 +1,8 @@
-//! `pq.aggregate_received`, `pq.aggregate_processed` and `pq.aggregate_publication`.
+//! `pq.aggregate_received`, `pq.aggregate_receive_incomplete`, `pq.aggregate_processed` and
+//! `pq.aggregate_publication`.
 //!
-//! An attempt is keyed by gossip message ID from receipt to verdict. The pool sees only the
+//! An attempt is keyed by gossip message ID, or by SSZ `AggregateId` over Waggle, from receipt to
+//! verdict. The pool sees only the
 //! attestation, so its result is joined back by data root and aggregation bits. Aggregators can
 //! publish identical aggregates, so attempts with the same content take pool results in order.
 
@@ -9,14 +11,14 @@ use std::collections::{HashMap, VecDeque};
 
 use ssz::{BYTES_PER_LENGTH_OFFSET, H256, SszHash as _, SszWrite as _};
 use types::{
-    pq::containers::{Attestation, SignedAggregateAndProof},
+    pq::containers::{AggregateHeader, AggregateId, Attestation, SignedAggregateAndProof},
     preset::Preset,
 };
 use xmss::SIGNATURE_SIZE;
 
 use crate::{
     Point, Telemetry, duties,
-    value::{Value, aggregate_message, hex},
+    value::{Value, aggregate_message, hex, waggle_message},
 };
 
 const OFFSET: usize = BYTES_PER_LENGTH_OFFSET.get();
@@ -25,6 +27,7 @@ const MAX_ATTEMPT_AGE: Duration = Duration::from_secs(120);
 const MAX_EXPORTED_BITS: usize = 2048;
 const PROCESSED: &str = "pq.aggregate_processed";
 const PUBLICATION: &str = "pq.aggregate_publication";
+const RECEIVED: &str = "pq.aggregate_received";
 
 #[derive(Clone, Copy)]
 pub enum Verdict {
@@ -59,7 +62,7 @@ pub struct State {
 
 struct Attempt {
     id: String,
-    topic: String,
+    message: Value,
     received_mono_ns: u128,
     metadata: Metadata,
     queued: Option<Point>,
@@ -179,15 +182,63 @@ pub fn aggregate_received<P: Preset>(
         return;
     };
 
+    receive(
+        telemetry,
+        message_id,
+        aggregate_message(topic, message_id),
+        Metadata::new(aggregate_and_proof),
+        vec![],
+    );
+}
+
+/// An aggregate reassembled from its Waggle pieces, before validation.
+pub fn waggle_aggregate_received<P: Preset>(
+    topic: &str,
+    aggregate_id: &AggregateId,
+    tracking: &WaggleTracking,
+    aggregate_and_proof: &SignedAggregateAndProof<P>,
+) {
+    let Some(telemetry) = crate::pq() else {
+        return;
+    };
+
+    let metadata = Metadata {
+        proof_bytes: aggregate_and_proof.message.proof.as_bytes().len(),
+        ..Metadata::from_attestation(&aggregate_and_proof.message.aggregate)
+    };
+
+    receive(
+        telemetry,
+        &waggle_key(aggregate_id),
+        waggle_message(topic, aggregate_id),
+        metadata,
+        vec![
+            ("tracking", telemetry.reference(&tracking.id)),
+            (
+                "reconstruction_ready",
+                telemetry.point_or(tracking.ready, "not_exposed"),
+            ),
+        ],
+    );
+}
+
+fn receive(
+    telemetry: &Telemetry,
+    message_id: &[u8],
+    message: Value,
+    metadata: Metadata,
+    extra: Vec<(&'static str, Value)>,
+) {
     let received = telemetry.now();
-    let metadata = Metadata::new(aggregate_and_proof);
     let id = telemetry.new_id("aggregate");
 
-    let data = vec![
-        ("message", aggregate_message(topic, message_id)),
+    let mut data = vec![
+        ("message", message.clone()),
         ("attempt", telemetry.reference(&id)),
         ("received", telemetry.point(received)),
     ];
+
+    data.extend(extra);
 
     let evicted = {
         let mut state = telemetry.aggregates();
@@ -205,7 +256,7 @@ pub fn aggregate_received<P: Preset>(
             message_id.to_vec(),
             Attempt {
                 id,
-                topic: topic.to_owned(),
+                message,
                 received_mono_ns: received.mono_ns,
                 metadata,
                 queued: None,
@@ -229,7 +280,93 @@ pub fn aggregate_received<P: Preset>(
             .inc_by(evicted);
     }
 
-    telemetry.emit("pq.aggregate_received", received, data, None);
+    telemetry.emit(RECEIVED, received, data, None);
+}
+
+/// The key of a Waggle aggregate's processing attempt.
+#[must_use]
+pub fn waggle_key(aggregate_id: &AggregateId) -> Vec<u8> {
+    aggregate_id.to_ssz().unwrap_or_default()
+}
+
+/// One native Waggle tracker lifetime of an aggregate.
+pub struct WaggleTracking {
+    id: String,
+    ready: Option<Point>,
+}
+
+impl WaggleTracking {
+    /// `None` when PQ events are disabled.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        let telemetry = crate::pq()?;
+
+        Some(Self {
+            id: telemetry.new_id("waggle-tracking"),
+            ready: None,
+        })
+    }
+
+    /// The validated header and every validated chunk are first held.
+    pub fn reconstruction_ready(&mut self) {
+        if self.ready.is_none() {
+            self.ready = crate::now();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum WaggleIncomplete {
+    /// The chunks do not form the proof.
+    AssemblyError,
+    /// The tracking window ended.
+    Expired,
+    /// Another aggregate of the same slot and aggregator was held.
+    Cancelled,
+}
+
+pub fn waggle_receive_incomplete(
+    topic: &str,
+    aggregate_id: &AggregateId,
+    tracking: &WaggleTracking,
+    incomplete: WaggleIncomplete,
+) {
+    let Some(telemetry) = crate::pq() else {
+        return;
+    };
+
+    let terminal = telemetry.now();
+
+    let (outcome, reason) = match incomplete {
+        WaggleIncomplete::AssemblyError => ("failed", "assembly_error"),
+        WaggleIncomplete::Expired => ("expired", "timeout"),
+        WaggleIncomplete::Cancelled => ("cancelled", "cancelled"),
+    };
+
+    // Assembly is only attempted once ready. Other endings before readiness are known.
+    let reconstruction_ready = match (tracking.ready, incomplete) {
+        (Some(ready), _) => telemetry.point(ready),
+        (None, WaggleIncomplete::AssemblyError) => Value::missing("not_exposed"),
+        (None, _) => Value::missing("not_reached"),
+    };
+
+    let data = vec![
+        ("message", waggle_message(topic, aggregate_id)),
+        ("tracking", telemetry.reference(&tracking.id)),
+        ("terminal", telemetry.point(terminal)),
+        ("outcome", outcome.into()),
+        ("reason", reason.into()),
+        ("reconstruction_ready", reconstruction_ready),
+    ];
+
+    let error_type = (outcome == "failed").then_some(reason);
+
+    telemetry.emit(
+        "pq.aggregate_receive_incomplete",
+        terminal,
+        data,
+        error_type,
+    );
 }
 
 pub fn aggregate_queued(message_id: &[u8]) {
@@ -335,7 +472,7 @@ fn update_with(
     };
 
     if let Some(attempt) = complete {
-        emit_processed(telemetry, message_id, attempt);
+        emit_processed(telemetry, attempt);
     }
 }
 
@@ -397,10 +534,10 @@ impl State {
     }
 }
 
-fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
+fn emit_processed(telemetry: &Telemetry, attempt: Attempt) {
     let Attempt {
         id,
-        topic,
+        message,
         metadata,
         queued,
         started,
@@ -455,7 +592,7 @@ fn emit_processed(telemetry: &Telemetry, message_id: &[u8], attempt: Attempt) {
     let closed_at = telemetry.now();
 
     let mut data = vec![
-        ("message", aggregate_message(&topic, message_id)),
+        ("message", message),
         ("attempt", telemetry.reference(&id)),
         ("receipt_attempt", telemetry.reference(&id)),
         ("vote", metadata.vote()),
@@ -499,27 +636,69 @@ pub fn aggregate_published<P: Preset>(
         return;
     };
 
+    let message = match result {
+        Ok(message_id) => aggregate_message(topic, message_id),
+        Err(_) => Value::Map(vec![
+            ("topic", topic.into()),
+            ("transport", "gossipsub".into()),
+            ("missing", "not_created".into()),
+        ]),
+    };
+
+    publication(
+        telemetry,
+        message,
+        Metadata::new(aggregate_and_proof),
+        aggregate_and_proof.message.aggregator_index,
+        invoked,
+        result.map(|_| ()),
+    );
+}
+
+/// Records one Waggle publication, from handoff to the dissemination service to origin admission.
+pub fn waggle_aggregate_published<P: Preset>(
+    topic: &str,
+    aggregate_id: &AggregateId,
+    header: &AggregateHeader<P>,
+    proof_bytes: usize,
+    invoked: Point,
+    result: Result<(), PublishFailure>,
+) {
+    let Some(telemetry) = crate::pq() else {
+        return;
+    };
+
+    let metadata = Metadata {
+        proof_bytes,
+        ..Metadata::from_attestation(&header.aggregate)
+    };
+
+    publication(
+        telemetry,
+        waggle_message(topic, aggregate_id),
+        metadata,
+        header.aggregator_index,
+        invoked,
+        result,
+    );
+}
+
+fn publication(
+    telemetry: &Telemetry,
+    message: Value,
+    metadata: Metadata,
+    aggregator_index: u64,
+    invoked: Point,
+    result: Result<(), PublishFailure>,
+) {
     let returned = telemetry.now();
-    let metadata = Metadata::new(aggregate_and_proof);
 
-    let (message, outcome, reason) = match result {
-        Ok(message_id) => (aggregate_message(topic, message_id), "accepted", "none"),
-        Err(failure) => {
-            let reason = match failure {
-                PublishFailure::Duplicate => "duplicate_suppressed",
-                PublishFailure::NoPeers => "no_peers",
-                PublishFailure::QueueFull => "queue_full",
-                PublishFailure::Other => "other",
-            };
-
-            let message = Value::Map(vec![
-                ("topic", topic.into()),
-                ("transport", "gossipsub".into()),
-                ("missing", "not_created".into()),
-            ]);
-
-            (message, "failed", reason)
-        }
+    let (outcome, reason) = match result {
+        Ok(()) => ("accepted", "none"),
+        Err(PublishFailure::Duplicate) => ("failed", "duplicate_suppressed"),
+        Err(PublishFailure::NoPeers) => ("failed", "no_peers"),
+        Err(PublishFailure::QueueFull) => ("failed", "queue_full"),
+        Err(PublishFailure::Other) => ("failed", "other"),
     };
 
     let publication = telemetry.new_id("publication");
@@ -527,11 +706,7 @@ pub fn aggregate_published<P: Preset>(
     let duty = metadata.committee_index.and_then(|committee_index| {
         duties::committee_duty_published(
             telemetry,
-            (
-                metadata.slot,
-                committee_index,
-                aggregate_and_proof.message.aggregator_index,
-            ),
+            (metadata.slot, committee_index, aggregator_index),
             &publication,
             invoked,
             if outcome == "accepted" {
@@ -624,7 +799,7 @@ mod tests {
     fn identical_aggregates_take_pool_results_in_order() {
         let attempt = || Attempt {
             id: String::new(),
-            topic: String::new(),
+            message: Value::Array(vec![]),
             received_mono_ns: 0,
             metadata: Metadata::from_attestation(&Attestation::<Minimal>::default()),
             queued: None,

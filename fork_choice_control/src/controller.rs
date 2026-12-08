@@ -52,6 +52,7 @@ use types::{
         containers::Checkpoint,
         primitives::{ExecutionBlockHash, H256, Slot, SubnetId},
     },
+    pq::containers::AggregateId,
     preset::Preset,
     traits::{BeaconState as _, SignedBeaconBlock as _},
 };
@@ -545,12 +546,13 @@ where
     pub fn on_waggle_aggregate_and_proof(
         &self,
         aggregate_and_proof: Arc<SignedAggregateAndProof<P>>,
+        aggregate_id: AggregateId,
         sender: OneshotSender<Result<ValidationOutcome>>,
     ) {
         AttestationVerifierMessage::AggregateAndProof {
             wait_group: self.owned_wait_group(),
             aggregate_and_proof,
-            origin: AggregateAndProofOrigin::Waggle(sender),
+            origin: AggregateAndProofOrigin::Waggle(aggregate_id, sender),
         }
         .send(&self.attestation_verifier_tx);
     }

@@ -962,6 +962,10 @@ fn shared_config(
         genesis_time: genesis.genesis_time,
         slot_duration: config.chain_config.slot_duration_ms,
         client_commit: grandine_version::APPLICATION_COMMIT,
+        waggle_policy: config.beacon_node_config().map(|node| {
+            let timing = node.waggle_timing;
+            (timing.push_phase, timing.request_delay)
+        }),
     });
 
     let metrics_config = config.metrics_config.clone();

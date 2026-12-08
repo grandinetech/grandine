@@ -25,9 +25,11 @@ use crate::{
 };
 
 pub use crate::aggregates::{
-    AggregateKey, PoolOutcome, PublishFailure, Verdict, aggregate_key, aggregate_pool_result,
-    aggregate_proof_verified, aggregate_published, aggregate_queued, aggregate_received,
-    aggregate_sent_to_pool, aggregate_validation_started, aggregate_verdict,
+    AggregateKey, PoolOutcome, PublishFailure, Verdict, WaggleIncomplete, WaggleTracking,
+    aggregate_key, aggregate_pool_result, aggregate_proof_verified, aggregate_published,
+    aggregate_queued, aggregate_received, aggregate_sent_to_pool, aggregate_validation_started,
+    aggregate_verdict, waggle_aggregate_published, waggle_aggregate_received, waggle_key,
+    waggle_receive_incomplete,
 };
 pub use crate::{
     cl::{
@@ -191,6 +193,8 @@ pub struct Context {
     pub genesis_time: u64,
     pub slot_duration: Duration,
     pub client_commit: &'static str,
+    /// `PUSH_PHASE` and `REQUEST_DELAY` of Waggle aggregate dissemination, if a beacon node runs.
+    pub waggle_policy: Option<(Duration, Duration)>,
 }
 
 pub fn emit_context(context: Context) {
@@ -204,6 +208,7 @@ pub fn emit_context(context: Context) {
         genesis_time,
         slot_duration,
         client_commit,
+        waggle_policy,
     } = context;
 
     let genesis_ns = u128::from(genesis_time).saturating_mul(1_000_000_000);
@@ -236,7 +241,7 @@ pub fn emit_context(context: Context) {
         ("hardware_ref", format!("deployment/{node_id}").into()),
         ("metrics_node_ref", node_id.into()),
         ("schedule_ref", "grandine/pq-duty-schedule".into()),
-        ("aggregate_transports", aggregate_transports()),
+        ("aggregate_transports", aggregate_transports(waggle_policy)),
         ("instrumentation_revision", INSTRUMENTATION_REVISION.into()),
         ("hooks", hooks()),
         (
@@ -254,16 +259,28 @@ pub fn emit_context(context: Context) {
     telemetry.emit("pq.context", timestamp, data, None);
 }
 
-fn aggregate_transports() -> Value {
-    let gossipsub = Value::Map(vec![
-        ("identity_rule", GOSSIP_ID_RULE.into()),
+/// PQ aggregates are disseminated over Waggle only (EIP-8529). A process without a beacon node
+/// observes no aggregate transport.
+fn aggregate_transports(waggle_policy: Option<(Duration, Duration)>) -> Value {
+    let Some((push_phase, request_delay)) = waggle_policy else {
+        return Value::Map(vec![]);
+    };
+
+    let milliseconds = |duration: Duration| -> Value {
+        u32::try_from(duration.as_millis())
+            .map_or_else(|_| Value::missing("not_exposed"), |ms| u64::from(ms).into())
+    };
+
+    let waggle = Value::Map(vec![
+        ("identity_rule", "woof-aggregate-id-v1".into()),
         (
             "receipt",
             Value::Map(vec![
                 (
                     "code_location",
-                    "p2p::network::Network::handle_pubsub_message, after gossipsub decompression, \
-                     deduplication and SSZ decoding in eth2_libp2p"
+                    "p2p::aggregate_dissemination::AggregateDisseminationService::\
+                     process_complete, once the proof is rebuilt from all 64 chunks and before \
+                     the aggregate is handed to the controller for validation"
                         .into(),
                 ),
                 ("decompression", "before".into()),
@@ -273,10 +290,12 @@ fn aggregate_transports() -> Value {
         (
             "incomplete_receive",
             Value::Map(vec![
-                ("coverage", "not_applicable".into()),
+                ("coverage", "observed".into()),
                 (
                     "code_location",
-                    "Not applicable: gossipsub delivers whole messages, with no partial tracking."
+                    "p2p::aggregate_dissemination: chunks that do not form the proof \
+                     (process_complete), the end of the tracking window (clean_up) and a held \
+                     header of another aggregate of the slot and aggregator (hold_header)"
                         .into(),
                 ),
             ]),
@@ -286,24 +305,55 @@ fn aggregate_transports() -> Value {
             Value::Map(vec![
                 (
                     "code_location",
-                    "eth2_libp2p::Network::publish_with_digest, around Gossipsub::publish. \
-                     Invocation only: no handoff point is captured. Gossipsub returns the message \
-                     ID only on success, so a failed publication carries message not_created, and \
-                     a duplicate (PublishError::Duplicate) gets no record."
+                    "p2p::aggregate_dissemination::AggregateDisseminationService::publish: \
+                     invoked on entry, the result once the aggregate is held and its chunks \
+                     are queued to peers"
                         .into(),
                 ),
-                ("acceptance", "peer_queue".into()),
+                ("acceptance", "origin_admission".into()),
                 (
                     "origin_dispatch",
-                    "Not exposed: Gossipsub::publish queues to peers internally without reporting \
-                     per-peer queue acceptance."
+                    "Not exposed: per-peer queue acceptance of the first piece is not captured."
                         .into(),
                 ),
             ]),
         ),
+        (
+            "reconstruction",
+            Value::Map(vec![
+                ("coverage", "observed".into()),
+                (
+                    "code_location",
+                    "p2p::aggregate_dissemination::Aggregate::on_chunk_valid, when the last \
+                     missing chunk is stored, before it is pushed or announced"
+                        .into(),
+                ),
+                (
+                    "condition",
+                    "All 64 chunks hold, each verified against the proof chunks root of the \
+                     validated signed header."
+                        .into(),
+                ),
+            ]),
+        ),
+        (
+            "piece_progress",
+            Value::Map(vec![
+                ("coverage", "disabled".into()),
+                ("code_location", "Not instrumented.".into()),
+                ("sampling_policy", "No tracker is sampled.".into()),
+            ]),
+        ),
+        (
+            "dissemination_policy",
+            Value::Map(vec![
+                ("push_phase_ms", milliseconds(push_phase)),
+                ("request_delay_ms", milliseconds(request_delay)),
+            ]),
+        ),
     ]);
 
-    Value::Map(vec![("gossipsub", gossipsub)])
+    Value::Map(vec![("waggle", waggle)])
 }
 
 fn hooks() -> Value {
@@ -317,8 +367,8 @@ fn hooks() -> Value {
         ),
         (
             "validation_finish",
-            "p2p::network::Network::report_outcome, when the fork choice verdict reaches the \
-             network service"
+            "p2p::aggregate_processor::ControllerAggregateProcessor::process_aggregate, when \
+             the fork choice verdict reaches the network service"
                 .into(),
         ),
         (
