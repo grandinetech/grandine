@@ -177,6 +177,8 @@ pub enum Error<P: Preset> {
     DelayedUntilBlockQueueFull,
     #[error("delayed objects until parent queue is full")]
     DelayedUntilParentQueueFull,
+    #[error("delayed objects until state queue is full")]
+    DelayedUntilStateQueueFull,
     #[error("bid's block hash equals its parent block hash: {payload_bid:?}")]
     ExecutionPayloadBidBlockHashEqualsParent {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,

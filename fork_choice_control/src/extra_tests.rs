@@ -4713,14 +4713,14 @@ fn fulu_data_column_sidecar_at_slot(slot: Slot) -> DataColumnSidecar<Minimal> {
 
 // Sidecars for a block whose parent state is not cached wait for that state.
 // They are queued before their signatures are checked, so anyone can send them.
-// Every fake block root used to add an entry that was never freed.
+// The queue is capped. The next sidecar is refused with `DataColumnQueueFull`.
 #[tokio::test(flavor = "multi_thread")]
 async fn data_column_sidecars_delayed_until_state_are_capped() {
     let mut context = Context::fulu_minimal();
 
     context.on_slot(1);
 
-    let sidecar_for_unknown_parent = |proposer_index| {
+    let sidecar_for_unknown_parent = |slot, proposer_index| {
         let mut sidecar = FuluDataColumnSidecar::<Minimal> {
             column: ContiguousList::try_from(vec![Box::default()])
                 .expect("one cell is within the limit"),
@@ -4731,7 +4731,7 @@ async fn data_column_sidecars_delayed_until_state_are_capped() {
             ..Default::default()
         };
 
-        sidecar.signed_block_header.message.slot = 1;
+        sidecar.signed_block_header.message.slot = slot;
         sidecar.signed_block_header.message.proposer_index = proposer_index;
         sidecar.signed_block_header.message.parent_root = H256::repeat_byte(1);
 
@@ -4743,7 +4743,7 @@ async fn data_column_sidecars_delayed_until_state_are_capped() {
     for proposer_index in 0..limit.try_into().expect("limit fits in u64") {
         assert!(matches!(
             context
-                .on_data_column_sidecar(sidecar_for_unknown_parent(proposer_index))
+                .on_data_column_sidecar(sidecar_for_unknown_parent(1, proposer_index))
                 .await,
             Some(P2pMessage::BlockNeeded(..)),
         ));
@@ -4751,13 +4751,28 @@ async fn data_column_sidecars_delayed_until_state_are_capped() {
 
     assert!(matches!(
         context
-            .on_data_column_sidecar(sidecar_for_unknown_parent(u64::MAX))
+            .on_data_column_sidecar(sidecar_for_unknown_parent(1, u64::MAX))
             .await,
         Some(P2pMessage::IgnoreWithReason(
             Some(_),
             MutatorIgnoreReason::DataColumnQueueFull { .. },
         )),
     ));
+
+    // A newer sidecar evicts an older one instead of being refused.
+    context.on_slot(2);
+
+    assert!(matches!(
+        context
+            .on_data_column_sidecar(sidecar_for_unknown_parent(2, u64::MAX))
+            .await,
+        Some(P2pMessage::IgnoreWithReason(
+            Some(_),
+            MutatorIgnoreReason::DataColumnQueueFull { data_column_identifier },
+        )) if data_column_identifier.block_root != H256::zero(),
+    ));
+
+    context.assert_block_needed_for_any_root();
 }
 
 // Sync records a requested column before fork choice sees it.
