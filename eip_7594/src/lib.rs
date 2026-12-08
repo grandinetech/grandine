@@ -481,6 +481,61 @@ pub async fn try_convert_to_cells_and_kzg_proofs<P: Preset>(
         .collect::<Result<Vec<_>>>()
 }
 
+// Columns built from these would be rejected by every peer, and the block would not be available.
+// Use this for cell proofs from an untrusted source, such as a builder.
+pub async fn verify_cell_proofs_of_blobs<P: Preset>(
+    blobs: impl ExactSizeIterator<Item = Blob<P>>,
+    cell_proofs: &[KzgProof],
+    commitments: &[KzgCommitment],
+    backend: KzgBackend,
+    dedicated_executor: Arc<DedicatedExecutor>,
+) -> Result<()> {
+    ensure!(
+        blobs.len() == commitments.len(),
+        Error::BlobCommitmentsLengthMismatch {
+            blob_count: blobs.len(),
+            commitments_length: commitments.len(),
+        },
+    );
+
+    let cells_and_kzg_proofs = try_convert_to_cells_and_kzg_proofs::<P>(
+        blobs,
+        cell_proofs,
+        backend,
+        Arc::clone(&dedicated_executor),
+    )
+    .await?;
+
+    let commitments = commitments.to_vec();
+
+    let valid = dedicated_executor
+        .spawn(async move {
+            let cells_per_blob = P::CellsPerExtBlob::USIZE;
+
+            verify_cell_kzg_proof_batch::<P>(
+                commitments
+                    .iter()
+                    .flat_map(|commitment| core::iter::repeat_n(commitment, cells_per_blob)),
+                cells_and_kzg_proofs
+                    .iter()
+                    .flat_map(|_| 0..P::CellsPerExtBlob::U64),
+                cells_and_kzg_proofs
+                    .iter()
+                    .flat_map(|(cells, _)| cells.iter()),
+                cells_and_kzg_proofs
+                    .iter()
+                    .flat_map(|(_, proofs)| proofs.iter()),
+                backend,
+            )
+        })
+        .await
+        .map_err(|error| anyhow!(error))??;
+
+    ensure!(valid, Error::InvalidCellProofs);
+
+    Ok(())
+}
+
 pub async fn construct_data_column_sidecars_from_blobs<P: Preset>(
     block_or_sidecar: BlockOrDataColumnSidecar<P>,
     received_blobs: impl ExactSizeIterator<Item = Blob<P>>,
