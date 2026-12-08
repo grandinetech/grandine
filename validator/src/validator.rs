@@ -93,10 +93,12 @@ use types::{
         consts::GENESIS_SLOT,
         containers::{
             AggregateAndProof as Phase0AggregateAndProof, Attestation as Phase0Attestation,
-            SignedAggregateAndProof as Phase0SignedAggregateAndProof, SignedVoluntaryExit,
+            AttestationData, SignedAggregateAndProof as Phase0SignedAggregateAndProof,
+            SignedVoluntaryExit,
         },
         primitives::{
-            Epoch, ExecutionAddress, ExecutionBlockHash, H256, Slot, Uint256, ValidatorIndex,
+            CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, H256, Slot, Uint256,
+            ValidatorIndex,
         },
     },
     preset::Preset,
@@ -1803,6 +1805,19 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             warn_with_peers!("failed to update beacon committee subscriptions: {error:?}");
         }
 
+        if slot_head.phase() >= Phase::Pq {
+            if let Err(error) = self
+                .attest_pq_and_start_aggregating(beacon_nodes, &own_members)
+                .await
+            {
+                warn_with_peers!("failed to sign PQ attestations: {error:?}");
+            }
+
+            prometheus_metrics::stop_and_record(timer);
+
+            return Ok(());
+        }
+
         let own_singular_attestations = self
             .own_singular_attestations(slot_head, &own_members, beacon_nodes)
             .await;
@@ -1839,11 +1854,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             );
         }
 
-        // PQ attestations are published one at a time after they are signed.
-        if slot_head.phase() != Phase::Pq
-            && let Err(error) = beacon_nodes
-                .publish_singular_attestations(own_singular_attestations)
-                .await
+        if let Err(error) = beacon_nodes
+            .publish_singular_attestations(own_singular_attestations)
+            .await
         {
             warn_with_peers!("failed to publish attestations: {error:?}");
         }
@@ -1863,25 +1876,11 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 let member =
                     own_members.get(&(committee_index, own_attestation.validator_index))?;
 
-                let BeaconCommitteeMember {
-                    public_key,
-                    validator_index,
-                    position_in_committee,
-                    is_aggregator,
-                    selection_proof,
-                    ..
-                } = **member;
-
-                if !is_aggregator {
+                if !member.is_aggregator {
                     return None;
                 }
 
-                let aggregator = Aggregator {
-                    aggregator_index: validator_index,
-                    position_in_committee,
-                    public_key,
-                    selection_proof,
-                };
+                let aggregator = Aggregator::from(**member);
 
                 let data = own_attestation.attestation.data();
                 let key = AttestationKey {
@@ -1892,10 +1891,6 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 Some((key, aggregator))
             })
             .pipe(group_into_btreemap);
-
-        if slot_head.phase() == Phase::Pq {
-            self.prove_pq_aggregates_at_own_cutoffs(beacon_nodes);
-        }
 
         Ok(())
     }
@@ -2529,10 +2524,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             return Ok(());
         };
 
-        if slot_head.phase() == Phase::Pq {
-            return self
-                .attest_payload_pq(beacon_nodes, data, &own_members)
-                .await;
+        if slot_head.phase() >= Phase::Pq {
+            return self.attest_payload_pq(beacon_nodes, data, &own_members);
         }
 
         let own_payload_attestations = self
@@ -2802,20 +2795,14 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         self.signer.load().keys().copied().collect::<HashSet<_>>()
     }
 
-    #[expect(clippy::too_many_lines)]
-    #[instrument(level = "debug", skip_all)]
-    async fn own_singular_attestations(
+    async fn own_attestation_data(
         &self,
         slot_head: &SlotHead<P>,
         own_members: &[BeaconCommitteeMember],
         beacon_nodes: &BeaconNodes<P, W>,
-    ) -> &[OwnAttestation<P>] {
-        if let Some(own_attestations) = self.own_singular_attestations.get() {
-            return own_attestations;
-        }
-
+    ) -> HashMap<CommitteeIndex, AttestationData> {
         if own_members.is_empty() {
-            return &[];
+            return HashMap::new();
         }
 
         let phase = slot_head.phase();
@@ -2835,7 +2822,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
         // Fetched concurrently, and each committee stands on its own: one that cannot be served
         // only costs its own members their attestation, rather than the whole slot's.
-        let attestation_data = committee_indices
+        committee_indices
             .into_iter()
             .map(|committee_index| async move {
                 let data = beacon_nodes.attestation_data(slot, committee_index).await?;
@@ -2861,35 +2848,31 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     })
                     .ok()
             })
-            .collect::<HashMap<_, _>>();
+            .collect()
+    }
+
+    #[expect(clippy::too_many_lines)]
+    #[instrument(level = "debug", skip_all)]
+    async fn own_singular_attestations(
+        &self,
+        slot_head: &SlotHead<P>,
+        own_members: &[BeaconCommitteeMember],
+        beacon_nodes: &BeaconNodes<P, W>,
+    ) -> &[OwnAttestation<P>] {
+        if let Some(own_attestations) = self.own_singular_attestations.get() {
+            return own_attestations;
+        }
+
+        let phase = slot_head.phase();
+
+        let attestation_data = self
+            .own_attestation_data(slot_head, own_members, beacon_nodes)
+            .await;
 
         // Nothing fetched must not count as having attested, or the attestation tick skips the
         // slot after an early attempt that found no data.
         if attestation_data.is_empty() {
             return &[];
-        }
-
-        if phase == Phase::Pq {
-            let own_attestations = match self
-                .own_pq_singular_attestations(
-                    slot_head,
-                    own_members,
-                    &attestation_data,
-                    beacon_nodes,
-                )
-                .await
-            {
-                Ok(own_attestations) => own_attestations,
-                Err(error) => {
-                    warn_with_peers!("failed to sign PQ attestations: {error:?}");
-                    return &[];
-                }
-            };
-
-            return self
-                .own_singular_attestations
-                .get_or_init(|| own_attestations)
-                .as_slice();
         }
 
         let snapshot = self.signer.load();
