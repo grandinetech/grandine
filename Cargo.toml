@@ -478,6 +478,7 @@ unwrap_none = '0.1'
 url = '2'
 uuid = { version = '1', features = ['serde', 'v4'] }
 variant_count = '1'
+waggle = { git = 'https://github.com/ethDreamer/waggle.git', rev = 'd8e4f40de379c0ce2557b00aefe38633cfb7d45f' }
 web3 = { git = 'https://github.com/grandinetech/rust-web3.git', default-features = false, features = ['http-native-tls-vendored'] }
 wincode = { version = '0', features = ['derive'] }
 winsafe = { version = '0', features = ['kernel', 'psapi'] }
@@ -628,6 +629,6 @@ lto = false
 jsonrpc-core = { git = 'https://github.com/grandinetech/jsonrpc.git' }
 
 [patch.'https://github.com/libp2p/rust-libp2p.git']
-libp2p = { git = "https://github.com/ethDreamer/rust-libp2p.git", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c" }
-libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p.git", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c" }
-libp2p-quic = { git = "https://github.com/ethDreamer/rust-libp2p.git", rev = "e132621dab1ee41f29f2b98e155d210b4bc7a54c" }
+libp2p = { git = "https://github.com/ethDreamer/rust-libp2p.git", rev = "dc4d0e43e4cf90fa241cc73120752a60e4209936" }
+libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p.git", rev = "dc4d0e43e4cf90fa241cc73120752a60e4209936" }
+libp2p-quic = { git = "https://github.com/ethDreamer/rust-libp2p.git", rev = "dc4d0e43e4cf90fa241cc73120752a60e4209936" }

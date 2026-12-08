@@ -751,6 +751,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "beef"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a8241f3ebb85c056b509d4327ad0358fbbba6ffb340bf388f26350aeda225b1"
+
+[[package]]
 name = "benches"
 version = "0.0.0"
 dependencies = [
@@ -832,7 +838,7 @@ dependencies = [
  "clang-sys",
  "itertools 0.13.0",
  "log",
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "regex",
@@ -3027,6 +3033,7 @@ dependencies = [
  "typenum",
  "types",
  "unsigned-varint",
+ "waggle",
 ]
 
 [[package]]
@@ -3758,6 +3765,12 @@ dependencies = [
  "rustc-hex",
  "static_assertions",
 ]
+
+[[package]]
+name = "fixedbitset"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "flate2"
@@ -5719,7 +5732,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "libp2p"
 version = "0.58.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "bytes",
  "either",
@@ -5752,7 +5765,7 @@ dependencies = [
 [[package]]
 name = "libp2p-allow-block-list"
 version = "0.8.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -5762,7 +5775,7 @@ dependencies = [
 [[package]]
 name = "libp2p-connection-limits"
 version = "0.8.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -5773,7 +5786,7 @@ dependencies = [
 [[package]]
 name = "libp2p-core"
 version = "0.44.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "either",
  "fnv",
@@ -5797,7 +5810,7 @@ dependencies = [
 [[package]]
 name = "libp2p-dns"
 version = "0.45.1"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "hickory-resolver",
@@ -5811,7 +5824,7 @@ dependencies = [
 [[package]]
 name = "libp2p-gossipsub"
 version = "0.51.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "async-channel",
  "asynchronous-codec",
@@ -5842,7 +5855,7 @@ dependencies = [
 [[package]]
 name = "libp2p-identify"
 version = "0.49.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "asynchronous-codec",
  "either",
@@ -5883,7 +5896,7 @@ dependencies = [
 [[package]]
 name = "libp2p-kad"
 version = "0.50.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -5910,7 +5923,7 @@ dependencies = [
 [[package]]
 name = "libp2p-mdns"
 version = "0.50.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "hickory-proto",
@@ -5928,7 +5941,7 @@ dependencies = [
 [[package]]
 name = "libp2p-metrics"
 version = "0.19.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -5944,7 +5957,7 @@ dependencies = [
 [[package]]
 name = "libp2p-mplex"
 version = "0.44.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -5962,7 +5975,7 @@ dependencies = [
 [[package]]
 name = "libp2p-noise"
 version = "0.47.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -5985,7 +5998,7 @@ dependencies = [
 [[package]]
 name = "libp2p-plaintext"
 version = "0.44.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -6000,7 +6013,7 @@ dependencies = [
 [[package]]
 name = "libp2p-quic"
 version = "0.14.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6021,7 +6034,7 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm"
 version = "0.49.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "either",
  "fnv",
@@ -6044,7 +6057,7 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm-derive"
 version = "0.36.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "heck",
  "quote 1.0.47",
@@ -6054,7 +6067,7 @@ dependencies = [
 [[package]]
 name = "libp2p-tcp"
 version = "0.45.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6069,7 +6082,7 @@ dependencies = [
 [[package]]
 name = "libp2p-tls"
 version = "0.7.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "futures-rustls",
@@ -6087,7 +6100,7 @@ dependencies = [
 [[package]]
 name = "libp2p-upnp"
 version = "0.8.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6101,7 +6114,7 @@ dependencies = [
 [[package]]
 name = "libp2p-yamux"
 version = "0.48.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -6187,6 +6200,72 @@ dependencies = [
  "serial_test",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "logos"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff472f899b4ec2d99161c51f60ff7075eeb3097069a36050d8037a6325eb8154"
+dependencies = [
+ "logos-derive 0.15.1",
+]
+
+[[package]]
+name = "logos"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43aa7fd33c3475f72ae40d32be4e4b317123328ccd0d82bc6e5d201255b43a2b"
+dependencies = [
+ "logos-derive 0.16.2",
+]
+
+[[package]]
+name = "logos-codegen"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "192a3a2b90b0c05b27a0b2c43eecdb7c415e29243acc3f89cc8247a5b693045c"
+dependencies = [
+ "beef",
+ "fnv",
+ "lazy_static",
+ "proc-macro2 1.0.107",
+ "quote 1.0.47",
+ "regex-syntax",
+ "rustc_version",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "logos-codegen"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b90b35c1a21797fd0906d863686fb868f7320207e4181c0806ed35492a8524a"
+dependencies = [
+ "fnv",
+ "proc-macro2 1.0.107",
+ "quote 1.0.47",
+ "regex-automata",
+ "regex-syntax",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "logos-derive"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "605d9697bcd5ef3a42d38efc51541aa3d6a4a25f7ab6d1ed0da5ac632a26b470"
+dependencies = [
+ "logos-codegen 0.15.1",
+]
+
+[[package]]
+name = "logos-derive"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b915f4c80ef3d8d1108ceb52f698129f02f7d9c1b30b82b2c57b7aa391b4735"
+dependencies = [
+ "logos-codegen 0.16.2",
 ]
 
 [[package]]
@@ -6320,6 +6399,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "miette"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f98efec8807c63c752b5bd61f862c165c115b0a35685bdcfd9238c7aeb592b7"
+dependencies = [
+ "cfg-if",
+ "miette-derive",
+ "unicode-width 0.1.14",
+]
+
+[[package]]
+name = "miette-derive"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db5b29714e950dbb20d5e6f74f9dcec4edbcc1067bb7f8ed198c097b8c1a818b"
+dependencies = [
+ "proc-macro2 1.0.107",
+ "quote 1.0.47",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6445,9 +6546,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "multimap"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
+
+[[package]]
 name = "multistream-select"
 version = "0.14.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "bytes",
  "futures",
@@ -7078,7 +7185,7 @@ checksum = "d0984e668274d34691bc2b262ef0d115de5fa9973bcdee7ae32213f93099153e"
 dependencies = [
  "bytecount",
  "fnv",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -7244,6 +7351,17 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "petgraph"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
+dependencies = [
+ "fixedbitset",
+ "hashbrown 0.15.5",
+ "indexmap 2.14.2",
+]
 
 [[package]]
 name = "pin-project"
@@ -7491,6 +7609,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2 1.0.107",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "primefield"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7650,9 +7778,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost-build"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
+dependencies = [
+ "heck",
+ "itertools 0.13.0",
+ "log",
+ "multimap",
+ "petgraph",
+ "prettyplease 0.3.0",
+ "prost",
+ "prost-types",
+ "regex",
+ "syn 3.0.10",
+ "tempfile",
+]
+
+[[package]]
 name = "prost-codec"
 version = "0.5.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -7675,6 +7822,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost-reflect"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
+dependencies = [
+ "logos 0.16.2",
+ "miette",
+ "prost",
+ "prost-types",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+dependencies = [
+ "prost",
+]
+
+[[package]]
 name = "protobuf"
 version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7692,6 +7860,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "protox"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f25a07a73c6717f0b9bbbd685918f5df9815f7efba450b83d9c9dea41f0e3a1"
+dependencies = [
+ "bytes",
+ "miette",
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "protox-parse",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "protox-parse"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "072eee358134396a4643dff81cfff1c255c9fbd3fb296be14bdb6a26f9156366"
+dependencies = [
+ "logos 0.15.1",
+ "miette",
+ "prost-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8694,7 +8889,7 @@ dependencies = [
 [[package]]
 name = "rw-stream-sink"
 version = "0.5.0"
-source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=e132621dab1ee41f29f2b98e155d210b4bc7a54c#e132621dab1ee41f29f2b98e155d210b4bc7a54c"
+source = "git+https://github.com/ethDreamer/rust-libp2p.git?rev=dc4d0e43e4cf90fa241cc73120752a60e4209936#dc4d0e43e4cf90fa241cc73120752a60e4209936"
 dependencies = [
  "futures",
  "pin-project",
@@ -9876,7 +10071,7 @@ version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fce91f2f0ec87dff7e6bcbbeb267439aa1188703003c6055193c821487400432"
 dependencies = [
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -9955,7 +10150,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f8daae29995a24f65619e19d8d31dea5b389f3d853d8bf297bbf607cd0014cc"
 dependencies = [
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -10663,6 +10858,12 @@ checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unicode-width"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
+
+[[package]]
+name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
@@ -10924,6 +11125,24 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "waggle"
+version = "0.1.0"
+source = "git+https://github.com/ethDreamer/waggle.git?rev=d8e4f40de379c0ce2557b00aefe38633cfb7d45f#d8e4f40de379c0ce2557b00aefe38633cfb7d45f"
+dependencies = [
+ "async-channel",
+ "asynchronous-codec",
+ "bytes",
+ "futures",
+ "libp2p",
+ "prost",
+ "prost-build",
+ "prost-codec",
+ "protox",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "wait-timeout"
