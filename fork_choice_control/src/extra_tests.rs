@@ -4762,14 +4762,15 @@ async fn data_column_sidecars_delayed_until_state_are_capped() {
     // A newer sidecar evicts an older one instead of being refused.
     context.on_slot(2);
 
+    let newer = sidecar_for_unknown_parent(2, u64::MAX);
+    let newer_root = newer.beacon_block_root();
+
     assert!(matches!(
-        context
-            .on_data_column_sidecar(sidecar_for_unknown_parent(2, u64::MAX))
-            .await,
+        context.on_data_column_sidecar(newer).await,
         Some(P2pMessage::IgnoreWithReason(
             Some(_),
             MutatorIgnoreReason::DataColumnQueueFull { data_column_identifier },
-        )) if data_column_identifier.block_root != H256::zero(),
+        )) if data_column_identifier.block_root != newer_root,
     ));
 
     context.assert_block_needed_for_any_root();

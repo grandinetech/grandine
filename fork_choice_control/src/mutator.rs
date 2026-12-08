@@ -5119,14 +5119,21 @@ where
         pending_data_column_sidecar: PendingDataColumnSidecar<P>,
         block_root: H256,
     ) -> Result<()> {
-        // Unlike sidecars waiting for a block, these are evicted oldest first.
-        // Sidecars for a block that has not arrived within a few slots are rarely needed,
+        // Gossip sidecars are evicted oldest first.
+        // One for a block that has not arrived within a few slots is rarely needed,
         // and fake ones at a low slot must not hold the queue until finalization.
+        // Sync needs the lowest slots first, so its sidecars keep the usual policy.
+        let eviction = if pending_data_column_sidecar.origin.is_from_sync() {
+            Eviction::HighestSlot
+        } else {
+            Eviction::LowestSlot
+        };
+
         let evicted = make_room_for_delayed_data_column_sidecar(
             &mut self.delayed_until_state,
             &pending_data_column_sidecar,
             self.store.sampling_columns_count(),
-            Eviction::LowestSlot,
+            eviction,
         )
         .map_err(|_| Error::<P>::DelayedUntilStateQueueFull)?;
 
@@ -5534,15 +5541,17 @@ where
         gossip_ids
     }
 
-    // Entries are only taken when a block with their root arrives.
-    // Ones that name a block that never comes are dropped once they are older than finality.
+    // Entries are taken only when their block or envelope waits for missing data.
+    // All others stay until they fall below finality.
+    // That includes ones for blocks that never come, and leftovers for blocks that did.
     fn prune_delayed_until_state(&mut self) -> Vec<GossipId> {
         let finalized_slot = self.store.finalized_slot();
 
         let mut gossip_ids = vec![];
 
         self.delayed_until_state.retain(|(_, slot), delayed| {
-            // Post-Gloas the finalized block's columns are still accepted.
+            // Post-Gloas the finalized block's envelope is still accepted.
+            // It can be waiting here for its state.
             if *slot >= finalized_slot {
                 return true;
             }
@@ -6904,17 +6913,17 @@ const fn delayed_data_column_sidecars_until_block_limit<P: Preset>(
     blocks.saturating_mul(sampling_columns_count)
 }
 
-// Same policy as `make_room_for_delayed_execution_payload_envelope`.
-// Used for sidecars waiting for their block and for those waiting for a state.
-// They are queued before their signatures are checked, so both queues need a limit.
 #[derive(Clone, Copy)]
 enum Eviction {
     // Evict the highest-slot sidecar above the incoming one. The head needs the lowest slots.
     HighestSlot,
-    // Evict the lowest-slot sidecar below the incoming one. Old ones are least likely needed.
+    // Evict the lowest-slot sidecar below the incoming one. Old gossip ones are least likely needed.
     LowestSlot,
 }
 
+// With `Eviction::HighestSlot`, same policy as `make_room_for_delayed_execution_payload_envelope`.
+// Used for sidecars waiting for their block and for those waiting for a state.
+// They are queued before their signatures are checked, so both queues need a limit.
 fn make_room_for_delayed_data_column_sidecar<P: Preset, K: Copy + Eq + Hash>(
     delayed: &mut HashMap<K, Delayed<P>>,
     pending: &PendingDataColumnSidecar<P>,
@@ -7481,6 +7490,28 @@ mod tests {
         assert_eq!(evicted.data_column_sidecar.slot(), highest_slot);
         assert_eq!(evicted_root, root(highest_slot));
         assert!(!queue.contains_key(&root(highest_slot)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn evicts_lowest_slot_data_column_when_full() -> Result<()> {
+        let mut queue = Queue::new();
+        let limit = data_column_limit();
+
+        fill_data_column_queue(&mut queue, gossip_data_column, 100, limit);
+
+        let (evicted_root, evicted) = make_room_for_delayed_data_column_sidecar(
+            &mut queue,
+            &pending_data_column_sidecar(gossip_data_column(), 100 + limit as Slot),
+            SAMPLING_COLUMNS_COUNT,
+            Eviction::LowestSlot,
+        )?
+        .expect("a data column sidecar should be evicted");
+
+        assert_eq!(evicted.data_column_sidecar.slot(), 100);
+        assert_eq!(evicted_root, root(100));
+        assert!(!queue.contains_key(&root(100)));
 
         Ok(())
     }
