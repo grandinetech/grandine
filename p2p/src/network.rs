@@ -1909,7 +1909,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
         Ok(())
     }
 
-    #[expect(clippy::too_many_lines)]
     fn handle_data_columns_by_range_request(
         &self,
         peer_id: PeerId,
@@ -1965,13 +1964,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
             .max_request_data_column_sidecars::<P>()
             .try_into()?;
 
-        // > The following data column sidecars, where they exist, MUST be sent in (slot, column_index) order.
-        let sampling_columns = controller.sampling_columns();
-        let columns = Arc::unwrap_or_clone(columns)
-            .into_iter()
-            .filter(|column_index| sampling_columns.contains(column_index))
-            .sorted()
-            .collect::<Vec<_>>();
+        let columns = requested_column_indices(
+            Arc::unwrap_or_clone(columns),
+            &controller.sampling_columns(),
+        );
 
         self.dedicated_executor
             .spawn(async move {
@@ -3281,7 +3277,23 @@ fn compute_enr_fork_id<P: Preset>(
 
 // A request may repeat a column.
 // Each copy would be loaded and queued for the peer separately.
-// So duplicates are dropped before the limit is applied.
+// So duplicates are dropped.
+//
+// > The following data column sidecars, where they exist, MUST be sent in (slot, column_index) order.
+fn requested_column_indices(
+    columns: impl IntoIterator<Item = ColumnIndex>,
+    sampling_columns: &HashSet<ColumnIndex>,
+) -> Vec<ColumnIndex> {
+    columns
+        .into_iter()
+        .filter(|column_index| sampling_columns.contains(column_index))
+        .sorted()
+        .dedup()
+        .collect()
+}
+
+// Same as `requested_column_indices`.
+// Duplicates are dropped before the limit is applied, so they cannot crowd out other columns.
 fn requested_data_column_ids<P: Preset>(
     data_column_ids: impl IntoIterator<Item = DataColumnsByRootIdentifier<P>>,
     sampling_columns: &HashSet<ColumnIndex>,
@@ -3457,7 +3469,10 @@ mod tests {
         preset::Mainnet,
     };
 
-    use crate::network::{MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, requested_data_column_ids};
+    use crate::network::{
+        MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, requested_column_indices,
+        requested_data_column_ids,
+    };
 
     fn by_root_identifier(
         block_root: H256,
@@ -3501,6 +3516,16 @@ mod tests {
         assert_eq!(
             requested_data_column_ids(request, &sampling_columns, 1),
             expected[..1],
+        );
+    }
+
+    #[test]
+    fn requested_column_indices_drops_duplicates_and_sorts() {
+        let sampling_columns = HashSet::from([3, 5, 9]);
+
+        assert_eq!(
+            requested_column_indices([9, 3, 4, 3, 9, 5, 3], &sampling_columns),
+            [3, 5, 9],
         );
     }
 
