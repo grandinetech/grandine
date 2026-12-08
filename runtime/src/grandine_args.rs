@@ -420,11 +420,11 @@ pub struct BeaconNodeOptions {
     no_custody_groups_backfill: bool,
 
     /// `PUSH_PHASE` of PQ aggregate dissemination over Waggle (EIP-8529), in milliseconds
-    #[clap(long, default_value_t = 0)]
+    #[clap(long, default_value_t = 250)]
     waggle_push_phase_ms: u64,
 
     /// `REQUEST_DELAY` of PQ aggregate dissemination over Waggle (EIP-8529), in milliseconds
-    #[clap(long, default_value_t = 0)]
+    #[clap(long, default_value_t = 100)]
     waggle_request_delay_ms: u64,
 
     #[clap(flatten)]
