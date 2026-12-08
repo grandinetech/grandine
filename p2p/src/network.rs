@@ -1421,6 +1421,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
                 P2pToSync::PeerCgcUpdated(peer_id).send(&self.channels.p2p_to_sync_tx);
             }
+            // TODO(waggle): hand the sender to the aggregate dissemination service.
+            // Dropping it closes the peer's subscription.
+            NetworkEvent::WaggleSubscribed { topic, peer_id, .. } => {
+                debug_with_peers!("peer {peer_id} subscribed to Waggle topic {topic}");
+            }
         }
     }
 

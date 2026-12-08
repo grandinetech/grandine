@@ -2989,6 +2989,7 @@ version = "0.2.0"
 dependencies = [
  "alloy-rlp",
  "anyhow",
+ "async-channel",
  "bls",
  "bytes",
  "delay_map",
