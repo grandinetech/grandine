@@ -12,6 +12,7 @@ anyhow = { workspace = true }
 bls = { workspace = true }
 builder_api = { workspace = true }
 cached = { workspace = true }
+clock = { workspace = true }
 dedicated_executor = { workspace = true }
 eth1_api = { workspace = true }
 execution_engine = { workspace = true }
@@ -47,7 +48,6 @@ types = { workspace = true }
 xmss = { workspace = true }
 
 [dev-dependencies]
-clock = { workspace = true }
 crossbeam-utils = { workspace = true }
 eth1_api = { workspace = true, features = ['test-utils'] }
 factory = { workspace = true }
