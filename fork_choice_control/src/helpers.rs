@@ -1974,7 +1974,7 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    fn drain_p2p_messages(&mut self) {
+    pub fn drain_p2p_messages(&mut self) {
         while self.next_p2p_message().is_some() {}
     }
 

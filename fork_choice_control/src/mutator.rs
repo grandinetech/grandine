@@ -40,9 +40,9 @@ use fork_choice_store::{
     DataColumnSidecarAction, DataColumnSidecarOrigin, Error, ExecutionPayloadBidAction,
     ExecutionPayloadBidOrigin, ExecutionPayloadBidOutcome, ExecutionPayloadEnvelopeAction,
     ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadAction,
-    PayloadAttestationAction, PayloadAttestationItem, PayloadPresence, ProposerPreferencesAction,
-    ProposerPreferencesOrigin, StateCacheProcessor, Store, ValidAttestation,
-    ValidPayloadAttestation,
+    PayloadAttestationAction, PayloadAttestationItem, PayloadAttestationOrigin, PayloadPresence,
+    ProposerPreferencesAction, ProposerPreferencesOrigin, StateCacheProcessor, Store,
+    ValidAttestation, ValidPayloadAttestation,
 };
 use futures::channel::{mpsc::Sender as MultiSender, oneshot::Sender as OneshotSender};
 use helper_functions::{accessors, misc, predicates, verifier::NullVerifier};
@@ -132,6 +132,9 @@ pub struct Mutator<P: Preset, E, W, TS, PS, LS, NS, SS, VS> {
     execution_engine: E,
     delayed_until_blobs: HashMap<H256, PendingBlock<P>>,
     delayed_until_block: HashMap<H256, Delayed<P>>,
+    // Gossip payload attestations in `delayed_until_block`.
+    // Counted here so the cap can be checked without scanning the map.
+    delayed_gossip_payload_attestations_until_block: usize,
     delayed_until_data: HashMap<H256, PendingExecutionPayloadEnvelope<P>>,
     delayed_until_envelope: HashMap<H256, Delayed<P>>,
     delayed_until_slot: BTreeMap<Slot, Delayed<P>>,
@@ -224,6 +227,7 @@ where
             execution_engine,
             delayed_until_blobs: HashMap::new(),
             delayed_until_block: HashMap::new(),
+            delayed_gossip_payload_attestations_until_block: 0,
             delayed_until_data: HashMap::new(),
             delayed_until_envelope: HashMap::new(),
             delayed_until_slot: BTreeMap::new(),
@@ -722,6 +726,10 @@ where
             self.send_to_pool(PoolMessage::Slot(slot));
             self.send_to_p2p(P2pMessage::Slot(slot));
             self.send_to_subnet_service(SubnetMessage::Slot(wait_group.clone(), slot));
+
+            for gossip_id in self.prune_payload_attestation_messages_delayed_until_block() {
+                self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+            }
         }
 
         if changes.is_finalized_checkpoint_updated() {
@@ -1903,6 +1911,7 @@ where
                         wait_group,
                         payload_attestation,
                         block_root,
+                        false,
                     );
                     None
                 }
@@ -3142,13 +3151,11 @@ where
                     metrics.register_mutator_payload_attestation(&["delayed_until_block"]);
                 }
 
-                let peer_id = payload_attestation.origin.peer_id();
-                self.send_to_p2p(P2pMessage::PayloadEnvelopeNeeded(block_root, peer_id));
-
                 self.delay_payload_attestation_until_block(
                     wait_group,
                     payload_attestation,
                     block_root,
+                    true,
                 );
             }
             Err(error) => {
@@ -4940,10 +4947,43 @@ where
         wait_group: &W,
         pending_payload_attestation: PayloadAttestationItem<P>,
         block_root: H256,
+        request_envelope: bool,
     ) {
+        let peer_id = pending_payload_attestation.origin.peer_id();
+
         if self.store.contains_block(block_root) {
+            if request_envelope {
+                self.send_to_p2p(P2pMessage::PayloadEnvelopeNeeded(block_root, peer_id));
+            }
+
             self.retry_payload_attestation(wait_group.clone(), pending_payload_attestation);
         } else {
+            let from_gossip = is_gossip_payload_attestation(&pending_payload_attestation);
+
+            if from_gossip
+                && self.delayed_gossip_payload_attestations_until_block
+                    >= max_delayed_gossip_payload_attestations_until_block::<P>()
+            {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.register_mutator_payload_attestation(&["delayed_until_block_full"]);
+                }
+
+                debug_with_peers!(
+                    "payload attestation dropped: too many delayed until block \
+                     (block_root: {block_root:?})",
+                );
+
+                if let Some(gossip_id) = pending_payload_attestation.origin.gossip_id() {
+                    self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                }
+
+                return;
+            }
+
+            if request_envelope {
+                self.send_to_p2p(P2pMessage::PayloadEnvelopeNeeded(block_root, peer_id));
+            }
+
             trace_with_peers!(
                 "payload attestation delayed until block \
                  (pending_payload_attestation: {pending_payload_attestation:?}, block_root: {block_root:?})",
@@ -4961,6 +5001,12 @@ where
                 .or_default()
                 .payload_attestations
                 .push(pending_payload_attestation);
+
+            if from_gossip {
+                self.delayed_gossip_payload_attestations_until_block = self
+                    .delayed_gossip_payload_attestations_until_block
+                    .saturating_add(1);
+            }
         }
     }
 
@@ -5270,7 +5316,19 @@ where
     }
 
     fn take_delayed_until_block(&mut self, block_root: H256) -> Option<Delayed<P>> {
-        self.delayed_until_block.remove(&block_root)
+        let delayed = self.delayed_until_block.remove(&block_root)?;
+
+        let payload_attestations = delayed
+            .payload_attestations
+            .iter()
+            .filter(|pending| is_gossip_payload_attestation(pending))
+            .count();
+
+        self.delayed_gossip_payload_attestations_until_block = self
+            .delayed_gossip_payload_attestations_until_block
+            .saturating_sub(payload_attestations);
+
+        Some(delayed)
     }
 
     fn take_delayed_until_slot(
@@ -5683,6 +5741,7 @@ where
         let previous_epoch = self.store.previous_epoch();
 
         let mut gossip_ids = vec![];
+        let mut pruned_gossip_payload_attestations = 0_usize;
 
         self.delayed_until_block.retain(|_, delayed| {
             let Delayed {
@@ -5763,13 +5822,16 @@ where
                     .filter_map(|pending| pending.origin.gossip_id()),
             );
 
-            gossip_ids.extend(
-                payload_attestations
-                    .extract_if(.., |pending| {
-                        pending.data().slot.saturating_sub(1) <= finalized_slot
-                    })
-                    .filter_map(|pending| pending.origin.gossip_id()),
-            );
+            for pending in payload_attestations.extract_if(.., |pending| {
+                pending.data().slot.saturating_sub(1) <= finalized_slot
+            }) {
+                if is_gossip_payload_attestation(&pending) {
+                    pruned_gossip_payload_attestations =
+                        pruned_gossip_payload_attestations.saturating_add(1);
+                }
+
+                gossip_ids.extend(pending.origin.gossip_id());
+            }
 
             // TODO(feature/deneb): Does the condition and comment apply to blob sidecars?
             gossip_ids.extend(
@@ -5806,6 +5868,45 @@ where
 
             !delayed.is_empty()
         });
+
+        self.delayed_gossip_payload_attestations_until_block = self
+            .delayed_gossip_payload_attestations_until_block
+            .saturating_sub(pruned_gossip_payload_attestations);
+
+        gossip_ids
+    }
+
+    // Payload attestation messages are only valid in their own slot.
+    // Queued ones from earlier slots would be ignored when retried, so they are dropped every slot.
+    // Otherwise junk ones would hold the capped queue until finalization.
+    // Payload attestations from blocks still count when retried and are kept.
+    fn prune_payload_attestation_messages_delayed_until_block(&mut self) -> Vec<GossipId> {
+        let current_slot = self.store.slot();
+
+        let mut gossip_ids = vec![];
+        let mut pruned_gossip_payload_attestations = 0_usize;
+
+        self.delayed_until_block.retain(|_, delayed| {
+            for pending in delayed.payload_attestations.extract_if(.., |pending| {
+                !matches!(
+                    pending.origin,
+                    PayloadAttestationOrigin::Block(_) | PayloadAttestationOrigin::Test(_),
+                ) && pending.data().slot < current_slot
+            }) {
+                if is_gossip_payload_attestation(&pending) {
+                    pruned_gossip_payload_attestations =
+                        pruned_gossip_payload_attestations.saturating_add(1);
+                }
+
+                gossip_ids.extend(pending.origin.gossip_id());
+            }
+
+            !delayed.is_empty()
+        });
+
+        self.delayed_gossip_payload_attestations_until_block = self
+            .delayed_gossip_payload_attestations_until_block
+            .saturating_sub(pruned_gossip_payload_attestations);
 
         gossip_ids
     }
@@ -6818,6 +6919,16 @@ fn reply_delayed_block_validation_result<P: Preset>(
             tracing_span,
         }
     }
+}
+
+// Room for two slots of messages from every PTC member.
+// Payload attestation messages are queued before their signatures are checked.
+const fn max_delayed_gossip_payload_attestations_until_block<P: Preset>() -> usize {
+    P::PtcSize::USIZE.saturating_mul(2)
+}
+
+const fn is_gossip_payload_attestation<P: Preset>(pending: &PayloadAttestationItem<P>) -> bool {
+    matches!(pending.origin, PayloadAttestationOrigin::Gossip(_))
 }
 
 const fn is_requested_envelope<P: Preset>(pending: &PendingExecutionPayloadEnvelope<P>) -> bool {
