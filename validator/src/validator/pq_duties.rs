@@ -2,21 +2,20 @@
 //!
 //! TODO(PQ): Perform PQ duties through remote beacon nodes and Web3Signer.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Result, bail, ensure};
 use block_producer::ValidatorBlindedBlock;
 use bls::{PublicKeyBytes, Signature};
 use fork_choice_control::Wait;
 use helper_functions::{accessors, misc, pq, signing::SignForSingleFork};
-use logging::{debug_with_peers, info_with_peers, warn_with_peers};
+use itertools::Itertools as _;
+use logging::{debug_with_peers, error_with_peers, info_with_peers, warn_with_peers};
 use operation_pools::{AttestationKey, PqAggregateToBroadcast};
 use slashing_protection::Attestation as SlashingProtectionAttestation;
 use ssz::{ContiguousList, SszHash as _};
 use std_ext::ArcExt as _;
+use tap::Pipe as _;
 use try_from_iterator::TryFromIterator as _;
 use types::{
     combined::{
@@ -28,7 +27,7 @@ use types::{
     nonstandard::{OwnAttestation, RelativeEpoch},
     phase0::{
         containers::AttestationData,
-        primitives::{CommitteeIndex, H256, Uint256},
+        primitives::{H256, Uint256},
     },
     pq::{
         beacon_state::BeaconState as PqBeaconState,
@@ -52,25 +51,35 @@ use types::{
 };
 
 use crate::{
-    beacon_node_api::BeaconNodeApi as _, beacon_nodes::BeaconNodes, misc::Aggregator,
-    own_beacon_committee_members::BeaconCommitteeMember, own_ptc_members::PTCMember,
-    slot_head::SlotHead, validator::Validator,
+    beacon_node_api::BeaconNodeApi as _,
+    beacon_nodes::BeaconNodes,
+    misc::Aggregator,
+    own_beacon_committee_members::BeaconCommitteeMember,
+    own_ptc_members::PTCMember,
+    validator::{Validator, group_into_btreemap},
 };
 
 impl<P: Preset, W: Wait + Sync> Validator<P, W> {
     /// [`get_attestation_signature`] at the attestation leaf of the target epoch, for each member.
     ///
+    /// Signing runs in a spawned task and publishes each attestation as soon as it is signed, so
+    /// the validator keeps serving ticks and heads meanwhile.
+    ///
     /// [`get_attestation_signature`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/validator.md#signature-1
-    pub(super) async fn own_pq_singular_attestations(
-        &self,
-        slot_head: &SlotHead<P>,
-        own_members: &[BeaconCommitteeMember],
-        attestation_data: &HashMap<CommitteeIndex, AttestationData>,
+    pub(super) async fn attest_pq_and_start_aggregating(
+        &mut self,
         beacon_nodes: &BeaconNodes<P, W>,
-    ) -> Result<Vec<OwnAttestation<P>>> {
+        own_members: &[BeaconCommitteeMember],
+    ) -> Result<()> {
+        let slot_head = beacon_nodes.head();
+
+        let attestation_data = self
+            .own_attestation_data(slot_head, own_members, beacon_nodes)
+            .await;
+
         // From Electra on a single request covers every member.
         let Some(data) = attestation_data.get(&0).copied() else {
-            return Ok(vec![]);
+            return Ok(());
         };
 
         let config = &self.chain_source.chain_config;
@@ -104,67 +113,111 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let members = members
             .into_iter()
             .zip(permitted)
-            .filter_map(|(member, permitted)| permitted.map(|_| member))
+            .filter_map(|(member, permitted)| permitted.map(|_| *member))
             .collect::<Vec<_>>();
 
-        // Each attestation is published as soon as it is signed rather than after the slowest.
-        let (signed_tx, mut signed_rx) = tokio::sync::mpsc::unbounded_channel();
-        let metrics = self.metrics.clone();
+        // PQ attestations are not kept: an empty list only marks the slot as attested.
+        self.own_singular_attestations.get_or_init(Vec::new);
 
-        let signing = self.signer.sign_pq_streaming(
+        if members.is_empty() {
+            return Ok(());
+        }
+
+        info_with_peers!(
+            "validators [{}] attesting in slot {}",
             members
                 .iter()
-                .map(|member| (member.public_key, leaf_index, signing_root))
-                .collect(),
-            &self.slashing_protector,
-            move |index, signature, signing_time| {
-                if let Some(metrics) = &metrics {
-                    metrics.pq_attestation_signatures.inc();
-                    metrics
-                        .pq_attestation_signing_time
-                        .observe(signing_time.as_secs_f64());
-                }
-
-                signed_tx.send((index, signature.clone())).ok();
-            },
+                .map(|member| member.validator_index)
+                .join(", "),
+            slot_head.slot(),
         );
 
-        let publishing = async {
-            let mut own_attestations = vec![];
-
-            while let Some((index, signature)) = signed_rx.recv().await {
-                let member = members[index];
-
-                let own_attestation = OwnAttestation {
-                    validator_index: member.validator_index,
-                    attestation: Attestation::PqSingle(PqSingleAttestation {
-                        committee_index: member.committee_index,
-                        attester_index: member.validator_index,
-                        data,
-                        signature,
-                    }),
-                    // Only BLS attestations carry this signature.
-                    signature: Signature::default(),
+        self.own_aggregators = members
+            .iter()
+            .filter(|member| member.is_aggregator)
+            .map(|member| {
+                let key = AttestationKey {
+                    data,
+                    committee_index: member.committee_index,
                 };
 
-                if let Err(error) = beacon_nodes
-                    .publish_singular_attestations(core::slice::from_ref(&own_attestation))
-                    .await
-                {
-                    warn_with_peers!("failed to publish PQ attestation: {error:?}");
+                (key, Aggregator::from(*member))
+            })
+            .pipe(group_into_btreemap);
+
+        self.prove_pq_aggregates_at_own_cutoffs(beacon_nodes);
+
+        self.spawn_pq_attestation_signing(beacon_nodes, members, data, leaf_index, signing_root);
+
+        Ok(())
+    }
+
+    /// Publishes each attestation as soon as it is signed rather than after the slowest.
+    fn spawn_pq_attestation_signing(
+        &self,
+        beacon_nodes: &BeaconNodes<P, W>,
+        members: Vec<BeaconCommitteeMember>,
+        data: AttestationData,
+        leaf_index: u64,
+        signing_root: H256,
+    ) {
+        let signer = self.signer.clone_arc();
+        let slashing_protector = self.slashing_protector.clone_arc();
+        let metrics = self.metrics.clone();
+        let beacon_nodes = beacon_nodes.clone();
+
+        tokio::spawn(async move {
+            let (signed_tx, mut signed_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let signing = signer.sign_pq_streaming(
+                members
+                    .iter()
+                    .map(|member| (member.public_key, leaf_index, signing_root))
+                    .collect(),
+                &slashing_protector,
+                move |index, signature, signing_time| {
+                    if let Some(metrics) = &metrics {
+                        metrics.pq_attestation_signatures.inc();
+                        metrics
+                            .pq_attestation_signing_time
+                            .observe(signing_time.as_secs_f64());
+                    }
+
+                    signed_tx.send((index, signature.clone())).ok();
+                },
+            );
+
+            let publishing = async {
+                while let Some((index, signature)) = signed_rx.recv().await {
+                    let member = members[index];
+
+                    let own_attestation = OwnAttestation {
+                        validator_index: member.validator_index,
+                        attestation: Attestation::PqSingle(PqSingleAttestation {
+                            committee_index: member.committee_index,
+                            attester_index: member.validator_index,
+                            data,
+                            signature,
+                        }),
+                        // Only BLS attestations carry this signature.
+                        signature: Signature::default(),
+                    };
+
+                    if let Err(error) = beacon_nodes
+                        .publish_singular_attestations(core::slice::from_ref(&own_attestation))
+                        .await
+                    {
+                        warn_with_peers!("failed to publish PQ attestation: {error:?}");
+                    }
                 }
+            };
 
-                own_attestations.push(own_attestation);
+            let (result, ()) = tokio::join!(signing, publishing);
+
+            if let Err(error) = result {
+                warn_with_peers!("failed to sign PQ attestations: {error:?}");
             }
-
-            own_attestations
-        };
-
-        let (signed, own_attestations) = tokio::join!(signing, publishing);
-
-        signed?;
-
-        Ok(own_attestations)
+        });
     }
 
     /// Proposes with the VRF proof of the slot as the RANDAO reveal, signs the block at the
@@ -306,8 +359,10 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
     /// [`get_payload_attestation_message_signature`] at the PTC leaf of the slot.
     ///
+    /// Signing runs in a spawned task, so the validator keeps serving ticks and heads meanwhile.
+    ///
     /// [`get_payload_attestation_message_signature`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/validator.md#constructing-the-payloadattestationmessage
-    pub(super) async fn attest_payload_pq(
+    pub(super) fn attest_payload_pq(
         &self,
         beacon_nodes: &BeaconNodes<P, W>,
         data: PayloadAttestationData,
@@ -332,35 +387,48 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         );
         let leaf_index = pq::compute_xmss_leaf_index(data.slot, LEAF_OFFSET_PTC_ATTESTER)?;
 
-        // Each vote is published as soon as it is signed rather than after the slowest.
-        let (signed_tx, mut signed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let local = local.clone();
+        let own_members = own_members.to_vec();
+        let signer = self.signer.clone_arc();
+        let slashing_protector = self.slashing_protector.clone_arc();
 
-        let signing = self.signer.sign_pq_streaming(
-            own_members
-                .iter()
-                .map(|member| (member.public_key, leaf_index, signing_root))
-                .collect(),
-            &self.slashing_protector,
-            move |index, signature, _| {
-                signed_tx.send((index, signature.clone())).ok();
-            },
-        );
+        tokio::spawn(async move {
+            // Each vote is published as soon as it is signed rather than after the slowest.
+            let (signed_tx, mut signed_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let publishing = async {
-            while let Some((index, signature)) = signed_rx.recv().await {
-                let message = Arc::new(PqPayloadAttestationMessage {
-                    validator_index: own_members[index].validator_index,
-                    data,
-                    signature,
-                });
+            let signing = signer.sign_pq_streaming(
+                own_members
+                    .iter()
+                    .map(|member| (member.public_key, leaf_index, signing_root))
+                    .collect(),
+                &slashing_protector,
+                move |index, signature, _| {
+                    signed_tx.send((index, signature.clone())).ok();
+                },
+            );
 
-                local.publish_pq_payload_attestations(&[message]);
+            let publishing = async {
+                while let Some((index, signature)) = signed_rx.recv().await {
+                    let message = Arc::new(PqPayloadAttestationMessage {
+                        validator_index: own_members[index].validator_index,
+                        data,
+                        signature,
+                    });
+
+                    local.publish_pq_payload_attestations(&[message]);
+                }
+            };
+
+            let (result, ()) = tokio::join!(signing, publishing);
+
+            if let Err(error) = result {
+                error_with_peers!(
+                    "failed to produce and publish own payload attestations: {error:?}"
+                );
             }
-        };
+        });
 
-        let (signed, ()) = tokio::join!(signing, publishing);
-
-        signed.map(|_| ())
+        Ok(())
     }
 
     /// [`get_signed_proposer_preferences`] at the preferences leaf of the proposal slot.

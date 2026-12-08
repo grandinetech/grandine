@@ -26,10 +26,12 @@ use types::{
 };
 
 use crate::{
-    own_beacon_committee_members::OwnBeaconCommitteeMembers,
-    own_proposer_duties::OwnProposerDuties, own_ptc_members::OwnPTCMembers,
+    own_beacon_committee_members::{BeaconCommitteeMember, OwnBeaconCommitteeMembers},
+    own_proposer_duties::OwnProposerDuties,
+    own_ptc_members::OwnPTCMembers,
     own_sync_committee_members::OwnSyncCommitteeMembers,
-    own_validator_indices::OwnValidatorIndices, remote_beacon_nodes::RemoteBeaconNodes,
+    own_validator_indices::OwnValidatorIndices,
+    remote_beacon_nodes::RemoteBeaconNodes,
 };
 
 type ComputeInAdvanceSlots = U8;
@@ -229,6 +231,17 @@ pub struct Aggregator {
     pub position_in_committee: usize,
     pub public_key: PublicKeyBytes,
     pub selection_proof: SignatureBytes,
+}
+
+impl From<BeaconCommitteeMember> for Aggregator {
+    fn from(member: BeaconCommitteeMember) -> Self {
+        Self {
+            aggregator_index: member.validator_index,
+            position_in_committee: member.position_in_committee,
+            public_key: member.public_key,
+            selection_proof: member.selection_proof,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
