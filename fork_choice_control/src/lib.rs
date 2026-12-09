@@ -15,6 +15,7 @@
 pub use crate::{
     controller::Controller,
     derived_fields::{AttestationRewardColumns, ValidatorRecords},
+    era_sync::EraSyncer,
     events::{DEFAULT_MAX_EVENTS, Event, EventChannels, Topic},
     hierarchy::Hierarchy,
     messages::{
@@ -49,6 +50,7 @@ pub mod controller;
 mod archival_pool;
 mod block_processor;
 mod derived_fields;
+mod era_sync;
 mod events;
 mod frame_cache;
 mod hierarchy;
