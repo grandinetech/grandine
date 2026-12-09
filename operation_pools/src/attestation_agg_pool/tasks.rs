@@ -163,6 +163,7 @@ pub struct PqProposableAttestationsTask<P: Preset, W: Wait> {
     pub pool: Arc<Pool<P>>,
     pub controller: ApiController<P, W>,
     pub scoring_state: Arc<BeaconState<P>>,
+    pub max_proofs: usize,
 }
 
 impl<P: Preset, W: Wait> PoolTask for PqProposableAttestationsTask<P, W> {
@@ -173,6 +174,7 @@ impl<P: Preset, W: Wait> PoolTask for PqProposableAttestationsTask<P, W> {
             pool,
             controller,
             scoring_state,
+            max_proofs,
         } = self;
 
         ensure!(scoring_state.is_post_pq(), "expected PQ scoring state");
@@ -203,9 +205,7 @@ impl<P: Preset, W: Wait> PoolTask for PqProposableAttestationsTask<P, W> {
         let packer =
             AttestationPacker::new(controller.chain_config().clone_arc(), scoring_state, true)?;
 
-        Ok(packer
-            .pack_pq_attestations_greedily(candidates)
-            .attestations)
+        Ok(packer.pack_pq_attestations_greedily(candidates, max_proofs))
     }
 }
 
