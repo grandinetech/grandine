@@ -52,7 +52,6 @@ enum Workload {
 #[derive(Clone, Copy)]
 pub enum ReadyKind {
     Committee,
-    Proposal,
     Reusable,
 }
 
@@ -218,7 +217,6 @@ impl Operation {
                 "ready_kind",
                 match ready_kind {
                     ReadyKind::Committee => "committee",
-                    ReadyKind::Proposal => "proposal",
                     ReadyKind::Reusable => "reusable",
                 }
                 .into(),
