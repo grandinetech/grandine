@@ -32,6 +32,7 @@ options=(
     --package diff
     --package directories
     --package doppelganger_protection
+    --package e2store
     --package eip_2335
     --package eip_7594
     --package eth1
