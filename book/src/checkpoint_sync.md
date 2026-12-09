@@ -7,6 +7,8 @@ subjectivity period. It is the recommended way to start Grandine.
 
 After a checkpoint sync, the node has no history before the checkpoint. That is enough for
 staking. If you need older blocks or states, see [Back-sync and archive nodes](./historical_data.md).
+For an archive node, [ERA sync](./era_sync.md) is the better option. Checkpoint sync with back-sync
+works too, but it downloads the history from peers, which is slower than reading it from ERA files.
 
 ## Choose an endpoint
 

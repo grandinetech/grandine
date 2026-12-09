@@ -210,7 +210,8 @@ On startup, the beacon node:
    and stored in the data directory).
 2. Loads the latest finalized state from its database. If the database is empty and
    `--checkpoint-sync-url` is set, it downloads a recent finalized state from that beacon node instead
-   (see [Checkpoint sync](./checkpoint_sync.md)).
+   (see [Checkpoint sync](./checkpoint_sync.md)). With `--era-sync-url` or `--era-dir`, it builds that
+   state from ERA files (see [ERA sync](./era_sync.md)).
 3. Connects to the execution client, joins the peer-to-peer network and starts syncing forward.
 
 On `SIGINT` (Ctrl+C) or `SIGTERM`, Grandine stops the fork choice, logs `saving current chain before

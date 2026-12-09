@@ -119,6 +119,11 @@ Options of the beacon node. They are refused by `grandine vc`.
 | `--jwt-version <JWT_VERSION>` | none | Optional consensus client type and version to send in the JWT `clv` claim. | grandine, bn |
 | `--checkpoint-sync-url <CHECKPOINT_SYNC_URL>` | none | Beacon API URL to load a recent finalized checkpoint from. Ignored if a local database already exists. See [Checkpoint sync](./checkpoint_sync.md). | grandine, bn |
 | `--state-slot <STATE_SLOT>` | latest stored state | Start from the closest stored state at or before this slot. | grandine, bn |
+| `--era-sync-url <ERA_SYNC_URL>` | none | URL of the page that lists the ERA files to download and build the archive from. Requires `--archive-storage` and an empty database or one created by ERA sync. Conflicts with `--checkpoint-sync-url` and `--back-sync`. See [ERA sync](./era_sync.md). | grandine, bn |
+| `--era-dir <ERA_DIR>` | none | Directory with ERA files to import. Files there are used before any are downloaded and are never deleted. Requires `--archive-storage` and an empty database or one created by ERA sync. Conflicts with `--checkpoint-sync-url` and `--back-sync`. See [ERA sync](./era_sync.md). | grandine, bn |
+| `--keep-downloaded-eras` | disabled | Keep ERA files downloaded from `--era-sync-url` after importing them. Requires `--era-sync-url`. | grandine, bn |
+| `--era-import-concurrency <ERA_IMPORT_CONCURRENCY>` | half of the available CPUs | Number of threads that import ERA files. Fewer threads use less memory. Requires `--era-sync-url` or `--era-dir`. See [ERA sync](./era_sync.md). | grandine, bn |
+| `--era-download-concurrency <ERA_DOWNLOAD_CONCURRENCY>` | `8` | Number of ERA files downloaded at the same time. Requires `--era-sync-url`. See [ERA sync](./era_sync.md). | grandine, bn |
 | `--back-sync` | disabled | Sync historical data. With `--archive-storage`, back-syncs to genesis and reconstructs historical states. Without it, back-syncs blocks to the `MIN_EPOCHS_FOR_BLOCK_REQUESTS` window. Conflicts with `--prune-storage`. See [Back-sync and archive nodes](./historical_data.md). | grandine, bn |
 | `--sync-without-reconstruction` | disabled | Disable data column reconstruction while syncing the chain. | grandine, bn |
 | `--fast-confirmation` | disabled | Run the [Fast Confirmation Rule](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md) and report fast confirmed blocks to the execution layer as safe instead of the justified block. While the node is syncing, the finalized block is reported as safe once the last confirmed block is from before the previous epoch or is no longer canonical. | grandine, bn |
@@ -140,11 +145,13 @@ Database and directory options of the beacon node. See [Storage and database](./
 |---|---|---|---|
 | `--store-directory <STORE_DIRECTORY>` | `DATA_DIR/NETWORK/beacon` | Directory for the beacon node databases. | grandine, bn |
 | `--network-dir <NETWORK_DIR>` | `DATA_DIR/NETWORK/network` | Directory for networking files (node key, ENR). | grandine, bn |
-| `--archive-storage` | disabled | Archive mode: store all blocks, blobs, and a state every `--archival-epoch-interval` epochs. Conflicts with `--prune-storage`. | grandine, bn |
+| `--archive-storage` | disabled | Archive mode: store all blocks and states, and all blobs the node receives. Conflicts with `--prune-storage`. See [Back-sync and archive nodes](./historical_data.md). | grandine, bn |
 | `--prune-storage` | disabled | Prune mode: keep only a single checkpoint state and block. Conflicts with `--archive-storage` and `--back-sync`. | grandine, bn |
-| `--archival-epoch-interval <ARCHIVAL_EPOCH_INTERVAL>` | `32` | Number of epochs between stored states. Must be greater than 0. | grandine, bn |
+| `--state-hierarchy <STATE_HIERARCHY>` | `25,13,10,7,5` | How often states are written to the database, as comma-separated exponents: `E` means a state every `2^E` slots. The first exponent is for full states, the others for states stored as differences. Strictly decreasing, each at most 63. Fixed when the database is created. See [State hierarchy](./historical_data.md#state-hierarchy). | grandine, bn |
+| `--state-cache-sizes <STATE_CACHE_SIZES>` | `10,20,40,40` with `--archive-storage`, `2,4,8,8` otherwise | Number of historical states to keep in memory, one number per `--state-hierarchy` exponent, in the same order. Must not be longer than the hierarchy; exponents without a number are not cached. See [State storage options](./historical_data.md#state-storage-options). | grandine, bn |
+| `--archival-epoch-interval <ARCHIVAL_EPOCH_INTERVAL>` | none | Deprecated and ignored. Use `--state-hierarchy`. | grandine, bn |
 | `--store-payloads` | disabled | Keep execution payloads of finalized blocks in the database. | grandine, bn |
-| `--zstd-compression-level <ZSTD_COMPRESSION_LEVEL>` | `3` | zstd compression level for finalized blocks and execution payloads in the database. Other data is compressed with Snappy. Negative values are allowed; the value must be within the range zstd supports (at most 22). | grandine, bn |
+| `--zstd-compression-level <ZSTD_COMPRESSION_LEVEL>` | `3` | zstd compression level for states, finalized blocks, execution payloads and precomputed per-epoch records. Blob and data column sidecars are compressed with Snappy, which this option does not affect. Negative values are allowed; the value must be within the range zstd supports (at most 22). | grandine, bn |
 | `--database-size <DATABASE_SIZE>` | `1 TiB` | Maximum size of the beacon (Eth2) database map. If it fills up, Grandine restarts with a doubled limit. | grandine, bn |
 | `--eth1-database-size <ETH1_DATABASE_SIZE>` | `16 GiB` | Maximum size of the Eth1 (deposit) database map. | grandine, bn |
 | `--unfinalized-states-in-memory <UNFINALIZED_STATES_IN_MEMORY>` | `128` | Number of unfinalized states to keep in memory. Must be at least 2 epochs of slots (64 on mainnet presets). | grandine, bn |
@@ -327,6 +334,7 @@ These still work but log a deprecation warning. Use the replacement.
 
 | Deprecated option | Replacement | Available in |
 |---|---|---|
+| `--archival-epoch-interval <N>` | Ignored. Use `--state-hierarchy` | grandine, bn |
 | `--back_sync` | `--back-sync` | grandine, bn |
 | `--builder-api-url <URL>` | `--builder-url <URL>` (used only if `--builder-url` is not given) | grandine, bn |
 | `--eth1-rpc-urls <URLS>...` | `--execution-endpoint <URL>` (used only if `--execution-endpoint` is not given; only the first URL is used) | grandine, bn |
