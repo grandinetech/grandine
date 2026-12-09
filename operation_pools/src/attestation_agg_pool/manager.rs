@@ -193,17 +193,20 @@ impl<P: Preset, W: Wait> Manager<P, W> {
         .await
     }
 
-    /// The attestations of a PQ block with the proofs of their committees, in committee order.
+    /// The attestations of a PQ block with the proofs of their committees, in committee order, at
+    /// most `max_proofs` of them.
     ///
     /// The state must reflect parent processing for the final proposal bid.
     pub async fn pq_proposable_attestations(
         &self,
         scoring_state: Arc<BeaconState<P>>,
+        max_proofs: usize,
     ) -> Result<Vec<(PqAttestation<P>, Vec<AttestationProof<P>>)>> {
         self.spawn_task(PqProposableAttestationsTask {
             controller: self.controller.clone_arc(),
             pool: self.pool.clone_arc(),
             scoring_state,
+            max_proofs,
         })
         .await
     }

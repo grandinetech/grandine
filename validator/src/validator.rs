@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Error as AnyhowError, Result, anyhow, bail, ensure};
 use block_producer::{
-    BlockBuildOptions, ValidatorBlindedBlock, is_voluntary_exit_ignored_by_gossip,
+    BlockBuildOptions, BlockProducer, ValidatorBlindedBlock, is_voluntary_exit_ignored_by_gossip,
 };
 use bls::{PublicKeyBytes, Signature, SignatureBytes};
 use builder_api::{
@@ -787,6 +787,70 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         self.attest_gossip_block(&wait_group, head).await;
     }
 
+    // The attestations a PQ block at `slot` may include are final when the slot before it starts.
+    // Their proof is merged from then on, on the head of that moment.
+    fn spawn_pq_block_proof_merge_ahead(&self, slot: Slot) {
+        let chain_config = self.chain_source.chain_config.clone_arc();
+
+        if chain_config.phase_at_slot::<P>(slot) != Phase::Pq {
+            return;
+        }
+
+        let Some(local) = self.chain_source.local().cloned() else {
+            return;
+        };
+
+        tokio::spawn(async move {
+            let LocalChain {
+                controller,
+                block_producer,
+                attestation_agg_pool,
+                ..
+            } = local.as_ref();
+
+            if !controller.is_forward_synced() {
+                return;
+            }
+
+            let head = controller.head().value;
+
+            // The proposer lookahead of the head state spares advancing it for another's proposal.
+            let Ok(proposer_index) = accessors::get_beacon_proposer_index_at_slot(
+                &chain_config,
+                &controller.state_by_chain_link(&head),
+                slot,
+            ) else {
+                return;
+            };
+
+            if !attestation_agg_pool
+                .is_registered_validator(proposer_index)
+                .await
+            {
+                return;
+            }
+
+            let beacon_state = {
+                let controller = controller.clone_arc();
+                let head_root = head.block_root;
+
+                tokio::task::spawn_blocking(move || {
+                    controller.preprocessed_state_post_block_blocking(head_root, slot)
+                })
+                .await
+            };
+
+            match beacon_state.map_err(AnyhowError::new).flatten() {
+                Ok(beacon_state) => {
+                    spawn_pq_block_proof_merge(block_producer.clone_arc(), beacon_state, slot);
+                }
+                Err(error) => {
+                    warn_with_peers!("unable to advance the head to slot {slot}: {error:?}");
+                }
+            }
+        });
+    }
+
     #[instrument(
         parent = None,
         level = "debug",
@@ -894,13 +958,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .await;
 
         if beacon_state.phase() == Phase::Pq {
-            tokio::spawn(async move {
-                if let Err(error) = block_build_context.precompute_pq_block_proof().await {
-                    warn_with_peers!(
-                        "failed to merge the PQ block proof ahead of slot {slot}: {error:?}"
-                    );
-                }
-            });
+            spawn_pq_block_proof_merge(block_producer.clone_arc(), beacon_state, slot);
         }
     }
 
@@ -1069,6 +1127,10 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let Some(beacon_nodes) = beacon_nodes else {
             return Ok(());
         };
+
+        if tick.is_start_of_slot() {
+            self.spawn_pq_block_proof_merge_ahead(slot.saturating_add(1));
+        }
 
         self.schedule_sync_committee_duties(tick, &wait_group);
 
@@ -4458,6 +4520,18 @@ fn doppelganger_protection_permits<P: Preset>(
 
 /// Feeds an attestation accepted by the built-in node to the pool and the liveness tracker,
 /// handing any other message back.
+fn spawn_pq_block_proof_merge<P: Preset, W: Wait>(
+    block_producer: Arc<BlockProducer<P, W>>,
+    beacon_state: Arc<BeaconState<P>>,
+    slot: Slot,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = block_producer.precompute_pq_block_proof(beacon_state).await {
+            warn_with_peers!("failed to merge the PQ block proof ahead of slot {slot}: {error:?}");
+        }
+    });
+}
+
 fn handle_valid_attestation<P: Preset, W: Wait>(
     attestation_agg_pool: Option<&AttestationAggPool<P, W>>,
     validator_to_liveness_tx: Option<&UnboundedSender<ValidatorToLiveness<P>>>,

@@ -294,17 +294,18 @@ impl<P: Preset> AttestationPacker<P> {
         }
     }
 
-    /// Packs PQ aggregates like [`Self::pack_gloas_attestations_greedily`], keeping the proof of
-    /// every aggregate that goes into an on-chain attestation, in committee order.
+    /// Packs the PQ aggregates of one committee each that add the most reward, at most
+    /// `max_proofs` of them. [`MAX_MERGE_CHILDREN`] proofs merge in one leanVM call, and one needs
+    /// no merge. The proofs of an on-chain attestation are in committee order.
     pub fn pack_pq_attestations_greedily<'a>(
         &self,
         aggregates: impl IntoIterator<Item = &'a PqPoolAttestation<P>>,
-    ) -> PackOutcome<(PqAttestation<P>, Vec<AttestationProof<P>>)> {
+        max_proofs: usize,
+    ) -> Vec<(PqAttestation<P>, Vec<AttestationProof<P>>)> {
         let mut representatives = BTreeMap::new();
 
         for attestation in aggregates
             .into_iter()
-            .take_while(|_| !self.deadline_reached())
             .filter(|attestation| self.is_valid_for_inclusion(*attestation))
         {
             let Ok(weight) = self.added_weight(
@@ -334,90 +335,80 @@ impl<P: Preset> AttestationPacker<P> {
             }
         }
 
-        let mut groups: BTreeMap<AttestationData, Vec<&PqPoolAttestation<P>>> = BTreeMap::new();
-
-        for (_, _, attestation) in representatives.into_values() {
-            groups
-                .entry(attestation.data)
-                .or_default()
-                .push(attestation);
-        }
+        let mut candidates = representatives
+            .into_values()
+            .map(|(_, _, attestation)| attestation)
+            .collect::<Vec<_>>();
 
         let mut previous_participation = self.previous_epoch_participation.clone();
         let mut current_participation = self.current_epoch_participation.clone();
-        let mut attestations = Vec::new();
+        let mut groups: Vec<(AttestationData, Vec<&PqPoolAttestation<P>>)> = vec![];
 
-        while attestations.len() < usize::try_from(P::MAX_ATTESTATIONS_PQ).unwrap_or(usize::MAX) {
-            let mut best_group = None;
-
-            for (data, members) in &groups {
-                if self.deadline_reached() {
-                    return PackOutcome {
-                        attestations,
-                        deadline_reached: true,
-                    };
-                }
-
-                let Ok(group_weight) = members
-                    .iter()
-                    .map(|attestation| {
-                        self.added_weight(
+        for _ in 0..max_proofs {
+            let best = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, attestation)| {
+                    groups.len() < usize::try_from(P::MAX_ATTESTATIONS_PQ).unwrap_or(usize::MAX)
+                        || groups.iter().any(|(data, _)| *data == attestation.data)
+                })
+                .filter_map(|(index, attestation)| {
+                    let weight = self
+                        .added_weight(
                             *attestation,
                             &previous_participation,
                             &current_participation,
                         )
+                        .ok()?;
+
+                    (weight > 0).then(|| {
+                        (
+                            weight,
+                            attestation.aggregation_bits.count_ones(),
+                            core::cmp::Reverse(index),
+                        )
                     })
-                    .sum::<Result<u64>>()
-                else {
-                    continue;
-                };
+                })
+                .max();
 
-                if group_weight > 0
-                    && best_group
-                        .as_ref()
-                        .is_none_or(|(_, weight)| group_weight > *weight)
-                {
-                    best_group = Some((*data, group_weight));
-                }
-            }
-
-            let Some((data, _)) = best_group else {
+            let Some((_, _, core::cmp::Reverse(index))) = best else {
                 break;
             };
 
-            let members = groups.remove(&data).expect("selected group exists");
+            let attestation = candidates.remove(index);
 
-            let aggregate = match compute_pq_on_chain_aggregate(members.iter().copied()) {
-                Ok(aggregate) => aggregate,
-                Err(error) => {
-                    warn_with_peers!("unable to construct PQ aggregate: {error:?}");
-                    continue;
-                }
-            };
-
-            let mut next_previous = previous_participation.clone();
-            let mut next_current = current_participation.clone();
-
-            if members
-                .iter()
-                .try_for_each(|attestation| {
-                    self.add_attestation(*attestation, &mut next_previous, &mut next_current)
-                        .map(|_| ())
-                })
+            if self
+                .add_attestation(
+                    attestation,
+                    &mut previous_participation,
+                    &mut current_participation,
+                )
                 .is_err()
             {
                 continue;
             }
 
-            previous_participation = next_previous;
-            current_participation = next_current;
-            attestations.push(aggregate);
+            match groups
+                .iter_mut()
+                .find(|(data, _)| *data == attestation.data)
+            {
+                Some((_, members)) => members.push(attestation),
+                None => groups.push((attestation.data, vec![attestation])),
+            }
         }
 
-        PackOutcome {
-            attestations,
-            deadline_reached: self.deadline_reached(),
-        }
+        groups
+            .into_iter()
+            .filter_map(
+                |(_, members)| match compute_pq_on_chain_aggregate(members) {
+                    Ok(aggregate) => Some(aggregate),
+                    Err(error) => {
+                        warn_with_peers!("unable to construct PQ aggregate: {error:?}");
+                        None
+                    }
+                },
+            )
+            .collect()
     }
 
     fn is_valid_for_inclusion(&self, attestation: &impl PackableAttestation<P>) -> bool {
@@ -1627,6 +1618,122 @@ mod tests {
             let attestation = attestation.clone().into_phase0_attestation();
             unphased::validate_attestation(config, pubkey_cache, state, &attestation)?;
         }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use pq_prover::MAX_MERGE_CHILDREN;
+    use ssz::{BitList, Hc, SszListMut as _};
+    use types::{
+        nonstandard::Phase,
+        phase0::{consts::FAR_FUTURE_EPOCH, containers::Checkpoint, primitives::H256},
+        pq::{beacon_state::BeaconState as PqBeaconState, containers::Validator},
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    const SLOT: u64 = 18;
+
+    // A synthetic scoring fixture with 4 committees of 4 per slot, not a valid chain.
+    fn state() -> Result<PqBeaconState<Minimal>> {
+        let mut state = PqBeaconState::<Minimal> {
+            slot: SLOT,
+            ..PqBeaconState::default()
+        };
+
+        state.latest_block_header.slot = SLOT - 1;
+
+        for slot in 0..SLOT {
+            *state.block_roots.mod_index_mut(slot) = H256::repeat_byte(1);
+        }
+
+        for _ in 0..128 {
+            state.validators.push_pq(Validator {
+                effective_balance: 32_000_000_000,
+                exit_epoch: FAR_FUTURE_EPOCH,
+                withdrawable_epoch: FAR_FUTURE_EPOCH,
+                ..Validator::default()
+            })?;
+            state.balances.push(32_000_000_000)?;
+            state.previous_epoch_participation.push(0)?;
+            state.current_epoch_participation.push(0)?;
+        }
+
+        Ok(state)
+    }
+
+    fn aggregate(
+        state: &PqBeaconState<Minimal>,
+        slot: u64,
+        committee_index: u64,
+    ) -> Result<PqPoolAttestation<Minimal>> {
+        let committee_length = accessors::beacon_committee(state, slot, committee_index)?.len();
+        let mut aggregation_bits = BitList::with_length(committee_length);
+
+        for index in 0..committee_length {
+            aggregation_bits.set(index, true);
+        }
+
+        Ok(PqPoolAttestation {
+            aggregation_bits,
+            data: AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: H256::repeat_byte(1),
+                source: Checkpoint::default(),
+                target: Checkpoint {
+                    epoch: misc::compute_epoch_at_slot::<Minimal>(slot),
+                    root: H256::repeat_byte(1),
+                },
+            },
+            committee_index,
+            proof: AttestationProof::<Minimal>::default(),
+        })
+    }
+
+    #[test]
+    fn packs_one_merge_of_proofs_newest_votes_first() -> Result<()> {
+        let state = state()?;
+
+        // Slots 10 to 16 are within the inclusion range of slot 18: 28 aggregates in all.
+        let aggregates = (10..=SLOT - 2)
+            .cartesian_product(0..4)
+            .map(|(slot, committee_index)| aggregate(&state, slot, committee_index))
+            .collect::<Result<Vec<_>>>()?;
+
+        let packer = AttestationPacker::new(
+            Arc::new(Config::minimal().start_and_stay_in(Phase::Pq)),
+            Arc::new(BeaconState::Pq(Hc::new(state))),
+            true,
+        )?;
+
+        let attestations = packer.pack_pq_attestations_greedily(&aggregates, MAX_MERGE_CHILDREN);
+
+        let proofs = attestations
+            .iter()
+            .map(|(_, proofs)| proofs.len())
+            .sum::<usize>();
+
+        assert_eq!(proofs, MAX_MERGE_CHILDREN);
+        assert!(attestations.len() <= usize::try_from(Minimal::MAX_ATTESTATIONS_PQ)?);
+
+        // Only the votes of slot 16 are timely for their source, so all of them come first.
+        let (newest, newest_proofs) = &attestations[0];
+
+        assert_eq!(newest.data.slot, SLOT - 2);
+        assert_eq!(newest_proofs.len(), 4);
+
+        let [(single, single_proofs)] = packer
+            .pack_pq_attestations_greedily(&aggregates, 1)
+            .try_into()
+            .expect("one aggregate adds the most reward");
+
+        assert_eq!(single.data.slot, SLOT - 2);
+        assert_eq!(single_proofs.len(), 1);
 
         Ok(())
     }

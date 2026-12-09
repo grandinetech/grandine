@@ -4,12 +4,10 @@ use core::{
     marker::PhantomData,
     ops::Div as _,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Error as AnyhowError, Result, anyhow, ensure};
@@ -44,6 +42,7 @@ use operation_pools::{
     AttestationAggPool, BlsToExecutionChangePool, PayloadAttestationAggPool, PoolAdditionOutcome,
     PoolAttestation, PoolRejectionReason, SyncCommitteeAggPool,
 };
+use pq_prover::MAX_MERGE_CHILDREN;
 use prometheus_metrics::Metrics;
 use pubkey_cache::PubkeyCache;
 use ssz::{BitVector, ContiguousList, Hc, ProgressiveList, SszHash, SszList as _};
@@ -56,7 +55,7 @@ use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
     altair::{
-        consts::SyncCommitteeSubnetCount,
+        consts::{PARTICIPATION_FLAG_WEIGHTS, SyncCommitteeSubnetCount},
         containers::{
             BeaconBlock as AltairBeaconBlock, BeaconBlockBody as AltairBeaconBlockBody,
             SyncAggregate,
@@ -103,7 +102,7 @@ use types::{
             SignedExecutionPayloadBid,
         },
     },
-    nonstandard::{BlockRewards, KzgProofs, Phase, WEI_IN_GWEI, WithBlobsAndMev},
+    nonstandard::{AttestationEpoch, BlockRewards, KzgProofs, Phase, WEI_IN_GWEI, WithBlobsAndMev},
     phase0::{
         consts::FAR_FUTURE_EPOCH,
         containers::{
@@ -138,11 +137,6 @@ use crate::misc::{
 
 const PAYLOAD_CACHE_SIZE: usize = 20;
 const PAYLOAD_ID_CACHE_SIZE: usize = 10;
-
-// A merge ahead replaces a ready proof only if one this much slower than the ready one's would
-// finish before the slot.
-const PQ_MERGE_ESTIMATE_FACTOR: f64 = 1.6;
-const PQ_MERGE_SAFETY_MARGIN: Duration = Duration::from_millis(500);
 
 // The block to build on, the slot, and post-Gloas the execution block the payload extends.
 // A Gloas block has an empty and a full node, and the one to build on can change after preparing.
@@ -206,7 +200,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             payload_id_cache: Mutex::new(SizedCache::with_size(PAYLOAD_ID_CACHE_SIZE)),
             cached_payload_roots: Mutex::new(SizedCache::with_size(PAYLOAD_CACHE_SIZE)),
             self_built_block_parents: Mutex::new(SizedCache::with_size(PAYLOAD_CACHE_SIZE)),
-            pq_block_proof: Mutex::new(None),
+            pq_block_proofs: Mutex::new(BTreeMap::new()),
             pq_block_merge: Mutex::new(()),
             pq_block_merge_requests: AtomicU64::new(0),
             metrics,
@@ -290,6 +284,122 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             proposer_index,
             options,
         }
+    }
+
+    /// Merges the proofs of the attestations a PQ proposal on `beacon_state` would pack, for the
+    /// proposal at its slot to carry.
+    pub async fn precompute_pq_block_proof(&self, beacon_state: Arc<BeaconState<P>>) -> Result<()> {
+        let BeaconState::Pq(state) = beacon_state.as_ref() else {
+            return Ok(());
+        };
+
+        let context = &self.producer_context;
+        let requests = &context.pq_block_merge_requests;
+        let request = requests.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+
+        // A newer request is waiting, and its merge supersedes this one.
+        let superseded = || requests.load(Ordering::Relaxed) != request;
+
+        let _merging = context.pq_block_merge.lock().await;
+
+        if superseded() {
+            return Ok(());
+        }
+
+        let config = context.chain_config.clone_arc();
+        let slot = state.slot;
+
+        let ready = context
+            .pq_block_proofs
+            .lock()
+            .await
+            .get(&slot)
+            .map(|precomputed| {
+                (
+                    precomputed.attestations.clone(),
+                    precomputed.statements.clone(),
+                )
+            });
+
+        // A proof merged on an earlier head is kept if it still adds reward on this one and the
+        // same attestations would be packed again.
+        let ready = ready
+            .filter(|(attestations, statements)| {
+                pq_proof_reward(&config, state, attestations, statements)
+                    .is_some_and(|reward| reward > 0)
+            })
+            .map(|(attestations, _)| attestations);
+
+        let attestations = context
+            .attestation_agg_pool
+            .pq_proposable_attestations(beacon_state.clone_arc(), MAX_MERGE_CHILDREN)
+            .await?;
+
+        if attestations.is_empty()
+            || superseded()
+            || ready.is_some_and(|ready| {
+                ready
+                    .iter()
+                    .eq(attestations.iter().map(|(attestation, _)| attestation))
+            })
+        {
+            return Ok(());
+        }
+
+        let queued = pq_telemetry::now();
+
+        let (merged, operation) = tokio::task::spawn_blocking(move || {
+            let BeaconState::Pq(state) = beacon_state.as_ref() else {
+                return (
+                    Err(anyhow!("the state of a PQ proposal is not a PQ state")),
+                    None,
+                );
+            };
+
+            merge_pq_proofs(&config, state, attestations, queued)
+        })
+        .await?;
+
+        let (attestations, statements, proof) = match merged {
+            Ok(merged) => merged,
+            Err(error) => {
+                if let Some(operation) = operation {
+                    operation.complete(&pq_telemetry::OperationOutcome::Failed);
+                }
+
+                return Err(error);
+            }
+        };
+
+        let proof_bytes = proof.as_bytes().len();
+        let telemetry_operation = operation
+            .as_ref()
+            .map(|operation| operation.id().to_owned());
+
+        {
+            let mut proofs = context.pq_block_proofs.lock().await;
+
+            proofs.retain(|proof_slot, _| *proof_slot >= slot.saturating_sub(1));
+
+            proofs.insert(
+                slot,
+                PrecomputedPqBlockProof {
+                    attestations,
+                    statements,
+                    proof,
+                    telemetry_operation,
+                },
+            );
+        }
+
+        if let Some(operation) = operation {
+            operation.complete(&pq_telemetry::OperationOutcome::Success {
+                proof_bytes,
+                ready_kind: pq_telemetry::ReadyKind::Reusable,
+            });
+        }
+
+        Ok(())
     }
 
     pub async fn add_new_attester_slashing(&self, attester_slashing: AttesterSlashing<P>) {
@@ -1021,8 +1131,9 @@ struct ProducerContext<P: Preset, W: Wait> {
     // Parent (head) block root by self-built `beacon_block_root`, used to locate the payload root
     // in `cached_payload_roots` when rebuilding envelope contents for the envelope endpoints.
     self_built_block_parents: Mutex<SizedCache<H256, H256>>,
-    // Merged before the proposal, because merging takes about a second.
-    pq_block_proof: Mutex<Option<PrecomputedPqBlockProof<P>>>,
+    // Merged before the proposal, because merging takes seconds. By slot, as the merge for the
+    // next slot starts before this slot's proposal takes its proof.
+    pq_block_proofs: Mutex<BTreeMap<Slot, PrecomputedPqBlockProof<P>>>,
     // Held while merging ahead, so merges don't race. A waiting merge that a newer request
     // supersedes is skipped, as counted by `pq_block_merge_requests`.
     pq_block_merge: Mutex<()>,
@@ -1032,31 +1143,8 @@ struct ProducerContext<P: Preset, W: Wait> {
 }
 
 struct PrecomputedPqBlockProof<P: Preset> {
-    parent_root: H256,
-    slot: Slot,
-    attestations_root: H256,
     attestations: ProgressiveList<PqAttestation<P>>,
-    proof: AttestationProof<P>,
-    telemetry_operation: Option<String>,
-    merge_duration: Duration,
-}
-
-impl<P: Preset> PrecomputedPqBlockProof<P> {
-    fn is_for(&self, parent_root: H256, slot: Slot) -> bool {
-        self.parent_root == parent_root && self.slot == slot
-    }
-
-    fn into_proposal_proof(self) -> PqProposalProof<P> {
-        PqProposalProof {
-            attestations: self.attestations,
-            proof: self.proof,
-            telemetry_operation: self.telemetry_operation,
-        }
-    }
-}
-
-struct PqProposalProof<P: Preset> {
-    attestations: ProgressiveList<PqAttestation<P>>,
+    statements: Vec<pq_prover::Statement>,
     proof: AttestationProof<P>,
     telemetry_operation: Option<String>,
 }
@@ -2165,108 +2253,83 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             &block.body.parent_execution_requests,
         )?;
 
-        let attestations = match self
+        let precomputed = self
+            .producer_context
+            .pq_block_proofs
+            .lock()
+            .await
+            .remove(&block.slot);
+
+        let single = match self
             .producer_context
             .attestation_agg_pool
-            .pq_proposable_attestations(Arc::new(BeaconState::Pq(scoring_state.clone())))
+            .pq_proposable_attestations(Arc::new(BeaconState::Pq(scoring_state.clone())), 1)
             .await
         {
-            Ok(attestations) => attestations,
+            Ok(mut attestations) => attestations
+                .pop()
+                .and_then(|(attestation, mut proofs)| Some((attestation, proofs.pop()?))),
             Err(error) => {
                 warn_with_peers!(
-                    "unable to prepare PQ attestations for slot {}; \
-                     proposing without attestations: {error:?}",
+                    "unable to prepare PQ attestations for slot {}: {error:?}",
                     block.slot,
                 );
-                pq_telemetry::proposal_selected(
-                    block.slot,
-                    block.parent_root,
-                    pq_telemetry::now(),
-                    None,
-                    0,
-                    vec![],
-                );
-                return Ok(());
+
+                None
             }
         };
+
+        let precomputed_reward = precomputed
+            .as_ref()
+            .and_then(|precomputed| {
+                pq_proof_reward(
+                    &config,
+                    &scoring_state,
+                    &precomputed.attestations,
+                    &precomputed.statements,
+                )
+            })
+            .unwrap_or_default();
+
+        let single_reward = single
+            .as_ref()
+            .and_then(|(attestation, _)| pq_attestation_reward(&scoring_state, attestation).ok())
+            .unwrap_or_default();
 
         let selection_time = pq_telemetry::now();
 
-        if attestations.is_empty() {
-            pq_telemetry::proposal_selected(
-                block.slot,
-                block.parent_root,
-                selection_time,
-                None,
-                0,
-                vec![],
-            );
-            return Ok(());
-        }
-
-        let attestations_root = pq_attestations_root(&attestations)?;
-
-        // A committee's proof is a block's proof as it is, without a merge.
-        let single = attestations
-            .iter()
-            .filter(|(_, proofs)| proofs.len() == 1)
-            .max_by_key(|(attestation, _)| attestation.aggregation_bits.count_ones())
-            .cloned();
-
-        let deadline = self.pq_merge_deadline(block.slot);
-
-        let precomputed = self
-            .producer_context
-            .pq_block_proof
-            .lock()
-            .await
-            .take_if(|precomputed| precomputed.is_for(block.parent_root, block.slot));
-
-        let merged = match precomputed {
-            Some(precomputed) if precomputed.attestations_root == attestations_root => {
+        // Merging now would publish the block late, so the block carries the proof merged ahead,
+        // unless the parent included its attestations and the one committee's aggregate that adds
+        // the most reward is worth more.
+        let (attestations, proof, telemetry_operation) = match precomputed {
+            Some(precomputed) if precomputed_reward > 0 && precomputed_reward >= single_reward => {
                 debug_with_peers!(
                     "using the PQ block proof merged ahead of slot {}",
-                    block.slot
+                    block.slot,
                 );
-                Ok(precomputed.into_proposal_proof())
+
+                (
+                    precomputed.attestations,
+                    precomputed.proof,
+                    precomputed.telemetry_operation,
+                )
             }
-            ahead => merge_pq_proofs_until(config, scoring_state, attestations, deadline)
-                .await
-                .map_err(|error| (error, ahead)),
-        };
-
-        let PqProposalProof {
-            attestations,
-            proof,
-            telemetry_operation,
-        } = merged.unwrap_or_else(|(error, ahead)| {
-            // The proof merged ahead for the same parent, else the largest committee's proof.
-            let fallback = ahead
-                .map(PrecomputedPqBlockProof::into_proposal_proof)
-                .or_else(|| {
-                    let (attestation, mut proofs) = single?;
-
-                    Some(PqProposalProof {
-                        attestations: ProgressiveList::try_from_iter([attestation]).ok()?,
-                        proof: proofs.pop()?,
-                        telemetry_operation: None,
+            _ => {
+                let (attestations, proof) = single
+                    .and_then(|(attestation, proof)| {
+                        Some((ProgressiveList::try_from_iter([attestation]).ok()?, proof))
                     })
-                })
-                .unwrap_or_else(|| PqProposalProof {
-                    attestations: ProgressiveList::default(),
-                    proof: AttestationProof::<P>::default(),
-                    telemetry_operation: None,
-                });
+                    .unwrap_or_default();
 
-            warn_with_peers!(
-                "unable to merge PQ attestation proofs for slot {}; \
-                 proposing {} attestations: {error:?}",
-                block.slot,
-                fallback.attestations.len(),
-            );
+                warn_with_peers!(
+                    "no useful PQ block proof merged ahead of slot {}; proposing {} attestations",
+                    block.slot,
+                    attestations.len(),
+                );
 
-            fallback
-        });
+                (attestations, proof, None)
+            }
+        };
 
         let claims_by_slot = selection_time
             .map(|_| pq_claims_by_slot(&attestations))
@@ -2285,148 +2348,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         block.body.proof = proof;
 
         info_with_peers!(
-            "PQ proposal parent processing, packing and merging elapsed {} us",
+            "PQ proposal parent processing and packing elapsed {} us",
             started_at.elapsed().as_micros()
         );
-
-        Ok(())
-    }
-
-    // Three quarters of the way to the attestation deadline, so the block reaches attesters in time.
-    fn pq_merge_deadline(&self, slot: Slot) -> tokio::time::Instant {
-        let config = &self.producer_context.chain_config;
-        let due_bps = config.attestation_due_bps_at(Phase::Pq).saturating_mul(3) / 4;
-
-        let time_left = self.time_until_due_bps(slot, due_bps);
-        let now = tokio::time::Instant::now();
-
-        now.checked_add(time_left).unwrap_or(now)
-    }
-
-    fn time_until_due_bps(&self, slot: Slot, due_bps: u64) -> Duration {
-        clock::duration_until_due_bps(
-            &self.producer_context.chain_config,
-            self.producer_context.controller.genesis_time(),
-            slot,
-            due_bps,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
-        )
-    }
-
-    /// Merges the proofs of the attestations a PQ proposal on this context's state would pack, for
-    /// [`Self::add_pq_attestations`] to reuse when it packs the same ones.
-    pub async fn precompute_pq_block_proof(&self) -> Result<()> {
-        let BeaconState::Pq(state) = self.beacon_state.as_ref() else {
-            return Ok(());
-        };
-
-        let requests = &self.producer_context.pq_block_merge_requests;
-        let request = requests.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-
-        // A newer request is waiting, and its merge supersedes this one.
-        let superseded = || requests.load(Ordering::Relaxed) != request;
-
-        let _merging = self.producer_context.pq_block_merge.lock().await;
-
-        if superseded() {
-            return Ok(());
-        }
-
-        let parent_root = self.head_block_root;
-        let slot = state.slot;
-        let pq_block_proof = &self.producer_context.pq_block_proof;
-
-        let ready = pq_block_proof
-            .lock()
-            .await
-            .as_ref()
-            .filter(|precomputed| precomputed.is_for(parent_root, slot))
-            .map(|precomputed| (precomputed.attestations_root, precomputed.merge_duration));
-
-        // Improving on a ready proof is not worth a merge that may run into the slot, where it
-        // would compete with the proposal's own.
-        if let Some((_, merge_duration)) = ready
-            && merge_duration
-                .mul_f64(PQ_MERGE_ESTIMATE_FACTOR)
-                .saturating_add(PQ_MERGE_SAFETY_MARGIN)
-                > self.time_until_due_bps(slot, 0)
-        {
-            debug_with_peers!(
-                "keeping the PQ block proof merged ahead of slot {slot}: \
-                 the merge took {merge_duration:?}"
-            );
-            return Ok(());
-        }
-
-        let attestations = self
-            .producer_context
-            .attestation_agg_pool
-            .pq_proposable_attestations(self.beacon_state.clone_arc())
-            .await?;
-
-        if attestations.is_empty() {
-            return Ok(());
-        }
-
-        let attestations_root = pq_attestations_root(&attestations)?;
-
-        if superseded() || ready.is_some_and(|(root, _)| root == attestations_root) {
-            return Ok(());
-        }
-
-        let config = self.producer_context.chain_config.clone_arc();
-        let beacon_state = self.beacon_state.clone_arc();
-
-        let queued = pq_telemetry::now();
-        let started_at = std::time::Instant::now();
-
-        let (merged, operation) = tokio::task::spawn_blocking(move || {
-            let BeaconState::Pq(state) = beacon_state.as_ref() else {
-                return (
-                    Err(anyhow!("the state of a PQ proposal is not a PQ state")),
-                    None,
-                );
-            };
-
-            merge_pq_proofs(&config, state, attestations, queued)
-        })
-        .await?;
-
-        let (attestations, proof) = match merged {
-            Ok(merged) => merged,
-            Err(error) => {
-                if let Some(operation) = operation {
-                    operation.complete(&pq_telemetry::OperationOutcome::Failed);
-                }
-
-                return Err(error);
-            }
-        };
-
-        let merge_duration = started_at.elapsed();
-
-        let proof_bytes = proof.as_bytes().len();
-
-        *pq_block_proof.lock().await = Some(PrecomputedPqBlockProof {
-            parent_root,
-            slot,
-            attestations_root,
-            attestations,
-            proof,
-            telemetry_operation: operation
-                .as_ref()
-                .map(|operation| operation.id().to_owned()),
-            merge_duration,
-        });
-
-        if let Some(operation) = operation {
-            operation.complete(&pq_telemetry::OperationOutcome::Success {
-                proof_bytes,
-                ready_kind: pq_telemetry::ReadyKind::Reusable,
-            });
-        }
 
         Ok(())
     }
@@ -3813,77 +3737,79 @@ fn prepare_gloas_scoring_state<P: Preset>(
     Ok(scoring_state)
 }
 
+// `None` unless block processing on `state` accepts `attestations` and expects `statements` from
+// them, as a proof merged on another parent needs. Else the reward they still add, which a parent
+// that included them reduces.
+fn pq_proof_reward<P: Preset>(
+    config: &ChainConfig,
+    state: &PqBeaconState<P>,
+    attestations: &[PqAttestation<P>],
+    statements: &[pq_prover::Statement],
+) -> Option<u64> {
+    let mut reward = 0_u64;
+    let mut expected = vec![];
+
+    for attestation in attestations {
+        reward = reward.saturating_add(pq_attestation_reward(state, attestation).ok()?);
+        expected.extend(pq::get_attestation_statements(config, state, attestation).ok()?);
+    }
+
+    (expected == statements).then_some(reward)
+}
+
+/// The weight of the participation flags `attestation` would set on `state`, as attestation
+/// packing scores it, failing on the checks of `process_attestation` short of the proof.
+fn pq_attestation_reward<P: Preset>(
+    state: &PqBeaconState<P>,
+    attestation: &PqAttestation<P>,
+) -> Result<u64> {
+    let data = attestation.data;
+    let inclusion_delay = state.slot.saturating_sub(data.slot);
+
+    ensure!(data.index < 2);
+    ensure!(data.target.epoch == misc::compute_epoch_at_slot::<P>(data.slot));
+    ensure!(inclusion_delay >= P::MIN_ATTESTATION_INCLUSION_DELAY_PQ.get());
+
+    let flags = accessors::get_attestation_participation_flags(
+        state,
+        data,
+        inclusion_delay,
+        Some(state.latest_block_header.slot),
+    )?;
+
+    let participation = match accessors::attestation_epoch(state, data.target.epoch)? {
+        AttestationEpoch::Previous => &state.previous_epoch_participation,
+        AttestationEpoch::Current => &state.current_epoch_participation,
+    };
+
+    let base_reward_per_increment = accessors::get_base_reward_per_increment(state)?;
+    let mut reward = 0_u64;
+
+    for validator_index in pq::get_attesting_indices(state, attestation)? {
+        let set = *participation.get(validator_index)?;
+        let base_reward =
+            accessors::get_base_reward(state, validator_index, base_reward_per_increment)?;
+
+        for (flag_index, weight) in PARTICIPATION_FLAG_WEIGHTS {
+            if flags & (1 << flag_index) != 0 && set & (1 << flag_index) == 0 {
+                reward = reward.saturating_add(base_reward.saturating_mul(weight));
+            }
+        }
+    }
+
+    Ok(reward)
+}
+
+type MergedPqProof<P> = (
+    ProgressiveList<PqAttestation<P>>,
+    Vec<pq_prover::Statement>,
+    AttestationProof<P>,
+);
+
 /// [`stark.MergeProofs`] of the proofs of `attestations`, in the order of the statements that
 /// `process_stark` checks: by attestation, and within each by committee.
 ///
 /// [`stark.MergeProofs`]: https://github.com/ethereum/consensus-specs/blob/pq/specs/_features/pq/validator.md#proof
-fn pq_attestations_root<P: Preset>(
-    attestations: &[(PqAttestation<P>, Vec<AttestationProof<P>>)],
-) -> Result<H256> {
-    let attestations = ProgressiveList::<PqAttestation<P>>::try_from_iter(
-        attestations
-            .iter()
-            .map(|(attestation, _)| attestation.clone()),
-    )?;
-
-    Ok(attestations.hash_tree_root())
-}
-
-type MergedPqProof<P> = (ProgressiveList<PqAttestation<P>>, AttestationProof<P>);
-
-// Merges on the blocking pool, giving up at `deadline`.
-async fn merge_pq_proofs_until<P: Preset>(
-    config: Arc<ChainConfig>,
-    state: Hc<PqBeaconState<P>>,
-    attestations: Vec<(PqAttestation<P>, Vec<AttestationProof<P>>)>,
-    deadline: tokio::time::Instant,
-) -> Result<PqProposalProof<P>> {
-    let queued = pq_telemetry::now();
-
-    let mut merge =
-        tokio::task::spawn_blocking(move || merge_pq_proofs(&config, &state, attestations, queued));
-
-    let Ok(joined) = tokio::time::timeout_at(deadline, &mut merge).await else {
-        tokio::spawn(async move {
-            if let Ok((_, Some(operation))) = merge.await {
-                operation.complete(&pq_telemetry::OperationOutcome::DiscardedLate);
-            }
-        });
-
-        return Err(anyhow!("merge missed the deadline"));
-    };
-
-    let (merged, operation) = joined?;
-
-    match merged {
-        Ok((attestations, proof)) => {
-            let telemetry_operation = operation.map(|operation| {
-                let id = operation.id().to_owned();
-
-                operation.complete(&pq_telemetry::OperationOutcome::Success {
-                    proof_bytes: proof.as_bytes().len(),
-                    ready_kind: pq_telemetry::ReadyKind::Proposal,
-                });
-
-                id
-            });
-
-            Ok(PqProposalProof {
-                attestations,
-                proof,
-                telemetry_operation,
-            })
-        }
-        Err(error) => {
-            if let Some(operation) = operation {
-                operation.complete(&pq_telemetry::OperationOutcome::Failed);
-            }
-
-            Err(error)
-        }
-    }
-}
-
 fn merge_pq_proofs<P: Preset>(
     config: &ChainConfig,
     state: &PqBeaconState<P>,
@@ -3931,13 +3857,15 @@ fn merge_pq_proofs<P: Preset>(
             )
         });
 
-        let children = statements
-            .iter()
-            .zip(attestations.iter().flat_map(|(_, proofs)| proofs))
-            .map(|(statement, proof)| (core::slice::from_ref(statement), proof.as_bytes()))
-            .collect::<Vec<_>>();
+        let proof = {
+            let children = statements
+                .iter()
+                .zip(attestations.iter().flat_map(|(_, proofs)| proofs))
+                .map(|(statement, proof)| (core::slice::from_ref(statement), proof.as_bytes()))
+                .collect::<Vec<_>>();
 
-        let proof = pq_telemetry::backend_call(|| pq_prover::block_backend().merge(&children));
+            pq_telemetry::backend_call(|| pq_prover::block_backend().merge(&children))
+        };
 
         if let Some(operation) = &mut operation {
             operation.take_backend_call();
@@ -3947,7 +3875,11 @@ fn merge_pq_proofs<P: Preset>(
             attestations.into_iter().map(|(attestation, _)| attestation),
         )?;
 
-        Ok((attestations, AttestationProof::<P>::try_from(proof?)?))
+        Ok((
+            attestations,
+            statements,
+            AttestationProof::<P>::try_from(proof?)?,
+        ))
     })();
 
     (merged, operation)

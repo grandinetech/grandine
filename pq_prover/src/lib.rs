@@ -8,6 +8,8 @@ use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use xmss::{MESSAGE_SIZE, XmssPublicKey, XmssSignature};
 
+pub use lean_vm::MAX_RECURSIONS as MAX_MERGE_CHILDREN;
+
 pub use crate::{in_process::InProcessBackend, reference::ReferenceBackend};
 
 mod in_process;
