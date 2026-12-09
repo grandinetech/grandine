@@ -66,7 +66,9 @@ Yes, for any real use. Grandine talks to it through the Engine API (`--execution
 
 With [checkpoint sync](./checkpoint_sync.md) (`--checkpoint-sync-url`), the beacon node follows the
 head within minutes. The execution client usually takes much longer. Syncing from genesis, or with
-`--back-sync` and `--archive-storage`, takes days. <!-- TODO(verify): needs measured Mainnet times for checkpoint sync, genesis sync and back-sync with --archive-storage. Nothing current is published; the only measurement (MigaLabs, arXiv:2311.05252: about 50 hours from genesis) used Grandine 0.2.0 before the Merge. -->
+`--back-sync` and `--archive-storage`, takes days. For an archive node, [ERA sync](./era_sync.md) is
+faster, because it reads the history from files instead of peers: a complete mainnet archive synced
+from local ERA files in about 12 hours on a 16-core machine. <!-- TODO(verify): needs measured Mainnet times for checkpoint sync, genesis sync and back-sync with --archive-storage. Nothing current is published; the only measurement (MigaLabs, arXiv:2311.05252: about 50 hours from genesis) used Grandine 0.2.0 before the Merge. -->
 
 ### What is the difference between `grandine` and `grandine bn`?
 

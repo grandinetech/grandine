@@ -23,7 +23,7 @@ validator client, or both, from a single binary.</p>
 <span class="line">About 5 GB on a healthy Mainnet, thanks to structural sharing.</span>
 </a>
 <a class="feature" href="historical_data.html">
-<span class="title">Archive node <span class="badge">coming soon</span></span>
+<span class="title">Archive node</span>
 <span class="line">The best historical data serving performance among consensus clients.</span>
 </a>
 <a class="feature" href="nethermind_integration.html">

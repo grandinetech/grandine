@@ -132,6 +132,8 @@ level, so you can follow them in the output.
    - If the database already holds a finalized state, it loads it (`loaded state at slot N`).
    - Otherwise, if you passed `--checkpoint-sync-url`, it downloads a recent finalized block and
      state (`performing checkpoint sync from ...`, then `loaded state at slot N from ...`).
+   - Otherwise, if you passed `--era-sync-url` or `--era-dir`, it builds a recent finalized state
+     from ERA files (`replaying era N to build an anchor`). See [ERA sync](./era_sync.md).
    - Otherwise, it starts from genesis.
 7. **Services.** Grandine starts the execution client connection (`updated capabilities for
    execution endpoint: ...`), the peer-to-peer stack (`Libp2p Starting`, `ENR Initialised`,

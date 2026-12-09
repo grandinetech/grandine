@@ -21,6 +21,9 @@ The main consumers of memory are:
   the API or for attestation validation) are cached. States older than
   `--max-epochs-to-retain-states-in-cache` epochs behind the head, or older than the finalized
   slot, are pruned once per epoch.
+- **Historical state caches.** Historical states loaded from the database stay in memory, up to
+  `--state-cache-sizes`. They matter mostly on archive nodes that serve historical API requests.
+  See [State storage options](./historical_data.md#state-storage-options).
 - **Checkpoint states** for unfinalized checkpoints, dropped as finality advances.
 - **Operation pools** (attestations, sync committee messages and others), the pubkey cache, and
   network buffers.
@@ -91,6 +94,13 @@ grandine --network mainnet --unfinalized-states-in-memory 64 ...
 How many epochs behind the head the state cache keeps states. Default: `8`. A lower value saves
 memory when the cache holds many states, for example on a node that serves many API requests for
 recent states. The cache never keeps states older than the finalized slot, whatever this value is.
+
+### `--state-cache-sizes`
+
+How many historical states Grandine keeps in memory after loading them from the database. Default:
+`10,20,40,40` in archive mode, `2,4,8,8` otherwise. Lower the numbers to save memory on an archive
+node, starting with the first two. See
+[State storage options](./historical_data.md#state-storage-options).
 
 ### `--state-cache-lock-timeout`
 
@@ -198,6 +208,7 @@ See [Command line reference](./cli_options.md) for the full list.
 
 - `--unfinalized-states-in-memory`: default `128`. Slots of unfinalized states kept in memory behind the head. Minimum: two epochs.
 - `--max-epochs-to-retain-states-in-cache`: default `8`. Epochs behind the head that the state cache keeps states for.
+- `--state-cache-sizes`: default `10,20,40,40` in archive mode, `2,4,8,8` otherwise. Historical states cached in memory.
 - `--state-cache-lock-timeout`: default `1500`. State cache lock timeout in milliseconds.
 - `--max-empty-slots`: default `32`. Maximum number of empty slots processed on top of a state.
 - `--database-size`: default `1 TiB`. Maximum size of the beacon database.

@@ -121,7 +121,7 @@ directory, for example `~/.grandine/mainnet/meta.json`:
 ```json
 {
   "application": "Grandine",
-  "schema_version": "0.2.3"
+  "schema_version": "0.2.4"
 }
 ```
 
@@ -131,7 +131,7 @@ On every start, Grandine reads this file and:
 - accepts any schema version: the compatibility check against `0.2.0` is currently skipped, so even
   data from before the move from RocksDB to `libmdbx` is not rejected;
 - updates the recorded schema version to its own if it differs, and logs
-  `using schema version 0.2.3 for new data`.
+  `using schema version 0.2.4 for new data`.
 
 Upgrades within the same schema series need no migration and no resync. Grandine reads data written
 by older versions and writes new data in the current format. The slashing protection database

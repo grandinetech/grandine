@@ -375,7 +375,7 @@ pub struct BeaconNodeOptions {
     #[clap(help_heading = "Storage", long)]
     network_dir: Option<PathBuf>,
 
-    /// Enable archival storage mode, where all blocks, states (every --archival-epoch-interval epochs) and blobs are stored in the database
+    /// Enable archival storage mode, where all blocks and states, and all blobs the node receives, are stored in the database
     /// [default: disabled]
     #[clap(help_heading = "Storage", long, conflicts_with("prune_storage"))]
     archive_storage: bool,

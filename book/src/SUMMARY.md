@@ -26,6 +26,7 @@
 - [Embeddable Grandine](./embedding.md)
 - [Checkpoint sync](./checkpoint_sync.md)
 - [Back-sync and archive nodes](./historical_data.md)
+    - [ERA sync](./era_sync.md)
 - [Storage and database](./storage.md)
 - [Networking and peers](./networking.md)
 - [PeerDAS and blob data](./peerdas.md)
