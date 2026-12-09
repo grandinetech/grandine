@@ -58,11 +58,8 @@ pub type Slashings<P> =
 
 pub type Attestations<P> = PersistentList<PendingAttestation<P>, MaxAttestationsPerEpoch<P>>;
 
-pub type EpochParticipation<P> = PersistentList<
-    ParticipationFlags,
-    <P as Preset>::ValidatorRegistryLimit,
-    UnhashedBundleSize<ParticipationFlags>,
->;
+pub type EpochParticipation<P> =
+    PersistentList<ParticipationFlags, <P as Preset>::ValidatorRegistryLimit, U512>;
 
 pub type ProgressiveEpochParticipation = PersistentProgressiveList<ParticipationFlags, U512>;
 
