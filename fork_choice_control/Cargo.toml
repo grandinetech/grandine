@@ -16,9 +16,11 @@ cached = { workspace = true }
 clock = { workspace = true }
 crossbeam-utils = { workspace = true }
 database = { workspace = true }
+dedicated_executor = { workspace = true }
 derivative = { workspace = true }
 derive_more = { workspace = true }
 diff = { workspace = true }
+e2store = { workspace = true }
 eth2_libp2p = { workspace = true }
 execution_engine = { workspace = true }
 features = { workspace = true }
@@ -39,6 +41,7 @@ panics = { workspace = true }
 parking_lot = { workspace = true }
 prometheus_metrics = { workspace = true }
 pubkey_cache = { workspace = true }
+regex = { workspace = true }
 reqwest = { workspace = true }
 scc = { workspace = true }
 serde = { workspace = true }
@@ -53,7 +56,8 @@ strum = { workspace = true }
 sysinfo = { workspace = true }
 tap = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ['io-util'] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 transition_functions = { workspace = true }
 tynm = { workspace = true }

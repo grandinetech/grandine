@@ -1,4 +1,3 @@
-use core::{iter::Peekable, slice::Iter};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -34,8 +33,6 @@ use types::{
 
 use crate::storage::StoredBlock;
 
-type Blocks<'blocks, P> = Peekable<Iter<'blocks, StoredBlock<P>>>;
-
 #[derive(Clone, Debug)]
 pub enum DerivedFields {
     V1(DerivedFieldsV1),
@@ -51,9 +48,18 @@ impl DerivedFields {
         end: Slot,
     ) -> Result<Self> {
         let mut blocks = blocks.iter().peekable();
+        let mut builder = DerivedFieldsBuilder::new(state.clone_arc(), block_rewards);
 
-        DerivedFieldsV1::new(config, pubkey_cache, state, block_rewards, &mut blocks, end)
-            .map(Self::V1)
+        for slot in state.slot().saturating_add(1)..end {
+            let rewards = match blocks.next_if(|block| block.message().slot() == slot) {
+                Some(block) => self::block_rewards(config, pubkey_cache, state.make_mut(), block)?,
+                None => ProposerRewards::default(),
+            };
+
+            builder.push(state.clone_arc(), rewards)?;
+        }
+
+        builder.finish(config)
     }
 
     #[must_use]
@@ -217,6 +223,120 @@ impl<C> SszRead<C> for DerivedFields {
     }
 }
 
+pub struct DerivedFieldsBuilder<P: Preset> {
+    start: Arc<BeaconState<P>>,
+    last: Arc<BeaconState<P>>,
+    block_rewards: Option<ProposerRewards>,
+    slots: SlotFieldsByPhase,
+}
+
+impl<P: Preset> DerivedFieldsBuilder<P> {
+    pub fn new(state: Arc<BeaconState<P>>, block_rewards: Option<ProposerRewards>) -> Self {
+        let slots = match state.phase() {
+            Phase::Phase0 => SlotFieldsByPhase::Phase0(vec![]),
+            Phase::Altair => SlotFieldsByPhase::Altair(vec![]),
+            Phase::Bellatrix => SlotFieldsByPhase::Bellatrix(vec![]),
+            Phase::Capella => SlotFieldsByPhase::Capella(vec![]),
+            Phase::Deneb => SlotFieldsByPhase::Deneb(vec![]),
+            Phase::Electra => SlotFieldsByPhase::Electra(vec![]),
+            Phase::Fulu => SlotFieldsByPhase::Fulu(vec![]),
+            Phase::Gloas => SlotFieldsByPhase::Gloas(vec![]),
+        };
+
+        Self {
+            last: state.clone_arc(),
+            start: state,
+            block_rewards,
+            slots,
+        }
+    }
+
+    pub fn push(&mut self, state: Arc<BeaconState<P>>, rewards: ProposerRewards) -> Result<()> {
+        let base = &*self.last;
+        let changed = &*state;
+
+        match &mut self.slots {
+            SlotFieldsByPhase::Phase0(slots) => {
+                slots.push(Phase0SlotFields::new(base, changed, rewards)?);
+            }
+            SlotFieldsByPhase::Altair(slots)
+            | SlotFieldsByPhase::Bellatrix(slots)
+            | SlotFieldsByPhase::Capella(slots)
+            | SlotFieldsByPhase::Deneb(slots) => {
+                slots.push(AltairSlotFields::new(base, changed, rewards)?);
+            }
+            SlotFieldsByPhase::Electra(slots) | SlotFieldsByPhase::Fulu(slots) => {
+                slots.push(ElectraSlotFields::new(base, changed, rewards)?);
+            }
+            SlotFieldsByPhase::Gloas(slots) => {
+                slots.push(GloasSlotFields::new(base, changed, rewards)?);
+            }
+        }
+
+        self.last = state;
+
+        Ok(())
+    }
+
+    pub fn finish(self, config: &Config) -> Result<DerivedFields> {
+        let Self {
+            start,
+            last,
+            block_rewards,
+            slots,
+        } = self;
+
+        let fields =
+            match slots {
+                SlotFieldsByPhase::Phase0(slots) => DerivedFieldsV1::Phase0(
+                    Phase0DerivedFields::new(config, &start, block_rewards, slots)?,
+                ),
+                SlotFieldsByPhase::Altair(slots) => DerivedFieldsV1::Altair(
+                    AltairDerivedFields::new(config, &start, &last, block_rewards, slots)?,
+                ),
+                SlotFieldsByPhase::Bellatrix(slots) => DerivedFieldsV1::Bellatrix(
+                    AltairDerivedFields::new(config, &start, &last, block_rewards, slots)?,
+                ),
+                SlotFieldsByPhase::Capella(slots) => DerivedFieldsV1::Capella(
+                    AltairDerivedFields::new(config, &start, &last, block_rewards, slots)?,
+                ),
+                SlotFieldsByPhase::Deneb(slots) => DerivedFieldsV1::Deneb(
+                    AltairDerivedFields::new(config, &start, &last, block_rewards, slots)?,
+                ),
+                SlotFieldsByPhase::Electra(slots) => DerivedFieldsV1::Electra(
+                    ElectraDerivedFields::new(config, &start, &last, block_rewards, slots)?,
+                ),
+                SlotFieldsByPhase::Fulu(slots) => DerivedFieldsV1::Fulu(ElectraDerivedFields::new(
+                    config,
+                    &start,
+                    &last,
+                    block_rewards,
+                    slots,
+                )?),
+                SlotFieldsByPhase::Gloas(slots) => DerivedFieldsV1::Gloas(GloasDerivedFields::new(
+                    config,
+                    &start,
+                    &last,
+                    block_rewards,
+                    slots,
+                )?),
+            };
+
+        Ok(DerivedFields::V1(fields))
+    }
+}
+
+enum SlotFieldsByPhase {
+    Phase0(Vec<Phase0SlotFields>),
+    Altair(Vec<AltairSlotFields>),
+    Bellatrix(Vec<AltairSlotFields>),
+    Capella(Vec<AltairSlotFields>),
+    Deneb(Vec<AltairSlotFields>),
+    Electra(Vec<ElectraSlotFields>),
+    Fulu(Vec<ElectraSlotFields>),
+    Gloas(Vec<GloasSlotFields>),
+}
+
 #[derive(Clone, Debug)]
 pub enum DerivedFieldsV1 {
     Phase0(Phase0DerivedFields),
@@ -230,84 +350,6 @@ pub enum DerivedFieldsV1 {
 }
 
 impl DerivedFieldsV1 {
-    fn new<P: Preset>(
-        config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
-        block_rewards: Option<ProposerRewards>,
-        blocks: &mut Blocks<P>,
-        end: Slot,
-    ) -> Result<Self> {
-        let fields = match state.phase() {
-            Phase::Phase0 => Self::Phase0(Phase0DerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Altair => Self::Altair(AltairDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Bellatrix => Self::Bellatrix(AltairDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Capella => Self::Capella(AltairDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Deneb => Self::Deneb(AltairDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Electra => Self::Electra(ElectraDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Fulu => Self::Fulu(ElectraDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-            Phase::Gloas => Self::Gloas(GloasDerivedFields::new(
-                config,
-                pubkey_cache,
-                state,
-                block_rewards,
-                blocks,
-                end,
-            )?),
-        };
-
-        Ok(fields)
-    }
-
     #[must_use]
     pub fn rewards(&self, count: usize) -> Option<ProposerRewards> {
         match self {
@@ -645,27 +687,15 @@ pub struct Phase0DerivedFields {
 impl Phase0DerivedFields {
     fn new<P: Preset>(
         config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
+        start: &BeaconState<P>,
         block_rewards: Option<ProposerRewards>,
-        blocks: &mut Blocks<P>,
-        end: Slot,
+        slots: Vec<Phase0SlotFields>,
     ) -> Result<Self> {
-        let randao_mix =
-            accessors::get_randao_mix(&**state, accessors::get_current_epoch(&**state));
-
-        let total_active_balance = accessors::total_active_balance(&**state);
+        let randao_mix = accessors::get_randao_mix(start, accessors::get_current_epoch(start));
+        let total_active_balance = accessors::total_active_balance(start);
 
         let (validator_snapshot, active_changes) =
-            validator_snapshot_and_active_changes(config, &**state)?;
-
-        let slots = (state.slot().saturating_add(1)..end)
-            .map(|slot| {
-                let block = blocks.next_if(|block| block.message().slot() == slot);
-
-                Phase0SlotFields::new(config, pubkey_cache, state, block)
-            })
-            .collect::<Result<Vec<_>>>()?;
+            validator_snapshot_and_active_changes(config, start)?;
 
         Ok(Self {
             block_rewards,
@@ -707,19 +737,10 @@ pub struct Phase0SlotFields {
 
 impl Phase0SlotFields {
     fn new<P: Preset>(
-        config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
-        block: Option<&StoredBlock<P>>,
+        base: &BeaconState<P>,
+        changed: &BeaconState<P>,
+        rewards: ProposerRewards,
     ) -> Result<Self> {
-        let base = state.clone_arc();
-
-        let rewards = block
-            .map(|block| block_rewards(config, pubkey_cache, state.make_mut(), block))
-            .transpose()?
-            .unwrap_or_default();
-
-        let changed = &**state;
         let randao_mix = accessors::get_randao_mix(changed, accessors::get_current_epoch(changed));
         let config = PatchConfig::default();
 
@@ -749,33 +770,19 @@ pub struct AltairDerivedFields {
 impl AltairDerivedFields {
     fn new<P: Preset>(
         config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
+        start: &BeaconState<P>,
+        last: &BeaconState<P>,
         block_rewards: Option<ProposerRewards>,
-        blocks: &mut Blocks<P>,
-        end: Slot,
+        slots: Vec<AltairSlotFields>,
     ) -> Result<Self> {
-        let randao_mix =
-            accessors::get_randao_mix(&**state, accessors::get_current_epoch(&**state));
-
-        let total_active_balance = accessors::total_active_balance(&**state);
+        let randao_mix = accessors::get_randao_mix(start, accessors::get_current_epoch(start));
+        let total_active_balance = accessors::total_active_balance(start);
 
         let (validator_snapshot, active_changes) =
-            validator_snapshot_and_active_changes(config, &**state)?;
+            validator_snapshot_and_active_changes(config, start)?;
 
-        let (inactivity_score_positions, inactivity_scores) = eligible_inactivity_scores(&**state)?;
-
-        let start = state.clone_arc();
-
-        let slots = (state.slot().saturating_add(1)..end)
-            .map(|slot| {
-                let block = blocks.next_if(|block| block.message().slot() == slot);
-
-                AltairSlotFields::new(config, pubkey_cache, state, block)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let reward_inputs = EpochRewardInputs::new(&start, &**state)?;
+        let (inactivity_score_positions, inactivity_scores) = eligible_inactivity_scores(start)?;
+        let reward_inputs = EpochRewardInputs::new(start, last)?;
 
         Ok(Self {
             block_rewards,
@@ -820,19 +827,10 @@ pub struct AltairSlotFields {
 
 impl AltairSlotFields {
     fn new<P: Preset>(
-        config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
-        block: Option<&StoredBlock<P>>,
+        base: &BeaconState<P>,
+        changed: &BeaconState<P>,
+        rewards: ProposerRewards,
     ) -> Result<Self> {
-        let base = state.clone_arc();
-
-        let rewards = block
-            .map(|block| block_rewards(config, pubkey_cache, state.make_mut(), block))
-            .transpose()?
-            .unwrap_or_default();
-
-        let changed = &**state;
         let randao_mix = accessors::get_randao_mix(changed, accessors::get_current_epoch(changed));
         let config = PatchConfig::default();
 
@@ -862,33 +860,19 @@ pub struct ElectraDerivedFields {
 impl ElectraDerivedFields {
     fn new<P: Preset>(
         config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
+        start: &BeaconState<P>,
+        last: &BeaconState<P>,
         block_rewards: Option<ProposerRewards>,
-        blocks: &mut Blocks<P>,
-        end: Slot,
+        slots: Vec<ElectraSlotFields>,
     ) -> Result<Self> {
-        let randao_mix =
-            accessors::get_randao_mix(&**state, accessors::get_current_epoch(&**state));
-
-        let total_active_balance = accessors::total_active_balance(&**state);
+        let randao_mix = accessors::get_randao_mix(start, accessors::get_current_epoch(start));
+        let total_active_balance = accessors::total_active_balance(start);
 
         let (validator_snapshot, active_changes) =
-            validator_snapshot_and_active_changes(config, &**state)?;
+            validator_snapshot_and_active_changes(config, start)?;
 
-        let (inactivity_score_positions, inactivity_scores) = eligible_inactivity_scores(&**state)?;
-
-        let start = state.clone_arc();
-
-        let slots = (state.slot().saturating_add(1)..end)
-            .map(|slot| {
-                let block = blocks.next_if(|block| block.message().slot() == slot);
-
-                ElectraSlotFields::new(config, pubkey_cache, state, block)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let reward_inputs = EpochRewardInputs::new(&start, &**state)?;
+        let (inactivity_score_positions, inactivity_scores) = eligible_inactivity_scores(start)?;
+        let reward_inputs = EpochRewardInputs::new(start, last)?;
 
         Ok(Self {
             block_rewards,
@@ -936,19 +920,10 @@ pub struct ElectraSlotFields {
 
 impl ElectraSlotFields {
     fn new<P: Preset>(
-        config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
-        block: Option<&StoredBlock<P>>,
+        base: &BeaconState<P>,
+        changed: &BeaconState<P>,
+        rewards: ProposerRewards,
     ) -> Result<Self> {
-        let base = state.clone_arc();
-
-        let rewards = block
-            .map(|block| block_rewards(config, pubkey_cache, state.make_mut(), block))
-            .transpose()?
-            .unwrap_or_default();
-
-        let changed = &**state;
         let randao_mix = accessors::get_randao_mix(changed, accessors::get_current_epoch(changed));
         let config = PatchConfig::default();
 
@@ -999,33 +974,19 @@ pub struct GloasDerivedFields {
 impl GloasDerivedFields {
     fn new<P: Preset>(
         config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
+        start: &BeaconState<P>,
+        last: &BeaconState<P>,
         block_rewards: Option<ProposerRewards>,
-        blocks: &mut Blocks<P>,
-        end: Slot,
+        slots: Vec<GloasSlotFields>,
     ) -> Result<Self> {
-        let randao_mix =
-            accessors::get_randao_mix(&**state, accessors::get_current_epoch(&**state));
-
-        let total_active_balance = accessors::total_active_balance(&**state);
+        let randao_mix = accessors::get_randao_mix(start, accessors::get_current_epoch(start));
+        let total_active_balance = accessors::total_active_balance(start);
 
         let (validator_snapshot, active_changes) =
-            validator_snapshot_and_active_changes(config, &**state)?;
+            validator_snapshot_and_active_changes(config, start)?;
 
-        let (inactivity_score_positions, inactivity_scores) = eligible_inactivity_scores(&**state)?;
-
-        let start = state.clone_arc();
-
-        let slots = (state.slot().saturating_add(1)..end)
-            .map(|slot| {
-                let block = blocks.next_if(|block| block.message().slot() == slot);
-
-                GloasSlotFields::new(config, pubkey_cache, state, block)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let reward_inputs = EpochRewardInputs::new(&start, &**state)?;
+        let (inactivity_score_positions, inactivity_scores) = eligible_inactivity_scores(start)?;
+        let reward_inputs = EpochRewardInputs::new(start, last)?;
 
         Ok(Self {
             block_rewards,
@@ -1076,19 +1037,10 @@ pub struct GloasSlotFields {
 
 impl GloasSlotFields {
     fn new<P: Preset>(
-        config: &Config,
-        pubkey_cache: &PubkeyCache,
-        state: &mut Arc<BeaconState<P>>,
-        block: Option<&StoredBlock<P>>,
+        base: &BeaconState<P>,
+        changed: &BeaconState<P>,
+        rewards: ProposerRewards,
     ) -> Result<Self> {
-        let base = state.clone_arc();
-
-        let rewards = block
-            .map(|block| block_rewards(config, pubkey_cache, state.make_mut(), block))
-            .transpose()?
-            .unwrap_or_default();
-
-        let changed = &**state;
         let randao_mix = accessors::get_randao_mix(changed, accessors::get_current_epoch(changed));
         let config = PatchConfig::default();
 
