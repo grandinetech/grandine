@@ -33,6 +33,7 @@ network:
     │   ├── beacon_fork_choice/  # blocks, states, blobs, data columns
     │   ├── pubkey_cache/        # decompressed validator public keys
     │   ├── sync/                # back-sync progress
+    │   ├── era_files/           # ERA files from --era-sync-url, kept with --keep-downloaded-eras
     │   ├── eth1_cache/          # deposit cache (custom genesis only)
     │   └── genesis_state.ssz    # downloaded genesis state (Sepolia, Holesky, Hoodi)
     ├── network/                 # --network-dir
@@ -58,7 +59,8 @@ grandine --network mainnet \
   ...
 ```
 
-`beacon/` can be deleted to re-sync. `network/key` holds the node's peer ID; deleting it gives the
+`beacon/` can be deleted to re-sync. This also deletes ERA files kept with
+`--keep-downloaded-eras`. `network/key` holds the node's peer ID; deleting it gives the
 node a new identity. `validator/` holds the slashing protection database and must never be
 deleted while you run validators. See [Validator definitions](./validator_definitions.md) and
 [Slashing protection](./slashing_protection.md) for what lives there.
@@ -73,23 +75,23 @@ The storage mode decides how much finalized history Grandine keeps. Choose it be
 | Mode | Option | Keeps | Use it for |
 |---|---|---|---|
 | Prune | `--prune-storage` | Only the latest checkpoint block and state. No historical blocks, states or sidecars on disk. | Testing and development only. Not for production use: it does not keep blocks and sidecars for the period the specification requires, so the node cannot serve them to peers. |
-| Standard | default | Finalized blocks and periodic states for the `MIN_EPOCHS_FOR_BLOCK_REQUESTS` window (about five months on mainnet), and blob or data column sidecars for the data availability window (about 18 days). | Most nodes. The node can serve everything peers may ask for. |
-| Archive | `--archive-storage` | All blocks, a state every `--archival-epoch-interval` epochs, and all sidecars it receives. Nothing is pruned. | Explorers, indexers, historical API queries. |
+| Standard | default | Finalized blocks and states for the `MIN_EPOCHS_FOR_BLOCK_REQUESTS` window (about five months on mainnet), and blob or data column sidecars for the data availability window (about 18 days). | Most nodes. The node can serve everything peers may ask for. |
+| Archive | `--archive-storage` | All blocks and states, and all sidecars it receives. Nothing is pruned. The state of any slot can be served. | Explorers, indexers, historical API queries. |
 
 `--prune-storage` conflicts with `--archive-storage` and with `--back-sync`. The startup log shows
 the mode in use, for example `storage mode: Standard { custom_data_availability_window: None }`.
 
-For back-sync and archive nodes, see [Back-sync and archive nodes](./historical_data.md).
+For back-sync and archive nodes, see [Back-sync and archive nodes](./historical_data.md) and
+[ERA sync](./era_sync.md).
 
-### Archival epoch interval
+### State storage
 
-In the standard and archive modes, Grandine stores a full state at the first slot of every
-`--archival-epoch-interval` epochs (default: 32). States in between are rebuilt on demand by
-replaying blocks from the closest stored state. A larger value uses less disk space but makes
-historical state queries slower.
+`--state-hierarchy` and `--state-cache-sizes` tune how states are stored and cached. The defaults
+suit almost every node. See
+[State storage options](./historical_data.md#state-storage-options).
 
-Independently of the interval, once the node is synced it saves a checkpoint state at every new
-finalized epoch, so it can restart from a recent state.
+Once the node is synced, it also saves a checkpoint state at every new finalized epoch, so it can
+restart from a recent state.
 
 ### Execution payloads
 
@@ -111,10 +113,10 @@ for testing; peers expect at least the network default. See
 
 ## Compression
 
-Finalized blocks and execution payloads are compressed with zstd, at the level set by
-`--zstd-compression-level` (default: 3, zstd's default level). All other values in the database are
-compressed with Snappy, which the option does not affect. Higher levels save some disk space at the cost of CPU time when blocks are
-written. Grandine rejects levels outside the range the zstd library supports.
+Most of the database, including states and execution payloads, is compressed with zstd, at the
+level set by `--zstd-compression-level` (default: 3, zstd's default level). Higher levels save some
+disk space at the cost of CPU time when data is written. Grandine rejects levels outside the range
+the zstd library supports.
 
 ## Database size limit
 
@@ -194,7 +196,7 @@ What to back up depends on what you would lose.
 | `validator/` and `secrets/` | **Yes**, regularly, and before every migration. | They hold the slashing protection database, `validators.yml` and keystores imported through the Keymanager API. Export slashing protection with `grandine interchange export` as well. See [Slashing protection](./slashing_protection.md). |
 | Validator keystores and passwords | **Yes**, offline. | You need them to recover the validators. See [Managing validator keys](./key_management.md). |
 | `network/key` | Optional. | Keeps the same peer ID after a restore. |
-| `beacon/` | Optional. | A checkpoint sync rebuilds it in minutes. Back it up only to avoid a long back-sync or archive rebuild. |
+| `beacon/` | Optional. | A checkpoint sync rebuilds it in minutes. Back it up only to avoid a long back-sync, ERA sync or archive rebuild. |
 
 To back up the beacon database:
 
@@ -247,9 +249,13 @@ See [Command line reference](./cli_options.md) for the full list.
 - `--network-dir` (default: `{data_dir}/{network}/network`): directory of the network key and ENR.
 - `--prune-storage` (default: off): keep only the latest checkpoint block and state.
 - `--archive-storage` (default: off): keep all history.
-- `--archival-epoch-interval` (default: `32`): epochs between stored states.
+- `--state-hierarchy` (default: `25,13,10,7,5`): how often states are stored. Fixed when the
+  database is created.
+- `--state-cache-sizes` (default: `10,20,40,40` in archive mode, `2,4,8,8` otherwise): number of
+  historical states cached in memory.
+- `--archival-epoch-interval`: deprecated and ignored. Use `--state-hierarchy`.
 - `--store-payloads` (default: off): store execution payloads of finalized blocks.
-- `--zstd-compression-level` (default: `3`): zstd level for blocks and payloads.
+- `--zstd-compression-level` (default: `3`): zstd compression level of the database.
 - `--database-size` (default: 1024 GiB): size limit of each beacon database.
 - `--eth1-database-size` (default: 16 GiB): size limit of the deposit cache database.
 - `--data-availability-window` (default: network setting): epochs to keep sidecars. For testing.
