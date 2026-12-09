@@ -260,6 +260,29 @@ pub struct BeaconNodeOptions {
     #[clap(long = "back-sync", conflicts_with("prune_storage"))]
     back_sync_enabled: bool,
 
+    /// URL to be used for downloading ERA files
+    /// [default: None]
+    #[clap(
+        long,
+        requires = "archive_storage",
+        conflicts_with_all = ["checkpoint_sync_url", "back_sync", "back_sync_enabled"],
+    )]
+    era_sync_url: Option<RedactingUrl>,
+
+    /// Directory with ERA files to import
+    /// [default: None]
+    #[clap(
+        long,
+        requires = "archive_storage",
+        conflicts_with_all = ["checkpoint_sync_url", "back_sync", "back_sync_enabled"],
+    )]
+    era_dir: Option<PathBuf>,
+
+    /// Do not delete ERA files downloaded from --era-sync-url once they are processed
+    /// [default: disabled]
+    #[clap(long, requires = "era_sync_url")]
+    keep_downloaded_eras: bool,
+
     /// Forcefully deletes the existing local beacon node databases on startup, allowing a fresh sync.
     /// WARNING: This is destructive and will remove local eth1, beacon_fork_choice, sync, pubkey_cache databases.
     /// [default: disabled]
@@ -499,6 +522,9 @@ impl BeaconNodeOptions {
             state_slot,
             back_sync,
             mut back_sync_enabled,
+            era_sync_url,
+            era_dir,
+            keep_downloaded_eras,
             force_reset_beacon_db,
             sync_without_reconstruction,
             fast_confirmation,
@@ -699,6 +725,9 @@ impl BeaconNodeOptions {
             genesis_state_download_url,
             force_checkpoint_sync,
             back_sync_enabled,
+            era_sync_url,
+            era_dir,
+            keep_downloaded_eras,
             execution_endpoint,
             auth_options,
             network_config: network_config_options.into_config(
@@ -3075,6 +3104,94 @@ mod tests {
         let config = config_from_args(["--back-sync"]);
         let node = beacon_node(&config);
         assert!(node.back_sync_enabled);
+    }
+
+    #[test]
+    fn era_sync_disabled_by_default() {
+        let config = config_from_args([]);
+        let node = beacon_node(&config);
+        assert_eq!(node.era_sync_url, None);
+        assert_eq!(node.era_dir, None);
+        assert!(!node.keep_downloaded_eras);
+    }
+
+    #[test]
+    fn supports_era_sync_options() {
+        let config = config_from_args([
+            "--era-sync-url",
+            "https://example.com/era/",
+            "--era-dir",
+            "/eras",
+            "--keep-downloaded-eras",
+            "--archive-storage",
+        ]);
+
+        let node = beacon_node(&config);
+
+        assert_eq!(
+            node.era_sync_url.as_ref().map(ToString::to_string),
+            Some("https://example.com/era/".to_owned()),
+        );
+        assert_eq!(node.era_dir, Some(PathBuf::from("/eras")));
+        assert!(node.keep_downloaded_eras);
+    }
+
+    #[test]
+    fn supports_era_dir_without_era_sync_url() {
+        let config = config_from_args(["--era-dir", "/eras", "--archive-storage"]);
+        let node = beacon_node(&config);
+        assert_eq!(node.era_sync_url, None);
+        assert_eq!(node.era_dir, Some(PathBuf::from("/eras")));
+    }
+
+    #[test]
+    fn era_sync_requires_archive_storage() {
+        try_config_from_args(["--era-sync-url", "https://example.com/era/"])
+            .expect_err("--era-sync-url without --archive-storage should fail");
+
+        try_config_from_args(["--era-dir", "/eras"])
+            .expect_err("--era-dir without --archive-storage should fail");
+    }
+
+    #[test]
+    fn era_sync_conflicts_with_checkpoint_sync() {
+        try_config_from_args([
+            "--era-sync-url",
+            "https://example.com/era/",
+            "--checkpoint-sync-url",
+            "https://example.com/",
+            "--archive-storage",
+        ])
+        .expect_err("--era-sync-url with --checkpoint-sync-url should fail");
+
+        try_config_from_args([
+            "--era-dir",
+            "/eras",
+            "--checkpoint-sync-url",
+            "https://example.com/",
+            "--archive-storage",
+        ])
+        .expect_err("--era-dir with --checkpoint-sync-url should fail");
+    }
+
+    #[test]
+    fn era_sync_conflicts_with_back_sync() {
+        try_config_from_args(["--era-dir", "/eras", "--back-sync", "--archive-storage"])
+            .expect_err("--era-dir with --back-sync should fail");
+    }
+
+    #[test]
+    fn era_sync_accepts_archive_storage_from_args_file() {
+        let config = try_config_from_args_and_file(["--era-dir", "/eras"], "archive_storage: true")
+            .expect("--archive-storage from the args file should satisfy --era-dir");
+
+        assert_eq!(beacon_node(&config).era_dir, Some(PathBuf::from("/eras")));
+    }
+
+    #[test]
+    fn keep_downloaded_eras_requires_era_sync_url() {
+        try_config_from_args(["--keep-downloaded-eras"])
+            .expect_err("--keep-downloaded-eras without --era-sync-url should fail");
     }
 
     #[test]

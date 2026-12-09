@@ -56,6 +56,7 @@ use types::{
 use crate::{
     checkpoint_sync,
     derived_fields::{self, DerivedFields, ProposerRewards},
+    era_sync::{self, EraSyncProgress, EraSyncer},
     frame_cache::FrameCache,
     hierarchy::Hierarchy,
     spine::Spine,
@@ -76,6 +77,7 @@ pub enum StateLoadStrategy<P: Preset> {
     Auto {
         state_slot: Option<Slot>,
         checkpoint_sync_url: Option<RedactingUrl>,
+        era_syncer: Option<Arc<EraSyncer<P>>>,
         anchor_checkpoint_provider: AnchorCheckpointProvider<P>,
     },
     Remote {
@@ -98,6 +100,7 @@ pub struct Storage<P: Preset> {
     pub(crate) pubkey_cache: Arc<PubkeyCache>,
     pub(crate) hierarchy: Hierarchy,
     pub(crate) anchor_slot: Arc<AtomicU64>,
+    era_synced_up_to: Arc<AtomicU64>,
     frame_cache: FrameCache<P>,
     forward_spine: Arc<Spine<P>>,
     checkpoint_slot: Arc<Mutex<Option<Slot>>>,
@@ -166,6 +169,9 @@ impl<P: Preset> Storage<P> {
 
         let frame_cache = FrameCache::new(cache_sizes)?;
 
+        let era_synced_up_to =
+            get(&database, EraSyncProgress)?.map_or(Slot::MAX, era_sync::era_start_slot::<P>);
+
         Ok(Self {
             config,
             pubkey_cache,
@@ -175,6 +181,7 @@ impl<P: Preset> Storage<P> {
             zstd_compression_level,
             hierarchy,
             anchor_slot,
+            era_synced_up_to: Arc::new(AtomicU64::new(era_synced_up_to)),
             frame_cache,
             forward_spine,
             checkpoint_slot: Arc::new(Mutex::new(None)),
@@ -184,6 +191,16 @@ impl<P: Preset> Storage<P> {
     #[must_use]
     pub(crate) const fn config(&self) -> &Arc<Config> {
         &self.config
+    }
+
+    pub(crate) fn set_era_synced_up_to(&self, era: u64) {
+        self.era_synced_up_to
+            .store(era_sync::era_start_slot::<P>(era), Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_state_missing(&self, slot: Slot) -> bool {
+        (self.era_synced_up_to.load(Ordering::SeqCst)..self.anchor_slot.load(Ordering::SeqCst))
+            .contains(&slot)
     }
 
     #[cfg(test)]
@@ -246,13 +263,24 @@ impl<P: Preset> Storage<P> {
         let anchor_state;
         let unfinalized_blocks: UnfinalizedBlocks<P>;
         let loaded_from_remote;
+        let mut anchored_by_era = false;
 
         match state_load_strategy {
             StateLoadStrategy::Auto {
                 state_slot,
                 checkpoint_sync_url,
+                era_syncer,
                 anchor_checkpoint_provider,
             } => 'block: {
+                let stored_anchor_slot = self.get::<Slot>(StateAnchorKey)?;
+
+                if era_syncer.is_some()
+                    && let Some(anchor_slot) = stored_anchor_slot
+                    && get::<u64>(&self.database, EraSyncProgress)?.is_none()
+                {
+                    bail!(Error::EraSyncOverExistingAnchor { anchor_slot });
+                }
+
                 // Attempt to load local state first: either latest or from specified slot.
                 let local_state_storage = match state_slot {
                     Some(slot) => self.load_state_by_iteration(slot, None, true)?,
@@ -290,6 +318,23 @@ impl<P: Preset> Storage<P> {
                              pass --force-checkpoint-sync to force checkpoint sync",
                         );
                     }
+                }
+
+                if let Some(era_syncer) = era_syncer
+                    && stored_anchor_slot.is_none()
+                    && local_state_storage.is_none()
+                {
+                    let FinalizedCheckpoint { block, state } = era_syncer
+                        .anchor(&self.pubkey_cache)
+                        .await
+                        .context(Error::EraAnchorFailed)?;
+
+                    anchor_block = StoredBlock::Full(block);
+                    anchor_state = state;
+                    unfinalized_blocks = Box::new(core::iter::empty());
+                    loaded_from_remote = true;
+                    anchored_by_era = true;
+                    break 'block;
                 }
 
                 match local_state_storage {
@@ -396,10 +441,18 @@ impl<P: Preset> Storage<P> {
             )?;
 
             if let Some(to_delete) = to_delete {
-                delete_batch.push(to_delete);
+                delete_batch.push(to_delete.to_string());
             }
         } else {
             batch.push(serialize(StateAnchorKey, anchor_slot)?);
+
+            if anchored_by_era {
+                batch.push(serialize(EraSyncProgress, 1_u64)?);
+                self.set_era_synced_up_to(1);
+            } else {
+                delete_batch.push(EraSyncProgress.to_string());
+                self.era_synced_up_to.store(Slot::MAX, Ordering::SeqCst);
+            }
 
             self.anchor_slot.store(anchor_slot, Ordering::SeqCst);
 
@@ -413,7 +466,7 @@ impl<P: Preset> Storage<P> {
             if let Some(stored_key) = self.state_key_by_block_root(anchor_block_root)?
                 && stored_key.to_string() != snapshot_key.to_string()
             {
-                delete_batch.push(stored_key);
+                delete_batch.push(stored_key.to_string());
             }
 
             batch.push((serialize_key(snapshot_key), serialized_frame));
@@ -425,8 +478,7 @@ impl<P: Preset> Storage<P> {
         // order: a crash in between leaves a duplicate copy of the anchor state
         // rather than none at all.
         self.database.put_batch_raw(batch)?;
-        self.database
-            .delete_batch(delete_batch.into_iter().map(|key| key.to_string()))?;
+        self.database.delete_batch(delete_batch)?;
 
         // Seed the spine so that the first state forward sync persists has a
         // delta parent without reading it back from disk.
@@ -494,7 +546,7 @@ impl<P: Preset> Storage<P> {
     }
 
     #[inline]
-    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn append_finalized_state(
         &self,
         state: Arc<BeaconState<P>>,
@@ -506,22 +558,46 @@ impl<P: Preset> Storage<P> {
         batch: &mut Vec<(String, Vec<u8>)>,
         update_finalized_validators: &mut bool,
     ) -> Result<Option<StateByBlockRoot>> {
+        let rewards = self.append_derived_fields(
+            &state,
+            slot,
+            anchor_slot,
+            finalized_validators,
+            spine,
+            batch,
+        )?;
+
+        self.append_state_row(
+            state,
+            slot,
+            block_root,
+            anchor_slot,
+            finalized_validators,
+            spine,
+            batch,
+            update_finalized_validators,
+            rewards,
+        )
+    }
+
+    pub(crate) fn append_derived_fields(
+        &self,
+        state: &BeaconState<P>,
+        slot: Slot,
+        anchor_slot: Slot,
+        finalized_validators: &dyn SszValidatorList,
+        spine: &Spine<P>,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Option<ProposerRewards>> {
         let previous_slot = self.hierarchy.node_before_or_at::<P>(
             &self.config,
             anchor_slot,
             slot.saturating_sub(1),
         );
 
-        let intermediate_slots = previous_slot.saturating_add(1)..=slot;
         let mut rewards = None;
 
-        if !self.prune_storage_enabled()
-            && !intermediate_slots.is_empty()
-            && misc::compute_epoch_at_slot::<P>(previous_slot)
-                == misc::compute_epoch_at_slot::<P>(slot.saturating_sub(1))
-            && *intermediate_slots.start() >= self.pruned_up_to_slot()?
-            && !self.contains_key(DerivedFieldsBySlot(previous_slot))?
-        {
+        if self.derived_fields_needed(previous_slot, slot)? {
             let previous_state = match spine.get(previous_slot) {
                 Some((_, previous_state)) => Some(previous_state),
                 None => match self.block_root_by_slot_value(previous_slot)? {
@@ -537,7 +613,7 @@ impl<P: Preset> Storage<P> {
 
             if let Some(mut previous_state) = previous_state {
                 let mut blocks = vec![];
-                let mut previous_root = accessors::get_block_root_at_slot(&*state, previous_slot)?;
+                let mut previous_root = accessors::get_block_root_at_slot(state, previous_slot)?;
 
                 let previous_rewards = match spine.rewards(previous_slot) {
                     Some(rewards) => Some(rewards),
@@ -550,7 +626,7 @@ impl<P: Preset> Storage<P> {
                 };
 
                 for intermediate_slot in previous_slot.saturating_add(1)..slot {
-                    let block_root = accessors::get_block_root_at_slot(&*state, intermediate_slot)?;
+                    let block_root = accessors::get_block_root_at_slot(state, intermediate_slot)?;
 
                     if block_root != previous_root {
                         blocks.push(
@@ -571,7 +647,7 @@ impl<P: Preset> Storage<P> {
                     slot,
                 )?;
 
-                let stored_block_root = accessors::latest_block_root(&*state);
+                let stored_block_root = accessors::latest_block_root(state);
 
                 rewards = Some(if stored_block_root == previous_root {
                     ProposerRewards::default()
@@ -590,13 +666,48 @@ impl<P: Preset> Storage<P> {
                     )?
                 });
 
-                batch.push(serialize_raw(
-                    DerivedFieldsBySlot(previous_slot),
-                    Compressed::with_level(derived_fields, self.zstd_compression_level),
-                )?);
+                batch.push(self.derived_fields_row(previous_slot, derived_fields)?);
             }
         }
 
+        Ok(rewards)
+    }
+
+    pub(crate) fn derived_fields_needed(&self, previous_slot: Slot, slot: Slot) -> Result<bool> {
+        let intermediate_slots = previous_slot.saturating_add(1)..=slot;
+
+        Ok(!self.prune_storage_enabled()
+            && !intermediate_slots.is_empty()
+            && misc::compute_epoch_at_slot::<P>(previous_slot)
+                == misc::compute_epoch_at_slot::<P>(slot.saturating_sub(1))
+            && *intermediate_slots.start() >= self.pruned_up_to_slot()?
+            && !self.contains_key(DerivedFieldsBySlot(previous_slot))?)
+    }
+
+    pub(crate) fn derived_fields_row(
+        &self,
+        previous_slot: Slot,
+        derived_fields: DerivedFields,
+    ) -> Result<(String, Vec<u8>)> {
+        serialize_raw(
+            DerivedFieldsBySlot(previous_slot),
+            Compressed::with_level(derived_fields, self.zstd_compression_level),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn append_state_row(
+        &self,
+        state: Arc<BeaconState<P>>,
+        slot: Slot,
+        block_root: H256,
+        anchor_slot: Slot,
+        finalized_validators: &dyn SszValidatorList,
+        spine: &Spine<P>,
+        batch: &mut Vec<(String, Vec<u8>)>,
+        update_finalized_validators: &mut bool,
+        rewards: Option<ProposerRewards>,
+    ) -> Result<Option<StateByBlockRoot>> {
         let stored_key = self.state_key_by_block_root(block_root)?;
 
         // We have to check, if state was already persisted, and if so, how:
@@ -1910,6 +2021,10 @@ impl<P: Preset> Storage<P> {
     }
 
     pub(crate) fn stored_slot_before_or_at(&self, slot: Slot) -> Result<Option<Slot>> {
+        if self.is_state_missing(slot) {
+            return Ok(None);
+        }
+
         let stored_slot = self.hierarchy.node_before_or_at::<P>(
             &self.config,
             self.anchor_slot.load(Ordering::SeqCst),
@@ -1960,6 +2075,10 @@ impl<P: Preset> Storage<P> {
     }
 
     pub(crate) fn state_in_memory(&self, slot: Slot) -> Result<Option<Arc<BeaconState<P>>>> {
+        if self.is_state_missing(slot) {
+            return Ok(None);
+        }
+
         if let Some((_, state)) = self.forward_spine.get(slot) {
             return Ok(Some(state));
         }
@@ -2041,7 +2160,9 @@ impl<P: Preset> Storage<P> {
         state_root: H256,
         finalized_validators: &dyn SszValidatorList,
     ) -> Result<Option<Arc<BeaconState<P>>>> {
-        if let Some(state_slot) = self.slot_by_state_root(state_root)? {
+        if let Some(state_slot) = self.slot_by_state_root(state_root)?
+            && !self.is_state_missing(state_slot)
+        {
             return self.stored_state(state_slot, Some(finalized_validators));
         }
 
@@ -3151,6 +3272,13 @@ impl PrefixableKey for EnvelopeRootBySlot {
 pub enum Error {
     #[error("checkpoint sync failed")]
     CheckpointSyncFailed,
+    #[error("failed to load anchor from era files")]
+    EraAnchorFailed,
+    #[error(
+        "era sync conflicts with existing database (anchor at slot {anchor_slot}); \
+         clear it with --force-reset-beacon-db"
+    )]
+    EraSyncOverExistingAnchor { anchor_slot: Slot },
     #[error(
         "execution payload of block {block_root:?} is pruned; \
          payloads of blocks older than the latest checkpoint are kept only with --store-payloads"
@@ -3441,6 +3569,45 @@ mod tests {
     }
 
     #[test]
+    fn era_sync_progress_marks_states_missing_after_a_restart() -> Result<()> {
+        let directory = TempDir::new()?;
+
+        storage_with_hierarchy(&directory, [11, 9, 5])?
+            .database
+            .put_batch_raw(vec![serialize(EraSyncProgress, 2_u64)?])?;
+
+        let storage = storage_with_hierarchy(&directory, [11, 9, 5])?;
+
+        storage.anchor_slot.store(20_000, Ordering::SeqCst);
+
+        assert!(!storage.is_state_missing(8191));
+        assert!(storage.is_state_missing(8192));
+        assert!(storage.is_state_missing(19_999));
+        assert!(!storage.is_state_missing(20_000));
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_anchor_not_from_era_files_drops_leftover_era_sync_progress() -> Result<()> {
+        let directory = TempDir::new()?;
+
+        storage_with_hierarchy(&directory, [11, 9, 5])?
+            .database
+            .put_batch_raw(vec![serialize(EraSyncProgress, 1_u64)?])?;
+
+        let storage = storage_with_hierarchy(&directory, [11, 9, 5])?;
+
+        load_anchor(&storage, state_with_slot(2048))?;
+
+        assert_eq!(get::<u64>(&storage.database, EraSyncProgress)?, None);
+        assert!(!storage.is_state_missing(0));
+        assert!(!storage.is_state_missing(2047));
+
+        Ok(())
+    }
+
+    #[test]
     fn loading_records_the_configured_hierarchy_in_a_fresh_database() -> Result<()> {
         let directory = TempDir::new()?;
         let storage = storage_with_hierarchy(&directory, [11, 9, 5])?;
@@ -3514,6 +3681,76 @@ mod tests {
         assert_eq!(storage.get::<Slot>(StateAnchorKey)?, Some(0));
 
         assert!(storage.state_key_by_block_root(block_root)?.is_some());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn era_sync_refuses_a_database_anchored_without_it() -> Result<()> {
+        let directory = TempDir::new()?;
+        let era_dir = directory.path().join("eras");
+        let storage = storage_with_hierarchy(&directory, [11, 9, 5])?;
+
+        fs_err::create_dir(&era_dir)?;
+        load_anchor(&storage, state_with_slot(2048))?;
+
+        let era_syncer = Arc::new(EraSyncer::<Mainnet>::new(
+            Arc::new(Config::mainnet()),
+            Client::new(),
+            None,
+            Some(era_dir),
+            false,
+            directory.path().join("era_downloads"),
+        ));
+
+        let client = Client::new();
+
+        let load = |state_slot| {
+            storage.load(
+                &client,
+                StateLoadStrategy::Auto {
+                    state_slot,
+                    checkpoint_sync_url: None,
+                    era_syncer: Some(era_syncer.clone_arc()),
+                    anchor_checkpoint_provider: AnchorCheckpointProvider::custom_from_genesis(
+                        state_with_slot(0),
+                    ),
+                },
+            )
+        };
+
+        for state_slot in [None, Some(0)] {
+            let Err(error) = load(state_slot).await else {
+                panic!("era sync must refuse a database it did not anchor");
+            };
+
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(Error::EraSyncOverExistingAnchor { anchor_slot: 2048 }),
+                ),
+                "{error:?}",
+            );
+
+            assert_eq!(storage.get::<Slot>(StateAnchorKey)?, Some(2048));
+            assert_eq!(get::<u64>(&storage.database, EraSyncProgress)?, None);
+        }
+
+        storage
+            .database
+            .put_batch_raw(vec![serialize(EraSyncProgress, 2_u64)?])?;
+
+        if let Err(error) = load(Some(0)).await {
+            assert!(
+                !matches!(
+                    error.downcast_ref(),
+                    Some(Error::EraSyncOverExistingAnchor { .. } | Error::EraAnchorFailed),
+                ),
+                "{error:?}",
+            );
+        }
+
+        assert_eq!(storage.get::<Slot>(StateAnchorKey)?, Some(2048));
 
         Ok(())
     }

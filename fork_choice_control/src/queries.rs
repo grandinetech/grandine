@@ -3388,9 +3388,10 @@ impl<P: Preset> Snapshot<'_, P> {
             }));
         }
 
-        if let Some(state) = self
-            .storage
-            .stored_state(slot, Some(&*store.finalized_validators()))?
+        if !self.storage.is_state_missing(slot)
+            && let Some(state) = self
+                .storage
+                .stored_state(slot, Some(&*store.finalized_validators()))?
         {
             let finalized = store.is_slot_finalized(state.slot());
             return Ok(Some(WithStatus::valid(state, finalized)));
