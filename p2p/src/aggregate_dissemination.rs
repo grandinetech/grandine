@@ -1775,11 +1775,10 @@ impl<P: Preset> Aggregate<P> {
             return true;
         }
 
-        if self
-            .peers
-            .get(&peer_id)
-            .is_some_and(|peer| peer.banned || peer.announced == Some(have))
-        {
+        // A peer that announced every chunk has nothing left to request or push.
+        if self.peers.get(&peer_id).is_some_and(|peer| {
+            peer.banned || peer.announced == Some(have) || peer.has == Some(Bitmap::MAX)
+        }) {
             return true;
         }
 
@@ -2589,6 +2588,46 @@ mod tests {
             Bitmap::MAX
         );
         assert!(served.iter().all(|chunk| pushed & chunk == 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_announce_to_a_peer_that_holds_every_chunk() {
+        let mut harness = Harness::new(Timing::default());
+        let source = harness.add_peer();
+        let full = harness.add_peer();
+        let bystander = harness.add_peer();
+        let (new_aggregate, id) = new_aggregate(AGGREGATOR);
+
+        harness.receive(&source, id, None, Some(piece(&new_aggregate, 0, true)));
+        harness.receive(
+            &full,
+            id,
+            Some(Metadata {
+                have: Bitmap::MAX,
+                request: 0,
+            }),
+            None,
+        );
+
+        received(&full);
+        received(&bystander);
+
+        harness.receive(&source, id, None, Some(piece(&new_aggregate, 1, false)));
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        harness.settle();
+
+        assert!(received(&bystander).iter().any(|message| {
+            message
+                .metadata
+                .is_some_and(|metadata| metadata.have == 0b11)
+        }),);
+        assert!(
+            received(&full)
+                .iter()
+                .filter_map(|message| message.metadata)
+                .all(|metadata| metadata.request != 0),
+            "only requests go to a peer that holds every chunk",
+        );
     }
 
     #[tokio::test(start_paused = true)]
