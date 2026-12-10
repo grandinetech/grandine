@@ -89,7 +89,7 @@ fn verify_cell_proofs_of_blobs_rejects_proofs_for_other_commitments() {
     use std::sync::Arc;
 
     use dedicated_executor::DedicatedExecutor;
-    use kzg_utils::KzgBackend;
+    use kzg_utils::DEFAULT_KZG_BACKEND;
     use typenum::Unsigned as _;
     use types::deneb::primitives::{Blob, KzgCommitment, KzgProof};
 
@@ -114,7 +114,7 @@ fn verify_cell_proofs_of_blobs_rejects_proofs_for_other_commitments() {
             core::iter::once(Blob::<Minimal>::default()),
             &proofs,
             &[KzgCommitment::from(commitment)],
-            KzgBackend::Blst,
+            DEFAULT_KZG_BACKEND,
             Arc::clone(&executor),
         ))
     };
