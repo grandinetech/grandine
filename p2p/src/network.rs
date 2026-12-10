@@ -3150,7 +3150,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
             };
 
         if let Some(root) = local_finalized_root_at_remote_finalized_epoch {
-            if root != remote.finalized_root() {
+            if root != remote.finalized_root()
+                && local.finalized_root() != H256::zero()
+                && remote.finalized_root() != H256::zero()
+            {
                 debug_with_peers!(
                     "peer {peer_id} has different block finalized at epoch {} ({root:?} != {:?})",
                     remote.finalized_epoch(),
