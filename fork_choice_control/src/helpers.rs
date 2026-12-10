@@ -19,7 +19,7 @@ use fork_choice_store::{
     StoreConfig,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use helper_functions::{misc, signing::SignForSingleFork as _, verifier::NullVerifier};
+use helper_functions::{accessors, misc, signing::SignForSingleFork as _, verifier::NullVerifier};
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
 use ssz::{BitVector, ProgressiveList, SszHash as _};
@@ -39,8 +39,8 @@ use types::{
     electra::containers::SingleAttestation,
     gloas::{
         containers::{
-            CombinedPayloadAttestation, PayloadAttestationMessage, PayloadEnvelopeIdentifier,
-            SignedExecutionPayloadEnvelope,
+            CombinedPayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
+            PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope,
         },
         primitives::PayloadStatus as ExecutionPayloadStatus,
     },
@@ -106,6 +106,7 @@ pub struct Context<P: Preset> {
     block_rx: Receiver<Event<P>>,
     head_v2_rx: Receiver<Event<P>>,
     chain_reorg_rx: Receiver<Event<P>>,
+    payload_attestation_rx: Receiver<Event<P>>,
 }
 
 impl<P: Preset> Drop for Context<P> {
@@ -210,6 +211,7 @@ impl<P: Preset> Context<P> {
         let block_rx = event_channels.receiver_for(Topic::Block);
         let head_v2_rx = event_channels.receiver_for(Topic::HeadV2);
         let chain_reorg_rx = event_channels.receiver_for(Topic::ChainReorg);
+        let payload_attestation_rx = event_channels.receiver_for(Topic::PayloadAttestationMessage);
 
         let phase = anchor_block.phase();
 
@@ -248,6 +250,7 @@ impl<P: Preset> Context<P> {
             block_rx,
             head_v2_rx,
             chain_reorg_rx,
+            payload_attestation_rx,
         }
     }
 
@@ -1958,6 +1961,25 @@ impl<P: Preset> Context<P> {
         assert_eq!(actual_events, expected_events);
     }
 
+    // Checks the `payload_attestation_message` events sent since the last call.
+    // Each is (block root, `version`).
+    pub fn assert_payload_attestation_events(&mut self, expected_events: &[(H256, Phase)]) {
+        let actual_events = core::iter::from_fn(|| self.payload_attestation_rx.try_recv().ok())
+            .map(|event| {
+                let Event::PayloadAttestation(event) = event else {
+                    panic!(
+                        "payload_attestation_message channel should only carry \
+                         payload_attestation_message events"
+                    );
+                };
+
+                (event.data.data.beacon_block_root, event.version)
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(actual_events, expected_events);
+    }
+
     pub fn assert_forward_synced(&self, expected_forward_synced: bool) {
         assert_eq!(
             self.controller().is_forward_synced(),
@@ -2143,6 +2165,38 @@ impl<P: Preset> Context<P> {
         });
 
         (attestation, subnet_id)
+    }
+
+    // The message the first member of the payload timeliness committee of `slot` would send.
+    // `state` must be the post-state of the block at `slot`.
+    pub fn payload_attestation_message(
+        &self,
+        state: &BeaconState<P>,
+        beacon_block_root: H256,
+        slot: Slot,
+    ) -> Arc<PayloadAttestationMessage> {
+        let validator_index = accessors::get_ptc(self.config(), state, slot)
+            .expect("the payload timeliness committee should be computed successfully")
+            .into_iter()
+            .next()
+            .expect("the payload timeliness committee is not empty");
+
+        let data = PayloadAttestationData {
+            beacon_block_root,
+            slot,
+            payload_present: false,
+            blob_data_available: false,
+        };
+
+        let signature = data
+            .sign(self.config(), state, &interop::secret_key(validator_index))
+            .into();
+
+        Arc::new(PayloadAttestationMessage {
+            validator_index,
+            data,
+            signature,
+        })
     }
 
     fn next_execution_service_message(&mut self) -> Option<ExecutionServiceMessage<P>> {

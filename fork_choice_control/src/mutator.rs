@@ -2993,8 +2993,13 @@ where
             Ok(Ok(payload_bid)) => {
                 trace_with_peers!("payload bid accepted (payload_bid: {payload_bid:?})");
 
+                let phase = self
+                    .store
+                    .chain_config()
+                    .phase_at_slot::<P>(payload_bid.message.slot);
+
                 self.event_channels
-                    .send_execution_payload_bid_event(self.store.head().block.phase(), payload_bid);
+                    .send_execution_payload_bid_event(phase, payload_bid);
 
                 let (gossip_id, sender) = origin.split();
 
@@ -3070,10 +3075,10 @@ where
 
                 if let Some(payload_attestation_message) = payload_attestation.message() {
                     if origin.should_generate_event() {
-                        self.event_channels.send_payload_attestation_event(
-                            self.store.head().block.phase(),
-                            payload_attestation_message,
-                        );
+                        let phase = self.store.chain_config().phase_at_slot::<P>(data.slot);
+
+                        self.event_channels
+                            .send_payload_attestation_event(phase, payload_attestation_message);
                     }
 
                     if origin.send_to_validator() {

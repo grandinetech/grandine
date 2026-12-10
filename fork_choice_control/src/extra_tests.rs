@@ -4383,6 +4383,46 @@ fn gloas_head_v2_events_are_sent_again_when_the_head_is_validated() {
 }
 
 // ```text
+// 0 --- 7
+//   \
+//    -- 8
+// ```
+//
+// 7 is the last pre-Gloas block. 8 is the first Gloas block and arrives late, so it gets no boost.
+// 7 stays the head.
+// The event for a payload attestation to 8 is versioned by the phase of slot 8, not of the head.
+#[test]
+fn gloas_payload_attestation_event_is_versioned_by_its_slot() {
+    let mut context = Context::gloas_at_epoch_1_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_7, _) = context.empty_block(&state_0, 7, H256::default());
+    let (block_8, state_8) = context.empty_block(&state_0, 8, H256::default());
+
+    assert_eq!(block_7.phase(), Phase::Fulu);
+    assert_eq!(block_8.phase(), Phase::Gloas);
+
+    let root_7 = block_7.message().hash_tree_root();
+    let root_8 = block_8.message().hash_tree_root();
+
+    context.on_slot(block_7.message().slot());
+    context.on_acceptable_block(&block_7);
+
+    context.on_tick(Tick {
+        slot: block_8.message().slot(),
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_8);
+    context.assert_head(7, root_7);
+
+    let payload_attestation = context.payload_attestation_message(&state_8, root_8, 8);
+
+    context.on_valid_payload_attestation_message(payload_attestation);
+    context.assert_payload_attestation_events(&[(root_8, Phase::Gloas)]);
+}
+
+// ```text
 // 0 -e- 1
 // ```
 //
