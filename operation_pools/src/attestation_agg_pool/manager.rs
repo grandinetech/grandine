@@ -243,6 +243,10 @@ impl<P: Preset, W: Wait> Manager<P, W> {
         Ok(PqAggregateToBroadcast::Redundant)
     }
 
+    pub async fn pq_available_signers(&self, key: AttestationKey) -> usize {
+        self.pool.pq_available_signers(key).await
+    }
+
     /// Proves the signatures of `key` collected until the aggregation cutoff of the own aggregator
     /// at `position` in its aggregation committee, unless a pooled aggregate already has all of
     /// their attesters. Waits for earlier proofs until the aggregator's aggregate is due.
@@ -735,6 +739,7 @@ async fn prove_and_pool<P: Preset, W: Wait>(
     }
 
     let signatures = limit.map_or(unproven, |limit| limit.min(unproven));
+    let reuses_base = extends && unproven == 0;
     let controller = controller.clone_arc();
     let queued = pq_telemetry::now();
     let started = Instant::now();
@@ -742,7 +747,7 @@ async fn prove_and_pool<P: Preset, W: Wait>(
     let result = tokio::task::spawn_blocking(move || {
         let state = current_state(&controller, input.target());
 
-        let mut operation = queued.and_then(|queued| {
+        let mut operation = queued.filter(|_| !reuses_base).and_then(|queued| {
             let committees_per_slot =
                 accessors::get_committee_count_per_slot(state.as_ref(), RelativeEpoch::Current)
                     .unwrap_or_default()

@@ -614,37 +614,47 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
                     tokio::time::sleep(delay).await;
 
-                    let (aggregate, proof) =
-                        match attestation_agg_pool.pq_aggregate_to_broadcast(key).await {
-                            Ok(PqAggregateToBroadcast::Aggregate(aggregate, proof)) => {
-                                (aggregate, proof)
-                            }
-                            Ok(PqAggregateToBroadcast::NotProven) => {
-                                warn_with_peers!(
-                                    "no proven PQ aggregate for committee {} in slot {}",
-                                    key.committee_index,
-                                    key.data.slot,
-                                );
-                                end_duty(pq_telemetry::CommitteeDutyOutcome::NoInputs);
-                                return;
-                            }
-                            Ok(PqAggregateToBroadcast::Redundant) => {
-                                debug_with_peers!(
-                                    "not publishing PQ aggregate of aggregator {aggregator_index} \
+                    let selected = attestation_agg_pool.pq_aggregate_to_broadcast(key).await;
+
+                    if pq_telemetry::enabled() {
+                        pq_telemetry::committee_signers_available(
+                            key.data.slot,
+                            key.committee_index,
+                            aggregator_index,
+                            attestation_agg_pool.pq_available_signers(key).await,
+                        );
+                    }
+
+                    let (aggregate, proof) = match selected {
+                        Ok(PqAggregateToBroadcast::Aggregate(aggregate, proof)) => {
+                            (aggregate, proof)
+                        }
+                        Ok(PqAggregateToBroadcast::NotProven) => {
+                            warn_with_peers!(
+                                "no proven PQ aggregate for committee {} in slot {}",
+                                key.committee_index,
+                                key.data.slot,
+                            );
+                            end_duty(pq_telemetry::CommitteeDutyOutcome::NoInputs);
+                            return;
+                        }
+                        Ok(PqAggregateToBroadcast::Redundant) => {
+                            debug_with_peers!(
+                                "not publishing PQ aggregate of aggregator {aggregator_index} \
                                      for committee {} in slot {}: an aggregate received or \
                                      published has all of its attesters",
-                                    key.committee_index,
-                                    key.data.slot,
-                                );
-                                end_duty(pq_telemetry::CommitteeDutyOutcome::Suppressed);
-                                return;
-                            }
-                            Err(error) => {
-                                warn_with_peers!("failed to obtain a PQ aggregate: {error:?}");
-                                end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
-                                return;
-                            }
-                        };
+                                key.committee_index,
+                                key.data.slot,
+                            );
+                            end_duty(pq_telemetry::CommitteeDutyOutcome::Suppressed);
+                            return;
+                        }
+                        Err(error) => {
+                            warn_with_peers!("failed to obtain a PQ aggregate: {error:?}");
+                            end_duty(pq_telemetry::CommitteeDutyOutcome::Failed);
+                            return;
+                        }
+                    };
 
                     let message = PqAggregateAndProof {
                         aggregator_index,

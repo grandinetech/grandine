@@ -32,6 +32,7 @@ pub struct State {
 struct CommitteeDuty {
     id: String,
     position: u32,
+    available_signers: Option<usize>,
 }
 
 struct ProposalDuty {
@@ -164,6 +165,7 @@ pub fn committee_duty_scheduled(info: CommitteeDutyInfo) {
             CommitteeDuty {
                 id: id.clone(),
                 position,
+                available_signers: None,
             },
         );
 
@@ -205,6 +207,24 @@ pub fn committee_collection_closed(slot: u64, committee_index: u64, position: u3
             .collections
             .entry((slot, committee_index, position))
             .or_insert(now);
+    }
+}
+
+/// The unique signers of the aggregator's vote data available when it selects an aggregate.
+pub fn committee_signers_available(
+    slot: u64,
+    committee_index: u64,
+    aggregator_index: u64,
+    available_signers: usize,
+) {
+    if let Some(telemetry) = crate::pq()
+        && let Some(duty) =
+            telemetry
+                .duties()
+                .committees
+                .get_mut(&(slot, committee_index, aggregator_index))
+    {
+        duty.available_signers = Some(available_signers);
     }
 }
 
@@ -303,6 +323,10 @@ fn complete_committee_duty(
             telemetry.point_or(collection_closed, "not_reached"),
         ),
     ];
+
+    if let Some(available_signers) = duty.available_signers {
+        data.push(("available_signers", available_signers.into()));
+    }
 
     data.extend(details);
 

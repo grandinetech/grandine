@@ -190,6 +190,25 @@ impl PqSignaturePool {
         self.signatures.get(&key(data, committee_index)).cloned()
     }
 
+    /// The committee positions of the attesters of `data` with a collected signature or in the base.
+    pub fn attester_positions(
+        &self,
+        data: AttestationData,
+        committee_index: CommitteeIndex,
+    ) -> BTreeSet<usize> {
+        self.signatures
+            .get(&key(data, committee_index))
+            .map(|signatures| {
+                signatures
+                    .base
+                    .iter()
+                    .flat_map(|base| base.positions.iter().copied())
+                    .chain(signatures.positions())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn prune(&mut self, current_slot: Slot) {
         let earliest_slot = current_slot.saturating_sub(RETAIN_SLOTS - 1);
 
