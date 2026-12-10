@@ -183,6 +183,29 @@ impl<P: Preset> Pool<P> {
             .committee_signatures(key.data, key.committee_index)
     }
 
+    /// How many attesters of `key` have a collected signature or are in a pooled aggregate.
+    pub async fn pq_available_signers(&self, key: AttestationKey) -> usize {
+        let mut positions = self
+            .pq_signatures
+            .lock()
+            .await
+            .attester_positions(key.data, key.committee_index);
+
+        if let Some(aggregates) = self
+            .pq_aggregates
+            .read()
+            .await
+            .get(&key.data.target.epoch)
+            .and_then(|aggregates| aggregates.get(&key))
+        {
+            for aggregate in aggregates {
+                positions.extend(aggregate.aggregation_bits.iter_ones());
+            }
+        }
+
+        positions.len()
+    }
+
     /// Whether a pooled aggregate of `key` has the attesters at all of `positions`.
     pub async fn is_covered_by_pq_aggregate(
         &self,

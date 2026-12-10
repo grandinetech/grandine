@@ -40,7 +40,8 @@ pub use crate::{
     },
     duties::{
         CommitteeDutyInfo, CommitteeDutyOutcome, block_published, committee_collection_closed,
-        committee_duty_ended, committee_duty_scheduled, proposal_duty_scheduled, proposal_selected,
+        committee_duty_ended, committee_duty_scheduled, committee_signers_available,
+        proposal_duty_scheduled, proposal_selected,
     },
     operations::{
         Operation, OperationOutcome, ReadyKind, TimedVerifier, backend_call, committee_operation,
