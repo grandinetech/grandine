@@ -158,7 +158,11 @@ jobs:
           # zkVM test - ZKM implementation
           - backend: ziren
             install: |
-              curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/ProjectZKM/toolchain/refs/heads/main/setup.sh | sh
+              mkdir -p ~/.zkm-toolchain/bin
+              curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/ProjectZKM/toolchain/refs/heads/main/zkmup -o ~/.zkm-toolchain/bin/zkmup
+              chmod +x ~/.zkm-toolchain/bin/zkmup
+              ~/.zkm-toolchain/bin/zkmup install -v 20260917
+              ~/.zkm-toolchain/bin/zkmup setup -v 20260917 < /dev/null
               echo "$HOME/.cargo/bin" >> $GITHUB_PATH
             pre_build: |
               source ~/.zkm-toolchain/env
@@ -217,9 +221,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.zkm-toolchain
-          key: ${{ runner.os }}-zkm-toolchain-nightly-2025-06-30-v2
-          restore-keys: |
-            ${{ runner.os }}-zkm-toolchain-nightly-2025-06-30-
+          key: ${{ runner.os }}-zkm-toolchain-20260917
       - name: Installing ${{ matrix.backend }} zkVM
         run: ${{ matrix.install }}
         env:
