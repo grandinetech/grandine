@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use anyhow::{Result, bail, ensure};
 use block_producer::ValidatorBlindedBlock;
 use bls::{PublicKeyBytes, Signature};
+use doppelganger_protection::DoppelgangerProtection;
 use fork_choice_control::Wait;
 use helper_functions::{accessors, misc, pq, signing::SignForSingleFork};
 use itertools::Itertools as _;
@@ -57,7 +58,7 @@ use crate::{
     misc::Aggregator,
     own_beacon_committee_members::BeaconCommitteeMember,
     own_ptc_members::PTCMember,
-    validator::{Validator, group_into_btreemap},
+    validator::{Validator, doppelganger_protection_permits, group_into_btreemap},
 };
 
 impl<P: Preset, W: Wait + Sync> Validator<P, W> {
@@ -88,9 +89,27 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             SignForSingleFork::<P>::signing_root_from_fork_info(&data, config, slot_head.fork_info);
         let leaf_index = pq::compute_xmss_attestation_leaf_index(data.target.epoch)?;
 
+        let doppelganger_protection = self
+            .doppelganger_protection
+            .as_deref()
+            .map(DoppelgangerProtection::load);
+
+        // As for BLS keys, a key under doppelganger detection neither signs nor records its vote.
         let members = own_members
             .iter()
             .filter(|member| self.signer.pq_key(member.public_key).is_some())
+            .filter(|member| {
+                doppelganger_protection
+                    .as_ref()
+                    .is_none_or(|doppelganger_protection| {
+                        doppelganger_protection_permits::<P>(
+                            doppelganger_protection,
+                            "attesting",
+                            slot_head.slot(),
+                            member.public_key,
+                        )
+                    })
+            })
             .collect::<Vec<_>>();
 
         // Surround and double votes are refused as for BLS keys.
