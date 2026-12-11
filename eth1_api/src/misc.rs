@@ -38,6 +38,7 @@ pub enum ClientCode {
     Teku,
     Prysm,
     Reth,
+    Silver,
     Unknown(String),
 }
 
@@ -62,6 +63,7 @@ impl ClientCode {
             Self::Teku => "TK",
             Self::Prysm => "PM",
             Self::Reth => "RH",
+            Self::Silver => "SV",
             Self::Unknown(s) => s,
         }
     }
@@ -89,6 +91,7 @@ impl FromStr for ClientCode {
             "TK" => Self::Teku,
             "PM" => Self::Prysm,
             "RH" => Self::Reth,
+            "SV" => Self::Silver,
             other => {
                 info_with_peers!("received unknown client code from execution client: {other}");
                 Self::Unknown(other.to_owned())
