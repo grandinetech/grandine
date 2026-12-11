@@ -22,7 +22,17 @@ mod tested_types {
             PendingPartialWithdrawal, SingleAttestation, WithdrawalRequest,
         },
         fulu::containers::{DataColumnsByRootIdentifier, MatrixEntry},
-        gloas::{beacon_state::BeaconState, containers::*},
+        gloas::{
+            beacon_state::BeaconState,
+            containers::*,
+            primitives::{
+                AggregationBits, Attestations, AttesterSlashings, AttestingIndices,
+                BlobKzgCommitments, BlsToExecutionChanges, BuilderDepositRequests,
+                BuilderExitRequests, ConsolidationRequests, DataColumn, Deposits, KzgProofs,
+                PayloadAttestations, ProposerSlashings, Transactions, VoluntaryExits,
+                WithdrawalRequests, Withdrawals,
+            },
+        },
         phase0::containers::{
             AttestationData, BeaconBlockHeader, Checkpoint, Deposit, DepositData, DepositMessage,
             Eth1Data, Fork, ForkData, ProposerSlashing, SignedBeaconBlockHeader,
@@ -65,6 +75,12 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    AggregationBits<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/AggregationBits/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/AggregationBits/*/*",
+}
+
+tests_for_type! {
     Attestation<_>,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Attestation/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/Attestation/*/*",
@@ -77,9 +93,27 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    Attestations<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Attestations/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/Attestations/*/*",
+}
+
+tests_for_type! {
     AttesterSlashing<_>,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/AttesterSlashing/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/AttesterSlashing/*/*",
+}
+
+tests_for_type! {
+    AttesterSlashings<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/AttesterSlashings/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/AttesterSlashings/*/*",
+}
+
+tests_for_type! {
+    AttestingIndices<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/AttestingIndices/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/AttestingIndices/*/*",
 }
 
 tests_for_type! {
@@ -107,9 +141,21 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    BlobKzgCommitments<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/BlobKZGCommitments/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/BlobKZGCommitments/*/*",
+}
+
+tests_for_type! {
     BlsToExecutionChange,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/BLSToExecutionChange/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/BLSToExecutionChange/*/*",
+}
+
+tests_for_type! {
+    BlsToExecutionChanges<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/BLSToExecutionChanges/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/BLSToExecutionChanges/*/*",
 }
 
 tests_for_type! {
@@ -125,9 +171,21 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    BuilderDepositRequests<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/BuilderDepositRequests/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/BuilderDepositRequests/*/*",
+}
+
+tests_for_type! {
     BuilderExitRequest,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/BuilderExitRequest/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/BuilderExitRequest/*/*",
+}
+
+tests_for_type! {
+    BuilderExitRequests<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/BuilderExitRequests/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/BuilderExitRequests/*/*",
 }
 
 tests_for_type! {
@@ -155,21 +213,33 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    ConsolidationRequests<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/ConsolidationRequests/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/ConsolidationRequests/*/*",
+}
+
+tests_for_type! {
     ContributionAndProof<_>,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/ContributionAndProof/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/ContributionAndProof/*/*",
 }
 
 tests_for_type! {
-    DataColumnSidecar<_>,
-    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/DataColumnSidecar/*/*",
-    "consensus-spec-tests/tests/minimal/gloas/ssz_static/DataColumnSidecar/*/*",
+    DataColumn<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/DataColumn/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/DataColumn/*/*",
 }
 
 tests_for_type! {
     DataColumnsByRootIdentifier<_>,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/DataColumnsByRootIdentifier/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/DataColumnsByRootIdentifier/*/*",
+}
+
+tests_for_type! {
+    DataColumnSidecar<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/DataColumnSidecar/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/DataColumnSidecar/*/*",
 }
 
 tests_for_type! {
@@ -194,6 +264,12 @@ tests_for_type! {
     DepositRequest,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/DepositRequest/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/DepositRequest/*/*",
+}
+
+tests_for_type! {
+    Deposits,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Deposits/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/Deposits/*/*",
 }
 
 tests_for_type! {
@@ -257,6 +333,12 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    KzgProofs<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/KZGProofs/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/KZGProofs/*/*",
+}
+
+tests_for_type! {
     LightClientBootstrap<_>,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/LightClientBootstrap/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/LightClientBootstrap/*/*",
@@ -311,6 +393,12 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    PayloadAttestations<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/PayloadAttestations/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/PayloadAttestations/*/*",
+}
+
+tests_for_type! {
     PendingConsolidation,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/PendingConsolidation/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/PendingConsolidation/*/*",
@@ -344,6 +432,12 @@ tests_for_type! {
     ProposerSlashing,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/ProposerSlashing/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/ProposerSlashing/*/*",
+}
+
+tests_for_type! {
+    ProposerSlashings<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/ProposerSlashings/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/ProposerSlashings/*/*",
 }
 
 tests_for_type! {
@@ -443,6 +537,12 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    Transactions<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Transactions/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/Transactions/*/*",
+}
+
+tests_for_type! {
     Validator,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Validator/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/Validator/*/*",
@@ -455,6 +555,12 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    VoluntaryExits<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/VoluntaryExits/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/VoluntaryExits/*/*",
+}
+
+tests_for_type! {
     Withdrawal,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Withdrawal/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/Withdrawal/*/*",
@@ -464,4 +570,16 @@ tests_for_type! {
     WithdrawalRequest,
     "consensus-spec-tests/tests/mainnet/gloas/ssz_static/WithdrawalRequest/*/*",
     "consensus-spec-tests/tests/minimal/gloas/ssz_static/WithdrawalRequest/*/*",
+}
+
+tests_for_type! {
+    WithdrawalRequests<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/WithdrawalRequests/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/WithdrawalRequests/*/*",
+}
+
+tests_for_type! {
+    Withdrawals<_>,
+    "consensus-spec-tests/tests/mainnet/gloas/ssz_static/Withdrawals/*/*",
+    "consensus-spec-tests/tests/minimal/gloas/ssz_static/Withdrawals/*/*",
 }

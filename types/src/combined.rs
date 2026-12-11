@@ -2689,6 +2689,14 @@ mod spec_tests {
         let config = preset::default_config().start_and_stay_in(Phase::test_phase);
         let expected_ssz_bytes = case.bytes("serialized.ssz_snappy");
 
+        // Over-limit cases of the `ssz_limit` suite.
+        if !case.meta().valid.unwrap_or(true) {
+            combined_type::<preset>::from_ssz(&config, expected_ssz_bytes.as_slice())
+                .expect_err("SSZ decoding should fail for a list over its limit");
+
+            return;
+        }
+
         let value = combined_type::<preset>::from_ssz(&config, expected_ssz_bytes.as_slice())
             .expect("SSZ decoding should succeed");
 
@@ -2721,6 +2729,14 @@ mod spec_tests {
     fn function_name(case: Case) {
         let config = preset::default_config().start_and_stay_in(Phase::test_phase);
         let ssz_bytes = case.bytes("serialized.ssz_snappy");
+
+        // Over-limit cases of the `ssz_limit` suite.
+        if !case.meta().valid.unwrap_or(true) {
+            BeaconState::<preset>::from_ssz(&config, ssz_bytes.as_slice())
+                .expect_err("SSZ decoding should fail for a list over its limit");
+
+            return;
+        }
 
         let state = BeaconState::<preset>::from_ssz(&config, ssz_bytes.as_slice())
             .expect("SSZ decoding should succeed");
@@ -2763,9 +2779,15 @@ mod spec_tests {
     #[test_resources(glob)]
     fn function_name(case: Case) {
         let expected_ssz_bytes = case.bytes("serialized.ssz_snappy");
+        let result =
+            combined_type::<preset>::from_ssz(&Phase::phase, expected_ssz_bytes.as_slice());
 
-        combined_type::<preset>::from_ssz(&Phase::phase, expected_ssz_bytes.as_slice())
-            .expect("SSZ decoding should succeed");
+        // Over-limit cases of the `ssz_limit` suite.
+        if case.meta().valid.unwrap_or(true) {
+            result.expect("SSZ decoding should succeed");
+        } else {
+            result.expect_err("SSZ decoding should fail for a list over its limit");
+        }
     }
 
     #[duplicate_item(

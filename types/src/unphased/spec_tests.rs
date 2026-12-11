@@ -13,26 +13,39 @@ struct Roots {
 }
 
 // This is nearly the same as `ssz::spec_tests::run_valid_case`, but reuse isn't worth the trouble.
+//
+// Cases in the `ssz_limit` suite have `valid` in `meta.yaml` and no `value.yaml`. See:
+// <https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/tests/formats/ssz_static/core.md#limit-suite>
 pub fn run_spec_test_case<T>(case: Case)
 where
     T: SszReadDefault + SszWrite + SszHash + DeserializeOwned + Serialize + PartialEq + Debug,
 {
     let expected_ssz_bytes = case.bytes("serialized.ssz_snappy");
-    let yaml_value = case.yaml::<T>("value");
+
+    if !case.meta().valid.unwrap_or(true) {
+        T::from_ssz_default(expected_ssz_bytes.as_slice())
+            .expect_err("SSZ decoding should fail for a list over its limit");
+
+        return;
+    }
+
     let Roots { root } = case.yaml("roots");
 
-    assert_matches_consensus_specs(expected_ssz_bytes.as_slice(), &yaml_value, root);
-    serde_utils::assert_json_contains_no_numbers(&yaml_value);
-}
+    let ssz_value =
+        T::from_ssz_default(expected_ssz_bytes.as_slice()).expect("SSZ decoding should succeed");
 
-fn assert_matches_consensus_specs<T>(expected_ssz_bytes: &[u8], yaml_value: &T, root: H256)
-where
-    T: SszReadDefault + SszWrite + SszHash + PartialEq + Debug,
-{
-    let actual_ssz_bytes = yaml_value.to_ssz().expect("SSZ encoding should succeed");
-    let ssz_value = T::from_ssz_default(expected_ssz_bytes).expect("SSZ decoding should succeed");
+    assert_eq!(
+        ssz_value.to_ssz().expect("SSZ encoding should succeed"),
+        expected_ssz_bytes
+    );
+    assert_eq!(ssz_value.hash_tree_root(), root);
 
-    assert_eq!(actual_ssz_bytes, expected_ssz_bytes);
-    assert_eq!(&ssz_value, yaml_value);
-    assert_eq!(yaml_value.hash_tree_root(), root);
+    if let Some(yaml_value) = case.try_yaml::<T>("value") {
+        assert_eq!(
+            yaml_value.to_ssz().expect("SSZ encoding should succeed"),
+            expected_ssz_bytes
+        );
+        assert_eq!(ssz_value, yaml_value);
+        serde_utils::assert_json_contains_no_numbers(&yaml_value);
+    }
 }
