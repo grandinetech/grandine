@@ -601,11 +601,17 @@ pub fn get_validator_custody_requirement<P: Preset>(
     last_finalized_state: &impl BeaconState<P>,
     validator_indices: &HashSet<ValidatorIndex>,
 ) -> u64 {
+    // > An index that is not yet in `state.validators` (e.g. a validator whose deposit is not
+    // > yet finalized) contributes no balance.
     let total_node_balance = validator_indices
         .iter()
-        .map(|index| last_finalized_state.validators().effective_balance(*index))
-        .process_results(|iter| iter.sum::<Gwei>())
-        .unwrap_or(0);
+        .filter_map(|index| {
+            last_finalized_state
+                .validators()
+                .effective_balance(*index)
+                .ok()
+        })
+        .sum::<Gwei>();
 
     let count = total_node_balance
         .checked_div(config.balance_per_additional_custody_group)
