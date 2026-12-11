@@ -605,7 +605,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
 
         // Verification can take long, so the pool is locked only to check and to insert.
         // Block production reads the pool and must not wait for a verification.
-        if indices_seen(
+        if attester_slashing_seen(
             &self.producer_context.attester_slashings.lock().await,
             &slashing,
         ) {
@@ -668,7 +668,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
 
                 // The slasher may have added a slashing of the same validators meanwhile.
-                if indices_seen(&attester_slashings, &slashing) {
+                if attester_slashing_seen(&attester_slashings, &slashing) {
                     return Ok(PoolAdditionOutcome::Ignore);
                 }
 
@@ -3690,7 +3690,10 @@ pub fn is_voluntary_exit_ignored_by_gossip<P: Preset>(
 }
 
 // Whether the slashings in the pool already slash every validator this slashing would slash.
-fn indices_seen<P: Preset>(pool: &[AttesterSlashing<P>], slashing: &AttesterSlashing<P>) -> bool {
+fn attester_slashing_seen<P: Preset>(
+    pool: &[AttesterSlashing<P>],
+    slashing: &AttesterSlashing<P>,
+) -> bool {
     let seen_indices = pool
         .iter()
         .flat_map(slashable_indices)

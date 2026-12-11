@@ -716,13 +716,8 @@ pub fn validate_attester_slashing<P: Preset>(
         },
     );
 
-    for attestation in [attestation_1, attestation_2] {
-        validate_indexed_attestation_indices(state, attestation)?;
-
-        if verify_proofs {
-            verify_indexed_attestation_proof(config, state, attestation)?;
-        }
-    }
+    validate_indexed_attestation_indices(state, attestation_1)?;
+    validate_indexed_attestation_indices(state, attestation_2)?;
 
     let current_epoch = get_current_epoch(state);
 
@@ -752,6 +747,11 @@ pub fn validate_attester_slashing<P: Preset>(
         !slashable_indices.is_empty(),
         Error::<P>::NoAttestersSlashed
     );
+
+    if verify_proofs {
+        verify_indexed_attestation_proof(config, state, attestation_1)?;
+        verify_indexed_attestation_proof(config, state, attestation_2)?;
+    }
 
     Ok(slashable_indices)
 }
