@@ -595,11 +595,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     Phase::Pq => AttesterSlashing::Pq(case.ssz(config, file_name)),
                 };
 
-                if matches!(meta.bls_setting, BlsSetting::Ignored) {
-                    context.on_test_attester_slashing(attester_slashing, meta.bls_setting);
-                } else {
-                    context.on_attester_slashing(attester_slashing);
-                }
+                context.on_test_attester_slashing(attester_slashing, meta.bls_setting);
             }
             Step::Checks { checks } => {
                 let Checks {

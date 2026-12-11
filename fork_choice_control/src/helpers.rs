@@ -1187,13 +1187,6 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    pub fn on_attester_slashing(&mut self, attester_slashing: AttesterSlashing<P>) {
-        self.controller()
-            .on_gossip_attester_slashing(Box::new(attester_slashing));
-        self.controller().wait_for_tasks();
-        self.next_p2p_message().unwrap_none();
-    }
-
     pub fn attester_slashing_applied(&self, attester_slashing: &AttesterSlashing<P>) -> bool {
         self.controller()
             .store_snapshot()
