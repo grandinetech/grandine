@@ -707,6 +707,7 @@ pub enum ValidationOutcome {
 pub enum ValidationOutcomeWithReason {
     Accept,
     Ignore(&'static str),
+    Unusable(&'static str),
 }
 
 #[derive(Clone)]
