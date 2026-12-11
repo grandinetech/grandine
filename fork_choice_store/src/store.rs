@@ -67,8 +67,9 @@ use types::{
     fulu::{containers::DataColumnIdentifier, primitives::ColumnIndex},
     gloas::{
         consts::{
-            BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION, PAYLOAD_STATUS_EMPTY,
-            PAYLOAD_STATUS_FULL,
+            BUILDER_INDEX_SELF_BUILD, DATA_AVAILABILITY_THRESHOLD_DENOMINATOR,
+            PAYLOAD_BUILDER_VERSION, PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL,
+            PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR,
         },
         containers::{
             Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayloadBid,
@@ -87,7 +88,7 @@ use types::{
         containers::{AttestationData, Checkpoint},
         primitives::{Epoch, ExecutionBlockHash, Gwei, H256, Slot, ValidatorIndex},
     },
-    preset::{DataAvailabilityTimelyThreshold, PayloadTimelyThreshold, Preset},
+    preset::Preset,
     traits::{
         self, BeaconBlock as _, BeaconState as _, PostGloasBeaconState, SignedBeaconBlock as _,
         SszValidatorList,
@@ -1409,7 +1410,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             self.ptc_vote_count(block_root).saturating_sub(present)
         };
 
-        vote_count > PayloadTimelyThreshold::<P>::U64
+        vote_count > P::PtcSize::U64 / PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR
     }
 
     // > Return whether the blob data for the beacon block with root ``root`` is
@@ -1439,7 +1440,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             self.ptc_vote_count(block_root).saturating_sub(present)
         };
 
-        vote_count > DataAvailabilityTimelyThreshold::<P>::U64
+        vote_count > P::PtcSize::U64 / DATA_AVAILABILITY_THRESHOLD_DENOMINATOR
     }
 
     #[must_use]
