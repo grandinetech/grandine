@@ -44,6 +44,9 @@ pub struct Meta {
     // Used in the `attestation` operation tests in Gloas and later.
     pub parent_slot: Option<u64>,
 
+    // Used in the `ssz_limit` suite of `ssz_static` tests. A case without it is valid.
+    pub valid: Option<bool>,
+
     // Present in some metadata files but not used in our test runners.
     pub description: IgnoredAny,
     pub fork: IgnoredAny,
@@ -171,7 +174,7 @@ impl<'path> Case<'path> {
             .expect("the file should contain a value encoded in JSON")
     }
 
-    fn try_yaml<T: DeserializeOwned>(self, file_name: impl AsRef<Path>) -> Option<T> {
+    pub fn try_yaml<T: DeserializeOwned>(self, file_name: impl AsRef<Path>) -> Option<T> {
         let file_path = self.resolve(file_name).with_extension("yaml");
         let bytes = try_read(file_path)?;
         let value = serde_yaml::from_slice(bytes.as_slice())
