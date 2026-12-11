@@ -1,4 +1,4 @@
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 
 use typenum::{
     Prod, Sum, U0, U1, U2, U4, U46, U64, U357, U367, U735, U808, U897, U898, U2048, assert_type_eq,
@@ -90,6 +90,10 @@ pub const DOMAIN_BUILDER_DEPOSIT: DomainType = H32(hex!("0E000000"));
 pub const PAYLOAD_STATUS_EMPTY: PayloadStatus = 0u8;
 pub const PAYLOAD_STATUS_FULL: PayloadStatus = 1u8;
 pub const PAYLOAD_STATUS_PENDING: PayloadStatus = 2u8;
+
+// Fork choice
+pub const PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR: NonZeroU64 = nonzero!(2_u64);
+pub const DATA_AVAILABILITY_THRESHOLD_DENOMINATOR: NonZeroU64 = nonzero!(2_u64);
 
 // Misc
 pub const BUILDER_INDEX_SELF_BUILD: BuilderIndex = BuilderIndex::MAX;
