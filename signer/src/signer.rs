@@ -470,11 +470,7 @@ impl Signer {
         self.pq_keys_read().get(&public_key).cloned()
     }
 
-    /// Signs each signing root with the XMSS key derived from the BLS public key at its leaf,
-    /// after recording the leaf in `slashing_protector`.
-    ///
-    /// A leaf that already holds a different signing root is not signed again, and its entry is
-    /// `None`. Signing it would let anyone forge signatures at that leaf.
+    /// [`Self::sign_pq_streaming`] without a callback.
     pub async fn sign_pq(
         &self,
         requests: Vec<(PublicKeyBytes, u64, H256)>,
@@ -484,39 +480,77 @@ impl Signer {
             .await
     }
 
+    /// Signs each signing root at its leaf after recording the leaf in `slashing_protector`.
+    ///
+    /// Each request is signed with the XMSS key loaded for its public key.
+    /// `on_signed` gets the position of each request as soon as it is signed.
+    ///
+    /// A leaf that already holds a different signing root is not signed again: its entry is `None`.
+    /// Signing it would let anyone forge signatures at that leaf.
+    ///
+    /// A key not yet cleared by doppelganger protection signs nothing: its entries are `None`.
+    /// Another instance of the key may sign other roots at the same leaves.
+    /// Two roots at one leaf would let anyone forge signatures there.
     pub async fn sign_pq_streaming(
         &self,
         requests: Vec<(PublicKeyBytes, u64, H256)>,
         slashing_protector: &Mutex<SlashingProtector>,
         on_signed: impl Fn(usize, &XmssSignature, Duration) + Send + Sync + 'static,
     ) -> Result<Vec<Option<XmssSignature>>> {
+        let request_count = requests.len();
+
+        let doppelganger_protection = self
+            .load()
+            .doppelganger_protection
+            .as_deref()
+            .map(DoppelgangerProtection::load);
+
+        // Uncleared keys are dropped before the reservation, so they spend no leaf.
+        let permitted = requests
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (public_key, leaf_index, _))| {
+                let cleared = doppelganger_protection
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot.is_validator_active(*public_key));
+
+                if !cleared {
+                    warn_with_peers!(
+                        "Doppelganger protection prevented validator {public_key:?} from signing \
+                         at XMSS leaf {leaf_index} since not enough time has passed to ensure \
+                         there are no duplicate validators participating on network",
+                    );
+                }
+
+                cleared
+            })
+            .collect_vec();
+
         let reservations = slashing_protector
             .lock()
             .await
-            .reserve_xmss_leaves(requests.iter().copied())?;
+            .reserve_xmss_leaves(permitted.iter().map(|(_, request)| *request))?;
 
-        let to_sign = izip!(requests, reservations)
-            .map(|((public_key, leaf_index, signing_root), reservation)| {
-                if !reservation.may_sign() {
-                    warn_with_peers!(
-                        "refusing to sign at XMSS leaf {leaf_index} of {public_key:?} again \
-                         ({reservation:?}, signing root: {signing_root:?})",
-                    );
+        let mut to_sign = vec![None; request_count];
 
-                    return Ok(None);
-                }
+        for ((index, (public_key, leaf_index, signing_root)), reservation) in
+            izip!(permitted, reservations)
+        {
+            if !reservation.may_sign() {
+                warn_with_peers!(
+                    "refusing to sign at XMSS leaf {leaf_index} of {public_key:?} again \
+                     ({reservation:?}, signing root: {signing_root:?})",
+                );
 
-                let pq_key = self
-                    .pq_key(public_key)
-                    .ok_or(Error::MissingPqKey { public_key })?;
+                continue;
+            }
 
-                Ok(Some((
-                    pq_key,
-                    LeafIndex::try_from(leaf_index)?,
-                    signing_root,
-                )))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            let pq_key = self
+                .pq_key(public_key)
+                .ok_or(Error::MissingPqKey { public_key })?;
+
+            to_sign[index] = Some((pq_key, LeafIndex::try_from(leaf_index)?, signing_root));
+        }
 
         tokio::task::spawn_blocking(move || {
             to_sign
@@ -1119,6 +1153,119 @@ mod tests {
             .await
             .map(drop)
             .expect_err("a PQ validator has no BLS key");
+
+        Ok(())
+    }
+
+    // A PQ validator whose key is generated from `account_seed`.
+    fn pq_seeds_from(account_seed: [u8; 32]) -> (PublicKeyBytes, PqSeeds) {
+        let seeds = crate::validator_seeds(&account_seed, xmss::XmssPublicKey::default());
+        let xmss_public_key = XmssSecretKey::from_seed(&seeds.xmss).public_key();
+
+        (
+            types::pq::validator_list::padded_pubkey(xmss_public_key),
+            crate::validator_seeds(&account_seed, xmss_public_key),
+        )
+    }
+
+    fn in_memory_slashing_protector() -> Result<Mutex<SlashingProtector>> {
+        let history_limit = slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
+
+        Ok(Mutex::new(SlashingProtector::in_memory(history_limit)?))
+    }
+
+    #[tokio::test]
+    async fn doppelganger_protection_stops_xmss_signing_until_the_key_is_cleared() -> Result<()> {
+        use slashing_protection::LeafReservation;
+
+        let (cleared_key, cleared_seeds) = pq_seeds();
+        let (detected_key, detected_seeds) = pq_seeds_from([7; 32]);
+        let leaf_index = 0;
+        let signing_root = H256::repeat_byte(1);
+
+        let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
+        let doppelganger_protection = Arc::new(DoppelgangerProtection::new());
+        let slashing_protector = in_memory_slashing_protector()?;
+
+        signer.enable_doppelganger_protection(&doppelganger_protection);
+
+        // A key added at genesis is cleared at once, and one added later stays under detection.
+        signer.add_pq_validators([(cleared_key, cleared_seeds, KeyOrigin::External)]);
+        signer.update_doppelganger_protection_pubkeys(0);
+        signer.add_pq_validators([(detected_key, detected_seeds, KeyOrigin::External)]);
+        signer.update_doppelganger_protection_pubkeys(1);
+        signer.load_pq_keys(None, &HashMap::new())?;
+
+        let signed_indices = Arc::new(StdMutex::new(vec![]));
+
+        let signatures = signer
+            .sign_pq_streaming(
+                vec![
+                    (detected_key, leaf_index, signing_root),
+                    (cleared_key, leaf_index, signing_root),
+                ],
+                &slashing_protector,
+                {
+                    let signed_indices = signed_indices.clone_arc();
+                    move |index, _, _| signed_indices.lock().expect("no panic").push(index)
+                },
+            )
+            .await?;
+
+        let [None, Some(signature)] = signatures.as_slice() else {
+            panic!("only the cleared key signs, at its own position: {signatures:?}");
+        };
+
+        let cleared_xmss_key = signer
+            .pq_key(cleared_key)
+            .expect("loaded")
+            .xmss_public_key();
+
+        assert!(xmss::verify(
+            &cleared_xmss_key,
+            LeafIndex::try_from(leaf_index)?,
+            signing_root.as_fixed_bytes(),
+            signature,
+        ));
+        assert_eq!(*signed_indices.lock().expect("no panic"), [1]);
+
+        // The refused request leaves its leaf free for the first message signed once cleared.
+        let other_root = H256::repeat_byte(2);
+        let reservations = slashing_protector.lock().await.reserve_xmss_leaves([
+            (detected_key, leaf_index, other_root),
+            (cleared_key, leaf_index, other_root),
+        ])?;
+
+        assert_eq!(
+            reservations,
+            [
+                LeafReservation::New,
+                LeafReservation::Conflict {
+                    signed_root: signing_root,
+                },
+            ],
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_key_signs_with_xmss_without_doppelganger_protection() -> Result<()> {
+        let (public_key, seeds) = pq_seeds_from([7; 32]);
+        let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
+        let slashing_protector = in_memory_slashing_protector()?;
+
+        signer.add_pq_validators([(public_key, seeds, KeyOrigin::External)]);
+        signer.load_pq_keys(None, &HashMap::new())?;
+
+        let signatures = signer
+            .sign_pq(
+                vec![(public_key, 0, H256::repeat_byte(1))],
+                &slashing_protector,
+            )
+            .await?;
+
+        assert!(matches!(signatures.as_slice(), [Some(_)]));
 
         Ok(())
     }
