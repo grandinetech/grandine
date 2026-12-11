@@ -122,3 +122,31 @@ fn verify_cell_proofs_of_blobs_rejects_proofs_for_other_commitments() {
     verify(point_at_infinity).expect("proofs of the all-zero blob are valid");
     verify(generator).expect_err("proofs do not match the commitment");
 }
+
+#[test]
+fn get_validator_custody_requirement_skips_indices_not_in_state() {
+    use types::{
+        fulu::beacon_state::BeaconState, phase0::containers::Validator, traits::BeaconState as _,
+    };
+
+    use crate::get_validator_custody_requirement;
+
+    let config = Config::minimal();
+    let mut state = BeaconState::<Minimal>::default();
+
+    state
+        .validators_mut()
+        .push(Validator {
+            effective_balance: 2_048_000_000_000,
+            ..Validator::default()
+        })
+        .expect("the validator registry has room for one validator");
+
+    // Index 1 is not in `state.validators`, e.g. because its deposit is not finalized yet.
+    let validator_indices = HashSet::from([0, 1]);
+
+    assert_eq!(
+        get_validator_custody_requirement(&config, &state, &validator_indices),
+        64,
+    );
+}
