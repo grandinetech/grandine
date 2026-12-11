@@ -665,6 +665,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
 
         let outcome = match result {
             Ok(_) => {
+                let slashing_boxed = Box::new(slashing.clone());
                 let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
 
                 // The slasher may have added a slashing of the same validators meanwhile.
@@ -673,6 +674,12 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 }
 
                 attester_slashings.push(slashing);
+                drop(attester_slashings);
+
+                self.producer_context
+                    .controller
+                    .on_pool_attester_slashing(slashing_boxed);
+
                 PoolAdditionOutcome::Accept
             }
             Err(error) => {

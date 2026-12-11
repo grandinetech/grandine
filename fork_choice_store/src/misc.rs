@@ -867,7 +867,8 @@ impl<I: Default> AttestationOrigin<I> {
 
 #[derive(Clone, Copy, Debug)]
 pub enum AttesterSlashingOrigin {
-    Gossip,
+    // Accepted by the validator's pool, which verified the signatures.
+    Pool,
     Block,
     Own,
     Test(BlsSetting),
@@ -877,8 +878,7 @@ impl AttesterSlashingOrigin {
     #[must_use]
     pub fn verify_signatures(self) -> bool {
         match self {
-            Self::Gossip => true,
-            Self::Block => false,
+            Self::Pool | Self::Block => false,
             Self::Own => !Feature::TrustOwnAttesterSlashingSignatures.is_enabled(),
             Self::Test(bls_setting) => !matches!(bls_setting, BlsSetting::Ignored),
         }

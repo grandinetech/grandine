@@ -671,13 +671,13 @@ where
         })
     }
 
-    pub fn on_gossip_attester_slashing(&self, attester_slashing: Box<AttesterSlashing<P>>) {
+    pub fn on_pool_attester_slashing(&self, attester_slashing: Box<AttesterSlashing<P>>) {
         self.spawn(AttesterSlashingTask {
             store_snapshot: self.owned_store_snapshot(),
             mutator_tx: self.owned_mutator_tx(),
             wait_group: self.owned_wait_group(),
             attester_slashing,
-            origin: AttesterSlashingOrigin::Gossip,
+            origin: AttesterSlashingOrigin::Pool,
             metrics: self.metrics.clone(),
         })
     }
