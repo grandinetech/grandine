@@ -4062,7 +4062,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
     }
 
-    /// Whether every validator the slashing would slash is already an equivocator.
+    /// Whether every validator attesting in both attestations is already an equivocator.
     ///
     /// Applying such a slashing changes nothing, so it needs no verification.
     #[must_use]
