@@ -95,6 +95,28 @@ same message, for example:
 > Grandine falls back to syncing from genesis, which takes much longer. If you see this message on a
 > fresh node, stop Grandine, fix the URL, and start it again.
 
+### `era sync failed: ...`
+
+[ERA sync](./era_sync.md) stopped before the history was complete. The node keeps following the
+head. The reason follows in the same message: usually an ERA file that is missing from `--era-dir`
+and `--era-sync-url`, or a server that does not respond. Fix it and restart. The import continues
+where it stopped.
+
+### `failed to load anchor from era files`
+
+On an empty database, Grandine could not get the ERA files to start from. It retries the startup, so
+the message repeats until you stop the node. The reason follows in the same message:
+
+- `no era file usable as anchor`: Grandine found no usable ERA files of the network you run. Check
+  the files in `--era-dir`, or add `--era-sync-url`.
+- A connection error: check that `--era-sync-url` is reachable.
+
+### `database was written with state hierarchy ..., but ... is configured`
+
+`--state-hierarchy` differs from the one the database was created with. Pass the stored hierarchy
+shown in the message, or start over with `--force-reset-beacon-db`. See
+[State storage options](./historical_data.md#state-storage-options).
+
 ### `too many empty slots after state: SLOT + MAX_EMPTY_SLOTS < SLOT`
 
 A block or attestation refers to a state so old that Grandine would have to process more than
@@ -124,8 +146,8 @@ The value is below two epochs of slots (`64` on mainnet presets). Raise it.
 
 ### The node uses much more disk than expected
 
-Check the storage mode. `--archive-storage` keeps all blocks, blobs and periodic states, and
-`--back-sync` downloads history. For a staking node, the default mode is enough. `--prune-storage` uses less disk but is not for
+Check the storage mode. `--archive-storage` keeps all blocks and states and all blobs it receives, and
+`--back-sync` and ERA sync download history. For a staking node, the default mode is enough. `--prune-storage` uses less disk but is not for
 production use, because it does not keep data for the period the specification requires.
 See [Storage and database](./storage.md) and [Back-sync and archive nodes](./historical_data.md).
 

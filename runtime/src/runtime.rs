@@ -34,7 +34,8 @@ use eth1_api::{
 use eth2_libp2p::NetworkGlobals;
 use features::Feature;
 use fork_choice_control::{
-    Controller, EventChannels, StateLoadStrategy, Storage, StorageError, ValidatorMessage,
+    Controller, EraSyncer, EventChannels, StateLoadStrategy, Storage, StorageError,
+    ValidatorMessage,
 };
 use futures::{
     FutureExt as _,
@@ -203,6 +204,9 @@ async fn build_local_node<P: Preset>(
                 checkpoint_sync_url,
                 force_checkpoint_sync,
                 back_sync_enabled,
+                era_sync_url,
+                era_dir,
+                keep_downloaded_eras,
                 network_config,
                 storage_config,
                 store_config,
@@ -229,6 +233,22 @@ async fn build_local_node<P: Preset>(
         restart_rx,
     } = config;
 
+    let era_syncer = (era_sync_url.is_some() || era_dir.is_some()).then(|| {
+        Arc::new(EraSyncer::new(
+            shared.chain_config.clone_arc(),
+            client.clone(),
+            era_sync_url,
+            era_dir,
+            keep_downloaded_eras,
+            storage_config
+                .directories
+                .store_directory
+                .clone()
+                .unwrap_or_default()
+                .join("era_files"),
+        ))
+    });
+
     let state_load_strategy = if force_checkpoint_sync {
         StateLoadStrategy::Remote {
             checkpoint_sync_url: checkpoint_sync_url.expect(
@@ -240,6 +260,7 @@ async fn build_local_node<P: Preset>(
         StateLoadStrategy::Auto {
             state_slot,
             checkpoint_sync_url,
+            era_syncer: era_syncer.clone(),
             anchor_checkpoint_provider: anchor_checkpoint_provider.clone(),
         }
     };
@@ -773,8 +794,21 @@ async fn build_local_node<P: Preset>(
 
     let network_globals = network.network_globals().clone_arc();
 
+    let era_sync_controller = controller.clone_arc();
+
     let run_node = async move {
         let join_mutator = async { tokio::task::spawn_blocking(|| mutator_handle.join()).await? };
+
+        let run_era_sync = async {
+            if let Some(era_syncer) = era_syncer {
+                match era_sync_controller.sync_eras(era_syncer).await {
+                    Ok(()) => info_with_peers!("era sync finished"),
+                    Err(error) => warn_with_peers!("era sync failed: {error:?}"),
+                }
+            }
+
+            core::future::pending().await
+        };
 
         let run_http_api = match http_api {
             Some(http_api) => Either::Left(http_api.run()),
@@ -804,6 +838,7 @@ async fn build_local_node<P: Preset>(
             result = spawn_fallible(pool_manager.run()) => result,
             result = spawn_fallible(run_liveness_tracker) => result,
             result = spawn_fallible(subnet_service.run()) => result,
+            result = run_era_sync => result,
             result = wait_for_restart(restart_rx) => result,
         }
     }

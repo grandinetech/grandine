@@ -56,6 +56,7 @@ use types::{
 use crate::{
     checkpoint_sync,
     derived_fields::{self, DerivedFields, ProposerRewards},
+    era_sync::EraSyncer,
     frame_cache::FrameCache,
     hierarchy::Hierarchy,
     spine::Spine,
@@ -76,6 +77,7 @@ pub enum StateLoadStrategy<P: Preset> {
     Auto {
         state_slot: Option<Slot>,
         checkpoint_sync_url: Option<RedactingUrl>,
+        era_syncer: Option<Arc<EraSyncer<P>>>,
         anchor_checkpoint_provider: AnchorCheckpointProvider<P>,
     },
     Remote {
@@ -251,6 +253,7 @@ impl<P: Preset> Storage<P> {
             StateLoadStrategy::Auto {
                 state_slot,
                 checkpoint_sync_url,
+                era_syncer,
                 anchor_checkpoint_provider,
             } => 'block: {
                 // Attempt to load local state first: either latest or from specified slot.
@@ -290,6 +293,21 @@ impl<P: Preset> Storage<P> {
                              pass --force-checkpoint-sync to force checkpoint sync",
                         );
                     }
+                }
+
+                if let Some(era_syncer) = era_syncer
+                    && local_state_storage.is_none()
+                {
+                    let FinalizedCheckpoint { block, state } = era_syncer
+                        .anchor(&self.pubkey_cache)
+                        .await
+                        .context(Error::EraAnchorFailed)?;
+
+                    anchor_block = StoredBlock::Full(block);
+                    anchor_state = state;
+                    unfinalized_blocks = Box::new(core::iter::empty());
+                    loaded_from_remote = true;
+                    break 'block;
                 }
 
                 match local_state_storage {
@@ -494,7 +512,7 @@ impl<P: Preset> Storage<P> {
     }
 
     #[inline]
-    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn append_finalized_state(
         &self,
         state: Arc<BeaconState<P>>,
@@ -506,22 +524,46 @@ impl<P: Preset> Storage<P> {
         batch: &mut Vec<(String, Vec<u8>)>,
         update_finalized_validators: &mut bool,
     ) -> Result<Option<StateByBlockRoot>> {
+        let rewards = self.append_derived_fields(
+            &state,
+            slot,
+            anchor_slot,
+            finalized_validators,
+            spine,
+            batch,
+        )?;
+
+        self.append_state_row(
+            state,
+            slot,
+            block_root,
+            anchor_slot,
+            finalized_validators,
+            spine,
+            batch,
+            update_finalized_validators,
+            rewards,
+        )
+    }
+
+    pub(crate) fn append_derived_fields(
+        &self,
+        state: &BeaconState<P>,
+        slot: Slot,
+        anchor_slot: Slot,
+        finalized_validators: &dyn SszValidatorList,
+        spine: &Spine<P>,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Option<ProposerRewards>> {
         let previous_slot = self.hierarchy.node_before_or_at::<P>(
             &self.config,
             anchor_slot,
             slot.saturating_sub(1),
         );
 
-        let intermediate_slots = previous_slot.saturating_add(1)..=slot;
         let mut rewards = None;
 
-        if !self.prune_storage_enabled()
-            && !intermediate_slots.is_empty()
-            && misc::compute_epoch_at_slot::<P>(previous_slot)
-                == misc::compute_epoch_at_slot::<P>(slot.saturating_sub(1))
-            && *intermediate_slots.start() >= self.pruned_up_to_slot()?
-            && !self.contains_key(DerivedFieldsBySlot(previous_slot))?
-        {
+        if self.derived_fields_needed(previous_slot, slot)? {
             let previous_state = match spine.get(previous_slot) {
                 Some((_, previous_state)) => Some(previous_state),
                 None => match self.block_root_by_slot_value(previous_slot)? {
@@ -537,7 +579,7 @@ impl<P: Preset> Storage<P> {
 
             if let Some(mut previous_state) = previous_state {
                 let mut blocks = vec![];
-                let mut previous_root = accessors::get_block_root_at_slot(&*state, previous_slot)?;
+                let mut previous_root = accessors::get_block_root_at_slot(state, previous_slot)?;
 
                 let previous_rewards = match spine.rewards(previous_slot) {
                     Some(rewards) => Some(rewards),
@@ -550,7 +592,7 @@ impl<P: Preset> Storage<P> {
                 };
 
                 for intermediate_slot in previous_slot.saturating_add(1)..slot {
-                    let block_root = accessors::get_block_root_at_slot(&*state, intermediate_slot)?;
+                    let block_root = accessors::get_block_root_at_slot(state, intermediate_slot)?;
 
                     if block_root != previous_root {
                         blocks.push(
@@ -571,7 +613,7 @@ impl<P: Preset> Storage<P> {
                     slot,
                 )?;
 
-                let stored_block_root = accessors::latest_block_root(&*state);
+                let stored_block_root = accessors::latest_block_root(state);
 
                 rewards = Some(if stored_block_root == previous_root {
                     ProposerRewards::default()
@@ -590,13 +632,48 @@ impl<P: Preset> Storage<P> {
                     )?
                 });
 
-                batch.push(serialize_raw(
-                    DerivedFieldsBySlot(previous_slot),
-                    Compressed::with_level(derived_fields, self.zstd_compression_level),
-                )?);
+                batch.push(self.derived_fields_row(previous_slot, derived_fields)?);
             }
         }
 
+        Ok(rewards)
+    }
+
+    pub(crate) fn derived_fields_needed(&self, previous_slot: Slot, slot: Slot) -> Result<bool> {
+        let intermediate_slots = previous_slot.saturating_add(1)..=slot;
+
+        Ok(!self.prune_storage_enabled()
+            && !intermediate_slots.is_empty()
+            && misc::compute_epoch_at_slot::<P>(previous_slot)
+                == misc::compute_epoch_at_slot::<P>(slot.saturating_sub(1))
+            && *intermediate_slots.start() >= self.pruned_up_to_slot()?
+            && !self.contains_key(DerivedFieldsBySlot(previous_slot))?)
+    }
+
+    pub(crate) fn derived_fields_row(
+        &self,
+        previous_slot: Slot,
+        derived_fields: DerivedFields,
+    ) -> Result<(String, Vec<u8>)> {
+        serialize_raw(
+            DerivedFieldsBySlot(previous_slot),
+            Compressed::with_level(derived_fields, self.zstd_compression_level),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn append_state_row(
+        &self,
+        state: Arc<BeaconState<P>>,
+        slot: Slot,
+        block_root: H256,
+        anchor_slot: Slot,
+        finalized_validators: &dyn SszValidatorList,
+        spine: &Spine<P>,
+        batch: &mut Vec<(String, Vec<u8>)>,
+        update_finalized_validators: &mut bool,
+        rewards: Option<ProposerRewards>,
+    ) -> Result<Option<StateByBlockRoot>> {
         let stored_key = self.state_key_by_block_root(block_root)?;
 
         // We have to check, if state was already persisted, and if so, how:
@@ -3151,6 +3228,8 @@ impl PrefixableKey for EnvelopeRootBySlot {
 pub enum Error {
     #[error("checkpoint sync failed")]
     CheckpointSyncFailed,
+    #[error("failed to load anchor from era files")]
+    EraAnchorFailed,
     #[error(
         "execution payload of block {block_root:?} is pruned; \
          payloads of blocks older than the latest checkpoint are kept only with --store-payloads"

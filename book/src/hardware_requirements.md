@@ -42,6 +42,12 @@ the chain in memory, so memory use grows during a long period without finality. 
 memory Grandine really uses, and to limit it during non-finality, see
 [Performance and memory tuning](./performance_tuning.md).
 
+An archive node that serves historical queries uses more, because it keeps historical states in
+memory. The amount is configurable: see
+[State storage options](./historical_data.md#state-storage-options). [ERA sync](./era_sync.md) also
+uses more memory while it imports the history: see
+[Run an archive node](./historical_data.md#run-an-archive-node).
+
 ### Disk usage by storage mode
 
 Use an SSD, preferably NVMe. Grandine stores the finalized chain in an embedded `libmdbx` database, and
@@ -50,14 +56,14 @@ how much it stores depends on the storage mode:
 | Storage mode | Option | What is stored | Approximate Mainnet size |
 | --- | --- | --- | --- |
 | Prune | `--prune-storage` | A single finalized checkpoint state and its block. Not for production use: it does not keep blocks and blob data for the period the specification requires | <!-- TODO(verify): needs a measured Mainnet database size in prune mode --> A few GB |
-| Standard (default) | none | Finalized blocks of the last 33,024 epochs (about 147 days, roughly five months) and a state every 32 epochs (`--archival-epoch-interval`) over the same period, plus blob data of the last 4,096 epochs (about 18 days) | <!-- TODO(verify): needs a measured steady-state Mainnet database size --> Grows until the retention window of about five months is filled, then stays roughly steady |
-| Archive | `--archive-storage` | All blocks, optimised state storage and all blob data, back to genesis with `--back-sync` | <!-- TODO(verify): needs a measured Mainnet archive database size --> Several hundred GB or more |
+| Standard (default) | none | Finalized blocks of the last 33,024 epochs (about 147 days, roughly five months) and states over the same period, plus blob data of the last 4,096 epochs (about 18 days) | <!-- TODO(verify): needs a measured steady-state Mainnet database size --> Grows until the retention window of about five months is filled, then stays roughly steady |
+| Archive | `--archive-storage` | All blocks and states, back to genesis with [ERA sync](./era_sync.md) or `--back-sync`, plus all blob data it receives | About 350 GB in December 2026, growing with the chain |
 
 The retention windows come from the consensus specification and are the same on Mainnet and Hoodi.
 After the Gloas fork, the block window shrinks to 14,299 epochs (about 64 days).
 
-> **Note:** A new high-performance archive node is coming soon. See
-> [Back-sync and archive nodes](./historical_data.md).
+> **Note:** [ERA sync](./era_sync.md) deletes downloaded ERA files as soon as it imports them, so
+> building an archive node from them needs little disk space beyond the database.
 
 ### Network
 
@@ -87,8 +93,9 @@ Some setups need more resources than the figures above:
 - **Supernodes.** A node started with `--supernode` downloads and stores every data column, and
   `--semi-supernode` half of them. Both need noticeably more bandwidth and disk than a regular node.
   See [PeerDAS and blob data](./peerdas.md).
-- **Archive nodes.** An archive node needs much more disk, and benefits from a fast NVMe SSD for
-  serving historical data. See [Back-sync and archive nodes](./historical_data.md).
+- **Archive nodes.** An archive node keeps the full history, about 350 GB on Mainnet, and benefits
+  from a fast NVMe SSD for serving historical data. See
+  [Back-sync and archive nodes](./historical_data.md).
 - **All subnets.** `--subscribe-all-subnets` increases CPU use and traffic.
 
 ## Sizing a full node
@@ -116,7 +123,8 @@ comfortable with:
 
 > **Note:** Execution clients now expire old chain history on a rolling basis, so their disk usage
 > no longer grows without bound. A 2 TB disk is enough for a full node with a typical execution
-> client. Archive nodes need much more.
+> client. For an archive node, add Grandine's archive database (about 350 GB) and what your
+> execution client needs to keep its history.
 
 When Grandine runs [embedded in Nethermind](./nethermind_integration.md), both clients share one
 process. Size the machine the same way: Nethermind's requirements plus Grandine's.

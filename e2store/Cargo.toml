@@ -1,0 +1,30 @@
+[package]
+name = "e2store"
+edition = { workspace = true }
+authors = ["Grandine <info@grandine.io>"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bls = { workspace = true }
+enum-iterator = { workspace = true }
+futures = { workspace = true }
+snap = { workspace = true }
+ssz = { workspace = true }
+static_assertions = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+typenum = { workspace = true }
+types = { workspace = true }
+variant_count = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+criterion = { workspace = true, features = ['async_tokio'] }
+reqwest = { workspace = true, features = ['stream'] }
+
+[[bench]]
+name = 'era'
+harness = false

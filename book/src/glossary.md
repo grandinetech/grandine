@@ -6,12 +6,12 @@ is linked.
 **Aggregate attestation**: Many validators' attestations for the same data, combined into one message with a single aggregate
 BLS signature. Selected validators (aggregators) publish them.
 
-**Anchor**: The block and state a beacon node starts from: the genesis state, or a finalized checkpoint loaded
-by [checkpoint sync](./checkpoint_sync.md).
+**Anchor**: The block and state a beacon node starts from: the genesis state, a finalized checkpoint loaded
+by [checkpoint sync](./checkpoint_sync.md), or one built from ERA files by [ERA sync](./era_sync.md).
 
-**Archive node**: A beacon node that keeps the full history: all blocks, blobs, and states at regular intervals.
-Grandine runs as one with `--archive-storage` and `--back-sync`. See
-[Back-sync and archive nodes](./historical_data.md).
+**Archive node**: A beacon node that keeps the full history: all blocks and states, and all blobs it
+receives. Grandine runs as one with `--archive-storage`, and fills in the history with [ERA sync](./era_sync.md) or
+`--back-sync`. See [Back-sync and archive nodes](./historical_data.md).
 
 **Attestation**: A validator's vote on the head of the chain and on the source and target checkpoints. Every active
 validator attests once per epoch.
@@ -73,6 +73,9 @@ keys running elsewhere. Enabled with `--detect-doppelgangers`. See
 `8551`. Grandine connects to it with `--execution-endpoint` and `--jwt-secret`.
 
 **ENR (Ethereum Node Record)**: A signed record with a node's identity, IP addresses and ports, shared through discovery.
+
+**ERA file**: A file with a part of the finalized beacon chain history, in a standard format shared by consensus
+clients. Grandine builds an archive node from them with [ERA sync](./era_sync.md).
 
 **Epoch**: 32 slots (6.4 minutes on mainnet). Duties, rewards and finality are organized by epoch.
 
@@ -146,6 +149,9 @@ double vote, or a surround vote).
 anything slashable. Grandine stores it in `validator/slashing_protection.sqlite`.
 
 **Slot**: 12 seconds on mainnet. Each slot has one proposer and may contain one block.
+
+**State hierarchy**: The intervals at which Grandine writes states to the database. Set with `--state-hierarchy`. See
+[State storage options](./historical_data.md#state-storage-options).
 
 **Subnet**: A gossip topic shard. Attestations, sync committee messages and data columns are split across
 subnets so that each node handles only part of the traffic.
