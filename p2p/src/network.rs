@@ -2905,9 +2905,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 let gossip_id = GossipId { source, message_id };
 
-                self.controller
-                    .on_gossip_attester_slashing(attester_slashing.clone());
-
                 P2pToValidator::AttesterSlashing(attester_slashing, gossip_id, W::default())
                     .send(&self.channels.p2p_to_validator_tx);
             }
