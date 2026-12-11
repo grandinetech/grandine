@@ -35,7 +35,7 @@ curl --fail --silent --show-error --location \
 echo "$sha256  $archive" | sha256sum --check
 
 case "$archive" in
-    *.zip) unzip -q "$archive" ;;
+    *.zip) 7z x -y "$archive" > /dev/null ;;
     *) tar xf "$archive" ;;
 esac
 
