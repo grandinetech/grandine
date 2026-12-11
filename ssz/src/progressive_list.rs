@@ -9,11 +9,9 @@ use typenum::{U1, Unsigned};
 
 use crate::{
     ContiguousList, ReadError, Size, SszCursor, SszHash, SszList, SszNavigable, SszRead, SszSize,
-    SszWrite, WriteError,
+    SszWrite, Unlimited, WriteError,
     merkle_tree::{self, ProgressiveMerkleTree},
 };
-
-type PrettyBigU = typenum::U4294967296;
 
 // `N` is the `LIMIT` of the list type, enforced when decoding.
 // Lists declared with `LIMIT = None` keep the default, which no real list reaches.
@@ -28,7 +26,7 @@ type PrettyBigU = typenum::U4294967296;
     Default(bound = ""),
     Debug(bound = "T: Debug", transparent = "true")
 )]
-pub struct ProgressiveList<T, N = PrettyBigU>(ContiguousList<T, N>);
+pub struct ProgressiveList<T, N = Unlimited>(ContiguousList<T, N>);
 
 impl<T, N> ProgressiveList<T, N> {
     #[must_use]

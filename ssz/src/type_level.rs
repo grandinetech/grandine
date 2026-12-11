@@ -6,7 +6,7 @@ use ethereum_types::H256;
 use generic_array::ArrayLength;
 use typenum::{
     B1, Diff, IsGreaterOrEqual, IsLess, Len, Length, Log2, Min, Minimum, NonZero, PowerOfTwo,
-    Shleft, Sub1, Sum, True, U1, U3, U5, U7, U31, U64, Unsigned, op,
+    Shleft, Sub1, Sum, True, U1, U3, U5, U7, U31, U64, U4294967296, Unsigned, op,
 };
 
 use crate::porcelain::SszHash;
@@ -132,3 +132,5 @@ pub type MinimumBundleSize<T> = <T as SszHash>::PackingFactor;
 /// - <https://stackoverflow.com/questions/40392524/conflicting-trait-implementations-even-though-associated-types-differ/40408431#40408431>
 /// - <https://github.com/rust-lang/rfcs/pull/1672#issuecomment-1405377983>
 pub type UnhashedBundleSize<T> = Shleft<<T as SszHash>::PackingFactor, U1>;
+
+pub type Unlimited = U4294967296;

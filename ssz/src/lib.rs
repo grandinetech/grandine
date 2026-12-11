@@ -36,7 +36,7 @@ pub use crate::{
     type_level::{
         BitVectorBits, ByteVectorBytes, BytesToDepth, ContiguousVectorElements, FitsInU64,
         IncompletePersistentVectorElements, MerkleBits, MerkleElements, MinimumBundleSize,
-        PersistentVectorElements, ProofSize, UnhashedBundleSize,
+        PersistentVectorElements, ProofSize, UnhashedBundleSize, Unlimited,
     },
     uint256::Uint256,
     zero_default::ZeroDefault,

@@ -23,7 +23,7 @@ use typenum::{U1, Unsigned};
 
 use crate::{
     BundleSize, Hc, IndexError, MerkleElements, MinimumBundleSize, PushError, ReadError, Size,
-    SszHash, SszList, SszListMut, SszRead, SszSize, SszWrite, WriteError,
+    SszHash, SszList, SszListMut, SszRead, SszSize, SszWrite, Unlimited, WriteError,
     iter::ExactSize,
     merkle_tree,
     persistent_list::{
@@ -32,8 +32,6 @@ use crate::{
     },
     shared,
 };
-
-type PrettyBigU = typenum::U4294967296;
 
 type Height = u8;
 
@@ -45,7 +43,7 @@ type Height = u8;
     Eq(bound = "T: Eq"),
     Default(bound = "")
 )]
-pub struct PersistentProgressiveList<T: SszHash, B = MinimumBundleSize<T>, N = PrettyBigU> {
+pub struct PersistentProgressiveList<T: SszHash, B = MinimumBundleSize<T>, N = Unlimited> {
     root: Option<Arc<Hc<Node<T, B>>>>,
     length: usize,
     phantom: PhantomData<N>,
@@ -120,31 +118,27 @@ where
 
 // The trees have different shapes (and possibly different bundle sizes),
 // so no structural sharing is possible and the elements have to be cloned.
-impl<T, M, B, B2, N> From<&PersistentList<T, M, B2>> for PersistentProgressiveList<T, B, N>
+impl<T, N, B, B2> From<&PersistentList<T, N, B2>> for PersistentProgressiveList<T, B, Unlimited>
 where
     T: SszHash + Clone,
-    M: Unsigned,
     B: BundleSize<T>,
-    N: Unsigned,
     B2: BundleSize<T>,
     MinimumBundleSize<T>: BundleSize<T>,
 {
-    fn from(list: &PersistentList<T, M, B2>) -> Self {
+    fn from(list: &PersistentList<T, N, B2>) -> Self {
         Self::try_from_iter(list.into_iter().cloned())
             .expect("list should fit in PersistentProgressiveList")
     }
 }
 
-impl<T, M, B, B2, N> From<PersistentList<T, M, B2>> for PersistentProgressiveList<T, B, N>
+impl<T, N, B, B2> From<PersistentList<T, N, B2>> for PersistentProgressiveList<T, B, Unlimited>
 where
     T: SszHash + Clone,
-    M: Unsigned,
     B: BundleSize<T>,
-    N: Unsigned,
     B2: BundleSize<T>,
     MinimumBundleSize<T>: BundleSize<T>,
 {
-    fn from(list: PersistentList<T, M, B2>) -> Self {
+    fn from(list: PersistentList<T, N, B2>) -> Self {
         Self::from(&list)
     }
 }
