@@ -47,7 +47,10 @@ use types::{
     nonstandard::{PayloadStatus, Phase, TimedPowBlock, ValidationOutcome},
     phase0::{
         consts::GENESIS_SLOT,
-        containers::Checkpoint,
+        containers::{
+            AggregateAndProof as Phase0AggregateAndProof, Checkpoint,
+            SignedAggregateAndProof as Phase0SignedAggregateAndProof,
+        },
         primitives::{
             Epoch, ExecutionBlockHash, Gwei, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
         },
@@ -1163,6 +1166,18 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    pub fn on_acceptable_aggregate_and_proof(
+        &mut self,
+        state: &Arc<BeaconState<P>>,
+        epoch: Epoch,
+        aggregator_index: ValidatorIndex,
+    ) {
+        assert!(matches!(
+            self.on_aggregate_and_proof(state, epoch, aggregator_index),
+            Some(P2pMessage::Accept(_)),
+        ));
+    }
+
     pub fn on_merge_block(&self, block_hash: ExecutionBlockHash, timed_pow_block: TimedPowBlock) {
         self.execution_engine
             .lock()
@@ -2032,6 +2047,48 @@ impl<P: Preset> Context<P> {
         .expect("attestation should be constructed successfully");
 
         self.on_gossip_attestation(attestation, subnet_id)
+    }
+
+    // Every committee member is an aggregator in the minimal preset with few validators.
+    fn on_aggregate_and_proof(
+        &mut self,
+        state: &Arc<BeaconState<P>>,
+        epoch: Epoch,
+        aggregator_index: ValidatorIndex,
+    ) -> Option<P2pMessage<P>> {
+        let (attestation, _) = factory::singular_attestation(
+            self.config(),
+            &self.pubkey_cache,
+            state.clone_arc(),
+            epoch,
+            aggregator_index,
+            false,
+        )
+        .expect("attestation should be constructed successfully");
+
+        let Attestation::Phase0(aggregate) = attestation else {
+            panic!("aggregates are only built for Phase 0 here");
+        };
+
+        let secret_key = interop::secret_key(aggregator_index);
+
+        let selection_proof = aggregate
+            .data
+            .slot
+            .sign(self.config(), state, &secret_key)
+            .into();
+
+        let message = Phase0AggregateAndProof {
+            aggregator_index,
+            aggregate,
+            selection_proof,
+        };
+
+        let signature = message.sign(self.config(), state, &secret_key).into();
+
+        self.on_gossip_aggregate_and_proof(SignedAggregateAndProof::Phase0(
+            Phase0SignedAggregateAndProof { message, signature },
+        ))
     }
 
     pub fn on_gossip_attestation(
