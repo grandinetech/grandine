@@ -4,10 +4,10 @@ use core::fmt::{Display, Formatter, Result as FmtResult};
 
 use aes::Aes128;
 use anyhow::{Result, ensure};
-use bls::{PublicKeyBytes, SecretKeyBytes};
+use bls::{PublicKeyBytes, SecretKey, SecretKeyBytes, traits::SecretKey as _};
 use ctr::{
-    Ctr32BE,
-    cipher::{KeyIvInit as _, StreamCipher as _},
+    Ctr32BE, Ctr128BE,
+    cipher::{KeyIvInit, StreamCipher},
 };
 use derive_more::AsRef;
 use hex::{FromHex, ToHex};
@@ -36,6 +36,15 @@ const VERSION: usize = 4;
 
 type DerivedKey = Zeroizing<[u8; DERIVED_KEY_LENGTH]>;
 type ScryptCost = u64;
+
+// EIP-2335 keystores use the IV as the first counter block and increment all 128 bits,
+// as in NIST SP 800-38A, Appendix B.1.
+type KeystoreCipher = Ctr128BE<Aes128>;
+
+// Grandine's own encrypted files (the validator key cache and the keymanager key storage)
+// were written with a counter that increments only the low 32 bits.
+// They keep that keystream so that existing files stay readable.
+type InternalFileCipher = Ctr32BE<Aes128>;
 
 #[expect(dead_code)]
 #[derive(Deserialize)]
@@ -66,8 +75,25 @@ impl Keystore {
         self.pubkey
     }
 
+    /// Decrypts the secret key and checks it against the declared public key, if present.
     pub fn decrypt(self, normalized_password: &str) -> Result<SecretKeyBytes> {
-        self.crypto.decrypt(normalized_password)
+        let secret_key_bytes = self
+            .crypto
+            .decrypt_with::<KeystoreCipher>(normalized_password)?;
+
+        let Some(declared_public_key) = self.pubkey else {
+            return Ok(secret_key_bytes);
+        };
+
+        let secret_key = SecretKey::try_from(secret_key_bytes)?;
+        let actual_public_key = PublicKeyBytes::from(secret_key.to_public_key());
+
+        ensure!(
+            actual_public_key == declared_public_key,
+            Error::PublicKeyMismatch,
+        );
+
+        Ok(secret_key.to_bytes())
     }
 }
 
@@ -99,7 +125,7 @@ impl<T> Crypto<T> {
         // Borrow the `Cipher` to avoid copying `iv` out of it.
         match &crypto.cipher.function {
             Cipher::Aes128Ctr { iv } => {
-                let mut cipher = Ctr32BE::<Aes128>::new_from_slices(first_half, iv.as_ref())
+                let mut cipher = InternalFileCipher::new_from_slices(first_half, iv.as_ref())
                     .expect("AES-128-CTR key and IV lengths are fixed");
                 cipher.apply_keystream(crypto.cipher.message.as_mut());
             }
@@ -117,7 +143,15 @@ impl<T> Crypto<T> {
         Ok(crypto)
     }
 
-    pub fn decrypt(mut self, password: &str) -> Result<T>
+    /// Decrypts a file that [`Crypto::encrypt`] wrote.
+    pub fn decrypt(self, password: &str) -> Result<T>
+    where
+        T: AsRef<[u8]> + AsMut<[u8]>,
+    {
+        self.decrypt_with::<InternalFileCipher>(password)
+    }
+
+    fn decrypt_with<C: KeyIvInit + StreamCipher>(mut self, password: &str) -> Result<T>
     where
         T: AsRef<[u8]> + AsMut<[u8]>,
     {
@@ -140,7 +174,7 @@ impl<T> Crypto<T> {
         // Borrow the `Cipher` to avoid copying `iv` out of it.
         match &self.cipher.function {
             Cipher::Aes128Ctr { iv } => {
-                let mut cipher = Ctr32BE::<Aes128>::new_from_slices(first_half, iv.as_ref())
+                let mut cipher = C::new_from_slices(first_half, iv.as_ref())
                     .expect("AES-128-CTR key and IV lengths are fixed");
                 cipher.apply_keystream(self.cipher.message.as_mut());
             }
@@ -470,6 +504,8 @@ enum Error {
     ScryptCostZero,
     #[error("derived key does not match checksum")]
     ChecksumMismatch,
+    #[error("decrypted secret key does not match the keystore's public key")]
+    PublicKeyMismatch,
 }
 
 pub fn normalize_password(bytes: impl AsRef<[u8]>) -> Result<Zeroizing<String>> {
@@ -484,7 +520,7 @@ pub fn normalize_password(bytes: impl AsRef<[u8]>) -> Result<Zeroizing<String>> 
 
 #[cfg(test)]
 mod tests {
-    use bls::SecretKey;
+    use aes::cipher::{BlockCipherEncrypt as _, KeyInit as _};
     use hex_literal::hex;
     use tap::{Conv as _, TryConv as _};
     use test_case::test_case;
@@ -543,6 +579,41 @@ mod tests {
             {
                 "crypto": {
                     "kdf": {
+                        "function": "pbkdf2",
+                        "params": {
+                            "dklen": 32,
+                            "c": 262144,
+                            "prf": "hmac-sha256",
+                            "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                        },
+                        "message": ""
+                    },
+                    "checksum": {
+                        "function": "sha256",
+                        "params": {},
+                        "message": "dbe97fb147c1fc6ee153c19214820e2d0ced245269c5ff917632f5f9461d5ee4"
+                    },
+                    "cipher": {
+                        "function": "aes-128-ctr",
+                        "params": {
+                            "iv": "264daa3f303d7259501c93d9ffffffff"
+                        },
+                        "message": "5cd9c74c978030ccde328302a1707928109edbcc13556982fd107729cd83353c"
+                    }
+                },
+                "pubkey": "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07",
+                "path": "m/12381/60/0/0",
+                "uuid": "64625def-3331-4eea-ab6f-782f3ed16a83",
+                "version": 4
+            }
+        "#;
+        "PBKDF2 keystore whose AES-128-CTR counter carries past the low 32 bits"
+    )]
+    #[test_case(
+        r#"
+            {
+                "crypto": {
+                    "kdf": {
                         "function": "scrypt",
                         "params": {
                             "dklen": 32,
@@ -588,6 +659,120 @@ mod tests {
             .try_conv::<SecretKey>()?;
 
         assert_eq!(actual_secret_key, expected_secret_key);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_secret_key_that_does_not_match_pubkey() -> Result<()> {
+        // The PBKDF2 test vector from EIP-2335 with the last byte of `pubkey` changed.
+        let keystore_json = r#"
+            {
+                "crypto": {
+                    "kdf": {
+                        "function": "pbkdf2",
+                        "params": {
+                            "dklen": 32,
+                            "c": 262144,
+                            "prf": "hmac-sha256",
+                            "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+                        },
+                        "message": ""
+                    },
+                    "checksum": {
+                        "function": "sha256",
+                        "params": {},
+                        "message": "8a9f5d9912ed7e75ea794bc5a89bca5f193721d30868ade6f73043c6ea6febf1"
+                    },
+                    "cipher": {
+                        "function": "aes-128-ctr",
+                        "params": {
+                            "iv": "264daa3f303d7259501c93d997d84fe6"
+                        },
+                        "message": "cee03fde2af33149775b7223e7845e4fb2c8ae1792e5f99fe9ecf474cc8c16ad"
+                    }
+                },
+                "pubkey": "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d08",
+                "path": "m/12381/60/0/0",
+                "uuid": "64625def-3331-4eea-ab6f-782f3ed16a83",
+                "version": 4
+            }
+        "#;
+
+        let normalized_password = normalize_password("𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑")?;
+
+        let Err(error) =
+            serde_json::from_str::<Keystore>(keystore_json)?.decrypt(normalized_password.as_str())
+        else {
+            panic!("a keystore whose pubkey does not match its secret key should not decrypt");
+        };
+
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::PublicKeyMismatch),
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn internal_files_keep_32_bit_counter() -> Result<()> {
+        let password = "password";
+
+        // The low 32 bits of the IV are all ones, so the counter of the second block wraps.
+        let iv = hex!("000102030405060708090a0bffffffff");
+        let plaintext = (0..48).collect::<Vec<u8>>();
+
+        let kdf = Kdf::Pbkdf2 {
+            c: 1,
+            dklen: DerivedKeyLength,
+            prf: PseudoRandomFunction::HmacSha256,
+            salt: Salt { bytes: [0x5a; 32] },
+        };
+
+        let derived_key = kdf.derive_key(password)?;
+        let (aes_key, checksum_key) = derived_key.split_at(DERIVED_KEY_LENGTH / 2);
+
+        // Build the keystream by hand: block `i` encrypts the IV with `i` added to its low 32 bits.
+        let aes = Aes128::new_from_slice(aes_key)?;
+        let mut ciphertext = plaintext.clone();
+
+        for (index, chunk) in (0_u32..).zip(ciphertext.chunks_mut(16)) {
+            let low_bits = u32::from_be_bytes(iv[12..].try_into()?).wrapping_add(index);
+            let mut counter_block = iv;
+            counter_block[12..].copy_from_slice(&low_bits.to_be_bytes());
+
+            let mut keystream_block = counter_block.into();
+            aes.encrypt_block(&mut keystream_block);
+
+            for (byte, keystream_byte) in chunk.iter_mut().zip(keystream_block) {
+                *byte ^= keystream_byte;
+            }
+        }
+
+        let mut checksum = ChecksumMessage::default();
+
+        Sha256::new()
+            .chain_update(checksum_key)
+            .chain_update(&ciphertext)
+            .finalize_into(checksum.bytes.as_mut().into());
+
+        let crypto = Crypto {
+            kdf: Module {
+                function: kdf,
+                message: KdfMessage,
+            },
+            checksum: Module {
+                function: Checksum::Sha256 {},
+                message: checksum,
+            },
+            cipher: Module {
+                function: Cipher::Aes128Ctr { iv },
+                message: ciphertext,
+            },
+        };
+
+        assert_eq!(crypto.decrypt(password)?, plaintext);
 
         Ok(())
     }
