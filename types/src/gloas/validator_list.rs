@@ -436,7 +436,7 @@ mod tests {
     use super::*;
 
     fn progressive_list_root(validators: &[Validator]) -> H256 {
-        ProgressiveList::try_from_iter(validators.iter().cloned())
+        ProgressiveList::<_>::try_from_iter(validators.iter().cloned())
             .expect("the validators fit")
             .hash_tree_root()
     }

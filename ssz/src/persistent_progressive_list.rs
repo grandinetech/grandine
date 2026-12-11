@@ -37,6 +37,7 @@ type PrettyBigU = typenum::U4294967296;
 
 type Height = u8;
 
+// `N` is the `LIMIT` of the list type. See `ProgressiveList`.
 #[derive(Derivative)]
 #[derivative(
     Clone(bound = "T: Clone"),
@@ -44,14 +45,15 @@ type Height = u8;
     Eq(bound = "T: Eq"),
     Default(bound = "")
 )]
-pub struct PersistentProgressiveList<T: SszHash, B = MinimumBundleSize<T>> {
+pub struct PersistentProgressiveList<T: SszHash, B = MinimumBundleSize<T>, N = PrettyBigU> {
     root: Option<Arc<Hc<Node<T, B>>>>,
     length: usize,
+    phantom: PhantomData<N>,
 }
 
-impl<T: SszHash, B> PersistentProgressiveList<T, B> {
+impl<T: SszHash, B, N: Unsigned> PersistentProgressiveList<T, B, N> {
     const fn validate_length(actual: usize) -> Result<(), ReadError> {
-        let maximum = shared::saturating_usize::<PrettyBigU>();
+        let maximum = shared::saturating_usize::<N>();
 
         if actual > maximum {
             return Err(ReadError::ListTooLong { maximum, actual });
@@ -61,10 +63,11 @@ impl<T: SszHash, B> PersistentProgressiveList<T, B> {
     }
 }
 
-impl<T, B> TryFromIterator<T> for PersistentProgressiveList<T, B>
+impl<T, B, N> TryFromIterator<T> for PersistentProgressiveList<T, B, N>
 where
     T: SszHash,
     B: BundleSize<T>,
+    N: Unsigned,
     MinimumBundleSize<T>: BundleSize<T>,
 {
     type Error = ReadError;
@@ -107,35 +110,41 @@ where
             }));
         }
 
-        Ok(Self { root, length })
+        Ok(Self {
+            root,
+            length,
+            phantom: PhantomData,
+        })
     }
 }
 
 // The trees have different shapes (and possibly different bundle sizes),
 // so no structural sharing is possible and the elements have to be cloned.
-impl<T, N, B, B2> From<&PersistentList<T, N, B2>> for PersistentProgressiveList<T, B>
+impl<T, M, B, B2, N> From<&PersistentList<T, M, B2>> for PersistentProgressiveList<T, B, N>
 where
     T: SszHash + Clone,
-    N: Unsigned,
+    M: Unsigned,
     B: BundleSize<T>,
+    N: Unsigned,
     B2: BundleSize<T>,
     MinimumBundleSize<T>: BundleSize<T>,
 {
-    fn from(list: &PersistentList<T, N, B2>) -> Self {
+    fn from(list: &PersistentList<T, M, B2>) -> Self {
         Self::try_from_iter(list.into_iter().cloned())
-            .expect("both lists have the same maximum length")
+            .expect("list should fit in PersistentProgressiveList")
     }
 }
 
-impl<T, N, B, B2> From<PersistentList<T, N, B2>> for PersistentProgressiveList<T, B>
+impl<T, M, B, B2, N> From<PersistentList<T, M, B2>> for PersistentProgressiveList<T, B, N>
 where
     T: SszHash + Clone,
-    N: Unsigned,
+    M: Unsigned,
     B: BundleSize<T>,
+    N: Unsigned,
     B2: BundleSize<T>,
     MinimumBundleSize<T>: BundleSize<T>,
 {
-    fn from(list: PersistentList<T, N, B2>) -> Self {
+    fn from(list: PersistentList<T, M, B2>) -> Self {
         Self::from(&list)
     }
 }
@@ -359,10 +368,11 @@ impl<'list, T: SszHash + Clone, B> Iterator for SubtreeLeavesMut<'list, T, B> {
 
 impl<T: SszHash + Clone, B> FusedIterator for SubtreeLeavesMut<'_, T, B> {}
 
-impl<T, B> SszList<T> for PersistentProgressiveList<T, B>
+impl<T, B, N> SszList<T> for PersistentProgressiveList<T, B, N>
 where
     T: SszHash + SszWrite + Send + Sync + Debug,
     B: BundleSize<T> + MerkleElements<T> + Send + Sync,
+    N: Unsigned + Send + Sync + 'static,
     MinimumBundleSize<T>: BundleSize<T> + MerkleElements<T> + Send + Sync,
 {
     fn len_usize(&self) -> usize {
@@ -424,10 +434,11 @@ where
     }
 }
 
-impl<T, B> SszListMut<T> for PersistentProgressiveList<T, B>
+impl<T, B, N> SszListMut<T> for PersistentProgressiveList<T, B, N>
 where
     T: SszHash + SszWrite + Send + Sync + Debug,
     B: BundleSize<T> + MerkleElements<T> + Send + Sync,
+    N: Unsigned + Send + Sync + 'static,
     MinimumBundleSize<T>: BundleSize<T> + MerkleElements<T> + Send + Sync,
 {
     fn get_mut(&mut self, index: u64) -> Result<&mut T, IndexError>
@@ -516,7 +527,7 @@ where
     where
         T: Clone,
     {
-        let maximum = shared::saturating_usize::<PrettyBigU>();
+        let maximum = shared::saturating_usize::<N>();
 
         if elements.len() > maximum.saturating_sub(self.length) {
             return Err(PushError::ListFull);
@@ -661,6 +672,7 @@ where
         *self = Self {
             root,
             length: new_length,
+            phantom: PhantomData,
         };
 
         Ok(())
@@ -675,7 +687,7 @@ where
             .try_into()
             .expect("PersistentProgressiveList length counter should fit to u64");
 
-        match length_u64.cmp(&PrettyBigU::U64) {
+        match length_u64.cmp(&N::U64) {
             Ordering::Less => {}
             Ordering::Equal => return Err(PushError::ListFull),
             Ordering::Greater => unreachable!("case above prevents list from being overfilled"),
@@ -756,7 +768,7 @@ where
     }
 }
 
-impl<'list, T, B> IntoIterator for &'list PersistentProgressiveList<T, B>
+impl<'list, T, B, N> IntoIterator for &'list PersistentProgressiveList<T, B, N>
 where
     T: SszHash,
     B: BundleSize<T>,
@@ -778,7 +790,7 @@ where
     }
 }
 
-impl<'list, T, B> IntoIterator for &'list mut PersistentProgressiveList<T, B>
+impl<'list, T, B, N> IntoIterator for &'list mut PersistentProgressiveList<T, B, N>
 where
     T: SszHash + Clone,
     B: BundleSize<T>,
@@ -796,7 +808,7 @@ where
     }
 }
 
-impl<T, B> Debug for PersistentProgressiveList<T, B>
+impl<T, B, N> Debug for PersistentProgressiveList<T, B, N>
 where
     T: Debug + SszHash,
     B: BundleSize<T>,
@@ -1084,28 +1096,30 @@ where
 {
 }
 
-impl<'de, T, B> Deserialize<'de> for PersistentProgressiveList<T, B>
+impl<'de, T, B, N> Deserialize<'de> for PersistentProgressiveList<T, B, N>
 where
     T: Deserialize<'de> + SszHash,
     B: BundleSize<T>,
+    N: Unsigned,
     MinimumBundleSize<T>: BundleSize<T>,
 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct PersistentProgressiveListVisitor<T, B>(PhantomData<(T, B)>);
+        struct PersistentProgressiveListVisitor<T, B, N>(PhantomData<(T, B, N)>);
 
-        impl<'de, T, B> Visitor<'de> for PersistentProgressiveListVisitor<T, B>
+        impl<'de, T, B, N> Visitor<'de> for PersistentProgressiveListVisitor<T, B, N>
         where
             T: Deserialize<'de> + SszHash,
             B: BundleSize<T>,
+            N: Unsigned,
             MinimumBundleSize<T>: BundleSize<T>,
         {
-            type Value = PersistentProgressiveList<T, B>;
+            type Value = PersistentProgressiveList<T, B, N>;
 
             fn expecting(&self, formatter: &mut Formatter) -> FmtResult {
                 write!(
                     formatter,
                     "a list of length up to {}",
-                    shared::saturating_usize::<PrettyBigU>(),
+                    shared::saturating_usize::<N>(),
                 )
             }
 
@@ -1123,7 +1137,7 @@ where
     }
 }
 
-impl<T, B> Serialize for PersistentProgressiveList<T, B>
+impl<T, B, N> Serialize for PersistentProgressiveList<T, B, N>
 where
     T: Serialize + SszHash,
     B: BundleSize<T>,
@@ -1134,11 +1148,11 @@ where
     }
 }
 
-impl<T: SszSize + SszHash, B> SszSize for PersistentProgressiveList<T, B> {
+impl<T: SszSize + SszHash, B, N> SszSize for PersistentProgressiveList<T, B, N> {
     const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl<T, B> SszHash for PersistentProgressiveList<T, B>
+impl<T, B, N> SszHash for PersistentProgressiveList<T, B, N>
 where
     T: SszHash + SszWrite,
     B: BundleSize<T> + MerkleElements<T>,
@@ -1156,7 +1170,7 @@ where
     }
 }
 
-impl<T, B> SszWrite for PersistentProgressiveList<T, B>
+impl<T, B, N> SszWrite for PersistentProgressiveList<T, B, N>
 where
     T: SszWrite + SszHash,
     B: BundleSize<T>,
@@ -1167,14 +1181,15 @@ where
     }
 }
 
-impl<C, T, B> SszRead<C> for PersistentProgressiveList<T, B>
+impl<C, T, B, N> SszRead<C> for PersistentProgressiveList<T, B, N>
 where
     T: SszRead<C> + SszHash,
     B: BundleSize<T>,
+    N: Unsigned,
     MinimumBundleSize<T>: BundleSize<T>,
 {
     fn from_ssz_unchecked(context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
-        shared::read_list(shared::saturating_usize::<PrettyBigU>(), context, bytes)
+        shared::read_list(shared::saturating_usize::<N>(), context, bytes)
     }
 }
 

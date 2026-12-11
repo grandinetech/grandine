@@ -15,9 +15,10 @@ use crate::{
 
 type PrettyBigU = typenum::U4294967296;
 
-// TODO(gloas): in spec, ProgressiveList is unbounded container, and its limits
-// are enforced in user-site. This would require careful refactoring, so for
-// easier transition, limits are kept as-is for now.
+// `N` is the `LIMIT` of the list type, enforced when decoding.
+// Lists declared with `LIMIT = None` keep the default, which no real list reaches.
+// The limit does not affect merkleization: progressive lists are merkleized the same way
+// regardless of it.
 #[derive(Deref, DerefMut, Derivative)]
 #[derivative(
     Clone(bound = "T: Clone"),
@@ -27,49 +28,52 @@ type PrettyBigU = typenum::U4294967296;
     Default(bound = ""),
     Debug(bound = "T: Debug", transparent = "true")
 )]
-pub struct ProgressiveList<T>(ContiguousList<T, PrettyBigU>);
+pub struct ProgressiveList<T, N = PrettyBigU>(ContiguousList<T, N>);
 
-impl<T> ProgressiveList<T> {
+impl<T, N> ProgressiveList<T, N> {
     #[must_use]
     pub fn full(element: T) -> Self
     where
         T: Clone,
+        N: Unsigned,
     {
         Self(ContiguousList::full(element))
     }
 
     #[must_use]
-    pub fn map<U>(self, function: impl FnMut(T) -> U) -> ProgressiveList<U> {
+    pub fn map<U>(self, function: impl FnMut(T) -> U) -> ProgressiveList<U, N> {
         ProgressiveList(self.0.map(function))
     }
 
     #[must_use]
-    pub fn into_inner(self) -> ContiguousList<T, PrettyBigU> {
+    pub fn into_inner(self) -> ContiguousList<T, N> {
         self.0
     }
 }
 
-impl<T, N: Unsigned> From<ContiguousList<T, N>> for ProgressiveList<T> {
-    fn from(list: ContiguousList<T, N>) -> Self {
+// Panics if `list` does not fit in `N`. Callers convert between types with the same limit or
+// into a type without one.
+impl<T, M: Unsigned, N: Unsigned> From<ContiguousList<T, M>> for ProgressiveList<T, N> {
+    fn from(list: ContiguousList<T, M>) -> Self {
         Self(ContiguousList::try_from_iter(list).expect("list should fit in ProgressiveList"))
     }
 }
 
-impl<T, N: Unsigned> TryFrom<ProgressiveList<T>> for ContiguousList<T, N> {
+impl<T, M, N: Unsigned> TryFrom<ProgressiveList<T, M>> for ContiguousList<T, N> {
     type Error = ReadError;
 
-    fn try_from(list: ProgressiveList<T>) -> Result<Self, Self::Error> {
+    fn try_from(list: ProgressiveList<T, M>) -> Result<Self, Self::Error> {
         Self::try_from_iter(list)
     }
 }
 
-impl<T> AsRef<[T]> for ProgressiveList<T> {
+impl<T, N> AsRef<[T]> for ProgressiveList<T, N> {
     fn as_ref(&self) -> &[T] {
         self.0.as_ref()
     }
 }
 
-impl<T> TryFrom<Vec<T>> for ProgressiveList<T> {
+impl<T, N: Unsigned> TryFrom<Vec<T>> for ProgressiveList<T, N> {
     type Error = ReadError;
 
     fn try_from(vec: Vec<T>) -> Result<Self, Self::Error> {
@@ -77,7 +81,7 @@ impl<T> TryFrom<Vec<T>> for ProgressiveList<T> {
     }
 }
 
-impl<T, const SIZE: usize> TryFrom<[T; SIZE]> for ProgressiveList<T> {
+impl<T, N: Unsigned, const SIZE: usize> TryFrom<[T; SIZE]> for ProgressiveList<T, N> {
     type Error = ReadError;
 
     fn try_from(array: [T; SIZE]) -> Result<Self, Self::Error> {
@@ -85,25 +89,25 @@ impl<T, const SIZE: usize> TryFrom<[T; SIZE]> for ProgressiveList<T> {
     }
 }
 
-impl<T> IntoIterator for ProgressiveList<T> {
+impl<T, N> IntoIterator for ProgressiveList<T, N> {
     type Item = T;
-    type IntoIter = <ContiguousList<T, PrettyBigU> as IntoIterator>::IntoIter;
+    type IntoIter = <ContiguousList<T, N> as IntoIterator>::IntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }
 }
 
-impl<'list, T> IntoIterator for &'list ProgressiveList<T> {
+impl<'list, T, N> IntoIterator for &'list ProgressiveList<T, N> {
     type Item = &'list T;
-    type IntoIter = <&'list ContiguousList<T, PrettyBigU> as IntoIterator>::IntoIter;
+    type IntoIter = <&'list ContiguousList<T, N> as IntoIterator>::IntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
         (&self.0).into_iter()
     }
 }
 
-impl<T> TryFromIterator<T> for ProgressiveList<T> {
+impl<T, N: Unsigned> TryFromIterator<T> for ProgressiveList<T, N> {
     type Error = ReadError;
 
     fn try_from_iter(elements: impl IntoIterator<Item = T>) -> Result<Self, Self::Error> {
@@ -111,29 +115,29 @@ impl<T> TryFromIterator<T> for ProgressiveList<T> {
     }
 }
 
-impl<T: Serialize> Serialize for ProgressiveList<T> {
+impl<T: Serialize, N> Serialize for ProgressiveList<T, N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
     }
 }
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for ProgressiveList<T> {
+impl<'de, T: Deserialize<'de>, N: Unsigned> Deserialize<'de> for ProgressiveList<T, N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         ContiguousList::deserialize(deserializer).map(Self)
     }
 }
 
-impl<T: SszSize> SszSize for ProgressiveList<T> {
+impl<T: SszSize, N> SszSize for ProgressiveList<T, N> {
     const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl<C, T: SszRead<C>> SszRead<C> for ProgressiveList<T> {
+impl<C, T: SszRead<C>, N: Unsigned> SszRead<C> for ProgressiveList<T, N> {
     fn from_ssz_unchecked(context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
         ContiguousList::from_ssz_unchecked(context, bytes).map(Self)
     }
 }
 
-impl<T> TryFrom<SszCursor<'_>> for ProgressiveList<T>
+impl<T, N> TryFrom<SszCursor<'_>> for ProgressiveList<T, N>
 where
     Self: SszRead<()>,
 {
@@ -144,20 +148,20 @@ where
     }
 }
 
-impl<T> SszNavigable for ProgressiveList<T>
+impl<T, N> SszNavigable for ProgressiveList<T, N>
 where
     Self: SszRead<()>,
 {
     type View<'cursor> = Self;
 }
 
-impl<T: SszWrite> SszWrite for ProgressiveList<T> {
+impl<T: SszWrite, N> SszWrite for ProgressiveList<T, N> {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
         self.0.write_variable(bytes)
     }
 }
 
-impl<T> SszHash for ProgressiveList<T>
+impl<T, N> SszHash for ProgressiveList<T, N>
 where
     T: SszHash + SszWrite + Send + Sync + Debug,
 {
@@ -170,13 +174,14 @@ where
         } else {
             ProgressiveMerkleTree::merkleize_packed(&self.0)
         };
-        merkle_tree::mix_in_length(root, self.len_usize())
+        merkle_tree::mix_in_length(root, self.0.as_ref().len())
     }
 }
 
-impl<T> SszList<T> for ProgressiveList<T>
+impl<T, N> SszList<T> for ProgressiveList<T, N>
 where
     T: SszHash + SszWrite + Send + Sync + Debug,
+    N: Send + Sync + 'static,
 {
     fn len_usize(&self) -> usize {
         self.0.as_ref().len()
