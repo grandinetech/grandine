@@ -470,7 +470,7 @@ pub struct BeaconStateFrame<P: Preset> {
     pub builder_pending_payments: Compressed<BuilderPendingPayments<P>>,
     pub builder_pending_withdrawals: Compressed<BuilderPendingWithdrawals>,
     pub latest_execution_payload_bid: ExecutionPayloadBid<P>,
-    pub payload_expected_withdrawals: Compressed<PayloadExpectedWithdrawals>,
+    pub payload_expected_withdrawals: Compressed<PayloadExpectedWithdrawals<P>>,
 
     // > Payload timeliness
     pub ptc_window: Compressed<PtcWindow<P>>,

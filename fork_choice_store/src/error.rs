@@ -286,8 +286,6 @@ pub enum Error<P: Preset> {
         expected: Box<H256>,
         actual: Box<H256>,
     },
-    #[error("execution payload has too many withdrawals: {in_payload} > {maximum}")]
-    ExecutionPayloadTooManyWithdrawals { in_payload: usize, maximum: usize },
     #[error("execution payload has too many transactions: {in_payload} > {maximum}")]
     ExecutionPayloadTooManyTransactions { in_payload: u64, maximum: u64 },
     #[error("execution payload contains an empty transaction")]

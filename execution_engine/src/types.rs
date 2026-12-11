@@ -488,8 +488,8 @@ pub struct ExecutionPayloadV4<P: Preset> {
     pub slot_number: Slot,
 }
 
-// Gloas payload lists are progressive (effectively unbounded in SSZ), while the engine API
-// type keeps the per-payload limits, so this conversion is checked.
+// Gloas payload lists are progressive but have the same limits as the engine API type, so the
+// length checks in this conversion cannot fail.
 impl<P: Preset> TryFrom<GloasExecutionPayload<P>> for ExecutionPayloadV4<P> {
     type Error = ReadError;
 
@@ -1352,11 +1352,9 @@ impl<P: Preset> From<RawExecutionRequests<P>> for ElectraExecutionRequests<P> {
     }
 }
 
-// The gloas `ExecutionRequests` lists are progressive, while the engine API type keeps the
-// per-payload limits, so every conversion is checked. Envelope validation rejects over-limit
-// withdrawal, consolidation and builder requests earlier. Deposits are intentionally unbounded
-// in Gloas (see `Preset::GloasDepositRequestsBound`), so this is where they are checked against
-// `MaxDepositRequestsPerPayload`.
+// The Gloas `ExecutionRequests` lists have the same limits as the engine API type, except deposits,
+// which have no limit in Gloas (see `Preset::GloasDepositRequestsBound`). This is where they are
+// checked against `MaxDepositRequestsPerPayload`.
 impl<P: Preset> TryFrom<GloasExecutionRequests<P>> for RawExecutionRequests<P> {
     type Error = ReadError;
 
@@ -1367,7 +1365,6 @@ impl<P: Preset> TryFrom<GloasExecutionRequests<P>> for RawExecutionRequests<P> {
             consolidations,
             builder_deposits,
             builder_exits,
-            phantom: _,
         } = execution_requests;
 
         Ok(Self(
@@ -1396,7 +1393,6 @@ impl<P: Preset> From<RawExecutionRequests<P>> for GloasExecutionRequests<P> {
             consolidations: consolidations.into(),
             builder_deposits: builder_deposits.into(),
             builder_exits: builder_exits.into(),
-            phantom: PhantomData,
         }
     }
 }
@@ -1968,42 +1964,22 @@ mod tests {
         );
     }
 
+    // Deposit requests have no limit in Gloas, unlike in the engine API.
     #[test]
     fn test_gloas_execution_requests_over_limit_conversion_returns_error() -> Result<()> {
-        let consolidations = ProgressiveList::try_from(vec![
-            ConsolidationRequest::default();
-            <Mainnet as Preset>::MaxConsolidationRequestsPerPayload::USIZE
+        let deposits = ProgressiveList::try_from(vec![
+            DepositRequest::default();
+            <Mainnet as Preset>::MaxDepositRequestsPerPayload::USIZE
                 + 1
         ])?;
 
         let execution_requests = GloasExecutionRequests::<Mainnet> {
-            consolidations,
+            deposits,
             ..GloasExecutionRequests::default()
         };
 
         RawExecutionRequests::try_from(execution_requests)
-            .expect_err("over-limit consolidation requests should not convert");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_gloas_execution_payload_over_limit_conversion_returns_error() -> Result<()> {
-        let withdrawals = ProgressiveList::try_from(vec![
-            Withdrawal::default();
-            <Mainnet as Preset>::MaxWithdrawalsPerPayload::USIZE
-                + 1
-        ])?;
-
-        let payload = GloasExecutionPayload::<Mainnet> {
-            withdrawals,
-            ..GloasExecutionPayload::default()
-        };
-
-        assert!(
-            ExecutionPayloadV4::try_from(payload).is_err(),
-            "over-limit withdrawals should not convert",
-        );
+            .expect_err("over-limit deposit requests should not convert");
 
         Ok(())
     }

@@ -1,4 +1,4 @@
-use core::{fmt, iter, marker::PhantomData};
+use core::{fmt, iter};
 use std::sync::Arc;
 
 use ssz::{ByteList, ContiguousList, H256, ProgressiveList, SszHash};
@@ -9,7 +9,7 @@ use typenum::Unsigned;
 use crate::{
     capella::containers::Withdrawal,
     combined::UnblindError,
-    deneb::primitives::{KzgCommitment, KzgProof},
+    deneb::primitives::KzgProof,
     electra::containers::{
         Attestation as ElectraAttestation, AttesterSlashing as ElectraAttesterSlashing,
         ConsolidationRequest, DepositRequest, IndexedAttestation as ElectraIndexedAttestation,
@@ -24,16 +24,16 @@ use crate::{
             PayloadEnvelopeIdentifier, SignedBlindedExecutionPayloadEnvelope,
             SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
         },
-        primitives::BuilderIndex,
+        primitives::{BlobKzgCommitments, BuilderIndex},
     },
     nonstandard::ExecutionPayloadBody,
     phase0::primitives::Slot,
     preset::Preset,
 };
 
-fn repeat_to_limit<T: Clone>(element: T, limit: usize) -> ProgressiveList<T> {
+fn repeat_to_limit<T: Clone, N: Unsigned>(element: T, limit: usize) -> ProgressiveList<T, N> {
     ProgressiveList::try_from_iter(iter::repeat_n(element, limit))
-        .expect("preset limits never exceed the progressive list bound")
+        .expect("limit should not exceed the limit of the list type")
 }
 
 impl<P: Preset> From<ElectraAttestation<P>> for Attestation<P> {
@@ -84,7 +84,6 @@ impl<P: Preset> From<ElectraIndexedAttestation<P>> for IndexedAttestation<P> {
             attesting_indices: attesting_indices.into(),
             data,
             signature,
-            phantom: PhantomData,
         }
     }
 }
@@ -161,7 +160,6 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
                         BuilderExitRequest::default(),
                         P::MaxBuilderExitRequestsPerPayload::USIZE,
                     ),
-                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -257,7 +255,7 @@ impl<P: Preset> CombinedPayloadAttestation<P> {
 
 impl<P: Preset> SignedExecutionPayloadBid<P> {
     #[must_use]
-    pub const fn blob_kzg_commitments(&self) -> &ProgressiveList<KzgCommitment> {
+    pub const fn blob_kzg_commitments(&self) -> &BlobKzgCommitments<P> {
         &self.message.blob_kzg_commitments
     }
 }

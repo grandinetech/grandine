@@ -16,8 +16,8 @@ use serde::Serialize;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use smallvec::SmallVec;
 use ssz::{
-    ContiguousList, H256, IndexError, ProgressiveList, ReadError, Size, Ssz, SszList, SszRead,
-    SszSize, SszWrite, WriteError, read_list, write_list,
+    ContiguousList, H256, IndexError, ReadError, Size, Ssz, SszList, SszRead, SszSize, SszWrite,
+    WriteError, read_list, write_list,
 };
 use static_assertions::assert_eq_size;
 use std_ext::CopyExt as _;
@@ -30,7 +30,6 @@ use crate::{
         primitives::ParticipationFlags,
     },
     bellatrix::{containers::PowBlock, primitives::Wei},
-    capella::containers::Withdrawal,
     combined::{
         Attestation, BeaconState as CombinedBeaconState, DataColumnSidecar, ExecutionRequests,
         SignedBeaconBlock,
@@ -41,7 +40,9 @@ use crate::{
         primitives::{Blob, KzgCommitment, KzgProof},
     },
     fulu::containers::DataColumnIdentifier,
-    gloas::primitives::{BlockAccessList, Transaction as GloasTransaction},
+    gloas::primitives::{
+        BlockAccessList, Transactions as GloasTransactions, Withdrawals as GloasWithdrawals,
+    },
     phase0::{
         containers::{Fork, SignedBeaconBlockHeader, Validator},
         primitives::{Epoch, Gwei, Slot, Uint256, UnixSeconds, ValidatorIndex},
@@ -600,8 +601,8 @@ impl<T, P: Preset> WithBlobsAndMev<T, P> {
 #[derive(Clone, Default, Ssz)]
 #[ssz(derive_hash = false)]
 pub struct ExecutionPayloadBody<P: Preset> {
-    pub transactions: Arc<ProgressiveList<GloasTransaction<P>>>,
-    pub withdrawals: Option<ProgressiveList<Withdrawal>>,
+    pub transactions: Arc<GloasTransactions<P>>,
+    pub withdrawals: Option<GloasWithdrawals<P>>,
     pub block_access_list: Option<Arc<BlockAccessList<P>>>,
 }
 

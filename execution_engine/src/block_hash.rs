@@ -132,7 +132,6 @@ fn requests_hash<P: Preset>(execution_requests: &ExecutionRequests<P>) -> Result
         consolidations,
         builder_deposits,
         builder_exits,
-        phantom: _,
     } = execution_requests;
 
     // Request types have fixed-size SSZ encodings.

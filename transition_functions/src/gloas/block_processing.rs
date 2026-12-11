@@ -762,11 +762,6 @@ pub fn apply_parent_execution_payload<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
     execution_requests: &ExecutionRequests<P>,
 ) -> Result<()> {
-    // > [New in Gloas:EIP7688] Progressive lists are unbounded at the SSZ level.
-    // > Request counts are validated during processing instead.
-    // > Note that `deposits` intentionally has no limit in the spec.
-    verify_execution_requests_limits(execution_requests)?;
-
     let parent_bid = state.latest_execution_payload_bid().clone();
     let parent_slot = state.latest_block_header().slot;
     let parent_epoch = compute_epoch_at_slot::<P>(parent_slot);
@@ -865,49 +860,6 @@ pub fn process_execution_payload_bid<P: Preset>(
     Ok(())
 }
 
-pub fn verify_execution_requests_limits<P: Preset>(
-    execution_requests: &ExecutionRequests<P>,
-) -> Result<()> {
-    ensure_operation_count::<P>(
-        "withdrawal requests",
-        execution_requests.withdrawals.len_usize(),
-        P::MaxWithdrawalRequestsPerPayload::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "consolidation requests",
-        execution_requests.consolidations.len_usize(),
-        P::MaxConsolidationRequestsPerPayload::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "builder deposit requests",
-        execution_requests.builder_deposits.len_usize(),
-        P::MaxBuilderDepositRequestsPerPayload::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "builder exit requests",
-        execution_requests.builder_exits.len_usize(),
-        P::MaxBuilderExitRequestsPerPayload::USIZE,
-    )
-}
-
-fn ensure_operation_count<P: Preset>(
-    kind: &'static str,
-    in_block: usize,
-    maximum: usize,
-) -> Result<()> {
-    ensure!(
-        in_block <= maximum,
-        Error::<P>::TooManyOperations {
-            kind,
-            maximum,
-            in_block,
-        },
-    );
-
-    Ok(())
-}
-
-#[expect(clippy::too_many_lines)]
 pub fn process_operations<P: Preset, V: Verifier, B>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
@@ -923,48 +875,6 @@ where
         + BlockBodyWithBlsToExecutionChanges<P>
         + BlockBodyWithPayloadAttestations<P>,
 {
-    // > [Modified in Fulu:EIP6110]
-    ensure!(
-        body.deposits().len_usize() == 0,
-        Error::<P>::DepositCountMismatch {
-            computed: 0,
-            in_block: body.deposits().len_usize().try_into()?,
-        },
-    );
-
-    // > [New in Gloas:EIP7688] Progressive lists are unbounded at the SSZ level.
-    // > Operation counts are validated during processing instead.
-    ensure_operation_count::<P>(
-        "proposer slashings",
-        body.proposer_slashings().len_usize(),
-        P::MaxProposerSlashings::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "attester slashings",
-        body.attester_slashings().len_usize(),
-        P::MaxAttesterSlashingsElectra::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "attestations",
-        body.attestations().len_usize(),
-        P::MaxAttestationsElectra::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "voluntary exits",
-        body.voluntary_exits().len_usize(),
-        P::MaxVoluntaryExits::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "BLS to execution changes",
-        body.bls_to_execution_changes().len_usize(),
-        P::MaxBlsToExecutionChanges::USIZE,
-    )?;
-    ensure_operation_count::<P>(
-        "payload attestations",
-        body.payload_attestations().len_usize(),
-        P::MaxPayloadAttestation::USIZE,
-    )?;
-
     for proposer_slashing in body.proposer_slashings().iter().copied() {
         process_proposer_slashing(
             config,

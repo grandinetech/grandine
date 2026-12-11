@@ -19,8 +19,7 @@ use duplicate::duplicate_item;
 #[cfg(not(target_os = "zkvm"))]
 use im::vector::Iter as VectorIter;
 use ssz::{
-    BitVector, ContiguousList, Hc, IndexError, ProgressiveList, PushError, SszBitList, SszHash,
-    SszList, SszListMut,
+    BitVector, ContiguousList, Hc, IndexError, PushError, SszBitList, SszHash, SszList, SszListMut,
 };
 use std_ext::{ArcExt as _, DefaultExt as _};
 use typenum::U1;
@@ -110,12 +109,15 @@ use crate::{
             ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
             ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
             ExecutionRequests as GloasExecutionRequests,
-            IndexedAttestation as GloasIndexedAttestation, PayloadAttestation,
+            IndexedAttestation as GloasIndexedAttestation,
             SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
             SignedExecutionPayloadBid,
             SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
         },
-        primitives::BuilderIndex,
+        primitives::{
+            Attestations as GloasAttestations, AttesterSlashings as GloasAttesterSlashings,
+            BuilderIndex, PayloadAttestations,
+        },
     },
     nonstandard::{
         EffectiveBalanceList, PartialValidator, PartialValidatorList, Phase, PubkeyList,
@@ -994,7 +996,7 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     fn builder_pending_payments(&self) -> &BuilderPendingPayments<P>;
     fn builder_pending_withdrawals(&self) -> &BuilderPendingWithdrawals;
     fn latest_block_hash(&self) -> ExecutionBlockHash;
-    fn payload_expected_withdrawals(&self) -> &PayloadExpectedWithdrawals;
+    fn payload_expected_withdrawals(&self) -> &PayloadExpectedWithdrawals<P>;
     fn builders(&self) -> &Builders;
     fn next_withdrawal_builder_index(&self) -> BuilderIndex;
     fn ptc_window(&self) -> &PtcWindow<P>;
@@ -1004,7 +1006,7 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     fn builder_pending_payments_mut(&mut self) -> &mut BuilderPendingPayments<P>;
     fn builder_pending_withdrawals_mut(&mut self) -> &mut BuilderPendingWithdrawals;
     fn latest_block_hash_mut(&mut self) -> &mut ExecutionBlockHash;
-    fn payload_expected_withdrawals_mut(&mut self) -> &mut PayloadExpectedWithdrawals;
+    fn payload_expected_withdrawals_mut(&mut self) -> &mut PayloadExpectedWithdrawals<P>;
     fn builders_mut(&mut self) -> &mut Builders;
     fn next_withdrawal_builder_index_mut(&mut self) -> &mut BuilderIndex;
     fn ptc_window_mut(&mut self) -> &mut PtcWindow<P>;
@@ -1045,7 +1047,7 @@ impl<parameters> PostGloasBeaconState<P> for implementor {
         [latest_execution_payload_bid]      [ExecutionPayloadBid<P>];
         [builder_pending_payments]          [BuilderPendingPayments<P>];
         [builder_pending_withdrawals]       [BuilderPendingWithdrawals];
-        [payload_expected_withdrawals]      [PayloadExpectedWithdrawals];
+        [payload_expected_withdrawals]      [PayloadExpectedWithdrawals<P>];
         [builders]                          [Builders];
         [ptc_window]                        [PtcWindow<P>];
     )]
@@ -1060,7 +1062,7 @@ impl<parameters> PostGloasBeaconState<P> for implementor {
         [builder_pending_payments]         [builder_pending_payments_mut]         [BuilderPendingPayments<P>];
         [builder_pending_withdrawals]      [builder_pending_withdrawals_mut]      [BuilderPendingWithdrawals];
         [latest_block_hash]                [latest_block_hash_mut]                [ExecutionBlockHash];
-        [payload_expected_withdrawals]     [payload_expected_withdrawals_mut]     [PayloadExpectedWithdrawals];
+        [payload_expected_withdrawals]     [payload_expected_withdrawals_mut]     [PayloadExpectedWithdrawals<P>];
         [builders]                         [builders_mut]                         [Builders];
         [next_withdrawal_builder_index]    [next_withdrawal_builder_index_mut]    [BuilderIndex];
         [ptc_window]                       [ptc_window_mut]                       [PtcWindow<P>];
@@ -1871,11 +1873,11 @@ impl<P: Preset> BlockBodyWithElectraAttestations<P> for implementor {
 }
 
 pub trait BlockBodyWithGloasAttestations<P: Preset>: BeaconBlockBody<P> {
-    fn attestations(&self) -> &ProgressiveList<GloasAttestation<P>>;
+    fn attestations(&self) -> &GloasAttestations<P>;
 }
 
 impl<P: Preset> BlockBodyWithGloasAttestations<P> for GloasBeaconBlockBody<P> {
-    fn attestations(&self) -> &ProgressiveList<GloasAttestation<P>> {
+    fn attestations(&self) -> &GloasAttestations<P> {
         &self.attestations
     }
 }
@@ -1902,11 +1904,11 @@ impl<P: Preset> BlockBodyWithElectraAttesterSlashings<P> for implementor {
 }
 
 pub trait BlockBodyWithGloasAttesterSlashings<P: Preset>: BeaconBlockBody<P> {
-    fn attester_slashings(&self) -> &ProgressiveList<GloasAttesterSlashing<P>>;
+    fn attester_slashings(&self) -> &GloasAttesterSlashings<P>;
 }
 
 impl<P: Preset> BlockBodyWithGloasAttesterSlashings<P> for GloasBeaconBlockBody<P> {
-    fn attester_slashings(&self) -> &ProgressiveList<GloasAttesterSlashing<P>> {
+    fn attester_slashings(&self) -> &GloasAttesterSlashings<P> {
         &self.attester_slashings
     }
 }
@@ -1951,11 +1953,11 @@ impl<P: Preset> BlockBodyWithPayloadBid<P> for GloasBeaconBlockBody<P> {
 }
 
 pub trait BlockBodyWithPayloadAttestations<P: Preset>: BeaconBlockBody<P> {
-    fn payload_attestations(&self) -> &ProgressiveList<PayloadAttestation<P>>;
+    fn payload_attestations(&self) -> &PayloadAttestations<P>;
 }
 
 impl<P: Preset> BlockBodyWithPayloadAttestations<P> for GloasBeaconBlockBody<P> {
-    fn payload_attestations(&self) -> &ProgressiveList<PayloadAttestation<P>> {
+    fn payload_attestations(&self) -> &PayloadAttestations<P> {
         &self.payload_attestations
     }
 }

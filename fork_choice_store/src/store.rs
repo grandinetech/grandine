@@ -46,7 +46,6 @@ use tap::Pipe as _;
 use tracing::{debug_span, instrument};
 use transition_functions::{
     combined,
-    gloas::verify_execution_requests_limits,
     unphased::{self, ProcessSlots, StateRootPolicy},
 };
 use typenum::Unsigned as _;
@@ -3792,7 +3791,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     )?;
                 }
 
-                Ok(indexed_attestation.attesting_indices)
+                Ok(indexed_attestation.attesting_indices.into_inner().into())
             }
             Attestation::Single(attestation) => {
                 let committee = accessors::beacon_committee(
@@ -4808,9 +4807,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
-        // [REJECT] The execution request counts are within their limits
-        verify_execution_requests_limits(envelope.message().execution_requests())?;
-
         // [REJECT] hash_tree_root(envelope.execution_requests) == bid.execution_requests_root
         let execution_requests_root = envelope.message().execution_requests().hash_tree_root();
 
@@ -4901,18 +4897,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
-        // [REJECT] The number of withdrawals is within the limit
         if let Some(payload) = envelope.message().execution_payload() {
-            let withdrawal_count = payload.withdrawals.len_usize();
-
-            ensure!(
-                withdrawal_count <= P::MaxWithdrawalsPerPayload::USIZE,
-                Error::<P>::ExecutionPayloadTooManyWithdrawals {
-                    in_payload: withdrawal_count,
-                    maximum: P::MaxWithdrawalsPerPayload::USIZE,
-                },
-            );
-
             // > [REJECT] The number of transactions is within the limit implied by the parent payload's gas limit
             let max_gas_limit = self.max_payload_gas_limit(bid);
             let maximum = max_gas_limit / self.chain_config.min_transaction_gas;

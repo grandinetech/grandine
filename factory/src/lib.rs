@@ -40,7 +40,6 @@ use types::{
         BeaconBlock as DenebBeaconBlock, BeaconBlockBody as DenebBeaconBlockBody,
         ExecutionPayload as DenebExecutionPayload,
     },
-    deneb::primitives::KzgCommitment,
     electra::containers::{
         Attestation as ElectraAttestation, BeaconBlock as ElectraBeaconBlock,
         BeaconBlockBody as ElectraBeaconBlockBody,
@@ -54,6 +53,7 @@ use types::{
             ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
             SignedExecutionPayloadEnvelope,
         },
+        primitives::BlobKzgCommitments as GloasBlobKzgCommitments,
     },
     nonstandard::{AttestationEpoch, Phase, RelativeEpoch},
     phase0::{
@@ -323,7 +323,7 @@ pub fn empty_block_with_blob_kzg_commitments<P: Preset>(
     pre_state: Arc<BeaconState<P>>,
     slot: Slot,
     graffiti: H256,
-    blob_kzg_commitments: ProgressiveList<KzgCommitment>,
+    blob_kzg_commitments: GloasBlobKzgCommitments<P>,
 ) -> Result<BlockWithState<P>> {
     let advanced_state = advance_state(config, pubkey_cache, pre_state, slot)?;
     let eth1_data = advanced_state.eth1_data();
@@ -558,7 +558,7 @@ pub fn singular_attestation<P: Preset>(
 fn signed_execution_payload_bid<P: Preset>(
     state: &(impl PostGloasBeaconState<P> + ?Sized),
     extend_parent_payload: bool,
-    blob_kzg_commitments: ProgressiveList<KzgCommitment>,
+    blob_kzg_commitments: GloasBlobKzgCommitments<P>,
 ) -> SignedExecutionPayloadBid<P> {
     let prev_randao = accessors::get_randao_mix(state, accessors::get_current_epoch(state));
 
@@ -687,7 +687,7 @@ fn block_with_parent_payload<P: Preset>(
     sync_aggregate: SyncAggregate<P>,
     mut execution_payload: Option<ExecutionPayload<P>>,
     extend_parent_payload: bool,
-    blob_kzg_commitments: ProgressiveList<KzgCommitment>,
+    blob_kzg_commitments: GloasBlobKzgCommitments<P>,
 ) -> Result<BlockWithState<P>> {
     let slot = advanced_state.slot();
     let proposer_index = accessors::get_beacon_proposer_index(config, &advanced_state)?;
@@ -859,7 +859,7 @@ fn block_with_parent_payload<P: Preset>(
                 eth1_data,
                 graffiti,
                 attestations: gloas_attestations.try_into()?,
-                deposits: deposits.into(),
+                deposits: deposits.into_iter().collect::<Vec<_>>().try_into()?,
                 sync_aggregate,
                 ..GloasBeaconBlockBody::default()
             },

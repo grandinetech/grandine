@@ -272,12 +272,9 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
         + Send
         + Sync;
 
-    // In gloas, `ExecutionRequests.deposits` is an EIP-7916 `ProgressiveList` with
-    // NO length limit at all — the other request lists have their limits enforced
-    // during processing (`apply_parent_execution_payload`), but deposits are
-    // intentionally unbounded. Grandine's `ssz::ProgressiveList` keeps a type-level
-    // bound for decoding, so the deposits list uses this relaxed bound that is
-    // unreachable in practice (a list this long does not fit in a gossip message).
+    // In Gloas, `ExecutionRequests.deposits` is the only request list without a limit.
+    // This bounds it where a finite length is needed, in `SignedExecutionPayloadEnvelope::full`.
+    // A list this long does not fit in a gossip message.
     type GloasDepositRequestsBound: MerkleElements<DepositRequest> + Eq + Debug + Send + Sync;
 
     // Derived type-level variables
