@@ -8,8 +8,8 @@
 //! All bundle sizes are currently set to minimize rehashing at the cost of higher memory usage.
 
 use ssz::{
-    ContiguousVector, IncompletePersistentVector, PersistentList, PersistentProgressiveList,
-    PersistentVector, UnhashedBundleSize,
+    ContiguousVector, IncompletePersistentVector, MinimumBundleSize, PersistentList,
+    PersistentProgressiveList, PersistentVector, UnhashedBundleSize,
 };
 use typenum::{U64, U512};
 
@@ -103,7 +103,11 @@ pub type BuilderPendingPayments<P> = PersistentVector<
 
 pub type BuilderPendingWithdrawals = PersistentProgressiveList<BuilderPendingWithdrawal>;
 
-pub type PayloadExpectedWithdrawals = PersistentProgressiveList<Withdrawal>;
+pub type PayloadExpectedWithdrawals<P> = PersistentProgressiveList<
+    Withdrawal,
+    MinimumBundleSize<Withdrawal>,
+    <P as Preset>::MaxWithdrawalsPerPayload,
+>;
 
 pub type Ptc<P> = ContiguousVector<ValidatorIndex, <P as Preset>::PtcSize>;
 

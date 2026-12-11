@@ -22,7 +22,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use helper_functions::{misc, signing::SignForSingleFork as _, verifier::NullVerifier};
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::{BitVector, ProgressiveList, SszHash as _};
+use ssz::{BitVector, SszHash as _};
 use std_ext::ArcExt as _;
 use tokio::sync::broadcast::Receiver;
 use typenum::Unsigned as _;
@@ -32,17 +32,14 @@ use types::{
         SignedBeaconBlock,
     },
     config::Config,
-    deneb::{
-        containers::{BlobIdentifier, BlobSidecar},
-        primitives::KzgCommitment,
-    },
+    deneb::containers::{BlobIdentifier, BlobSidecar},
     electra::containers::SingleAttestation,
     gloas::{
         containers::{
             CombinedPayloadAttestation, PayloadAttestationMessage, PayloadEnvelopeIdentifier,
             SignedExecutionPayloadEnvelope,
         },
-        primitives::PayloadStatus as ExecutionPayloadStatus,
+        primitives::{BlobKzgCommitments, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{PayloadStatus, Phase, TimedPowBlock, ValidationOutcome},
     phase0::{
@@ -362,7 +359,7 @@ impl<P: Preset> Context<P> {
         pre_state: &Arc<BeaconState<P>>,
         slot: Slot,
         graffiti: H256,
-        blob_kzg_commitments: ProgressiveList<KzgCommitment>,
+        blob_kzg_commitments: BlobKzgCommitments<P>,
     ) -> (Arc<SignedBeaconBlock<P>>, Arc<BeaconState<P>>) {
         factory::empty_block_with_blob_kzg_commitments(
             self.config(),

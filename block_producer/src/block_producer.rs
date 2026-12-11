@@ -1,4 +1,4 @@
-use core::{fmt::Display, future::Future, marker::PhantomData, ops::Div as _};
+use core::{fmt::Display, future::Future, ops::Div as _};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -87,11 +87,12 @@ use types::{
         beacon_state::BeaconState as GloasBeaconState,
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
-            AttesterSlashing as GloasAttesterSlashing, BeaconBlock as GloasBeaconBlock,
-            BeaconBlockBody as GloasBeaconBlockBody, ExecutionPayloadBid, ExecutionPayloadEnvelope,
+            BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
+            ExecutionPayloadBid, ExecutionPayloadEnvelope,
             ExecutionRequests as GloasExecutionRequests, PayloadAttestation, ProposerPreferences,
             SignedExecutionPayloadBid,
         },
+        primitives::AttesterSlashings as GloasAttesterSlashings,
     },
     nonstandard::{BlockRewards, KzgProofs, Phase, WEI_IN_GWEI, WithBlobsAndMev},
     phase0::{
@@ -1416,7 +1417,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                                     .prepare_attester_slashings_gloas(slashed_indices)
                                     .await,
                                 attestations: attestations.map(Into::into).into(),
-                                deposits: deposits.into(),
+                                // `Deposits` has a limit of 0 in Gloas.
+                                deposits: ProgressiveList::default(),
                                 voluntary_exits: voluntary_exits.into(),
                                 sync_aggregate,
                                 bls_to_execution_changes: bls_to_execution_changes.into(),
@@ -1896,7 +1898,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     async fn prepare_attester_slashings_gloas(
         &self,
         slashed_indices: HashSet<ValidatorIndex>,
-    ) -> ProgressiveList<GloasAttesterSlashing<P>> {
+    ) -> GloasAttesterSlashings<P> {
         let _timer = self
             .producer_context
             .metrics
@@ -2205,7 +2207,6 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             execution_payment: 0,
             blob_kzg_commitments: blob_kzg_commitments_opt.unwrap_or_default().into(),
             execution_requests_root,
-            phantom: PhantomData,
         };
 
         Ok(Some(SignedExecutionPayloadBid {
