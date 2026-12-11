@@ -292,8 +292,8 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
         + Debug
         + Eq;
 
-    // Maximum possible number of cell proofs per blocks:
-    // FieldElementsPerExtBlob * MaxBlobCommitmentsPerBlock
+    // Maximum possible number of cell proofs per block:
+    // CellsPerExtBlob * MaxBlobCommitmentsPerBlock
     type MaxCellProofsPerBlock: MerkleElements<KzgProof> + Unsigned + Eq + Debug + Send + Sync;
 
     // Meta
@@ -427,8 +427,7 @@ impl Preset for Mainnet {
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
     type MaxAggregatesPerSlot = Prod<Self::MaxCommitteesPerSlot, TargetAggregatorsPerCommittee>;
-    type MaxCellProofsPerBlock =
-        Prod<Self::FieldElementsPerExtBlob, Self::MaxBlobCommitmentsPerBlock>;
+    type MaxCellProofsPerBlock = Prod<Self::CellsPerExtBlob, Self::MaxBlobCommitmentsPerBlock>;
     type CellsPerExtBlob = Quot<Self::FieldElementsPerExtBlob, Self::FieldElementsPerCell>;
 
     // Meta
@@ -535,8 +534,7 @@ impl Preset for Minimal {
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
     type MaxAggregatesPerSlot = Prod<Self::MaxCommitteesPerSlot, TargetAggregatorsPerCommittee>;
-    type MaxCellProofsPerBlock =
-        Prod<Self::FieldElementsPerExtBlob, Self::MaxBlobCommitmentsPerBlock>;
+    type MaxCellProofsPerBlock = Prod<Self::CellsPerExtBlob, Self::MaxBlobCommitmentsPerBlock>;
     type CellsPerExtBlob = Quot<Self::FieldElementsPerExtBlob, Self::FieldElementsPerCell>;
 
     // Meta
