@@ -22,6 +22,7 @@ members = [
     'diff',
     'directories',
     'doppelganger_protection',
+    'e2store',
     'eip_2335',
     'eip_7594',
     'eth1',
@@ -496,6 +497,7 @@ deposit_tree = { path = 'deposit_tree' }
 diff = { path = 'diff' }
 directories = { path = 'directories' }
 doppelganger_protection = { path = 'doppelganger_protection' }
+e2store = { path = 'e2store' }
 eip_2335 = { path = 'eip_2335' }
 eip_7594 = { path = 'eip_7594' }
 eth1 = { path = 'eth1' }

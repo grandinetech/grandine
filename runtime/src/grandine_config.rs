@@ -98,6 +98,9 @@ pub struct BeaconNodeConfig {
     pub genesis_state_download_url: Option<RedactingUrl>,
     pub force_checkpoint_sync: bool,
     pub back_sync_enabled: bool,
+    pub era_sync_url: Option<RedactingUrl>,
+    pub era_dir: Option<PathBuf>,
+    pub keep_downloaded_eras: bool,
     pub execution_endpoint: Option<RedactingUrl>,
     pub auth_options: AuthOptions,
     pub network_config: NetworkConfig,
@@ -369,6 +372,9 @@ impl BeaconNodeConfig {
         let Self {
             checkpoint_sync_url,
             back_sync_enabled,
+            era_sync_url,
+            era_dir,
+            keep_downloaded_eras,
             execution_endpoint,
             network_config,
             storage_config,
@@ -430,6 +436,18 @@ impl BeaconNodeConfig {
         }
 
         info!("back-sync enabled: {back_sync_enabled}");
+
+        if let Some(era_sync_url) = era_sync_url {
+            info!("era sync url: {era_sync_url}");
+        }
+
+        if let Some(era_dir) = era_dir {
+            info!("era directory: {}", era_dir.display());
+        }
+
+        if *keep_downloaded_eras {
+            info!("keeping downloaded era files");
+        }
 
         if store_config.sync_without_reconstruction {
             info!("sync with reconstruction disabled");

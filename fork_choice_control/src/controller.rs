@@ -61,6 +61,7 @@ use types::{
 
 use crate::{
     block_processor::BlockProcessor,
+    era_sync::EraSyncer,
     events::EventChannels,
     messages::{
         AttestationVerifierMessage, MutatorMessage, P2pMessage, PoolMessage, SubnetMessage,
@@ -891,6 +892,12 @@ where
     ) -> Result<()> {
         self.storage
             .store_back_sync_execution_payload_envelopes(execution_payload_envelopes)
+    }
+
+    pub async fn sync_eras(&self, era_syncer: Arc<EraSyncer<P>>) -> Result<()> {
+        era_syncer
+            .run(self.storage.clone_arc(), self.store_snapshot.clone_arc())
+            .await
     }
 
     pub fn archive_back_sync_states(
