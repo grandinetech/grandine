@@ -64,7 +64,7 @@ pub struct Api {
     chain_config: Arc<ChainConfig>,
     client: Client,
     builder_api_format: BuilderApiFormat,
-    pub bid_timeout: Duration,
+    bid_timeout: Duration,
     metrics: Option<Arc<Metrics>>,
     json_only_builders: Mutex<HashSet<String>>,
 }
@@ -91,6 +91,11 @@ impl Api {
     pub const fn with_bid_timeout(mut self, bid_timeout: Duration) -> Self {
         self.bid_timeout = bid_timeout;
         self
+    }
+
+    #[must_use]
+    pub const fn bid_timeout(&self) -> Duration {
+        self.bid_timeout
     }
 
     pub async fn get_execution_payload_bid<P: Preset>(
