@@ -30,7 +30,7 @@ use futures::{
 use helper_functions::{misc, pq, proof_chunks};
 use logging::{debug_with_peers, warn_with_peers};
 use pq_telemetry::{PublishFailure, WaggleIncomplete, WaggleTracking};
-use rand::seq::SliceRandom as _;
+use rand::{Rng as _, seq::SliceRandom as _};
 use ssz::{BitVector, ContiguousList, SszHash as _, SszReadDefault as _, SszWrite as _};
 use std_ext::ArcExt as _;
 use tokio::time::{Instant, sleep_until};
@@ -56,6 +56,8 @@ const MAX_PUSH_SHARE: usize = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT_PER_BYTE: Duration = Duration::from_micros(16);
 const ANNOUNCE_INTERVAL: Duration = Duration::from_millis(50);
+/// Peers told our `have` in each round of announcements of an aggregate.
+const ANNOUNCE_PEERS: usize = 6;
 const MAX_REQUESTS_PER_PEER: usize = 1;
 
 /// How long to wait before requesting again from a peer whose send queue was full.
@@ -303,6 +305,8 @@ struct Aggregate<P: Preset> {
     requests_pending: bool,
     announcement_pending: bool,
     last_announced: Option<Instant>,
+    /// The last peer told in a round of announcements. The next round goes on after it.
+    last_announced_to: Option<PeerId>,
     complete_announced: bool,
     /// When the first chunk a peer sent became valid. Starts `PUSH_PHASE`.
     first_chunk_at: Option<Instant>,
@@ -647,7 +651,7 @@ impl<P: Preset, R: AggregateProcessor<P>, C: Clock> AggregateDisseminationServic
         aggregate.complete = true;
         aggregate.push_chunks(new_chunks, &self.peers, self.timing);
         // Announced right away, so peers request what is not pushed to them.
-        aggregate.announce(&self.peers, Instant::now());
+        aggregate.announcement_pending = !aggregate.announce(&self.peers, Instant::now());
 
         for (peer_id, message) in deferred {
             self.handle_message(peer_id, message);
@@ -1421,14 +1425,15 @@ impl<P: Preset> Aggregate<P> {
             requests_pending: false,
             announcement_pending: false,
             last_announced: None,
+            last_announced_to: None,
             complete_announced: false,
             first_chunk_at: None,
             request_retry_at: None,
         }
     }
 
-    /// Announcements are spaced `ANNOUNCE_INTERVAL` apart, except that completion is announced
-    /// right away so peers stop sending chunks.
+    /// Rounds of announcements are spaced `ANNOUNCE_INTERVAL` apart, except that the first round
+    /// announcing completion goes out right away so peers stop sending chunks.
     fn announcement_due(&self, now: Instant) -> bool {
         (self.complete && !self.complete_announced)
             || self
@@ -1752,38 +1757,83 @@ impl<P: Preset> Aggregate<P> {
         self.push_chunks((0..TOTAL_PROOF_CHUNKS).collect(), peers, timing);
     }
 
-    /// Announces what we have to every mutually subscribed peer.
+    /// Tells what we have to `ANNOUNCE_PEERS` mutually subscribed peers that do not know it,
+    /// taking them in turn from a random one, but once complete those that sent us chunks first.
     /// Returns whether all of them know it by now.
     fn announce(&mut self, peers: &HashMap<PeerId, Peer>, now: Instant) -> bool {
         self.last_announced = Some(now);
         self.complete_announced |= self.complete;
 
         let have = self.have();
+
+        if have == 0 || self.invalid {
+            return true;
+        }
+
+        let mut senders = peers
+            .iter()
+            .filter_map(|(peer_id, peer)| Some((*peer_id, peer.sender()?)))
+            .collect::<Vec<_>>();
+
+        if senders.is_empty() {
+            return true;
+        }
+
+        senders.sort_unstable_by_key(|(peer_id, _)| *peer_id);
+
+        let start = match self.last_announced_to {
+            Some(last) => senders.partition_point(|(peer_id, _)| *peer_id <= last),
+            None => rand::thread_rng().gen_range(0..senders.len()),
+        };
+
+        senders.rotate_left(start);
+
+        // Peers that sent us chunks may still be pushing them. Telling them first saves both sides.
+        if self.complete {
+            senders.sort_by_key(|(peer_id, _)| {
+                self.peers
+                    .get(peer_id)
+                    .is_none_or(|peer| peer.received_from == 0)
+            });
+        }
+
+        let mut told = 0;
         let mut announced = true;
 
-        for (peer_id, peer) in peers {
-            if let Some(sender) = peer.sender() {
-                announced &= self.announce_to(*peer_id, sender, have);
+        for (peer_id, sender) in senders {
+            if !self.needs_announcement(peer_id, have) {
+                continue;
+            }
+
+            if told == ANNOUNCE_PEERS {
+                return false;
+            }
+
+            if self.send(peer_id, sender, have, None, None) {
+                told = told.saturating_add(1);
+                self.last_announced_to = Some(peer_id);
+            } else {
+                // A closed sender is cleaned up. A full one is retried with the next round.
+                announced &= sender.is_closed();
             }
         }
 
         announced
     }
 
-    fn announce_to(&mut self, peer_id: PeerId, sender: &PieceSender, have: Bitmap) -> bool {
-        if have == 0 || self.invalid {
-            return true;
+    fn announce_to(&mut self, peer_id: PeerId, sender: &PieceSender, have: Bitmap) {
+        if self.needs_announcement(peer_id, have) {
+            self.send(peer_id, sender, have, None, None);
         }
+    }
 
+    fn needs_announcement(&self, peer_id: PeerId, have: Bitmap) -> bool {
         // A peer that announced every chunk has nothing left to request or push.
-        if self.peers.get(&peer_id).is_some_and(|peer| {
-            peer.banned || peer.announced == Some(have) || peer.has == Some(Bitmap::MAX)
-        }) {
-            return true;
-        }
-
-        // A closed sender is cleaned up. A full one is retried with the next flush.
-        self.send(peer_id, sender, have, None, None) || sender.is_closed()
+        have != 0
+            && !self.invalid
+            && !self.peers.get(&peer_id).is_some_and(|peer| {
+                peer.banned || peer.announced == Some(have) || peer.has == Some(Bitmap::MAX)
+            })
     }
 
     /// The chunks of a proof are equally long except for the last ones. Until one is held,
@@ -2101,7 +2151,7 @@ fn max_pushes_per_peer(peer_count: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{collections::HashSet, sync::Mutex};
 
     use eth2_libp2p::types::ForkContext;
     use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -2628,6 +2678,83 @@ mod tests {
                 .all(|metadata| metadata.request != 0),
             "only requests go to a peer that holds every chunk",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announces_to_six_peers_per_round_in_turn() {
+        let mut harness = Harness::new(Timing::default());
+        let peers = (0..13).map(|_| harness.add_peer()).collect::<Vec<_>>();
+        let (new_aggregate, id) = new_aggregate(AGGREGATOR);
+
+        harness.receive(&peers[0], id, None, Some(piece(&new_aggregate, 0, true)));
+
+        let mut told = HashSet::new();
+
+        for expected in [6, 12, 13, 13] {
+            for peer in &peers {
+                let announcements = received(peer)
+                    .iter()
+                    .filter_map(|message| message.metadata)
+                    .filter(|metadata| metadata.have == 0b1)
+                    .count();
+
+                assert!(announcements <= 1, "each peer is told once");
+
+                if announcements == 1 {
+                    assert!(told.insert(peer.peer_id), "each peer is told once");
+                }
+            }
+
+            assert_eq!(told.len(), expected);
+
+            tokio::time::advance(ANNOUNCE_INTERVAL).await;
+            harness.settle();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announces_completion_to_peers_that_sent_chunks_first() {
+        let mut harness = Harness::new(Timing::default());
+        let peers = (0..13).map(|_| harness.add_peer()).collect::<Vec<_>>();
+        let (sources, others) = peers.split_at(7);
+        let (new_aggregate, id) = new_aggregate(AGGREGATOR);
+
+        for index in 0..TOTAL_PROOF_CHUNKS {
+            let source = &sources[index % sources.len()];
+            harness.receive(
+                source,
+                id,
+                None,
+                Some(piece(&new_aggregate, index, index == 0)),
+            );
+        }
+
+        let told_complete = |peers: &[TestPeer]| {
+            peers
+                .iter()
+                .filter(|peer| {
+                    received(peer)
+                        .iter()
+                        .filter_map(|message| message.metadata)
+                        .any(|metadata| metadata.have == Bitmap::MAX)
+                })
+                .count()
+        };
+
+        // The round announcing completion goes out right away, to sources only.
+        assert_eq!(told_complete(sources), ANNOUNCE_PEERS);
+        assert_eq!(told_complete(others), 0);
+
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        harness.settle();
+
+        assert_eq!(told_complete(sources), 1);
+        assert_eq!(told_complete(others), ANNOUNCE_PEERS - 1);
+
+        tokio::time::advance(ANNOUNCE_INTERVAL).await;
+        harness.settle();
+
+        assert_eq!(told_complete(others), 1);
     }
 
     #[tokio::test(start_paused = true)]
