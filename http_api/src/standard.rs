@@ -2732,7 +2732,9 @@ pub async fn publish_execution_payload_envelope<P: Preset, W: Wait>(
         blobs,
     } = resolve_execution_payload_envelope_contents(&block_producer, &headers, body).await?;
 
-    let signed_envelope = Arc::new(signed_execution_payload_envelope);
+    let signed_envelope = Arc::new(SignedExecutionPayloadEnvelope::from(
+        signed_execution_payload_envelope,
+    ));
 
     if !blobs.is_empty() {
         let beacon_block_root = signed_envelope.block_root();
@@ -7103,6 +7105,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
         return deserialize_json_or_ssz::<SignedExecutionPayloadEnvelopeContents<P>>(headers, body);
     }
 
+    // TODO(feature/pq): accept PQ envelopes once validators sign them.
     let signed_execution_payload_envelope =
         deserialize_json_or_ssz::<SignedExecutionPayloadEnvelope<P>>(headers, body)?;
 

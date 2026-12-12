@@ -1,6 +1,6 @@
 use core::ops::Index as _;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use arithmetic::{NonZeroExt as _, U64Ext as _, UsizeExt as _};
 use bit_field::BitField as _;
 use bls::traits::SignatureBytes as _;
@@ -759,6 +759,7 @@ pub fn process_parent_execution_payload<P: Preset>(
                 .hash_tree_root()
         }
         EnvelopeExecutionRequests::Heze(execution_requests) => execution_requests.hash_tree_root(),
+        EnvelopeExecutionRequests::Pq(_) => bail!("PQ execution requests in a Gloas or Heze state"),
     };
 
     ensure!(

@@ -28,10 +28,10 @@ use tracing::info;
 use transition_functions::combined;
 use typenum::Unsigned as _;
 use types::{
-    combined::EnvelopeExecutionRequests,
     combined::{
-        BeaconState, DataColumnSidecar, SignedBeaconBlock, SignedBlindedBeaconBlock,
-        SignedBlindedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelope,
+        BeaconState, DataColumnSidecar, EnvelopeExecutionRequests, SignedBeaconBlock,
+        SignedBlindedBeaconBlock, SignedBlindedExecutionPayloadEnvelope,
+        SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::{
@@ -3526,6 +3526,8 @@ mod tests {
         },
         preset::Mainnet,
     };
+
+    use types::gloas::containers::SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope;
 
     use crate::derived_fields::{
         DerivedFieldsV1, ElectraDerivedFields, ElectraSlotFields, EpochRewardInputs,

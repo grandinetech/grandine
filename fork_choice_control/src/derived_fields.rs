@@ -446,15 +446,14 @@ impl DerivedFieldsV1 {
     #[must_use]
     pub fn reward_inputs(&self) -> Option<EpochRewardInputs> {
         match self {
-            Self::Phase0(_) => None,
+            // TODO(pq): PQ rewards use the attesting set and `total_active_stake`.
+            Self::Phase0(_) | Self::Pq(_) => None,
             Self::Altair(fields)
             | Self::Bellatrix(fields)
             | Self::Capella(fields)
             | Self::Deneb(fields) => Some(fields.reward_inputs.clone()),
             Self::Electra(fields) | Self::Fulu(fields) => Some(fields.reward_inputs.clone()),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
-                Some(fields.reward_inputs.clone())
-            }
+            Self::Gloas(fields) | Self::Heze(fields) => Some(fields.reward_inputs.clone()),
         }
     }
 

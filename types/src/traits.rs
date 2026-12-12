@@ -67,7 +67,7 @@ use crate::{
         Attestation as CombinedAtteststation, AttesterSlashing as CombinedAttesterSlashing,
         BeaconBlock as CombinedBeaconBlock, BeaconState as CombinedBeaconState,
         BlindedBeaconBlock as CombinedBlindedBeaconBlock, EnvelopeExecutionRequests,
-        ExecutionPayloadHeader as CombinedExecutionPayloadHeader,
+        EnvelopeSignature, ExecutionPayloadHeader as CombinedExecutionPayloadHeader,
         SignedBeaconBlock as CombinedSignedBeaconBlock,
         SignedBlindedBeaconBlock as CombinedSignedBlindedBeaconBlock,
         SignedBlindedExecutionPayloadEnvelope as CombinedSignedBlindedExecutionPayloadEnvelope,
@@ -148,7 +148,11 @@ use crate::{
     },
     pq::{
         beacon_state::{AttestingSets, BeaconState as PqBeaconState, PtcWindowPq},
-        containers::{BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody},
+        containers::{
+            BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody,
+            BlindedExecutionPayloadEnvelope as PqBlindedExecutionPayloadEnvelope,
+            ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
+        },
     },
     preset::{Preset, SlotsPerHistoricalRoot},
 };
@@ -1462,7 +1466,7 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBlindedBeaconBlock<P> {
 
 pub trait SignedExecutionPayloadEnvelope<P: Preset>: Debug + Send + Sync {
     fn message(&self) -> &dyn ExecutionPayloadEnvelope<P>;
-    fn signature(&self) -> SignatureBytes;
+    fn signature(&self) -> EnvelopeSignature<'_>;
 
     // `None` when the payload body has been stripped.
     fn into_full(self: Arc<Self>) -> Option<Arc<CombinedSignedExecutionPayloadEnvelope<P>>>;
@@ -1473,7 +1477,7 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> for CombinedSignedExecutionPay
         self.message()
     }
 
-    fn signature(&self) -> SignatureBytes {
+    fn signature(&self) -> EnvelopeSignature<'_> {
         self.signature()
     }
 
@@ -1489,7 +1493,7 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P>
         self.message()
     }
 
-    fn signature(&self) -> SignatureBytes {
+    fn signature(&self) -> EnvelopeSignature<'_> {
         self.signature()
     }
 
@@ -1543,6 +1547,18 @@ pub trait ExecutionPayloadEnvelope<P: Preset>: SszHash<PackingFactor = U1> {
     [HezeBlindedExecutionPayloadEnvelope<P>]
     [payload_header]
     [EnvelopeExecutionRequests::Heze(&self.execution_requests)]
+    [self.payload_header.withdrawals_root]
+    [None];
+
+    [PqExecutionPayloadEnvelope<P>]
+    [payload]
+    [EnvelopeExecutionRequests::Pq(&self.execution_requests)]
+    [self.payload.withdrawals.hash_tree_root()]
+    [Some(&self.payload)];
+
+    [PqBlindedExecutionPayloadEnvelope<P>]
+    [payload_header]
+    [EnvelopeExecutionRequests::Pq(&self.execution_requests)]
     [self.payload_header.withdrawals_root]
     [None];
 )]
@@ -1924,11 +1940,11 @@ impl<P: Preset> BeaconBlockBody<P> for PqBeaconBlockBody<P> {
     fn combined_attester_slashings(
         &self,
     ) -> Box<dyn Iterator<Item = CombinedAttesterSlashing<P>> + '_> {
-        Box::new(core::iter::empty())
+        Box::new(self.attester_slashings.iter().cloned().map(Into::into))
     }
 
     fn combined_attestations(&self) -> Box<dyn Iterator<Item = CombinedAtteststation<P>> + '_> {
-        Box::new(core::iter::empty())
+        Box::new(self.attestations.iter().cloned().map(Into::into))
     }
 }
 

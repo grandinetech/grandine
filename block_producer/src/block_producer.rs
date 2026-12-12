@@ -28,7 +28,7 @@ use futures::{
     lock::Mutex,
     stream::{FuturesOrdered, FuturesUnordered, StreamExt as _},
 };
-use helper_functions::{accessors, misc, predicates};
+use helper_functions::{accessors, misc, pq, predicates};
 use itertools::{Either, Itertools as _};
 use keymanager::ProposerConfigs;
 use logging::{debug_with_peers, error_with_peers, info_with_peers, warn_with_peers};
@@ -299,7 +299,6 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             .push(proposer_slashing);
     }
 
-    #[expect(clippy::too_many_lines)]
     pub async fn discard_old_data(&self, current_epoch: Epoch) {
         let finalized_state = self
             .producer_context
@@ -330,64 +329,39 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 predicates::is_slashable_validator(proposer, current_epoch)
             });
 
+        let is_still_slashable = |attester_index| {
+            let attester = match finalized_state
+                .validators()
+                .partial_validator(attester_index)
+            {
+                Ok(attester) => attester,
+                Err(error) => {
+                    log_with_feature(format_args!(
+                        "attester slashing is too recent to discard: {error}"
+                    ));
+                    return true;
+                }
+            };
+
+            predicates::is_slashable_validator(attester, current_epoch)
+        };
+
         self.producer_context
             .attester_slashings
             .lock()
             .await
             .retain(|slashing| match slashing {
                 AttesterSlashing::Phase0(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).any(|attester_index| {
-                        let attester = match finalized_state
-                            .validators()
-                            .partial_validator(attester_index)
-                        {
-                            Ok(attester) => attester,
-                            Err(error) => {
-                                log_with_feature(format_args!(
-                                    "attester slashing is too recent to discard: {error}"
-                                ));
-                                return true;
-                            }
-                        };
-
-                        predicates::is_slashable_validator(attester, current_epoch)
-                    })
+                    accessors::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
                 AttesterSlashing::Electra(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).any(|attester_index| {
-                        let attester = match finalized_state
-                            .validators()
-                            .partial_validator(attester_index)
-                        {
-                            Ok(attester) => attester,
-                            Err(error) => {
-                                log_with_feature(format_args!(
-                                    "attester slashing is too recent to discard: {error}"
-                                ));
-                                return true;
-                            }
-                        };
-
-                        predicates::is_slashable_validator(attester, current_epoch)
-                    })
+                    accessors::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
                 AttesterSlashing::Gloas(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).any(|attester_index| {
-                        let attester = match finalized_state
-                            .validators()
-                            .partial_validator(attester_index)
-                        {
-                            Ok(attester) => attester,
-                            Err(error) => {
-                                log_with_feature(format_args!(
-                                    "attester slashing is too recent to discard: {error}"
-                                ));
-                                return true;
-                            }
-                        };
-
-                        predicates::is_slashable_validator(attester, current_epoch)
-                    })
+                    accessors::slashable_indices(attester_slashing).any(is_still_slashable)
+                }
+                AttesterSlashing::Pq(attester_slashing) => {
+                    pq::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
             });
 
@@ -463,6 +437,9 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 AttesterSlashing::Gloas(attester_slashing) => {
                     accessors::slashable_indices(attester_slashing).collect::<HashSet<_>>()
                 }
+                AttesterSlashing::Pq(attester_slashing) => {
+                    pq::slashable_indices(attester_slashing).collect::<HashSet<_>>()
+                }
             })
             .collect::<HashSet<_>>();
 
@@ -478,6 +455,9 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             AttesterSlashing::Gloas(ref attester_slashing) => {
                 accessors::slashable_indices(attester_slashing)
                     .all(|index| seen_indices.contains(&index))
+            }
+            AttesterSlashing::Pq(ref attester_slashing) => {
+                pq::slashable_indices(attester_slashing).all(|index| seen_indices.contains(&index))
             }
         };
 
@@ -515,6 +495,14 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 &state,
                 attester_slashing,
             ),
+            AttesterSlashing::Pq(ref attester_slashing) => {
+                transition_functions::pq::validate_attester_slashing(
+                    &self.producer_context.chain_config,
+                    &state,
+                    attester_slashing,
+                    true,
+                )
+            }
         };
 
         let outcome = match result {
@@ -1473,7 +1461,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                         } else {
                             // A pre-fork parent's requests are carried in the Heze layout.
                             let parent_execution_requests = parent_envelope
-                                .map(|envelope| envelope.execution_requests().to_heze())
+                                .and_then(|envelope| envelope.execution_requests().to_heze())
                                 .unwrap_or_default();
 
                             BeaconBlock::from(Hc::new(HezeBeaconBlock {
@@ -1713,7 +1701,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             (BeaconState::Heze(state), BeaconBlock::Heze(block)) => Some(BeaconState::Heze(
                 prepare_heze_scoring_state(config, pubkey_cache, state, block, |root| {
                     Ok(stored_envelope(root)?
-                        .map(|envelope| envelope.execution_requests().to_heze()))
+                        .and_then(|envelope| envelope.execution_requests().to_heze()))
                 })?,
             )),
             _ => None,
@@ -1897,6 +1885,14 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                             attester_slashing,
                         )
                     }
+                    AttesterSlashing::Pq(attester_slashing) => {
+                        transition_functions::pq::validate_attester_slashing(
+                            config,
+                            state,
+                            attester_slashing,
+                            true,
+                        )
+                    }
                 };
 
                 let Ok(slashable_indices) = result else {
@@ -2065,6 +2061,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 }
                 AttesterSlashing::Gloas(attester_slashing) => {
                     indices.extend(accessors::slashable_indices(attester_slashing));
+                }
+                AttesterSlashing::Pq(attester_slashing) => {
+                    indices.extend(pq::slashable_indices(attester_slashing));
                 }
             }
         }

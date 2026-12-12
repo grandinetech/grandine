@@ -883,6 +883,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
         );
 
         match Arc::unwrap_or_clone(attestation) {
+            // TODO(pq): gossip PQ attestations.
+            Attestation::Pq(_) | Attestation::PqSingle(_) => {
+                warn_with_peers!("PQ attestations cannot be gossiped yet");
+            }
             Attestation::Phase0(phase0_attestation) => {
                 self.publish(PubsubMessage::Attestation(
                     subnet_id,
@@ -2425,7 +2429,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
 
                 P2pToSync::RequestedExecutionPayloadEnvelope(
-                    envelope,
+                    Arc::new(Arc::unwrap_or_clone(envelope).into()),
                     peer_id,
                     app_request_id,
                     RPCRequestType::Range,
@@ -2449,7 +2453,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
 
                 P2pToSync::RequestedExecutionPayloadEnvelope(
-                    envelope,
+                    Arc::new(Arc::unwrap_or_clone(envelope).into()),
                     peer_id,
                     app_request_id,
                     RPCRequestType::Root,
@@ -2708,8 +2712,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 let gossip_id = GossipId { source, message_id };
 
-                self.controller
-                    .on_gossip_execution_payload(execution_payload_envelope, gossip_id);
+                self.controller.on_gossip_execution_payload(
+                    Arc::new(Arc::unwrap_or_clone(execution_payload_envelope).into()),
+                    gossip_id,
+                );
             }
             PubsubMessage::ExecutionPayloadBid(payload_bid) => {
                 if let Some(metrics) = self.metrics.as_ref() {

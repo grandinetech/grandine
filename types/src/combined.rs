@@ -145,7 +145,14 @@ use crate::{
     },
     pq::{
         beacon_state::BeaconState as PqBeaconState,
-        containers::{BeaconBlock as PqBeaconBlock, SignedBeaconBlock as PqSignedBeaconBlock},
+        containers::{
+            Attestation as PqAttestation, AttesterSlashing as PqAttesterSlashing,
+            BeaconBlock as PqBeaconBlock, ExecutionRequests as PqExecutionRequests,
+            SignedBeaconBlock as PqSignedBeaconBlock,
+            SignedBlindedExecutionPayloadEnvelope as PqSignedBlindedExecutionPayloadEnvelope,
+            SignedExecutionPayloadEnvelope as PqSignedExecutionPayloadEnvelope,
+            SingleAttestation as PqSingleAttestation,
+        },
     },
     preset::{Mainnet, Preset},
     traits::{
@@ -1966,6 +1973,11 @@ pub enum ExecutionPayloadParams<P: Preset> {
         parent_beacon_block_root: H256,
         execution_requests: ExecutionRequests<P>,
     },
+    Pq {
+        versioned_hashes: Vec<VersionedHash>,
+        parent_beacon_block_root: H256,
+        execution_requests: PqExecutionRequests<P>,
+    },
 }
 
 #[derive(Debug, Clone, From, PartialEq, Eq, Deserialize, Serialize)]
@@ -1974,6 +1986,7 @@ pub enum ExecutionRequests<P: Preset> {
     Electra(ElectraExecutionRequests<P>),
     Gloas(GloasExecutionRequests<P>),
     Heze(HezeExecutionRequests<P>),
+    Pq(PqExecutionRequests<P>),
 }
 
 impl<P: Preset> ExecutionRequests<P> {
@@ -1992,10 +2005,11 @@ impl<P: Preset> ExecutionRequests<P> {
 impl<P: Preset> SszSize for ExecutionRequests<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         ElectraExecutionRequests::<P>::SIZE,
         GloasExecutionRequests::<P>::SIZE,
         HezeExecutionRequests::<P>::SIZE,
+        PqExecutionRequests::<P>::SIZE,
     ]);
 }
 
@@ -2005,6 +2019,7 @@ impl<P: Preset> SszWrite for ExecutionRequests<P> {
             Self::Electra(execution_requests) => execution_requests.write_variable(bytes),
             Self::Gloas(execution_requests) => execution_requests.write_variable(bytes),
             Self::Heze(execution_requests) => execution_requests.write_variable(bytes),
+            Self::Pq(execution_requests) => execution_requests.write_variable(bytes),
         }
     }
 }
@@ -2017,6 +2032,7 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
             Self::Electra(execution_requests) => execution_requests.hash_tree_root(),
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
             Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
+            Self::Pq(execution_requests) => execution_requests.hash_tree_root(),
         }
     }
 }
@@ -2026,6 +2042,7 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
 pub enum EnvelopeExecutionRequests<'requests, P: Preset> {
     Gloas(&'requests GloasExecutionRequests<P>),
     Heze(&'requests HezeExecutionRequests<P>),
+    Pq(&'requests PqExecutionRequests<P>),
 }
 
 impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
@@ -2034,6 +2051,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
             Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
+            Self::Pq(execution_requests) => execution_requests.hash_tree_root(),
         }
     }
 
@@ -2046,6 +2064,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
             Self::Heze(execution_requests) => {
                 *execution_requests == HezeExecutionRequests::default()
             }
+            Self::Pq(execution_requests) => *execution_requests == PqExecutionRequests::default(),
         }
     }
 
@@ -2054,6 +2073,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(_) => Phase::Gloas,
             Self::Heze(_) => Phase::Heze,
+            Self::Pq(_) => Phase::Pq,
         }
     }
 
@@ -2062,6 +2082,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => &execution_requests.deposits,
             Self::Heze(execution_requests) => &execution_requests.deposits,
+            Self::Pq(execution_requests) => &execution_requests.deposits,
         }
     }
 
@@ -2070,6 +2091,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => &execution_requests.builder_exits,
             Self::Heze(execution_requests) => &execution_requests.builder_exits,
+            Self::Pq(execution_requests) => &execution_requests.builder_exits,
         }
     }
 
@@ -2077,7 +2099,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
     pub const fn gloas(self) -> Option<&'requests GloasExecutionRequests<P>> {
         match self {
             Self::Gloas(execution_requests) => Some(execution_requests),
-            Self::Heze(_) => None,
+            Self::Heze(_) | Self::Pq(_) => None,
         }
     }
 
@@ -2086,27 +2108,58 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => execution_requests.clone().into(),
             Self::Heze(execution_requests) => execution_requests.clone().into(),
+            Self::Pq(execution_requests) => execution_requests.clone().into(),
         }
     }
 
     /// The requests in the Heze layout, which is a superset of the Gloas one.
     #[must_use]
-    pub fn to_heze(self) -> HezeExecutionRequests<P> {
+    pub fn to_heze(self) -> Option<HezeExecutionRequests<P>> {
         match self {
-            Self::Gloas(execution_requests) => execution_requests.clone().into(),
-            Self::Heze(execution_requests) => execution_requests.clone(),
+            Self::Gloas(execution_requests) => Some(execution_requests.clone().into()),
+            Self::Heze(execution_requests) => Some(execution_requests.clone()),
+            Self::Pq(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn payload_params(
+        self,
+        versioned_hashes: Vec<VersionedHash>,
+        parent_beacon_block_root: H256,
+    ) -> ExecutionPayloadParams<P> {
+        match self {
+            Self::Gloas(_) | Self::Heze(_) => ExecutionPayloadParams::Gloas {
+                versioned_hashes,
+                parent_beacon_block_root,
+                execution_requests: self.to_owned(),
+            },
+            Self::Pq(execution_requests) => ExecutionPayloadParams::Pq {
+                versioned_hashes,
+                parent_beacon_block_root,
+                execution_requests: execution_requests.clone(),
+            },
         }
     }
 }
 
-// Gloas and Heze envelopes cannot be told apart by their slot alone without a `Config`.
-// Their layouts differ in the number of fields in `execution_requests`, which the first offset
-// inside it encodes.
+/// The signature of a payload envelope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EnvelopeSignature<'signature> {
+    Bls(SignatureBytes),
+    Xmss(&'signature XmssSignature),
+}
+
+// Envelopes cannot be told apart by their slot alone without a `Config`.
+// PQ envelopes are signed with XMSS, which moves the offset of `message`.
+// Gloas and Heze layouts differ in the number of fields in `execution_requests`, which the first
+// offset inside it encodes.
 #[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
 #[serde(bound = "", untagged)]
 pub enum SignedExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasSignedExecutionPayloadEnvelope<P>),
     Heze(HezeSignedExecutionPayloadEnvelope<P>),
+    Pq(PqSignedExecutionPayloadEnvelope<P>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
@@ -2120,9 +2173,11 @@ pub enum ExecutionPayloadEnvelope<P: Preset> {
 pub enum SignedBlindedExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasSignedBlindedExecutionPayloadEnvelope<P>),
     Heze(HezeSignedBlindedExecutionPayloadEnvelope<P>),
+    Pq(PqSignedBlindedExecutionPayloadEnvelope<P>),
 }
 
-const SIGNED_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + SignatureBytes::SIZE.get();
+const BLS_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + SignatureBytes::SIZE.get();
+const XMSS_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + XmssSignature::SIZE.get();
 const GLOAS_EXECUTION_REQUESTS_FIXED_SIZE: usize = 5 * Offset::SIZE.get();
 const HEZE_EXECUTION_REQUESTS_FIXED_SIZE: usize = 7 * Offset::SIZE.get();
 
@@ -2133,7 +2188,8 @@ fn read_offset(bytes: &[u8], start: usize) -> Result<usize, ReadError> {
     Ok(usize::try_from(offset).expect("u32 fits in usize on every supported platform"))
 }
 
-/// The phase of an unsigned envelope (full or blinded), from the layout of its requests.
+/// The phase of an unsigned Gloas or Heze envelope (full or blinded), from the layout of its
+/// requests.
 fn envelope_message_phase(message: &[u8]) -> Result<Phase, ReadError> {
     // `execution_requests` is the second field. Its offset follows the offset of the payload.
     let requests_start = read_offset(message, Offset::SIZE.get())?;
@@ -2151,15 +2207,16 @@ fn envelope_message_phase(message: &[u8]) -> Result<Phase, ReadError> {
 }
 
 fn signed_envelope_phase(bytes: &[u8]) -> Result<Phase, ReadError> {
-    let message_start = read_offset(bytes, 0)?;
-
-    if message_start != SIGNED_ENVELOPE_MESSAGE_OFFSET {
-        return Err(ReadError::Custom {
+    match read_offset(bytes, 0)? {
+        XMSS_ENVELOPE_MESSAGE_OFFSET => Ok(Phase::Pq),
+        BLS_ENVELOPE_MESSAGE_OFFSET => envelope_message_phase(ssz::subslice(
+            bytes,
+            BLS_ENVELOPE_MESSAGE_OFFSET..bytes.len(),
+        )?),
+        _ => Err(ReadError::Custom {
             message: "signed payload envelope has an unexpected message offset",
-        });
+        }),
     }
-
-    envelope_message_phase(ssz::subslice(bytes, message_start..bytes.len())?)
 }
 
 impl<P: Preset> SszSize for ExecutionPayloadEnvelope<P> {
@@ -2227,19 +2284,21 @@ impl<P: Preset> ExecutionPayloadEnvelope<P> {
 
 duplicate::duplicate! {
     [
-        implementor                                  gloas_type                                     heze_type;
-        [SignedExecutionPayloadEnvelope<P>]          [GloasSignedExecutionPayloadEnvelope<P>]        [HezeSignedExecutionPayloadEnvelope<P>];
-        [SignedBlindedExecutionPayloadEnvelope<P>]   [GloasSignedBlindedExecutionPayloadEnvelope<P>] [HezeSignedBlindedExecutionPayloadEnvelope<P>];
+        implementor                                  gloas_type                                     heze_type                                     pq_type;
+        [SignedExecutionPayloadEnvelope<P>]          [GloasSignedExecutionPayloadEnvelope<P>]        [HezeSignedExecutionPayloadEnvelope<P>]        [PqSignedExecutionPayloadEnvelope<P>];
+        [SignedBlindedExecutionPayloadEnvelope<P>]   [GloasSignedBlindedExecutionPayloadEnvelope<P>] [HezeSignedBlindedExecutionPayloadEnvelope<P>] [PqSignedBlindedExecutionPayloadEnvelope<P>];
     ]
 
     impl<P: Preset> SszSize for implementor {
-        const SIZE: Size = Size::for_untagged_union([<gloas_type>::SIZE, <heze_type>::SIZE]);
+        const SIZE: Size =
+            Size::for_untagged_union([<gloas_type>::SIZE, <heze_type>::SIZE, <pq_type>::SIZE]);
     }
 
     impl<P: Preset, C> SszRead<C> for implementor {
         fn from_ssz_unchecked(_context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
             match signed_envelope_phase(bytes)? {
                 Phase::Heze => Ok(Self::Heze(SszReadDefault::from_ssz_default(bytes)?)),
+                Phase::Pq => Ok(Self::Pq(SszReadDefault::from_ssz_default(bytes)?)),
                 _ => Ok(Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)),
             }
         }
@@ -2250,6 +2309,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => envelope.write_variable(bytes),
                 Self::Heze(envelope) => envelope.write_variable(bytes),
+                Self::Pq(envelope) => envelope.write_variable(bytes),
             }
         }
     }
@@ -2261,6 +2321,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => envelope.hash_tree_root(),
                 Self::Heze(envelope) => envelope.hash_tree_root(),
+                Self::Pq(envelope) => envelope.hash_tree_root(),
             }
         }
     }
@@ -2272,15 +2333,17 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => &envelope.message,
                 Self::Heze(envelope) => &envelope.message,
+                Self::Pq(envelope) => &envelope.message,
             }
         }
 
         #[expect(clippy::same_name_method)]
         #[must_use]
-        pub const fn signature(&self) -> SignatureBytes {
+        pub const fn signature(&self) -> EnvelopeSignature<'_> {
             match self {
-                Self::Gloas(envelope) => envelope.signature,
-                Self::Heze(envelope) => envelope.signature,
+                Self::Gloas(envelope) => EnvelopeSignature::Bls(envelope.signature),
+                Self::Heze(envelope) => EnvelopeSignature::Bls(envelope.signature),
+                Self::Pq(envelope) => EnvelopeSignature::Xmss(&envelope.signature),
             }
         }
 
@@ -2303,6 +2366,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(_) => Phase::Gloas,
                 Self::Heze(_) => Phase::Heze,
+                Self::Pq(_) => Phase::Pq,
             }
         }
     }
@@ -2318,6 +2382,7 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => &envelope.message.payload,
             Self::Heze(envelope) => &envelope.message.payload,
+            Self::Pq(envelope) => &envelope.message.payload,
         }
     }
 
@@ -2330,15 +2395,17 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
     pub const fn gloas(&self) -> Option<&GloasSignedExecutionPayloadEnvelope<P>> {
         match self {
             Self::Gloas(envelope) => Some(envelope),
-            Self::Heze(_) => None,
+            Self::Heze(_) | Self::Pq(_) => None,
         }
     }
 
+    /// The message and BLS signature of a Gloas or Heze envelope. `None` for PQ envelopes.
     #[must_use]
-    pub fn split(self) -> (ExecutionPayloadEnvelope<P>, SignatureBytes) {
+    pub fn split(self) -> Option<(ExecutionPayloadEnvelope<P>, SignatureBytes)> {
         match self {
-            Self::Gloas(envelope) => (envelope.message.into(), envelope.signature),
-            Self::Heze(envelope) => (envelope.message.into(), envelope.signature),
+            Self::Gloas(envelope) => Some((envelope.message.into(), envelope.signature)),
+            Self::Heze(envelope) => Some((envelope.message.into(), envelope.signature)),
+            Self::Pq(_) => None,
         }
     }
 }
@@ -2364,6 +2431,7 @@ impl<P: Preset> SignedBlindedExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope.unblind(payload_body).map(Into::into),
             Self::Heze(envelope) => envelope.unblind(payload_body).map(Into::into),
+            Self::Pq(envelope) => envelope.unblind(payload_body).map(Into::into),
         }
     }
 }
@@ -2375,6 +2443,7 @@ impl<P: Preset> From<SignedExecutionPayloadEnvelope<P>>
         match envelope {
             SignedExecutionPayloadEnvelope::Gloas(envelope) => Self::Gloas(envelope.into()),
             SignedExecutionPayloadEnvelope::Heze(envelope) => Self::Heze(envelope.into()),
+            SignedExecutionPayloadEnvelope::Pq(envelope) => Self::Pq(envelope.into()),
         }
     }
 }
@@ -2842,15 +2911,18 @@ pub enum Attestation<P: Preset> {
     Electra(ElectraAttestation<P>),
     Gloas(GloasAttestation<P>),
     Single(SingleAttestation),
+    Pq(PqAttestation<P>),
+    PqSingle(PqSingleAttestation),
 }
 
 impl<P: Preset> SszSize for Attestation<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         Phase0Attestation::<P>::SIZE,
         ElectraAttestation::<P>::SIZE,
         GloasAttestation::<P>::SIZE,
+        PqAttestation::<P>::SIZE,
     ]);
 }
 
@@ -2870,11 +2942,7 @@ impl<P: Preset> SszRead<Config> for Attestation<P> {
             }
             Phase::Electra | Phase::Fulu => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas | Phase::Heze => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => {
-                return Err(ReadError::Custom {
-                    message: "PQ attestations are not supported yet",
-                });
-            }
+            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         assert_eq!(slot, attestation.data().slot);
@@ -2890,6 +2958,8 @@ impl<P: Preset> SszWrite for Attestation<P> {
             Self::Electra(attestation) => attestation.write_variable(bytes),
             Self::Gloas(attestation) => attestation.write_variable(bytes),
             Self::Single(attestation) => attestation.write_variable(bytes),
+            Self::Pq(attestation) => attestation.write_variable(bytes),
+            Self::PqSingle(attestation) => attestation.write_variable(bytes),
         }
     }
 }
@@ -2903,6 +2973,8 @@ impl<P: Preset> SszHash for Attestation<P> {
             Self::Electra(attestation) => attestation.hash_tree_root(),
             Self::Gloas(attestation) => attestation.hash_tree_root(),
             Self::Single(attestation) => attestation.hash_tree_root(),
+            Self::Pq(attestation) => attestation.hash_tree_root(),
+            Self::PqSingle(attestation) => attestation.hash_tree_root(),
         }
     }
 }
@@ -2914,6 +2986,8 @@ impl<P: Preset> Attestation<P> {
             Self::Electra(attestation) => attestation.data,
             Self::Gloas(attestation) => attestation.data,
             Self::Single(attestation) => attestation.data,
+            Self::Pq(attestation) => attestation.data,
+            Self::PqSingle(attestation) => attestation.data,
         }
     }
 
@@ -2922,9 +2996,14 @@ impl<P: Preset> Attestation<P> {
             Self::Phase0(_) => None,
             Self::Electra(attestation) => Some(attestation.committee_bits),
             Self::Gloas(attestation) => Some(attestation.committee_bits),
-            Self::Single(attestation) => {
-                let committee_index: usize = attestation
-                    .committee_index
+            Self::Pq(attestation) => Some(attestation.committee_bits),
+            Self::PqSingle(PqSingleAttestation {
+                committee_index, ..
+            })
+            | Self::Single(SingleAttestation {
+                committee_index, ..
+            }) => {
+                let committee_index: usize = (*committee_index)
                     .try_into()
                     .expect("committee index should fit in usize");
                 let mut bits = BitVector::default();
@@ -2939,7 +3018,8 @@ impl<P: Preset> Attestation<P> {
             Self::Phase0(attestation) => attestation.aggregation_bits.count_ones(),
             Self::Electra(attestation) => attestation.aggregation_bits.count_ones(),
             Self::Gloas(attestation) => attestation.aggregation_bits.count_ones(),
-            Self::Single(_) => 1,
+            Self::Pq(attestation) => attestation.aggregation_bits.count_ones(),
+            Self::Single(_) | Self::PqSingle(_) => 1,
         }
     }
 
@@ -2949,6 +3029,7 @@ impl<P: Preset> Attestation<P> {
             Self::Phase0(_) => Phase::Phase0,
             Self::Electra(_) | Self::Single(_) => Phase::Electra,
             Self::Gloas(_) => Phase::Gloas,
+            Self::Pq(_) | Self::PqSingle(_) => Phase::Pq,
         }
     }
 }
@@ -2959,6 +3040,7 @@ pub enum AttesterSlashing<P: Preset> {
     Phase0(Phase0AttesterSlashing<P>),
     Electra(ElectraAttesterSlashing<P>),
     Gloas(GloasAttesterSlashing<P>),
+    Pq(PqAttesterSlashing<P>),
 }
 
 // It appears to be impossible to implement `SszRead` for the combined `AttesterSlashing`.
@@ -2969,10 +3051,11 @@ assert_not_impl_any!(AttesterSlashing<Mainnet>: SszRead<Config>);
 impl<P: Preset> SszSize for AttesterSlashing<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         Phase0AttesterSlashing::<P>::SIZE,
         ElectraAttesterSlashing::<P>::SIZE,
         GloasAttesterSlashing::<P>::SIZE,
+        PqAttesterSlashing::<P>::SIZE,
     ]);
 }
 
@@ -2982,6 +3065,7 @@ impl<P: Preset> SszWrite for AttesterSlashing<P> {
             Self::Phase0(attester_slashing) => attester_slashing.write_variable(bytes),
             Self::Electra(attester_slashing) => attester_slashing.write_variable(bytes),
             Self::Gloas(attester_slashing) => attester_slashing.write_variable(bytes),
+            Self::Pq(attester_slashing) => attester_slashing.write_variable(bytes),
         }
     }
 }
@@ -2991,14 +3075,14 @@ impl<P: Preset> AttesterSlashing<P> {
     pub fn pre_electra(self) -> Option<Phase0AttesterSlashing<P>> {
         match self {
             Self::Phase0(attester_slashing) => Some(attester_slashing),
-            Self::Electra(_) | Self::Gloas(_) => None,
+            Self::Electra(_) | Self::Gloas(_) | Self::Pq(_) => None,
         }
     }
 
     #[must_use]
     pub fn post_electra(self) -> Option<ElectraAttesterSlashing<P>> {
         match self {
-            Self::Phase0(_) | Self::Gloas(_) => None,
+            Self::Phase0(_) | Self::Gloas(_) | Self::Pq(_) => None,
             Self::Electra(attester_slashing) => Some(attester_slashing),
         }
     }
@@ -3006,7 +3090,7 @@ impl<P: Preset> AttesterSlashing<P> {
     #[must_use]
     pub fn post_gloas(self) -> Option<GloasAttesterSlashing<P>> {
         match self {
-            Self::Phase0(_) => None,
+            Self::Phase0(_) | Self::Pq(_) => None,
             Self::Electra(attester_slashing) => Some(attester_slashing.into()),
             Self::Gloas(attester_slashing) => Some(attester_slashing),
         }

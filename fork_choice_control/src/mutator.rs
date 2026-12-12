@@ -656,14 +656,11 @@ where
                         self.store
                             .cached_execution_payload_envelope_by_root(head.block_root)
                             .map(|envelope| {
-                                params = Some(ExecutionPayloadParams::Gloas {
-                                    versioned_hashes,
-                                    parent_beacon_block_root: head.block.message().parent_root(),
-                                    execution_requests: envelope
-                                        .message()
-                                        .execution_requests()
-                                        .to_owned(),
-                                });
+                                params =
+                                    Some(envelope.message().execution_requests().payload_params(
+                                        versioned_hashes,
+                                        head.block.message().parent_root(),
+                                    ));
 
                                 envelope.execution_payload().clone().into()
                             })

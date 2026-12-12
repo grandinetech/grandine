@@ -23,9 +23,8 @@ CONSENSUS_IGNORED_GLOBS = %w[
   tests/*/*/ssz_static/PartialDataColumnPartsMetadata/*/*/*.{ssz_snappy,yaml}
   tests/*/*/ssz_static/PartialDataColumnSidecar/*/*/*.{ssz_snappy,yaml}
   tests/*/izar/**/*
-  tests/*/pq/fast_confirmation/*/*/*/*.{ssz_snappy,yaml}
   tests/*/pq/fork/*/*/*/*.{ssz_snappy,yaml}
-  tests/*/pq/fork_choice/*/*/*/*.{ssz_snappy,yaml}
+  tests/*/pq/fork_choice/upgrade/*/*/*.{ssz_snappy,yaml}
   tests/*/pq/transition/*/*/*/*.{ssz_snappy,yaml}
   tests/*/*/networking/*/pyspec_tests/*/*.{ssz_snappy,yaml}
 ].map! { |glob| File.join(CONSENSUS_SPEC_TESTS, glob) }

@@ -20,7 +20,7 @@ use types::{
     capella::containers::Withdrawal,
     combined::EnvelopeExecutionRequests,
     gloas::containers::ExecutionPayload,
-    heze::containers::ExecutionRequests,
+    heze::containers::ExecutionRequests as HezeExecutionRequests,
     phase0::primitives::{ExecutionBlockHash, H256},
     preset::Preset,
 };
@@ -130,34 +130,73 @@ fn withdrawal_rlp(withdrawal: &Withdrawal) -> Vec<u8> {
 fn requests_hash<P: Preset>(
     execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> Result<H256, WriteError> {
-    // The Heze requests are a superset of the Gloas ones. Empty lists are omitted below.
-    let ExecutionRequests {
-        deposits,
-        withdrawals,
-        consolidations,
-        builder_deposits,
-        builder_exits,
-        validator_pq_registrations,
-        builder_pq_registrations,
-    } = execution_requests.to_heze();
-
     // Request types have fixed-size SSZ encodings.
     // An empty list is exactly an empty encoding.
-    let requests = [
-        (RequestType::Deposits, deposits.to_ssz()?),
-        (RequestType::Withdrawals, withdrawals.to_ssz()?),
-        (RequestType::Consolidations, consolidations.to_ssz()?),
-        (RequestType::BuilderDeposits, builder_deposits.to_ssz()?),
-        (RequestType::BuilderExits, builder_exits.to_ssz()?),
-        (
-            RequestType::ValidatorPqRegistrations,
-            validator_pq_registrations.to_ssz()?,
-        ),
-        (
-            RequestType::BuilderPqRegistrations,
-            builder_pq_registrations.to_ssz()?,
-        ),
-    ];
+    let requests = match execution_requests {
+        EnvelopeExecutionRequests::Pq(requests) => vec![
+            (RequestType::Deposits, requests.deposits.to_ssz()?),
+            (RequestType::Withdrawals, requests.withdrawals.to_ssz()?),
+            (
+                RequestType::Consolidations,
+                requests.consolidations.to_ssz()?,
+            ),
+            (
+                RequestType::BuilderDeposits,
+                requests.builder_deposits.to_ssz()?,
+            ),
+            (RequestType::BuilderExits, requests.builder_exits.to_ssz()?),
+            (
+                RequestType::ValidatorPqRegistrations,
+                requests.validator_pq_registrations.to_ssz()?,
+            ),
+            (
+                RequestType::BuilderPqRegistrations,
+                requests.builder_pq_registrations.to_ssz()?,
+            ),
+            (
+                RequestType::ValidatorPreregistrations,
+                requests.validator_preregistrations.to_ssz()?,
+            ),
+            (
+                RequestType::BuilderPreregistrations,
+                requests.builder_preregistrations.to_ssz()?,
+            ),
+            (
+                RequestType::VoluntaryExits,
+                requests.voluntary_exits.to_ssz()?,
+            ),
+        ],
+        EnvelopeExecutionRequests::Gloas(_) | EnvelopeExecutionRequests::Heze(_) => {
+            // The Heze requests are a superset of the Gloas ones. Empty lists are omitted below.
+            let HezeExecutionRequests {
+                deposits,
+                withdrawals,
+                consolidations,
+                builder_deposits,
+                builder_exits,
+                validator_pq_registrations,
+                builder_pq_registrations,
+            } = execution_requests
+                .to_heze()
+                .expect("Gloas and Heze requests convert to the Heze layout");
+
+            vec![
+                (RequestType::Deposits, deposits.to_ssz()?),
+                (RequestType::Withdrawals, withdrawals.to_ssz()?),
+                (RequestType::Consolidations, consolidations.to_ssz()?),
+                (RequestType::BuilderDeposits, builder_deposits.to_ssz()?),
+                (RequestType::BuilderExits, builder_exits.to_ssz()?),
+                (
+                    RequestType::ValidatorPqRegistrations,
+                    validator_pq_registrations.to_ssz()?,
+                ),
+                (
+                    RequestType::BuilderPqRegistrations,
+                    builder_pq_registrations.to_ssz()?,
+                ),
+            ]
+        }
+    };
 
     let mut hasher = Sha256::new();
 

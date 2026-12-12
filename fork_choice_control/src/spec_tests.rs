@@ -24,7 +24,10 @@ use types::{
     config::Config,
     deneb::primitives::{Blob, KzgProof},
     electra::containers::{DepositRequest, PendingDeposit},
-    gloas::{containers::PayloadAttestationMessage, primitives::PayloadStatus},
+    gloas::{
+        containers::{CombinedPayloadAttestation, PayloadAttestationMessage},
+        primitives::PayloadStatus,
+    },
     nonstandard::{Phase, TimedPowBlock},
     phase0::{
         consts::GENESIS_SLOT,
@@ -264,6 +267,21 @@ struct ViableHeadRootAndWeight {
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/payload_timeliness/*/*"]             [heze_minimal_payload_timeliness]             [Minimal] [Heze];
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/reorg/*/*"]                          [heze_minimal_reorg]                          [Minimal] [Heze];
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/withholding/*/*"]                    [heze_minimal_withholding]                    [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/pq/fast_confirmation/*/*/*"]                        [pq_minimal_fast_confirmation]              [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/ex_ante/*/*"]                        [pq_minimal_ex_ante]                        [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/filter_node_tree_variants/*/*"]      [pq_minimal_filter_node_tree_variants]      [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/get_head/*/*"]                       [pq_minimal_get_head]                       [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/get_parent_payload_status/*/*"]      [pq_minimal_get_parent_payload_status]      [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_attestation/*/*"]                 [pq_minimal_on_attestation]                 [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_block/*/*"]                       [pq_minimal_on_block]                       [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_execution_payload_envelope/*/*"]  [pq_minimal_on_execution_payload_envelope]  [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_payload_attestation_message/*/*"] [pq_minimal_on_payload_attestation_message] [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/payload_boost/*/*"]                  [pq_minimal_payload_boost]                  [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/payload_data_availability/*/*"]      [pq_minimal_payload_data_availability]      [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/payload_timeliness/*/*"]             [pq_minimal_payload_timeliness]             [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/reorg/*/*"]                          [pq_minimal_reorg]                          [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/should_apply_proposer_boost/*/*"]    [pq_minimal_should_apply_proposer_boost]    [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/pq/fork_choice/withholding/*/*"]                    [pq_minimal_withholding]                    [Minimal] [Pq];
 )]
 #[test_resources(glob)]
 fn function_name(case: Case<'_>) {
@@ -483,7 +501,10 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                 );
 
                 if valid {
-                    if matches!(meta.bls_setting, BlsSetting::Ignored) {
+                    // PQ deposit requests carry no signatures.
+                    if let Some(envelope) = envelope.gloas()
+                        && matches!(meta.bls_setting, BlsSetting::Ignored)
+                    {
                         trust_deposit_signatures(
                             config,
                             &pubkey_cache,
@@ -532,14 +553,18 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                 payload_attestation_message,
                 valid,
             } => {
-                let message = case.ssz::<_, Arc<PayloadAttestationMessage>>(
-                    config.as_ref(),
-                    payload_attestation_message,
-                );
-
                 // These steps test fork choice, not gossip.
-                // Gossip ignores a second message from the same validator, but fork choice applies it.
-                let payload_attestation = Arc::new(message.into());
+                // Gossip ignores a second message from the same validator, but fork choice
+                // applies it.
+                let payload_attestation = Arc::new(if config.genesis_phase() == Phase::Pq {
+                    CombinedPayloadAttestation::PqMessage(
+                        case.ssz(config.as_ref(), payload_attestation_message),
+                    )
+                } else {
+                    CombinedPayloadAttestation::Message(
+                        case.ssz(config.as_ref(), payload_attestation_message),
+                    )
+                });
 
                 if valid {
                     context.on_valid_payload_attestation(payload_attestation, meta.bls_setting);
@@ -562,8 +587,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                         AttesterSlashing::Electra(case.ssz(config, file_name))
                     }
-                    // TODO(PQ): Decode PQ attester slashings.
-                    Phase::Pq => panic!("PQ attester slashings are not supported yet"),
+                    Phase::Pq => AttesterSlashing::Pq(case.ssz_default(file_name)),
                 };
 
                 if matches!(meta.bls_setting, BlsSetting::Ignored) {

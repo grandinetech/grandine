@@ -1729,6 +1729,7 @@ impl<P: Preset> Context<P> {
         let actual = decode_ptc_votes::<P>(
             store.payload_vote(block_root),
             store.payload_timeliness_vote(block_root),
+            store.ptc_size(block_root),
         );
         assert_eq!(actual, expected_votes);
     }
@@ -1742,6 +1743,7 @@ impl<P: Preset> Context<P> {
         let actual = decode_ptc_votes::<P>(
             store.payload_vote(block_root),
             store.payload_data_availability_vote(block_root),
+            store.ptc_size(block_root),
         );
         assert_eq!(actual, expected_votes);
     }
@@ -2331,8 +2333,9 @@ fn assert_execution_payload_rejected<P: Preset>(
 fn decode_ptc_votes<P: Preset>(
     payload_vote: Option<&BitVector<P::PtcSize>>,
     typed_vote: Option<&BitVector<P::PtcSize>>,
+    ptc_size: u64,
 ) -> Vec<Option<bool>> {
-    let len = P::PtcSize::USIZE;
+    let len = usize::try_from(ptc_size).expect("PTC size should fit in usize");
 
     (0..len)
         .map(|index| {

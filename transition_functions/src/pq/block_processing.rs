@@ -16,8 +16,9 @@ use helper_functions::{
     mutators::{balance, increase_balance},
     pq::{
         builder_pubkey, compute_signing_root, get_attester_base_reward, get_attesting_indices,
-        has_valid_signature_counts, is_valid_vrf_proof, validate_indexed_attestation,
-        validate_indexed_attestation_structure, validator_pubkey, verify_signature,
+        has_valid_signature_counts, is_valid_vrf_proof, slashable_indices, validate_attestation,
+        validate_indexed_attestation, validate_indexed_attestation_structure, validator_pubkey,
+        verify_signature,
     },
     predicates::{
         can_builder_cover_bid, is_active_builder, is_attestation_same_slot,
@@ -664,21 +665,15 @@ pub fn validate_attester_slashing<P: Preset>(
     let current_epoch = get_current_epoch(state);
 
     // Both lists are sorted, so the intersection comes out sorted as the spec's does.
-    let slashable_indices = itertools::merge_join_by(
-        &attestation_1.attesting_indices,
-        &attestation_2.attesting_indices,
-        Ord::cmp,
-    )
-    .filter_map(itertools::EitherOrBoth::both)
-    .map(|(index, _)| *index)
-    .filter_map(|index| {
-        state
-            .validators()
-            .partial_validator(index)
-            .map(|validator| is_slashable_validator(validator, current_epoch).then_some(index))
-            .transpose()
-    })
-    .collect::<Result<Vec<_>, _>>()?;
+    let slashable_indices = slashable_indices(attester_slashing)
+        .filter_map(|index| {
+            state
+                .validators()
+                .partial_validator(index)
+                .map(|validator| is_slashable_validator(validator, current_epoch).then_some(index))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     ensure!(
         !slashable_indices.is_empty(),
@@ -734,17 +729,7 @@ pub fn verify_attestation_signatures<P: Preset>(
     state: &impl BeaconStateTrait<P>,
     attestation: &Attestation<P>,
 ) -> Result<()> {
-    let mut indices = get_attesting_indices(state, attestation)?;
-
-    indices.sort_unstable();
-
-    validate_indexed_attestation(
-        config,
-        state,
-        &indices,
-        attestation.data,
-        &attestation.signature,
-    )
+    validate_attestation(config, state, attestation, true).map(drop)
 }
 
 /// [`process_attestation`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_attestation)

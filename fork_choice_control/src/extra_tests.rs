@@ -29,7 +29,10 @@ use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock},
+    combined::{
+        Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock,
+        SignedExecutionPayloadEnvelope,
+    },
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -45,6 +48,7 @@ use types::{
         containers::{
             DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
             PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
         },
     },
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},

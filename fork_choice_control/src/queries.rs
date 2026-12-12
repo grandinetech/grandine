@@ -1349,6 +1349,12 @@ where
             return Ok(None);
         }
 
+        // PQ committees are drawn from attesting sets and proposers from candidates.
+        // Neither is the set of active validators.
+        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Pq {
+            return Ok(None);
+        }
+
         let Some(mix_epoch) = epoch.checked_sub(P::MinSeedLookahead::U64.saturating_add(1)) else {
             return Ok(None);
         };

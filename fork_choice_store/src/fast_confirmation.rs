@@ -25,7 +25,7 @@ use anyhow::{Result, anyhow, ensure};
 use arithmetic::U64Ext as _;
 use bitvec::vec::BitVec;
 use hash_hasher::HashedMap;
-use helper_functions::{accessors, misc, predicates};
+use helper_functions::{accessors, misc, pq, predicates};
 use std_ext::ArcExt as _;
 use typenum::Unsigned as _;
 use types::{
@@ -782,8 +782,12 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         }
 
         // > If an entire epoch is covered by the range, return the total active balance
-        if is_full_validator_set_covered::<P>(start_slot, end_slot)? {
-            return Ok(balance_source.total_active_balance());
+        //
+        // PQ removes the shortcut, since the epoch's total includes the orbit.
+        if !balance_source.state.is_post_pq()
+            && is_full_validator_set_covered::<P>(start_slot, end_slot)?
+        {
+            return balance_source.total_active_balance();
         }
 
         let start_epoch = misc::compute_epoch_at_slot::<P>(start_slot);
@@ -873,6 +877,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         let state = &balance_source.state;
         let current_epoch = accessors::get_current_epoch(state);
         let validators = state.validators();
+        let voters = balance_source.voters()?;
         let mut total_balance: Gwei = 0;
 
         for validator_index in participants {
@@ -880,7 +885,12 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
                 continue;
             };
 
-            if predicates::is_active_validator(validator, current_epoch) {
+            let counts = match voters {
+                Some(voters) => voters.contains(&validator_index),
+                None => predicates::is_active_validator(validator, current_epoch),
+            };
+
+            if counts {
                 total_balance =
                     total_balance.try_add(validators.effective_balance(validator_index)?)?;
             }
@@ -1161,7 +1171,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         let current_epoch_start_slot =
             misc::compute_start_slot_at_epoch::<P>(store.current_epoch());
         let balance_source = self.pulled_up_head_state()?;
-        let total_active_balance = balance_source.total_active_balance();
+        let total_active_balance = balance_source.total_active_balance()?;
         let threshold = store.chain_config().confirmation_byzantine_threshold;
 
         // > Compute FFG support for the target
@@ -1200,7 +1210,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
             return Ok(true);
         }
 
-        let total_active_balance = self.pulled_up_head_state()?.total_active_balance();
+        let total_active_balance = self.pulled_up_head_state()?.total_active_balance()?;
         let honest_ffg_support = self.compute_honest_ffg_support_for_current_target()?;
 
         Ok(honest_ffg_support.try_mul(3)? > total_active_balance)
@@ -1208,7 +1218,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
 
     /// [`will_current_target_be_justified`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fast-confirmation.md#will_current_target_be_justified)
     fn will_current_target_be_justified(&self) -> Result<bool> {
-        let total_active_balance = self.pulled_up_head_state()?.total_active_balance();
+        let total_active_balance = self.pulled_up_head_state()?.total_active_balance()?;
         let honest_ffg_support = self.compute_honest_ffg_support_for_current_target()?;
 
         Ok(honest_ffg_support.try_mul(3)? >= total_active_balance.try_mul(2)?)
@@ -1222,8 +1232,12 @@ type OverlapWeights = Rc<[Box<[Gwei]>]>;
 struct BalanceSource<P: Preset> {
     state: Arc<BeaconState<P>>,
     // Effective balances of validators that are active and unslashed in `state`.
-    // Other validators have a balance of 0.
+    // Other validators have a balance of 0. After PQ, only the core is counted.
     active_balances: Arc<[Gwei]>,
+    // > get_fork_choice_indices(balance_source)
+    //
+    // `None` before PQ.
+    voters: OnceCell<Option<HashSet<ValidatorIndex>>>,
     proposer_score: OnceCell<Gwei>,
     canonical_support: OnceCell<CanonicalSupport>,
     // See `Context::slot_weights`.
@@ -1237,6 +1251,7 @@ impl<P: Preset> BalanceSource<P> {
         Self {
             state,
             active_balances,
+            voters: OnceCell::new(),
             proposer_score: OnceCell::new(),
             canonical_support: OnceCell::new(),
             slot_weights: RefCell::new(BTreeMap::new()),
@@ -1256,6 +1271,14 @@ impl<P: Preset> BalanceSource<P> {
         }
 
         let validators = self.state.validators();
+
+        if let Some(voters) = self.voters()? {
+            if !voters.contains(&validator_index) {
+                return Ok(0);
+            }
+
+            return Ok(validators.effective_balance(validator_index)?);
+        }
 
         let Ok(validator) = validators.partial_validator(validator_index) else {
             return Ok(0);
@@ -1280,10 +1303,33 @@ impl<P: Preset> BalanceSource<P> {
     }
 
     /// [`get_total_active_balance`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/beacon-chain.md#get_total_active_balance)
+    /// before PQ and [`get_total_core_balance`] after it.
     ///
     /// Unlike the balances in [`BalanceSource::balance`], this includes slashed validators.
-    fn total_active_balance(&self) -> Gwei {
-        accessors::total_active_balance(&self.state)
+    ///
+    /// [`get_total_core_balance`]: https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_total_core_balance
+    fn total_active_balance(&self) -> Result<Gwei> {
+        if self.state.is_post_pq() {
+            return pq::get_total_core_balance(self.state.as_ref());
+        }
+
+        Ok(accessors::total_active_balance(&self.state))
+    }
+
+    /// [`get_fork_choice_indices`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/fork-choice.md#new-get_fork_choice_indices)
+    /// after PQ.
+    fn voters(&self) -> Result<Option<&HashSet<ValidatorIndex>>> {
+        if let Some(voters) = self.voters.get() {
+            return Ok(voters.as_ref());
+        }
+
+        let voters = self
+            .state
+            .is_post_pq()
+            .then(|| pq::get_fork_choice_indices(self.state.as_ref()))
+            .transpose()?;
+
+        Ok(self.voters.get_or_init(|| voters).as_ref())
     }
 
     /// [`compute_proposer_score`](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fork-choice.md#compute_proposer_score)

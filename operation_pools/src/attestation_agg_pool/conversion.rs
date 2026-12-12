@@ -116,6 +116,10 @@ pub fn convert_attestation_for_pool<P: Preset, W: Wait>(
                 signature,
             }
         }
+        // TODO(pq): PQ attestations get their own pool.
+        Attestation::Pq(_) | Attestation::PqSingle(_) => {
+            bail!("PQ attestations cannot be pooled with BLS ones")
+        }
     };
 
     Ok(attestation)

@@ -1912,7 +1912,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                                         selection_proof,
                                     })
                                 }
-                                Attestation::Single(_) => return None,
+                                Attestation::Single(_)
+                                | Attestation::Pq(_)
+                                | Attestation::PqSingle(_) => return None,
                             };
 
                             let triple = SigningTriple {
@@ -4343,7 +4345,7 @@ fn aggregated_by<P: Preset>(
         Attestation::Phase0(aggregate) => aggregate.aggregation_bits.get(position_in_committee),
         Attestation::Electra(aggregate) => aggregate.aggregation_bits.get(position_in_committee),
         Attestation::Gloas(aggregate) => aggregate.aggregation_bits.get(position_in_committee),
-        Attestation::Single(_) => None,
+        Attestation::Single(_) | Attestation::Pq(_) | Attestation::PqSingle(_) => None,
     }
     .map(|bit| *bit)
 }

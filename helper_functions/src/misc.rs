@@ -854,7 +854,11 @@ pub fn committee_index<P: Preset>(attestation: &Attestation<P>) -> CommitteeInde
         Attestation::Gloas(attestation) => get_committee_indices::<P>(attestation.committee_bits)
             .next()
             .unwrap_or_default(),
+        Attestation::Pq(attestation) => get_committee_indices::<P>(attestation.committee_bits)
+            .next()
+            .unwrap_or_default(),
         Attestation::Single(attestation) => attestation.committee_index,
+        Attestation::PqSingle(attestation) => attestation.committee_index,
     }
 }
 

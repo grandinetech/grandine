@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use helper_functions::{
     accessors::{get_current_epoch, get_pending_balance_to_withdraw_for_builder},
     gloas::{add_builder_to_registry, initiate_builder_exit},
@@ -44,6 +44,9 @@ pub fn process_execution_requests<P: Preset>(
                 &requests.builder_deposits,
                 &requests.builder_exits,
             ),
+            EnvelopeExecutionRequests::Pq(_) => {
+                bail!("PQ execution requests in a Gloas or Heze state")
+            }
         };
 
     for deposit_request in deposits {

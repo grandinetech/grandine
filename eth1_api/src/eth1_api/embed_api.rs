@@ -819,7 +819,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.into()
+                value.try_into()?
             }
         };
 
