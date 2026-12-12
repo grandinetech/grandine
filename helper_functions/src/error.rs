@@ -20,8 +20,19 @@ pub enum Error {
         signatures: usize,
         attesting_indices: usize,
     },
+    #[error(
+        "{active} validators are active at genesis, more than the CORE_SIZE of {core_size} \
+         that a PQ genesis core can hold"
+    )]
+    GenesisCoreTooLarge { active: u64, core_size: u64 },
     #[error("state has no attesting sets")]
     AttestingSetsMissing,
+    #[error("attesting set of epoch {epoch} lists a validator more than once")]
+    AttestingSetIndicesRepeated { epoch: Epoch },
+    #[error("attesting set of epoch {epoch} refers to a validator out of bounds")]
+    AttestingSetIndexOutOfBounds { epoch: Epoch },
+    #[error("orbit of the attesting set of epoch {epoch} is not sorted")]
+    AttestingSetOrbitUnsorted { epoch: Epoch },
     #[error("state does not hold the attesting set of epoch {epoch}")]
     AttestingSetUnavailable { epoch: Epoch },
     #[error("attesting indices are not sorted and unique")]

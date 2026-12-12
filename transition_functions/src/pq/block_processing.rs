@@ -116,6 +116,13 @@ pub fn verify_body_signatures<P: Preset>(
     state: &BeaconState<P>,
     block: &BeaconBlock<P>,
 ) -> Result<()> {
+    // Checked again in `process_operations`. Here it stops a block from making nodes verify more
+    // signatures than a block may carry.
+    ensure!(
+        has_valid_signature_counts(&block.body),
+        Error::<P>::PqBlockSignatureCountsInvalid,
+    );
+
     let signed_bid = &block.body.signed_execution_payload_bid;
 
     if signed_bid.message.builder_index != BUILDER_INDEX_SELF_BUILD {

@@ -1,15 +1,15 @@
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use arithmetic::U64Ext as _;
 use deposit_tree::DepositTree;
-use helper_functions::{accessors, misc, mutators::increase_balance};
+use helper_functions::{accessors, fork, misc, mutators::increase_balance};
 use pubkey_cache::PubkeyCache;
-use ssz::{Hc, PersistentVector, SszHash as _};
+use ssz::{Hc, PersistentVector, SszHash as _, SszList as _, SszListMut as _};
 use std_ext::ArcExt as _;
 use thiserror::Error;
-use transition_functions::combined;
+use transition_functions::{combined, pq};
 use types::{
     altair::{
         beacon_state::BeaconState as AltairBeaconState,
@@ -21,6 +21,7 @@ use types::{
             BeaconBlock as BellatrixBeaconBlock, BeaconBlockBody as BellatrixBeaconBlockBody,
         },
     },
+    cache::Cache,
     capella::{
         beacon_state::BeaconState as CapellaBeaconState,
         containers::{
@@ -66,7 +67,7 @@ use types::{
             BeaconBlock as Phase0BeaconBlock, BeaconBlockBody as Phase0BeaconBlockBody,
             BeaconBlockHeader, DepositData, Fork,
         },
-        primitives::{DepositIndex, ExecutionBlockHash, H256, UnixSeconds},
+        primitives::{DepositIndex, ExecutionBlockHash, Gwei, H256, UnixSeconds},
     },
     pq::{
         beacon_state::BeaconState as PqBeaconState,
@@ -75,10 +76,13 @@ use types::{
             ExecutionRequests as PqExecutionRequests,
             SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
         },
+        primitives::VrfRoot,
+        validator_list::padded_pubkey,
     },
     preset::Preset,
-    traits::{BeaconState as _, PostGloasBeaconState},
+    traits::{BeaconState as _, PostGloasBeaconState, SszValidatorList as _},
 };
+use xmss::XmssPublicKey;
 
 pub struct Incremental<'config, P: Preset> {
     config: &'config Config,
@@ -258,6 +262,8 @@ impl<'config, P: Preset> Incremental<'config, P> {
         data: DepositData,
         deposit_index: DepositIndex,
     ) -> Result<()> {
+        ensure!(!self.beacon_state.is_post_pq(), Error::DepositDataAfterPq,);
+
         let is_post_electra = self.beacon_state.is_post_electra();
         let eth1_data = self.beacon_state.eth1_data_mut();
 
@@ -342,6 +348,57 @@ impl<'config, P: Preset> Incremental<'config, P> {
         Ok(())
     }
 
+    /// Adds a validator to a PQ genesis state, which takes no deposit data.
+    /// Like a deposit, it tops up a validator that is already in the registry.
+    pub fn add_pq_validator(
+        &mut self,
+        pubkey: XmssPublicKey,
+        vrf_root: VrfRoot,
+        withdrawal_credentials: H256,
+        amount: Gwei,
+    ) -> Result<()> {
+        let BeaconState::Pq(state) = &mut self.beacon_state else {
+            bail!(Error::PqValidatorBeforePq);
+        };
+
+        let state: &mut PqBeaconState<P> = state;
+
+        let validator_index = match accessors::index_of_public_key(state, &padded_pubkey(pubkey)) {
+            Some(validator_index) => {
+                increase_balance(state.balances.get_mut(validator_index)?, amount)?;
+                validator_index
+            }
+            None => {
+                pq::add_validator_to_registry(
+                    state,
+                    pubkey,
+                    vrf_root,
+                    withdrawal_credentials,
+                    amount,
+                )?;
+
+                state.validators.len_u64().try_sub(1)?
+            }
+        };
+
+        let balance = *state.balances.get(validator_index)?;
+        let validator = state.validators.partial_validator(validator_index)?;
+
+        let effective_balance = balance
+            .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
+            .min(misc::get_max_effective_balance::<P>(validator, true));
+
+        *state.validators.effective_balance_mut(validator_index)? = effective_balance;
+
+        if effective_balance >= P::MIN_ACTIVATION_BALANCE {
+            let validator = state.validators.partial_validator_mut(validator_index)?;
+            validator.activation_eligibility_epoch = GENESIS_EPOCH;
+            validator.activation_epoch = GENESIS_EPOCH;
+        }
+
+        Ok(())
+    }
+
     pub fn finish(
         self,
         pubkey_cache: &PubkeyCache,
@@ -349,9 +406,9 @@ impl<'config, P: Preset> Incremental<'config, P> {
         execution_payload_header: Option<ExecutionPayloadHeader<P>>,
     ) -> Result<(BeaconState<P>, DepositTree)> {
         let Self {
+            config: self_config,
             mut beacon_state,
             deposit_tree,
-            ..
         } = self;
 
         beacon_state.eth1_data_mut().block_hash = eth1_block_hash;
@@ -375,9 +432,18 @@ impl<'config, P: Preset> Incremental<'config, P> {
         // > Set genesis validators root for domain separation and chain versioning
         *beacon_state.genesis_validators_root_mut() = beacon_state.validators().hash_tree_root();
 
+        // PQ has no sync committees. Its attesting sets and the windows computed from them are
+        // filled in as the spec's test helpers do.
+        if let BeaconState::Pq(state) = &mut beacon_state {
+            let state: &mut PqBeaconState<P> = state;
+            helper_functions::pq::initialize_genesis_attesting_sets(self_config, state)?;
+            state.ptc_window = helper_functions::pq::initialize_ptc_window(state)?;
+            state.proposer_lookahead = fork::initialize_proposer_lookahead(self_config, state)?;
+            state.cache = Cache::default();
+        }
         // > [New in Altair] Fill in sync committees
         // > Note: A duplicate committee is assigned for the current and next committee at genesis
-        if let Some(state) = beacon_state.post_altair_mut() {
+        else if let Some(state) = beacon_state.post_altair_mut() {
             let sync_committee = accessors::get_next_sync_committee(pubkey_cache, state)?;
             *state.current_sync_committee_mut() = sync_committee.clone_arc();
             *state.next_sync_committee_mut() = sync_committee;
@@ -421,6 +487,14 @@ impl<P: Preset> AnchorCheckpointProvider<P> {
             Self::Custom(checkpoint) => checkpoint.value.state.hash_tree_root(),
         }
     }
+}
+
+#[derive(Debug, Error)]
+enum Error {
+    #[error("PQ genesis states take validators, not deposit data")]
+    DepositDataAfterPq,
+    #[error("only PQ genesis states take PQ validators")]
+    PqValidatorBeforePq,
 }
 
 #[derive(Debug, Error)]
@@ -520,10 +594,13 @@ fn validate_genesis_state<P: Preset>(config: &Config, state: &BeaconState<P>) ->
     let minimum_validator_count = config.min_genesis_active_validator_count;
     // `helper_functions::accessors::active_validator_count_u64` cannot be used here.
     // Caching is not designed to work with candidate genesis states.
-    let actual_validator_count =
-        accessors::get_active_validator_indices(state, RelativeEpoch::Current)?
-            .count()
-            .try_into()?;
+    // Candidate PQ genesis states have no attesting sets yet.
+    let actual_validator_count = if state.is_post_pq() {
+        helper_functions::pq::get_attesting_candidates(state, GENESIS_EPOCH).len()
+    } else {
+        accessors::get_active_validator_indices(state, RelativeEpoch::Current)?.count()
+    }
+    .try_into()?;
 
     ensure!(
         minimum_validator_count.get() <= actual_validator_count,
@@ -653,11 +730,13 @@ mod spec_tests {
 mod extra_tests {
     use bls::{SecretKey, SecretKeyBytes, traits::SecretKey as _};
     use helper_functions::signing::SignForAllForks;
+    use std::collections::HashSet;
     use std_ext::CopyExt as _;
     use tap::{Conv as _, TryConv as _};
+
     use types::{
         phase0::{containers::DepositMessage, primitives::H256},
-        preset::Mainnet,
+        preset::{Mainnet, Minimal},
     };
 
     use super::*;
@@ -680,6 +759,123 @@ mod extra_tests {
         assert_eq!(
             accessors::active_validator_count_usize(&beacon_state, RelativeEpoch::Current)?,
             1,
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn pq_genesis_state_survives_epoch_transitions() -> Result<()> {
+        let config = Config::minimal().start_and_stay_in(Phase::Pq);
+        let pubkey_cache = PubkeyCache::default();
+        let validator_count: u8 = 64;
+
+        let mut incremental = Incremental::<Minimal>::new(&config);
+
+        for index in 0..validator_count {
+            let mut pubkey = [0; 36];
+            pubkey[0] = index;
+            pubkey[35] = 1;
+
+            incremental.add_pq_validator(
+                XmssPublicKey::from_array(pubkey),
+                VrfRoot::from_array([index; 36]),
+                H256::default(),
+                Minimal::MIN_ACTIVATION_BALANCE,
+            )?;
+        }
+
+        // Too little for activation, so outside the attesting sets.
+        incremental.add_pq_validator(
+            XmssPublicKey::from_array([0xff; 36]),
+            VrfRoot::default(),
+            H256::default(),
+            Minimal::MIN_ACTIVATION_BALANCE / 2,
+        )?;
+
+        incremental.validate().expect_err("genesis time is unset");
+
+        let (genesis_state, _) =
+            incremental.finish(&pubkey_cache, ExecutionBlockHash::repeat_byte(1), None)?;
+
+        let BeaconState::Pq(pq_state) = &genesis_state else {
+            bail!("genesis state should be a PQ state");
+        };
+
+        helper_functions::pq::validate_attesting_sets(pq_state)?;
+
+        for epoch in [0, 1] {
+            let attesting_set = helper_functions::pq::get_attesting_set(&**pq_state, epoch)?;
+            assert_eq!(attesting_set.core.len_u64(), u64::from(validator_count));
+            assert!(attesting_set.orbit.is_empty());
+        }
+
+        let mut stale = pq_state.as_ref().clone();
+        let mut attesting_sets = stale.attesting_sets.as_ref().as_ref().clone();
+        attesting_sets[1].epoch = 4;
+        stale.attesting_sets = Arc::new(Hc::from(attesting_sets));
+        helper_functions::pq::validate_attesting_sets(&stale)
+            .expect_err("the attesting set of epoch 1 is missing");
+
+        let mut repeated = pq_state.as_ref().clone();
+        let mut attesting_sets = repeated.attesting_sets.as_ref().as_ref().clone();
+        attesting_sets[1].orbit = attesting_sets[1].core.clone();
+        repeated.attesting_sets = Arc::new(Hc::from(attesting_sets));
+        helper_functions::pq::validate_attesting_sets(&repeated)
+            .expect_err("the orbit of epoch 1 repeats its core");
+
+        let proposers = pq_state
+            .proposer_lookahead
+            .into_iter()
+            .collect::<HashSet<_>>();
+        assert!(
+            proposers.len() > 1,
+            "proposers should not all be validator 0"
+        );
+        assert!(
+            proposers
+                .iter()
+                .all(|index| **index < u64::from(validator_count))
+        );
+
+        let mut advanced_state = genesis_state;
+        let slot = misc::compute_start_slot_at_epoch::<Minimal>(3);
+
+        combined::process_slots(&config, &pubkey_cache, &mut advanced_state, slot)?;
+
+        let BeaconState::Pq(pq_state) = &advanced_state else {
+            bail!("state should stay a PQ state");
+        };
+
+        helper_functions::pq::validate_attesting_sets(pq_state)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn pq_genesis_fails_with_more_active_validators_than_core_size() -> Result<()> {
+        let config = Config {
+            core_size: 2,
+            ..Config::minimal().start_and_stay_in(Phase::Pq)
+        };
+
+        let mut incremental = Incremental::<Minimal>::new(&config);
+
+        for index in 0..3 {
+            incremental.add_pq_validator(
+                XmssPublicKey::from_array([index; 36]),
+                VrfRoot::default(),
+                H256::default(),
+                Minimal::MIN_ACTIVATION_BALANCE,
+            )?;
+        }
+
+        let result =
+            incremental.finish(&PubkeyCache::default(), ExecutionBlockHash::default(), None);
+
+        assert!(
+            result.is_err(),
+            "3 active validators do not fit in a core of 2",
         );
 
         Ok(())

@@ -50,8 +50,7 @@ use types::{
     },
     preset::{Preset, SlotsPerHistoricalRoot},
     traits::{
-        BeaconState as _, PostElectraBeaconState as _, PostGloasBeaconState as _,
-        SszValidatorList as _,
+        BeaconState, PostElectraBeaconState as _, PostGloasBeaconState as _, SszValidatorList as _,
     },
 };
 
@@ -1071,9 +1070,9 @@ pub fn upgrade_to_heze<P: Preset>(config: &Config, pre: GloasBeaconState<P>) -> 
     }
 }
 
-fn initialize_proposer_lookahead<P: Preset>(
+pub fn initialize_proposer_lookahead<P: Preset>(
     config: &Config,
-    state: &ElectraBeaconState<P>,
+    state: &impl BeaconState<P>,
 ) -> Result<ProposerLookahead<P>> {
     let current_epoch = accessors::get_current_epoch(state);
     let mut lookahead = vec![];
