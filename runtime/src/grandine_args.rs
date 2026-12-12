@@ -21,7 +21,8 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use binary_utils::TelemetryConfig;
 use bls::PublicKeyBytes;
 use builder_api::{
-    BuilderApiFormat, BuilderConfig, consts::BUILDER_PROPOSAL_DELAY_TOLERANCE,
+    BuilderApiFormat, BuilderConfig,
+    consts::{BUILDER_PROPOSAL_DELAY_TOLERANCE, DEFAULT_BUILDER_BID_TIMEOUT_MS},
     gloas::containers::BuilderUrl,
 };
 use bytesize::ByteSize;
@@ -309,6 +310,15 @@ pub struct BeaconNodeOptions {
     )]
     builder_header_timeout: u64,
 
+    /// Timeout in milliseconds for fetching execution payload bids from builders. Only effective from Gloas onward
+    #[clap(
+        help_heading = "Block production",
+        long,
+        default_value_t = DEFAULT_BUILDER_BID_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    builder_bid_timeout: u64,
+
     /// Max allowed consecutive missing blocks (missing payloads post-Gloas) to trigger circuit breaker condition and switch to local execution engine for payload construction
     #[clap(help_heading = "Block production", long, default_value_t = DEFAULT_BUILDER_MAX_SKIPPED_SLOTS)]
     builder_max_skipped_slots: u64,
@@ -509,6 +519,7 @@ impl BeaconNodeOptions {
             builder_url: _,
             builder_disable_checks: _,
             builder_header_timeout: _,
+            builder_bid_timeout,
             builder_max_skipped_slots: _,
             builder_max_skipped_slots_per_epoch: _,
             store_directory: _,
@@ -731,6 +742,7 @@ impl BeaconNodeOptions {
             backfill_custody_groups: !no_custody_groups_backfill,
             custody_mode,
             builder_config,
+            builder_bid_timeout: Duration::from_millis(builder_bid_timeout),
         })
     }
 }
@@ -3031,6 +3043,30 @@ mod tests {
     fn zero_builder_header_timeout_is_rejected() {
         try_config_from_args(["--builder-header-timeout", "0"])
             .expect_err("--builder-header-timeout must be greater than 0");
+    }
+
+    #[test]
+    fn default_builder_bid_timeout() {
+        let config = config_from_args([]);
+        assert_eq!(
+            beacon_node(&config).builder_bid_timeout,
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn custom_builder_bid_timeout_without_builder_url() {
+        let config = config_from_args(["--builder-bid-timeout", "750"]);
+        assert_eq!(
+            beacon_node(&config).builder_bid_timeout,
+            Duration::from_millis(750)
+        );
+    }
+
+    #[test]
+    fn zero_builder_bid_timeout_is_rejected() {
+        try_config_from_args(["--builder-bid-timeout", "0"])
+            .expect_err("--builder-bid-timeout must be greater than 0");
     }
 
     #[test]

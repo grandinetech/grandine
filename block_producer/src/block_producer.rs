@@ -12,7 +12,7 @@ use bls::{
 use builder_api::{
     BuilderApi, PayloadBuilderApi,
     combined::SignedBuilderBid,
-    consts::{BUILDER_BID_REQUEST_TIMEOUT, MaxBuilderEntries},
+    consts::MaxBuilderEntries,
     gloas::containers::{BuilderEntry, BuilderUrl},
 };
 use cached::{Cached as _, SizedCache};
@@ -3226,6 +3226,7 @@ async fn request_builder_api_bids<P: Preset>(
     };
 
     let payload_builder_api = &payload_builder_api;
+    let bid_timeout = payload_builder_api.bid_timeout();
     let slot = state.slot();
     let mut requested = HashSet::new();
 
@@ -3266,16 +3267,14 @@ async fn request_builder_api_bids<P: Preset>(
             (entry, response)
         })
         .collect::<FuturesUnordered<_>>()
-        .take_until(tokio::time::sleep(BUILDER_BID_REQUEST_TIMEOUT))
+        .take_until(tokio::time::sleep(bid_timeout))
         .collect::<Vec<_>>()
         .await;
 
     let unanswered = requested.len().saturating_sub(responses.len());
 
     if unanswered > 0 {
-        warn_with_peers!(
-            "{unanswered} builders did not answer within {BUILDER_BID_REQUEST_TIMEOUT:?}",
-        );
+        warn_with_peers!("{unanswered} builders did not answer within {bid_timeout:?}");
     }
 
     responses

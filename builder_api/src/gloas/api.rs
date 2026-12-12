@@ -28,7 +28,7 @@ use types::{
 use crate::{
     BuilderApiFormat,
     api::{BuilderApiError, handle_error, validate_phase},
-    consts::{BUILDER_BID_REQUEST_TIMEOUT, DATE_MS_HEADER},
+    consts::{DATE_MS_HEADER, DEFAULT_BUILDER_BID_TIMEOUT_MS},
     gloas::containers::{
         BuilderPreferences, BuilderPreferencesRequest, BuilderUrl, SignedBuilderRequestAuth,
     },
@@ -64,6 +64,7 @@ pub struct Api {
     chain_config: Arc<ChainConfig>,
     client: Client,
     builder_api_format: BuilderApiFormat,
+    bid_timeout: Duration,
     metrics: Option<Arc<Metrics>>,
     json_only_builders: Mutex<HashSet<String>>,
 }
@@ -80,9 +81,21 @@ impl Api {
             chain_config,
             client,
             builder_api_format,
+            bid_timeout: Duration::from_millis(DEFAULT_BUILDER_BID_TIMEOUT_MS),
             metrics,
             json_only_builders: Mutex::default(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_bid_timeout(mut self, bid_timeout: Duration) -> Self {
+        self.bid_timeout = bid_timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn bid_timeout(&self) -> Duration {
+        self.bid_timeout
     }
 
     pub async fn get_execution_payload_bid<P: Preset>(
@@ -118,13 +131,10 @@ impl Api {
                 let request = self
                     .client
                     .post(url.clone().into_url())
-                    .timeout(BUILDER_BID_REQUEST_TIMEOUT)
+                    .timeout(self.bid_timeout)
                     .header(ETH_CONSENSUS_VERSION, phase.as_ref())
                     .header(DATE_MS_HEADER, timestamp.as_millis().to_string())
-                    .header(
-                        TIMEOUT_MS_HEADER,
-                        BUILDER_BID_REQUEST_TIMEOUT.as_millis().to_string(),
-                    );
+                    .header(TIMEOUT_MS_HEADER, self.bid_timeout.as_millis().to_string());
 
                 let request = match format {
                     BuilderApiFormat::Json => request.header(ACCEPT, APPLICATION_JSON.as_ref()),
@@ -595,6 +605,23 @@ mod tests {
         // support only json format, so the second request is sent with json body directly.
         ssz_mock.assert_calls(1);
         json_mock.assert_calls(2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_execution_payload_bid_sends_configured_timeout() -> Result<()> {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(Method::POST)
+                .path(bid_path())
+                .header(TIMEOUT_MS_HEADER, "750");
+            then.status(204);
+        });
+
+        let api = api(BuilderApiFormat::Json).with_bid_timeout(Duration::from_millis(750));
+        get_bid(&api, &server).await?;
+        mock.assert_calls(1);
 
         Ok(())
     }
