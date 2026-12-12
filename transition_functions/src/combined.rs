@@ -36,6 +36,7 @@ use crate::{
     phase0::{
         self, EpochReport as Phase0EpochReport, StatisticsForReport, StatisticsForTransition,
     },
+    pq,
     unphased::{self, Error, ProcessSlots, StateRootPolicy},
 };
 
@@ -342,10 +343,20 @@ pub fn custom_state_transition<P: Preset>(
             verifier,
             slot_report,
         ),
+        (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => pq::state_transition(
+            config,
+            pubkey_cache,
+            state,
+            block,
+            process_slots,
+            state_root_policy,
+            verifier,
+            slot_report,
+        ),
         (state, block) => {
             // This match arm will silently match any new phases.
             // Cause a compilation error if a new phase is added.
-            const_assert_eq!(Phase::CARDINALITY, 9);
+            const_assert_eq!(Phase::CARDINALITY, 10);
 
             bail!(PhaseError {
                 block_phase: block.phase(),
@@ -454,7 +465,7 @@ fn custom_blinded_state_transition<P: Preset, V: Verifier>(
         (state, _) => {
             // This match arm will silently match any new phases.
             // Cause a compilation error if a new phase is added.
-            const_assert_eq!(Phase::CARDINALITY, 9);
+            const_assert_eq!(Phase::CARDINALITY, 10);
 
             bail!(PhaseError {
                 block_phase: signed_block.phase(),
@@ -532,10 +543,13 @@ pub fn verify_signatures<P: Preset>(
         (BeaconState::Heze(state), SignedBeaconBlock::Heze(block)) => {
             heze::verify_signatures(config, pubkey_cache, state, block, verifier)
         }
+        (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => {
+            pq::verify_signatures(config, pubkey_cache, state, block, verifier)
+        }
         _ => {
             // This match arm will silently match any new phases.
             // Cause a compilation error if a new phase is added.
-            const_assert_eq!(Phase::CARDINALITY, 9);
+            const_assert_eq!(Phase::CARDINALITY, 10);
 
             bail!(PhaseError {
                 block_phase: block.phase(),
@@ -761,9 +775,26 @@ pub fn process_slots<P: Preset>(
                 }
             }
             BeaconState::Heze(heze_state) => {
+                let pq_fork_slot = config.fork_slot::<P>(Phase::Pq);
+
+                let last_slot_in_phase = Toption::Some(slot)
+                    .min(pq_fork_slot)
+                    .expect("result of min should always be Some because slot is always Some");
+
+                if heze_state.slot < last_slot_in_phase {
+                    heze::process_slots(config, pubkey_cache, heze_state, last_slot_in_phase)?;
+
+                    made_progress = true;
+                }
+
+                if Toption::Some(last_slot_in_phase) == pq_fork_slot {
+                    bail!(Error::<P>::PqForkTransitionUnsupported);
+                }
+            }
+            BeaconState::Pq(pq_state) => {
                 // When adding a new phase, please make sure that last processed slot here
                 // is not farther ahead than the last slot in the phase
-                heze::process_slots(config, pubkey_cache, heze_state, slot)?;
+                pq::process_slots(config, pubkey_cache, pq_state, slot)?;
 
                 made_progress = true;
             }
@@ -816,6 +847,10 @@ pub fn process_justification_and_finalization(state: &mut BeaconState<impl Prese
             let statistics = altair::statistics(state)?;
             altair::process_justification_and_finalization(state, statistics)?;
         }
+        BeaconState::Pq(state) => {
+            let statistics = altair::statistics(state)?;
+            altair::process_justification_and_finalization(state, statistics)?;
+        }
     }
 
     Ok(())
@@ -836,6 +871,7 @@ pub fn process_epoch(
         BeaconState::Fulu(state) => fulu::process_epoch(config, pubkey_cache, state),
         BeaconState::Gloas(state) => gloas::process_epoch(config, pubkey_cache, state),
         BeaconState::Heze(state) => heze::process_epoch(config, pubkey_cache, state),
+        BeaconState::Pq(state) => pq::process_epoch(config, pubkey_cache, state),
     }
 }
 
@@ -858,6 +894,7 @@ pub fn epoch_report(
         BeaconState::Fulu(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
         BeaconState::Gloas(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
         BeaconState::Heze(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
+        BeaconState::Pq(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
     };
 
     post_process_slots_for_epoch_report(config, pubkey_cache, state)?;
@@ -966,7 +1003,14 @@ fn post_process_slots_for_epoch_report<P: Preset>(
                     *state = fork::upgrade_to_heze(config, gloas_state.as_ref().clone()).into();
                 }
             }
-            BeaconState::Heze(_) => {}
+            BeaconState::Heze(_) => {
+                let pq_fork_slot = config.fork_slot::<P>(Phase::Pq);
+
+                if Toption::Some(post_slot) == pq_fork_slot {
+                    bail!(Error::<P>::PqForkTransitionUnsupported);
+                }
+            }
+            BeaconState::Pq(_) => {}
         }
     }
 
@@ -1047,10 +1091,13 @@ fn process_block<P: Preset>(
         (BeaconState::Heze(state), BeaconBlock::Heze(block)) => {
             heze::process_block(config, pubkey_cache, state, block, verifier, slot_report)
         }
+        (BeaconState::Pq(state), BeaconBlock::Pq(block)) => {
+            pq::process_block(config, pubkey_cache, state, block, verifier, slot_report)
+        }
         (state, _) => {
             // This match arm will silently match any new phases.
             // Cause a compilation error if a new phase is added.
-            const_assert_eq!(Phase::CARDINALITY, 9);
+            const_assert_eq!(Phase::CARDINALITY, 10);
 
             bail!(PhaseError {
                 block_phase: block.phase(),
@@ -1097,10 +1144,13 @@ pub fn process_block_for_gossip<P: Preset>(
         (BeaconState::Heze(state), SignedBeaconBlock::Heze(block)) => {
             heze::process_block_for_gossip(config, pubkey_cache, state, block)
         }
+        (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => {
+            pq::process_block_for_gossip(config, pubkey_cache, state, block)
+        }
         (state, _) => {
             // This match arm will silently match any new phases.
             // Cause a compilation error if a new phase is added.
-            const_assert_eq!(Phase::CARDINALITY, 9);
+            const_assert_eq!(Phase::CARDINALITY, 10);
 
             bail!(PhaseError {
                 block_phase: block.phase(),
@@ -1213,7 +1263,7 @@ fn process_blinded_block<P: Preset>(
         (state, _) => {
             // This match arm will silently match any new phases.
             // Cause a compilation error if a new phase is added.
-            const_assert_eq!(Phase::CARDINALITY, 9);
+            const_assert_eq!(Phase::CARDINALITY, 10);
 
             bail!(PhaseError {
                 block_phase: block.phase(),
@@ -1226,10 +1276,10 @@ fn process_blinded_block<P: Preset>(
     }
 }
 
-pub fn process_deposit_data(
+pub fn process_deposit_data<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
-    state: &mut BeaconState<impl Preset>,
+    state: &mut BeaconState<P>,
     deposit_data: DepositData,
 ) -> Result<Option<ValidatorIndex>> {
     match state {
@@ -1266,6 +1316,8 @@ pub fn process_deposit_data(
         BeaconState::Heze(state) => {
             electra::process_deposit_data(config, pubkey_cache, state, deposit_data)
         }
+        // PQ deposits carry no BLS signature and arrive as execution requests.
+        BeaconState::Pq(_) => bail!(Error::<P>::PqDepositDataUnsupported),
     }
 }
 
@@ -1284,6 +1336,7 @@ pub fn statistics<P: Preset>(state: &BeaconState<P>) -> Result<Statistics> {
         BeaconState::Fulu(state) => altair::statistics(state)?.into(),
         BeaconState::Gloas(state) => altair::statistics(state)?.into(),
         BeaconState::Heze(state) => altair::statistics(state)?.into(),
+        BeaconState::Pq(state) => altair::statistics(state)?.into(),
     };
 
     Ok(statistics)

@@ -64,6 +64,7 @@ use types::{
         },
         primitives::Slot,
     },
+    pq::containers::SignedBeaconBlock as PqSignedBeaconBlock,
     preset::{Preset, ProposerLookaheadLength},
 };
 
@@ -214,6 +215,7 @@ impl<P: Preset> From<WithBlobsAndMev<BeaconBlock<P>, P>> for APIBlock<BeaconBloc
             }),
             BeaconBlock::Gloas(block) => Self::Other(block.into()),
             BeaconBlock::Heze(block) => Self::Other(block.into()),
+            BeaconBlock::Pq(block) => Self::Other(block.into()),
         }
     }
 }
@@ -266,6 +268,9 @@ impl<P: Preset> From<WithBlobsAndMev<ValidatorBlindedBlock<P>, P>>
                     Self::Other(ValidatorBlindedBlock::BeaconBlock(block.into()))
                 }
                 BeaconBlock::Heze(block) => {
+                    Self::Other(ValidatorBlindedBlock::BeaconBlock(block.into()))
+                }
+                BeaconBlock::Pq(block) => {
                     Self::Other(ValidatorBlindedBlock::BeaconBlock(block.into()))
                 }
             },
@@ -321,6 +326,8 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedAggregateAndProofListFromPha
                 >::deserialize(deserializer)?
                 .map(Into::into)
                 .map(Arc::new),
+                // TODO(PQ): Accept PQ aggregates.
+                Phase::Pq => return Err(D::Error::custom("PQ aggregates are not supported yet")),
             };
 
         Ok(result)
@@ -392,6 +399,8 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SingleApiAttestationListPhaseDeser
                 )?
                 .map(Into::into)
             }
+            // TODO(PQ): Accept PQ single attestations.
+            Phase::Pq => return Err(D::Error::custom("PQ attestations are not supported yet")),
         };
 
         Ok(result)
@@ -419,6 +428,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedExecutionPayloadBidPhaseDese
     where
         D: serde::Deserializer<'de>,
     {
+        // TODO(PQ): PQ bids carry XMSS signatures.
         if self.phase >= Phase::Gloas {
             SignedExecutionPayloadBid::deserialize(deserializer).map(Arc::new)
         } else {
@@ -486,7 +496,7 @@ pub enum SingleApiAttestation<P: Preset> {
 impl<P: Preset> SszSize for SingleApiAttestation<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
         Phase0Attestation::<P>::SIZE,
         SingleAttestation::SIZE,
     ]);
@@ -500,6 +510,12 @@ impl<P: Preset> SszRead<Phase> for SingleApiAttestation<P> {
             }
             Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                 Self::Electra(SszReadDefault::from_ssz_default(bytes)?)
+            }
+            // TODO(PQ): Accept PQ single attestations.
+            Phase::Pq => {
+                return Err(ReadError::Custom {
+                    message: "PQ attestations are not supported yet",
+                });
             }
         };
 
@@ -563,6 +579,12 @@ impl<'de, P: Preset> DeserializeSeed<'de> for PayloadAttestationMessageListPhase
                 ContiguousList::<PayloadAttestationMessage, P::PtcSize>::deserialize(deserializer)?
                     .map(Arc::new)
             }
+            // TODO(PQ): Accept PQ payload attestation messages.
+            Phase::Pq => {
+                return Err(D::Error::custom(
+                    "PQ payload attestations are not supported yet",
+                ));
+            }
         };
 
         Ok(result)
@@ -585,7 +607,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedBlindedBeaconPhaseDeserializ
             Phase::Deneb => DenebSignedBlindedBeaconBlock::deserialize(deserializer)?.into(),
             Phase::Electra => ElectraSignedBlindedBeaconBlock::deserialize(deserializer)?.into(),
             Phase::Fulu => FuluSignedBlindedBeaconBlock::deserialize(deserializer)?.into(),
-            Phase::Gloas | Phase::Heze => {
+            Phase::Gloas | Phase::Heze | Phase::Pq => {
                 return Err(D::Error::custom(
                     "there is no blinded block in Gloas or later",
                 ));
@@ -626,6 +648,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedAPIBlockPhaseDeserializer<P>
             Phase::Fulu => SignedFuluBlockWithBlobs::deserialize(deserializer)?.into(),
             Phase::Gloas => GloasSignedBeaconBlock::deserialize(deserializer)?.into(),
             Phase::Heze => HezeSignedBeaconBlock::deserialize(deserializer)?.into(),
+            Phase::Pq => PqSignedBeaconBlock::deserialize(deserializer)?.into(),
         };
 
         Ok(Box::new(result))
@@ -647,6 +670,7 @@ pub enum SignedAPIBlock<P: Preset> {
     Fulu(SignedFuluBlockWithBlobs<P>),
     Gloas(GloasSignedBeaconBlock<P>),
     Heze(HezeSignedBeaconBlock<P>),
+    Pq(PqSignedBeaconBlock<P>),
 }
 
 impl<P: Preset> SignedAPIBlock<P> {
@@ -661,6 +685,7 @@ impl<P: Preset> SignedAPIBlock<P> {
             Self::Fulu(block) => block.signed_block.message.slot,
             Self::Gloas(block) => block.message.slot,
             Self::Heze(block) => block.message.slot,
+            Self::Pq(block) => block.message.slot,
         }
     }
 
@@ -711,6 +736,7 @@ impl<P: Preset> SignedAPIBlock<P> {
             }
             Self::Gloas(block) => (block.into(), None, None),
             Self::Heze(block) => (block.into(), None, None),
+            Self::Pq(block) => (block.into(), None, None),
         }
     }
 }
@@ -728,6 +754,7 @@ impl<P: Preset> SszSize for SignedAPIBlock<P> {
         SignedFuluBlockWithBlobs::<P>::SIZE,
         GloasSignedBeaconBlock::<P>::SIZE,
         HezeSignedBeaconBlock::<P>::SIZE,
+        PqSignedBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -743,6 +770,7 @@ impl<P: Preset> SszRead<Phase> for SignedAPIBlock<P> {
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(api_block)

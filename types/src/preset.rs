@@ -14,15 +14,15 @@ use nonzero_ext::nonzero;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use ssz::{
-    BitVectorBits, ByteVectorBytes, ContiguousVectorElements, FitsInU64,
+    BitVectorBits, ByteVectorBytes, ContiguousVector, ContiguousVectorElements, FitsInU64,
     IncompletePersistentVectorElements, MerkleBits, MerkleElements, PersistentVectorElements,
     UnhashedBundleSize,
 };
 use strum::{Display, EnumString};
 use typenum::{
     B1, IsGreaterOrEqual, NonZero, Prod, Quot, Sub1, Sum, True, U1, U2, U4, U8, U16, U17, U32, U64,
-    U128, U256, U512, U1024, U2048, U4096, U8192, U65536, U262144, U1048576, U16777216, U134217728,
-    U1073741824, U1099511627776, Unsigned,
+    U128, U256, U512, U1024, U2048, U4096, U8192, U16384, U65536, U262144, U1048576, U16777216,
+    U134217728, U1073741824, U1099511627776, Unsigned,
 };
 
 use crate::{
@@ -47,13 +47,22 @@ use crate::{
         PayloadAttestation,
     },
     gloas::primitives::Transaction as GloasTransaction,
-    heze::containers::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
+    heze::containers::{
+        BuilderPqRegistrationRequest as HezeBuilderPqRegistrationRequest,
+        ValidatorPqRegistrationRequest as HezeValidatorPqRegistrationRequest,
+    },
     phase0::{
         consts::TargetAggregatorsPerCommittee,
         containers::{
             Attestation, AttesterSlashing, Deposit, ProposerSlashing, SignedVoluntaryExit,
         },
         primitives::{Gwei, H256, ValidatorIndex},
+    },
+    pq::consts::ATTESTING_SET_EPOCHS,
+    pq::containers::{
+        Attestation as PqAttestation, AttesterSlashing as PqAttesterSlashing,
+        BuilderPqRegistrationRequest, BuilderPreregistrationRequest,
+        ValidatorPqRegistrationRequest, ValidatorPreregistrationRequest, VoluntaryExitRequest,
     },
 };
 
@@ -126,6 +135,9 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
                 Output: IncompletePersistentVectorElements<
                     Ptc<Self>,
                     UnhashedBundleSize<Ptc<Self>>,
+                > + IncompletePersistentVectorElements<
+                    ContiguousVector<ValidatorIndex, Self::PtcSizePq>,
+                    UnhashedBundleSize<ContiguousVector<ValidatorIndex, Self::PtcSizePq>>,
                 > + Debug
                             + Send
                             + Sync,
@@ -278,12 +290,44 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
     type GloasDepositRequestsBound: MerkleElements<DepositRequest> + Eq + Debug + Send + Sync;
 
     // Heze
-    type MaxValidatorPqRegistrationRequestsPerPayload: MerkleElements<ValidatorPqRegistrationRequest>
+    type MaxValidatorPqRegistrationRequestsPerPayload: MerkleElements<HezeValidatorPqRegistrationRequest>
+        + MerkleElements<ValidatorPqRegistrationRequest>
         + Eq
         + Debug
         + Send
         + Sync;
-    type MaxBuilderPqRegistrationRequestsPerPayload: MerkleElements<BuilderPqRegistrationRequest>
+    type MaxBuilderPqRegistrationRequestsPerPayload: MerkleElements<HezeBuilderPqRegistrationRequest>
+        + MerkleElements<BuilderPqRegistrationRequest>
+        + Eq
+        + Debug
+        + Send
+        + Sync;
+
+    // PQ
+    type PtcSizePq: ContiguousVectorElements<ValidatorIndex>
+        + MerkleElements<ValidatorIndex>
+        + BitVectorBits
+        + MerkleBits
+        + NonZero
+        + Eq
+        + Ord
+        + Debug
+        + Send
+        + Sync;
+    type AttestingSetLimit: MerkleElements<ValidatorIndex> + Eq + Debug + Send + Sync;
+    type MaxAttestationsPq: MerkleElements<PqAttestation<Self>> + Eq + Debug + Send + Sync;
+    type MaxAttesterSlashingsPq: MerkleElements<PqAttesterSlashing<Self>> + Eq + Debug + Send + Sync;
+    type MaxValidatorPreregistrationRequestsPerPayload: MerkleElements<ValidatorPreregistrationRequest>
+        + Eq
+        + Debug
+        + Send
+        + Sync;
+    type MaxBuilderPreregistrationRequestsPerPayload: MerkleElements<BuilderPreregistrationRequest>
+        + Eq
+        + Debug
+        + Send
+        + Sync;
+    type MaxVoluntaryExitRequestsPerPayload: MerkleElements<VoluntaryExitRequest>
         + Eq
         + Debug
         + Send
@@ -358,6 +402,13 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
 
     // Gloas
     const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 1 << 14;
+
+    // PQ
+    const MAX_EFFECTIVE_BALANCE_PQ: Gwei = 8_192_000_000_000;
+    const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 10;
+    const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
+    const PREREGISTRATIONS_LIMIT: u64 = 1 << 19;
+    const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 13;
 
     /// Returns the default configuration associated with a preset.
     ///
@@ -440,6 +491,15 @@ impl Preset for Mainnet {
     // Heze
     type MaxValidatorPqRegistrationRequestsPerPayload = U1024;
     type MaxBuilderPqRegistrationRequestsPerPayload = U1024;
+
+    // PQ
+    type PtcSizePq = U32;
+    type AttestingSetLimit = U16384;
+    type MaxAttestationsPq = U16;
+    type MaxAttesterSlashingsPq = U64;
+    type MaxValidatorPreregistrationRequestsPerPayload = U64;
+    type MaxBuilderPreregistrationRequestsPerPayload = U4;
+    type MaxVoluntaryExitRequestsPerPayload = U16;
 
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
@@ -529,6 +589,13 @@ impl Preset for Minimal {
         // Heze
         type MaxValidatorPqRegistrationRequestsPerPayload;
         type MaxBuilderPqRegistrationRequestsPerPayload;
+
+        // PQ
+        type AttestingSetLimit;
+        type MaxAttestationsPq;
+        type MaxValidatorPreregistrationRequestsPerPayload;
+        type MaxBuilderPreregistrationRequestsPerPayload;
+        type MaxVoluntaryExitRequestsPerPayload;
     }
 
     // Phase 0
@@ -551,6 +618,10 @@ impl Preset for Minimal {
 
     // Gloas
     type PtcSize = U16;
+
+    // PQ
+    type PtcSizePq = U8;
+    type MaxAttesterSlashingsPq = U32;
 
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
@@ -579,6 +650,12 @@ impl Preset for Minimal {
 
     // Gloas
     const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 16;
+
+    // PQ
+    const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
+    const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 1 << 6;
+    const PREREGISTRATIONS_LIMIT: u64 = 1 << 6;
+    const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 3;
 }
 
 /// [Medalla preset](https://github.com/eth-clients/eth2-networks/blob/674f7a1d01d9c18345456eab76e3871b3df2126b/shared/medalla/config.yaml).
@@ -653,6 +730,15 @@ impl Preset for Medalla {
         // Heze
         type MaxValidatorPqRegistrationRequestsPerPayload;
         type MaxBuilderPqRegistrationRequestsPerPayload;
+
+        // PQ
+        type PtcSizePq;
+        type AttestingSetLimit;
+        type MaxAttestationsPq;
+        type MaxAttesterSlashingsPq;
+        type MaxValidatorPreregistrationRequestsPerPayload;
+        type MaxBuilderPreregistrationRequestsPerPayload;
+        type MaxVoluntaryExitRequestsPerPayload;
 
         // Derived type-level variables
         type MaxAttestersPerSlot;
@@ -787,6 +873,15 @@ impl PresetName {
             Self::Mainnet => HezePreset::new::<Mainnet>(),
             Self::Minimal => HezePreset::new::<Minimal>(),
             Self::Medalla => HezePreset::new::<Medalla>(),
+        }
+    }
+
+    #[must_use]
+    pub fn pq_preset(self) -> PqPreset {
+        match self {
+            Self::Mainnet => PqPreset::new::<Mainnet>(),
+            Self::Minimal => PqPreset::new::<Minimal>(),
+            Self::Medalla => PqPreset::new::<Medalla>(),
         }
     }
 
@@ -1223,6 +1318,61 @@ impl HezePreset {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct PqPreset {
+    #[serde(with = "serde_utils::string_or_native")]
+    ptc_size_pq: NonZeroU64,
+    #[serde(with = "serde_utils::string_or_native")]
+    attesting_set_epochs: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    attesting_set_limit: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_effective_balance_pq: Gwei,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_attestations_pq: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_attestation_signatures_per_block: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_attester_slashing_signatures_per_block: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_attester_slashings_pq: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_voluntary_exit_requests_per_payload: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_validator_preregistration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_builder_preregistration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    preregistrations_limit: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    preregistration_expiry_epochs: u64,
+}
+
+impl PqPreset {
+    #[must_use]
+    pub fn new<P: Preset>() -> Self {
+        Self {
+            ptc_size_pq: P::PtcSizePq::non_zero(),
+            attesting_set_epochs: ATTESTING_SET_EPOCHS,
+            attesting_set_limit: P::AttestingSetLimit::U64,
+            max_effective_balance_pq: P::MAX_EFFECTIVE_BALANCE_PQ,
+            max_attestations_pq: P::MaxAttestationsPq::U64,
+            max_attestation_signatures_per_block: P::MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
+            max_attester_slashing_signatures_per_block:
+                P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+            max_attester_slashings_pq: P::MaxAttesterSlashingsPq::U64,
+            max_voluntary_exit_requests_per_payload: P::MaxVoluntaryExitRequestsPerPayload::U64,
+            max_validator_preregistration_requests_per_payload:
+                P::MaxValidatorPreregistrationRequestsPerPayload::U64,
+            max_builder_preregistration_requests_per_payload:
+                P::MaxBuilderPreregistrationRequestsPerPayload::U64,
+            preregistrations_limit: P::PREREGISTRATIONS_LIMIT,
+            preregistration_expiry_epochs: P::PREREGISTRATION_EXPIRY_EPOCHS,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::ops::Deref;
@@ -1280,6 +1430,7 @@ mod tests {
                 &preset_name.fulu_preset(),
                 &preset_name.gloas_preset(),
                 &preset_name.heze_preset(),
+                &preset_name.pq_preset(),
             ];
         }
     }

@@ -70,6 +70,7 @@ members = [
     'validator',
     'validator_key_cache',
     'validator_statistics',
+    'xmss',
 ]
 
 # Feature resolver version 3 is the default starting with Rust 2024, but that does not apply in
@@ -367,6 +368,8 @@ itertools = '0.14'
 jwt-simple = { version = '0.15', default-features = false, features = ['pure-rust'] }
 keccak-hasher = '0.15'
 kzg = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
+# leanVM `bindings-v0.23.0`. Its leanXMSS is the one py-lean-pq 0.23.0b3 wraps, which the PQ spec pins.
+lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = '549c90a78fec7eb4a74efc0d5b986fc7f69eac06' }
 libmdbx = { git = 'https://github.com/paradigmxyz/reth.git', package = 'reth-libmdbx', rev = 'd6324d63e27ef6b7c49cdc9b1977c1b808234c7b' }
 libp2p = { git = 'https://github.com/libp2p/rust-libp2p.git', default-features = false, features = ['metrics', 'dns', 'identify', 'macros', 'noise', 'plaintext', 'secp256k1', 'serde', 'tcp', 'tokio', 'yamux', 'quic', 'upnp', 'gossipsub'] }
 libp2p-identity = { version = '0.3', features = ['peerid'] }
@@ -448,7 +451,7 @@ test-generator = '0.3'
 thiserror = '2'
 tikv-jemalloc-ctl = { version = '0.6', features = ['stats'] }
 tikv-jemallocator = { version = '0.6', features = ['stats', 'background_threads_runtime_support'] }
-tiny-keccak = { version = '2', features = ['keccak'] }
+tiny-keccak = { version = '2', features = ['keccak', 'shake'] }
 tokio = { version = '1', features = ['fs', 'macros', 'rt-multi-thread', 'signal', 'sync', 'time'] }
 tokio-io-timeout = '1'
 tokio-stream = { version = '0.1', features = ['sync'] }
@@ -546,6 +549,7 @@ types = { path = 'types' }
 validator = { path = 'validator' }
 validator_key_cache = { path = 'validator_key_cache' }
 validator_statistics = { path = 'validator_statistics' }
+xmss = { path = 'xmss' }
 
 # Banned crates
 #
@@ -576,6 +580,13 @@ owning_ref = '<0.0.0'
 # - `hex`
 # - `hex_fmt`
 serde-hex = '<0.0.0'
+
+# leanXMSS is unusably slow unoptimized: key generation takes minutes instead of about a second.
+[profile.dev.package.lean_xmss]
+opt-level = 3
+
+[profile.dev.package.keccak256]
+opt-level = 3
 
 [profile.release]
 debug = 'full'

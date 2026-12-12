@@ -437,7 +437,7 @@ impl Eth1Api {
                 .result
             }
             // Heze keeps the Gloas Engine API methods.
-            Phase::Gloas | Phase::Heze => {
+            Phase::Gloas | Phase::Heze | Phase::Pq => {
                 self.execute(
                     ENGINE_FORKCHOICE_UPDATED_V4,
                     params,
@@ -450,7 +450,7 @@ impl Eth1Api {
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 9);
+                const_assert_eq!(Phase::CARDINALITY, 10);
 
                 bail!(Error::PhasePreBellatrix)
             }
@@ -462,11 +462,11 @@ impl Eth1Api {
             Phase::Deneb => payload_id.map(PayloadId::Deneb),
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
-            Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
+            Phase::Gloas | Phase::Heze | Phase::Pq => payload_id.map(PayloadId::Gloas),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 9);
+                const_assert_eq!(Phase::CARDINALITY, 10);
 
                 bail!(Error::PhasePreBellatrix)
             }

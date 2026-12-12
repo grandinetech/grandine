@@ -3837,11 +3837,13 @@ dependencies = [
  "test-case",
  "test-generator",
  "thiserror 2.0.21",
+ "tiny-keccak",
  "tracing",
  "try_from_iterator",
  "typenum",
  "types",
  "unwrap_none",
+ "xmss",
 ]
 
 [[package]]
@@ -4940,6 +4942,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=549c90a78fec7eb4a74efc0d5b986fc7f69eac06#549c90a78fec7eb4a74efc0d5b986fc7f69eac06"
+
+[[package]]
 name = "keymanager"
 version = "0.1.0"
 dependencies = [
@@ -5033,6 +5040,14 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=549c90a78fec7eb4a74efc0d5b986fc7f69eac06#549c90a78fec7eb4a74efc0d5b986fc7f69eac06"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "libbz2-rs-sys"
@@ -9802,6 +9817,7 @@ dependencies = [
  "typenum",
  "url",
  "variant_count",
+ "xmss",
  "zstd",
 ]
 
@@ -10679,6 +10695,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
+]
+
+[[package]]
+name = "xmss"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "lean_xmss",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ssz",
+ "thiserror 2.0.21",
+ "typenum",
+ "zeroize",
 ]
 
 [[package]]

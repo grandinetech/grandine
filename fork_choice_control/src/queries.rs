@@ -523,8 +523,8 @@ where
                         .clone(),
                     StateRow::State(state) => state
                         .post_gloas()
+                        .and_then(PostGloasBeaconState::ptc_window)
                         .context(Error::FieldMissing)?
-                        .ptc_window()
                         .get(index)?
                         .clone(),
                 };

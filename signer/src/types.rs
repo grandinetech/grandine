@@ -235,6 +235,11 @@ impl<'block, P: Preset> From<&'block CombinedBeaconBlock<P>> for SigningMessage<
                 let block_header = block.to_header();
                 Self::BeaconBlock(SigningBlock::Heze { block_header })
             }
+            // TODO(PQ): PQ blocks are signed with XMSS, not through this BLS signer.
+            CombinedBeaconBlock::Pq(block) => {
+                let block_header = block.to_header();
+                Self::BeaconBlock(SigningBlock::Gloas { block_header })
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use arithmetic::{NonZeroExt as _, U64Ext as _, UsizeExt as _};
 use helper_functions::{
     accessors::{
@@ -191,7 +191,11 @@ pub fn process_pending_deposits<P: Preset>(
 pub fn process_ptc_window<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
 ) -> Result<(PackedIndices, PackedIndices)> {
-    let mut ptc_window = state.ptc_window().into_iter().collect::<Vec<_>>();
+    let mut ptc_window = state
+        .ptc_window()
+        .ok_or_else(|| anyhow!("process_ptc_window with PQ beacon state"))?
+        .into_iter()
+        .collect::<Vec<_>>();
     let last_epoch_start = ptc_window.len().try_sub(P::SlotsPerEpoch::USIZE)?;
 
     ptc_window.copy_within(P::SlotsPerEpoch::USIZE.., 0);
@@ -203,7 +207,10 @@ pub fn process_ptc_window<P: Preset>(
     let refs = ptcs.iter().collect::<Vec<_>>();
     ptc_window[last_epoch_start..].copy_from_slice(&refs);
 
-    *state.ptc_window_mut() = PtcWindow::<P>::try_from_iter(ptc_window.into_iter().cloned())?;
+    *state
+        .ptc_window_mut()
+        .ok_or_else(|| anyhow!("process_ptc_window with PQ beacon state"))? =
+        PtcWindow::<P>::try_from_iter(ptc_window.into_iter().cloned())?;
 
     Ok((ordered, shuffled))
 }
