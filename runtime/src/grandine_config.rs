@@ -113,6 +113,7 @@ pub struct BeaconNodeConfig {
     pub backfill_custody_groups: bool,
     pub custody_mode: CustodyMode,
     pub builder_config: Option<BuilderConfig>,
+    pub builder_bid_timeout: Duration,
 }
 
 /// What only a running validator client needs; `bn` has none.

@@ -215,6 +215,7 @@ async fn build_local_node<P: Preset>(
                 blacklisted_blocks,
                 backfill_custody_groups,
                 builder_config,
+                builder_bid_timeout,
                 ..
             },
         pubkey_cache,
@@ -267,15 +268,18 @@ async fn build_local_node<P: Preset>(
         .redirect(Policy::none())
         .build()?;
 
-    let payload_builder_api = Arc::new(PayloadBuilderApi::new(
-        chain_config.clone_arc(),
-        payload_builder_client,
-        builder_config
-            .as_ref()
-            .map(|builder_config| builder_config.builder_api_format)
-            .unwrap_or_default(),
-        metrics.clone(),
-    ));
+    let payload_builder_api = Arc::new(
+        PayloadBuilderApi::new(
+            chain_config.clone_arc(),
+            payload_builder_client,
+            builder_config
+                .as_ref()
+                .map(|builder_config| builder_config.builder_api_format)
+                .unwrap_or_default(),
+            metrics.clone(),
+        )
+        .with_bid_timeout(builder_bid_timeout),
+    );
 
     let builder_api = builder_config.map(|builder_config| {
         Arc::new(BuilderApi::new(
