@@ -29,7 +29,7 @@ use typenum::Unsigned as _;
 use types::{
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedAggregateAndProof,
-        SignedBeaconBlock,
+        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::containers::{BlobIdentifier, BlobSidecar},
@@ -37,7 +37,6 @@ use types::{
     gloas::{
         containers::{
             CombinedPayloadAttestation, PayloadAttestationMessage, PayloadEnvelopeIdentifier,
-            SignedExecutionPayloadEnvelope,
         },
         primitives::{BlobKzgCommitments, PayloadStatus as ExecutionPayloadStatus},
     },
@@ -940,7 +939,7 @@ impl<P: Preset> Context<P> {
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
     ) {
-        let expected_block_root = envelope.message.beacon_block_root;
+        let expected_block_root = envelope.block_root();
 
         assert!(matches!(
             self.on_execution_payload(envelope, bls_setting),
@@ -997,7 +996,7 @@ impl<P: Preset> Context<P> {
 
         self.controller().wait_for_tasks();
 
-        let expected_block_root = envelope.message.beacon_block_root;
+        let expected_block_root = envelope.block_root();
 
         assert!(matches!(
             self.next_p2p_message(),
@@ -1096,7 +1095,7 @@ impl<P: Preset> Context<P> {
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
     ) {
-        let expected_block_root = envelope.message.beacon_block_root;
+        let expected_block_root = envelope.block_root();
         let next_message = self.on_execution_payload(envelope, bls_setting);
 
         match next_message {
@@ -1661,6 +1660,7 @@ impl<P: Preset> Context<P> {
         let actual = decode_ptc_votes::<P>(
             store.payload_vote(block_root),
             store.payload_timeliness_vote(block_root),
+            store.ptc_size(block_root),
         );
         assert_eq!(actual, expected_votes);
     }
@@ -1674,6 +1674,7 @@ impl<P: Preset> Context<P> {
         let actual = decode_ptc_votes::<P>(
             store.payload_vote(block_root),
             store.payload_data_availability_vote(block_root),
+            store.ptc_size(block_root),
         );
         assert_eq!(actual, expected_votes);
     }
@@ -2172,8 +2173,9 @@ fn assert_execution_payload_rejected<P: Preset>(
 fn decode_ptc_votes<P: Preset>(
     payload_vote: Option<&BitVector<P::PtcSize>>,
     typed_vote: Option<&BitVector<P::PtcSize>>,
+    ptc_size: u64,
 ) -> Vec<Option<bool>> {
-    let len = P::PtcSize::USIZE;
+    let len = usize::try_from(ptc_size).expect("PTC size should fit in usize");
 
     (0..len)
         .map(|index| {

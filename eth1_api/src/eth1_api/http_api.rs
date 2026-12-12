@@ -556,14 +556,22 @@ impl Eth1Api {
             PayloadId::Gloas(payload_id) => {
                 let params = vec![serde_json::to_value(payload_id)?];
 
-                self.execute::<EngineGetPayloadV6Response<P>>(
-                    ENGINE_GET_PAYLOAD_V6,
-                    params,
-                    Some(ENGINE_GET_PAYLOAD_TIMEOUT),
-                    None,
-                )
-                .await
-                .map(|with_client_info| with_client_info.map(Into::into))
+                let WithClientVersions {
+                    client_versions,
+                    result,
+                } = self
+                    .execute::<EngineGetPayloadV6Response<P>>(
+                        ENGINE_GET_PAYLOAD_V6,
+                        params,
+                        Some(ENGINE_GET_PAYLOAD_TIMEOUT),
+                        None,
+                    )
+                    .await?;
+
+                Ok(WithClientVersions {
+                    client_versions,
+                    result: result.try_into()?,
+                })
             }
         }
     }

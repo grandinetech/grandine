@@ -7,7 +7,7 @@ use helper_functions::{
     misc::{compute_epoch_at_slot, get_max_effective_balance},
     mutators::{balance, increase_balance},
     pq::{
-        compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey,
+        builder_exit_pubkey, compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey,
         vrf_root_from_signature_field,
     },
     predicates::{is_active_validator, is_builder_withdrawal_credential},
@@ -35,7 +35,7 @@ use types::{
             ValidatorPreregistration, ValidatorPreregistrationRequest, VoluntaryExitRequest,
         },
         primitives::VrfRoot,
-        validator_list::{padded_pubkey, truncated_pubkey},
+        validator_list::padded_pubkey,
     },
     preset::Preset,
     traits::{PostGloasBeaconState as _, SszValidatorList as _},
@@ -228,8 +228,7 @@ pub(super) fn process_builder_exit_request<P: Preset>(
     state: &mut BeaconState<P>,
     exit_request: BuilderExitRequest,
 ) -> Result<()> {
-    // > `XMSSPubkey(request.pubkey[12:])`, padded as builders are in memory
-    let pubkey = padded_pubkey(truncated_pubkey(&exit_request.pubkey));
+    let pubkey = builder_exit_pubkey(&exit_request.pubkey);
 
     gloas::process_builder_exit_request(
         config,

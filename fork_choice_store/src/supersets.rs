@@ -127,11 +127,12 @@ impl<P: Preset> MultiPhaseAggregateAndProofSets<P> {
                 &attestation.data,
                 &attestation.aggregation_bits,
             ),
-            Attestation::Single(_) => {
+            Attestation::Single(_) | Attestation::PqSingle(_) => {
                 unreachable!(
                     "single attestations should not be validated with methods meant for aggregate and proofs only"
                 )
             }
+            Attestation::Pq(_) => unreachable!("PQ has no aggregate and proofs"),
         }
     }
 
@@ -154,11 +155,12 @@ impl<P: Preset> MultiPhaseAggregateAndProofSets<P> {
                 &attestation.data,
                 &attestation.aggregation_bits,
             ),
-            Attestation::Single(_) => {
+            Attestation::Single(_) | Attestation::PqSingle(_) => {
                 unreachable!(
                     "single attestations should not be validated with methods meant for aggregate and proofs only"
                 )
             }
+            Attestation::Pq(_) => unreachable!("PQ has no aggregate and proofs"),
         }
     }
 

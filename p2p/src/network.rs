@@ -56,7 +56,7 @@ use types::{
     capella::containers::SignedBlsToExecutionChange,
     combined::{
         Attestation, AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof,
-        SignedBeaconBlock,
+        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::containers::BlobIdentifier,
@@ -65,7 +65,8 @@ use types::{
         primitives::ColumnIndex,
     },
     gloas::containers::{
-        PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+        PayloadAttestationMessage, SignedExecutionPayloadBid,
+        SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
         SignedProposerPreferences,
     },
     nonstandard::{CustodyMode, Phase, RelativeEpoch, StorageMode, WithStatus},
@@ -867,6 +868,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
             envelope.builder_index(),
         );
 
+        // TODO(pq): gossip PQ envelopes.
+        let Some(envelope) = gloas_envelope(envelope) else {
+            warn_with_peers!("PQ execution payload envelopes cannot be gossiped yet");
+            return;
+        };
+
         self.publish(PubsubMessage::ExecutionPayload(envelope));
     }
 
@@ -885,6 +892,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
         );
 
         match Arc::unwrap_or_clone(attestation) {
+            // TODO(pq): gossip PQ attestations.
+            Attestation::Pq(_) | Attestation::PqSingle(_) => {
+                warn_with_peers!("PQ attestations cannot be gossiped yet");
+            }
             Attestation::Phase0(phase0_attestation) => {
                 self.publish(PubsubMessage::Attestation(
                     subnet_id,
@@ -1700,6 +1711,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
                         envelope.slot(),
                     );
 
+                    // TODO(pq): serve PQ envelopes.
+                    let Some(envelope) = gloas_envelope(envelope) else {
+                        continue;
+                    };
+
                     ServiceInboundMessage::SendResponse(
                         peer_id,
                         inbound_request_id,
@@ -1802,6 +1818,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
                         block_root: {:?})",
                         envelope.block_root(),
                     );
+
+                    // TODO(pq): serve PQ envelopes.
+                    let Some(envelope) = gloas_envelope(envelope) else {
+                        continue;
+                    };
 
                     ServiceInboundMessage::SendResponse(
                         peer_id,
@@ -2449,7 +2470,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
 
                 P2pToSync::RequestedExecutionPayloadEnvelope(
-                    envelope,
+                    Arc::new(Arc::unwrap_or_clone(envelope).into()),
                     peer_id,
                     app_request_id,
                     RPCRequestType::Range,
@@ -2473,7 +2494,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
 
                 P2pToSync::RequestedExecutionPayloadEnvelope(
-                    envelope,
+                    Arc::new(Arc::unwrap_or_clone(envelope).into()),
                     peer_id,
                     app_request_id,
                     RPCRequestType::Root,
@@ -2732,8 +2753,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 let gossip_id = GossipId { source, message_id };
 
-                self.controller
-                    .on_gossip_execution_payload(execution_payload_envelope, gossip_id);
+                self.controller.on_gossip_execution_payload(
+                    Arc::new(Arc::unwrap_or_clone(execution_payload_envelope).into()),
+                    gossip_id,
+                );
             }
             PubsubMessage::ExecutionPayloadBid(payload_bid) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -3444,6 +3467,16 @@ fn run_network_service<P: Preset>(
             }
         }
     });
+}
+
+// TODO(pq): remove once the network carries PQ envelopes.
+fn gloas_envelope<P: Preset>(
+    envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+) -> Option<Arc<GloasSignedExecutionPayloadEnvelope<P>>> {
+    match Arc::unwrap_or_clone(envelope) {
+        SignedExecutionPayloadEnvelope::Gloas(envelope) => Some(Arc::new(envelope)),
+        SignedExecutionPayloadEnvelope::Pq(_) => None,
+    }
 }
 
 #[cfg(test)]

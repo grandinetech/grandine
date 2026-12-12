@@ -29,9 +29,12 @@ use types::{
             ATTESTING_SET_EPOCHS, DOMAIN_ORBIT, LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN,
             VRF_LEAF_DOMAIN,
         },
-        containers::{Attestation, AttestingSet, BeaconBlockBody, IndexedAttestation},
+        containers::{
+            Attestation, AttesterSlashing, AttestingSet, BeaconBlockBody, IndexedAttestation,
+            SingleAttestation,
+        },
         primitives::{AttestingSetIndices, VrfProof, VrfRoot, XmssSignatures},
-        validator_list::{truncated_pubkey, unpadded_pubkey},
+        validator_list::{padded_pubkey, truncated_pubkey, unpadded_pubkey},
     },
     preset::Preset,
     traits::{BeaconState, PostGloasBeaconState, SszValidatorList as _},
@@ -161,6 +164,14 @@ pub fn validator_pubkey<P: Preset>(
     Ok(truncated_pubkey(state.validators().pubkey(index)?))
 }
 
+/// The builder key a PQ builder exit request refers to.
+///
+/// > `XMSSPubkey(request.pubkey[12:])`, padded as builders are in memory
+#[must_use]
+pub fn builder_exit_pubkey(request_pubkey: &PublicKeyBytes) -> PublicKeyBytes {
+    padded_pubkey(truncated_pubkey(request_pubkey))
+}
+
 /// The XMSS public key of the builder at `index`. PQ states keep keys padded to 48 bytes.
 pub fn builder_pubkey<P: Preset>(
     state: &(impl PostGloasBeaconState<P> + ?Sized),
@@ -277,6 +288,71 @@ pub fn validate_indexed_attestation<P: Preset>(
     Ok(())
 }
 
+/// [`is_valid_indexed_attestation`] of `get_indexed_attestation(state, attestation)` without
+/// copying its signatures. Returns the sorted attesting indices.
+///
+/// Signatures are only checked if `verify_signatures` is set.
+///
+/// [`is_valid_indexed_attestation`]: https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-is_valid_indexed_attestation
+pub fn validate_attestation<P: Preset>(
+    config: &Config,
+    state: &impl BeaconState<P>,
+    attestation: &Attestation<P>,
+    verify_signatures: bool,
+) -> Result<Vec<ValidatorIndex>> {
+    let mut indices = get_attesting_indices(state, attestation)?;
+
+    indices.sort_unstable();
+
+    if verify_signatures {
+        validate_indexed_attestation(
+            config,
+            state,
+            &indices,
+            attestation.data,
+            &attestation.signature,
+        )?;
+    } else {
+        validate_indexed_attestation_structure::<P>(&indices, &attestation.signature)?;
+    }
+
+    Ok(indices)
+}
+
+/// The indices in both attestations of a PQ attester slashing, in order.
+pub fn slashable_indices<P: Preset>(
+    attester_slashing: &AttesterSlashing<P>,
+) -> impl Iterator<Item = ValidatorIndex> + '_ {
+    attester_slashing
+        .attestation_1
+        .attesting_indices
+        .iter()
+        .merge_join_by(&attester_slashing.attestation_2.attesting_indices, Ord::cmp)
+        .filter_map(itertools::EitherOrBoth::both)
+        .map(|(index, _)| *index)
+}
+
+/// The signature check of a single PQ attestation.
+pub fn verify_single_attestation<P: Preset>(
+    config: &Config,
+    state: &(impl BeaconState<P> + ?Sized),
+    attestation: &SingleAttestation,
+) -> Result<()> {
+    let domain = accessors::get_domain(
+        config,
+        state,
+        DOMAIN_BEACON_ATTESTER,
+        Some(attestation.data.target.epoch),
+    );
+
+    verify_signature(
+        &validator_pubkey(state, attestation.attester_index)?,
+        &compute_signing_root(&attestation.data, domain),
+        &attestation.signature,
+        SignatureKind::Attestation,
+    )
+}
+
 /// [`get_attesting_set`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attesting_set)
 pub fn get_attesting_set<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
@@ -325,6 +401,14 @@ pub fn attesting_set_indices<P: Preset>(
 pub fn get_total_core_balance<P: Preset>(state: &(impl BeaconState<P> + ?Sized)) -> Result<Gwei> {
     let attesting_set = get_attesting_set(state, accessors::get_current_epoch(state))?;
     total_balance(state, IntoIterator::into_iter(&attesting_set.core).copied())
+}
+
+/// [`get_fork_choice_indices`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/fork-choice.md#new-get_fork_choice_indices)
+pub fn get_fork_choice_indices<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+) -> Result<HashSet<ValidatorIndex>> {
+    let core = &get_attesting_set(state, accessors::get_current_epoch(state))?.core;
+    Ok(core.into_iter().copied().collect())
 }
 
 // `get_total_balance` for indices that are known to be unique.

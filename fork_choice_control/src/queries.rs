@@ -36,16 +36,15 @@ use types::{
     RandaoMixes,
     altair::containers::SyncCommittee,
     combined::{
-        BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, UnblindError,
+        BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+        SignedExecutionPayloadEnvelope, UnblindError,
     },
     deneb::containers::{BlobIdentifier, BlobSidecar},
     electra::containers::{PendingConsolidation, PendingDeposit, PendingPartialWithdrawal},
     fulu::{containers::DataColumnIdentifier, primitives::ColumnIndex},
     gloas::{
         consts::PAYLOAD_STATUS_FULL,
-        containers::{
-            SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-        },
+        containers::{SignedExecutionPayloadBid, SignedProposerPreferences},
         primitives::PayloadStatus as ExecutionPayloadStatus,
     },
     nonstandard::{
@@ -1347,6 +1346,12 @@ where
         let slot = misc::compute_start_slot_at_epoch::<P>(epoch);
 
         if !self.store_snapshot().is_slot_finalized(slot) {
+            return Ok(None);
+        }
+
+        // PQ committees are drawn from attesting sets and proposers from candidates.
+        // Neither is the set of active validators.
+        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Pq {
             return Ok(None);
         }
 
@@ -2910,7 +2915,7 @@ where
                 }
             };
 
-            let execution_block_hash = envelope.message.payload_header.block_hash;
+            let execution_block_hash = envelope.message().block_hash();
 
             pending_payloads.push((output.len(), envelope, execution_block_hash));
             output.push(Err(BlockError::PayloadBodyNotFound {

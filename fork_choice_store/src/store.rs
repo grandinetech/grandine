@@ -28,7 +28,7 @@ use hash_hasher::HashedMap;
 use helper_functions::{
     accessors, electra,
     error::SignatureKind,
-    gloas, misc, phase0, predicates,
+    gloas, misc, phase0, pq, predicates,
     signing::SignForSingleFork as _,
     slot_report::NullSlotReport,
     verifier::{NullVerifier, SingleVerifier, Verifier, VerifierOption},
@@ -52,8 +52,9 @@ use typenum::Unsigned as _;
 use types::{
     bellatrix::primitives::Gas,
     combined::{
-        Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, ExecutionPayloadParams,
-        SignedAggregateAndProof, SignedBeaconBlock,
+        Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, EnvelopeExecutionRequests,
+        EnvelopeSignature, SignedAggregateAndProof, SignedBeaconBlock,
+        SignedExecutionPayloadEnvelope,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -73,8 +74,7 @@ use types::{
         },
         containers::{
             Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayloadBid,
-            ExecutionRequests, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-            SignedProposerPreferences,
+            SignedExecutionPayloadBid, SignedProposerPreferences,
         },
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
@@ -569,7 +569,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             == state.latest_execution_payload_bid().block_hash)
             .then(|| self.cached_execution_payload_envelope_by_root(parent_block_root))
             .flatten()
-            .map(|envelope| &envelope.message.execution_requests);
+            .map(|envelope| envelope.message().execution_requests());
 
         self.builder_bids_for_parent(slot, parent_block_hash, parent_block_root)
             .map(|builder_bids| builder_bids.best.as_ref())
@@ -1296,7 +1296,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         if proposer_root.is_zero()
             || (self.payload_timeliness(block_root, true)
-                && self.payload_data_availability(block_root, true))
+                && self.payload_data_availability(block_root, true)
+                && self.has_payload_vote_margins(block_root))
         {
             return true;
         }
@@ -1373,6 +1374,54 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.payload_data_availability_vote.get(&block_root)
     }
 
+    // `PTC_SIZE_PQ` for PQ blocks, `PTC_SIZE` otherwise.
+    #[must_use]
+    pub fn ptc_size(&self, block_root: H256) -> u64 {
+        if self
+            .chain_link(block_root)
+            .is_some_and(|chain_link| chain_link.block.phase() >= Phase::Pq)
+        {
+            P::PtcSizePq::U64
+        } else {
+            P::PtcSize::U64
+        }
+    }
+
+    // > Blocks no longer carry PTC votes, so a PTC member can equivocate to
+    // > overrule a proposer that built on the empty payload. The PTC view therefore
+    // > overrules the proposer only with a margin, see `has_payload_vote_margin`.
+    //
+    // Always true before PQ.
+    fn has_payload_vote_margins(&self, block_root: H256) -> bool {
+        if self
+            .chain_link(block_root)
+            .is_none_or(|chain_link| chain_link.block.phase() < Phase::Pq)
+        {
+            return true;
+        }
+
+        let voted = self.ptc_vote_count(block_root);
+
+        // > score > len(votes) * PROPOSER_SCORE_BOOST // 100
+        let margin = P::PtcSizePq::U64.saturating_mul(self.chain_config.proposer_score_boost) / 100;
+
+        [
+            &self.payload_timeliness_vote,
+            &self.payload_data_availability_vote,
+        ]
+        .into_iter()
+        .all(|votes| {
+            let yes: u64 = votes
+                .get(&block_root)
+                .map(BitVector::count_ones)
+                .unwrap_or_default()
+                .try_into()
+                .expect("PTC vote count should fit into u64");
+
+            yes > voted.saturating_sub(yes).saturating_add(margin)
+        })
+    }
+
     // Number of PTC members that have actually cast a payload attestation for `block_root`.
     fn ptc_vote_count(&self, block_root: H256) -> u64 {
         self.payload_vote
@@ -1410,7 +1459,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             self.ptc_vote_count(block_root).saturating_sub(present)
         };
 
-        vote_count > P::PtcSize::U64 / PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR
+        vote_count > self.ptc_size(block_root) / PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR
     }
 
     // > Return whether the blob data for the beacon block with root ``root`` is
@@ -1440,7 +1489,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             self.ptc_vote_count(block_root).saturating_sub(present)
         };
 
-        vote_count > P::PtcSize::U64 / DATA_AVAILABILITY_THRESHOLD_DENOMINATOR
+        vote_count > self.ptc_size(block_root) / DATA_AVAILABILITY_THRESHOLD_DENOMINATOR
     }
 
     #[must_use]
@@ -1873,23 +1922,34 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             //
             // Unlike vote weights, this counts equivocators slashed or inactive in the justified state.
             // `Store.justified_active_balances` would count them as 0.
-            let justified_validators = self.justified_state().validators();
+            let justified_state = self.justified_state();
 
-            for committee in accessors::beacon_committees(&head_state, head.slot())? {
-                head_weight = head_weight.saturating_add(
-                    committee
-                        .into_iter()
-                        .filter(|validator_index| {
-                            self.equivocating_indices.contains(validator_index)
-                        })
-                        .map(|validator_index| {
-                            justified_validators
-                                .effective_balance(validator_index)
-                                .unwrap_or_default()
-                        })
-                        .sum::<Gwei>(),
-                );
-            }
+            let equivocators = accessors::beacon_committees(&head_state, head.slot())?
+                .flatten()
+                .filter(|validator_index| self.equivocating_indices.contains(validator_index))
+                .collect_vec();
+
+            // > voters = get_fork_choice_indices(justified_state)
+            let voters = (!equivocators.is_empty() && justified_state.is_post_pq())
+                .then(|| pq::get_fork_choice_indices(justified_state))
+                .transpose()?;
+
+            head_weight = head_weight.saturating_add(
+                equivocators
+                    .into_iter()
+                    .filter(|validator_index| {
+                        voters
+                            .as_ref()
+                            .is_none_or(|voters| voters.contains(validator_index))
+                    })
+                    .map(|validator_index| {
+                        justified_state
+                            .validators()
+                            .effective_balance(validator_index)
+                            .unwrap_or_default()
+                    })
+                    .sum::<Gwei>(),
+            );
         }
 
         Ok(head_weight < reorg_threshold)
@@ -2994,7 +3054,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             let parent_payload_exits_builder = self
                 .cached_execution_payload_envelope_by_root(bid.parent_block_root)
                 .is_some_and(|envelope| {
-                    is_builder_exiting(builder, &envelope.message.execution_requests)
+                    is_builder_exiting(builder, envelope.message().execution_requests())
                 });
 
             if parent_payload_exits_builder {
@@ -3564,6 +3624,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             ..
         } = attestation.data();
 
+        // > Attestations with a target before the upgrade are not considered
+        if self.phase() >= Phase::Pq && target.epoch < self.chain_config.pq_fork_epoch {
+            return Ok(PartialAttestationAction::Ignore);
+        }
+
         // > If the given attestation is not from a beacon block message,
         // > we have to check the target epoch scope.
         //
@@ -3828,6 +3893,36 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                 Ok(indexed_attestation.attesting_indices.into())
             }
+            Attestation::Pq(attestation) => Ok(pq::validate_attestation(
+                &self.chain_config,
+                target_state,
+                attestation,
+                validate_indexed,
+            )?
+            .try_into()?),
+            Attestation::PqSingle(attestation) => {
+                let committee = accessors::beacon_committee(
+                    target_state,
+                    attestation.data.slot,
+                    attestation.committee_index,
+                )?;
+
+                ensure!(
+                    committee.into_iter().contains(&attestation.attester_index),
+                    AttestationConversionError::AttesterNotInCommittee {
+                        attester_index: attestation.attester_index,
+                        committee_index: attestation.committee_index,
+                        attestation_data: attestation.data,
+                        committee: committee.into_iter().collect(),
+                    },
+                );
+
+                if validate_indexed {
+                    pq::verify_single_attestation(&self.chain_config, target_state, attestation)?;
+                }
+
+                Ok([attestation.attester_index].try_into()?)
+            }
         }
     }
 
@@ -3890,6 +3985,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                         NullVerifier,
                     )
                 }
+            }
+            AttesterSlashing::Pq(attester_slashing) => {
+                transition_functions::pq::validate_attester_slashing(
+                    &self.chain_config,
+                    self.justified_state(),
+                    attester_slashing,
+                    origin.verify_signatures(),
+                )
             }
         }
     }
@@ -4603,11 +4706,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 .map(misc::kzg_commitment_to_versioned_hash)
                 .collect();
 
-            let params = Some(ExecutionPayloadParams::Gloas {
-                versioned_hashes,
-                parent_beacon_block_root,
-                execution_requests: envelope.message().execution_requests().clone(),
-            });
+            let params = Some(
+                envelope
+                    .message()
+                    .execution_requests()
+                    .payload_params(versioned_hashes, parent_beacon_block_root),
+            );
 
             // TODO(Gloas): review envelope validation for HTTP API
             execution_engine.notify_new_payload(
@@ -4640,8 +4744,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 let identical = self
                     .cached_execution_payload_envelope_by_root(beacon_block_root)
                     .is_some_and(|accepted| {
-                        accepted.signature == envelope.signature()
-                            && accepted.message.hash_tree_root()
+                        accepted.signature() == envelope.signature()
+                            && accepted.message().hash_tree_root()
                                 == envelope.message().hash_tree_root()
                     });
 
@@ -4942,13 +5046,31 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 post_gloas_state.builders().get(builder_index)?.pubkey
             };
 
+            let signing_root = envelope.message().signing_root(&self.chain_config, state);
+
             // [REJECT] The builder signature envelope.signature is valid
-            SingleVerifier.verify_singular(
-                envelope.message().signing_root(&self.chain_config, state),
-                envelope.signature(),
-                self.pubkey_cache.get_or_insert(pubkey)?,
-                SignatureKind::ExecutionPayloadEnvelope,
-            )?;
+            match envelope.signature() {
+                EnvelopeSignature::Bls(signature) => SingleVerifier.verify_singular(
+                    signing_root,
+                    signature,
+                    self.pubkey_cache.get_or_insert(pubkey)?,
+                    SignatureKind::ExecutionPayloadEnvelope,
+                )?,
+                EnvelopeSignature::Xmss(signature) => {
+                    let public_key = if builder_index == BUILDER_INDEX_SELF_BUILD {
+                        pq::validator_pubkey(state, block.message().proposer_index())?
+                    } else {
+                        pq::builder_pubkey(post_gloas_state, builder_index)?
+                    };
+
+                    pq::verify_signature(
+                        &public_key,
+                        &pq::signing_root_message(signing_root),
+                        signature,
+                        SignatureKind::ExecutionPayloadEnvelope,
+                    )?;
+                }
+            }
         }
 
         if origin.verify_block_hash()
@@ -5164,9 +5286,32 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                 vec![validator_index]
             }
+            CombinedPayloadAttestation::PqMessage(payload_attestation) => {
+                let validator_index = payload_attestation.validator_index;
+
+                if validate_signature {
+                    pq::verify_signature(
+                        &pq::validator_pubkey(state, validator_index)?,
+                        &pq::signing_root_message(data.signing_root(&self.chain_config, state)),
+                        &payload_attestation.signature,
+                        SignatureKind::PayloadAttestation,
+                    )?;
+                }
+
+                vec![validator_index]
+            }
         };
 
-        let ptc_members = accessors::get_ptc(&self.chain_config, state, data.slot)?;
+        let pq_ptc;
+        let ptc;
+
+        let ptc_members: &[ValidatorIndex] = if state.is_post_pq() {
+            pq_ptc = pq::get_ptc(&self.chain_config, state, data.slot)?;
+            &pq_ptc
+        } else {
+            ptc = accessors::get_ptc(&self.chain_config, state, data.slot)?;
+            &ptc
+        };
 
         attesting_indices
             .into_iter()
@@ -7125,6 +7270,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     pub(crate) fn active_balances(state: &BeaconState<P>) -> Arc<[Gwei]> {
         let epoch = accessors::get_current_epoch(state);
 
+        if state.is_post_pq() {
+            return Self::core_balances(state, epoch);
+        }
+
         state
             .validators()
             .partial_validators()
@@ -7138,6 +7287,30 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 }
             })
             .collect()
+    }
+
+    // > Fork choice counts the latest messages of the core only.
+    //
+    // Anchor states are validated in `Controller::new`, and every later state holds the attesting
+    // set of its own epoch.
+    fn core_balances(state: &BeaconState<P>, epoch: Epoch) -> Arc<[Gwei]> {
+        let core = &pq::get_attesting_set(state, epoch)
+            .expect("PQ states should hold the attesting set of their current epoch")
+            .core;
+
+        let validators = state.validators();
+        let mut balances = vec![0; validators.len_usize()];
+
+        for &index in core {
+            let message = "attesting sets of validated states should only hold known validators";
+
+            if !validators.partial_validator(index).expect(message).slashed {
+                let position = usize::try_from(index).expect("validator index should fit in usize");
+                balances[position] = validators.effective_balance(index).expect(message);
+            }
+        }
+
+        balances.into()
     }
 
     fn justified_active_balance(&self, index: usize) -> Difference {
@@ -8239,13 +8412,19 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
 fn is_builder_exiting<P: Preset>(
     builder: &Builder,
-    execution_requests: &ExecutionRequests<P>,
+    execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> bool {
-    execution_requests.builder_exits.iter().any(|request| {
+    let is_pq = matches!(execution_requests, EnvelopeExecutionRequests::Pq(_));
+
+    execution_requests.builder_exits().iter().any(|request| {
         let BuilderExitRequest {
             source_address,
-            pubkey,
+            mut pubkey,
         } = *request;
+
+        if is_pq {
+            pubkey = pq::builder_exit_pubkey(&pubkey);
+        }
 
         pubkey == builder.pubkey && source_address == builder.execution_address
     })
