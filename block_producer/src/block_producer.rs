@@ -3226,7 +3226,7 @@ async fn request_builder_api_bids<P: Preset>(
     };
 
     let payload_builder_api = &payload_builder_api;
-    let bid_timeout = payload_builder_api.bid_timeout;
+    let bid_timeout = payload_builder_api.bid_timeout();
     let slot = state.slot();
     let mut requested = HashSet::new();
 
