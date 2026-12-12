@@ -138,7 +138,7 @@ use crate::{
         },
     },
     pq::{
-        beacon_state::BeaconState as PqBeaconState,
+        beacon_state::{AttestingSets, BeaconState as PqBeaconState, PtcWindowPq},
         containers::{BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody},
     },
     preset::{Preset, SlotsPerHistoricalRoot},
@@ -208,6 +208,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     fn is_post_electra(&self) -> bool;
     fn is_post_fulu(&self) -> bool;
     fn is_post_gloas(&self) -> bool;
+    fn is_post_pq(&self) -> bool;
 }
 
 #[duplicate_item(
@@ -224,7 +225,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     is_post_deneb_body
     is_post_electra_body
     is_post_fulu_body
-    is_post_gloas_body;
+    is_post_gloas_body
+    is_post_pq_body;
 
     [P: Preset, S: BeaconState<P> + Clone]
     [Arc<S>]
@@ -239,7 +241,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_deneb()]
     [self.as_ref().is_post_electra()]
     [self.as_ref().is_post_fulu()]
-    [self.as_ref().is_post_gloas()];
+    [self.as_ref().is_post_gloas()]
+    [self.as_ref().is_post_pq()];
 
     [P: Preset, S: BeaconState<P>]
     [Hc<S>]
@@ -254,7 +257,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_deneb()]
     [self.as_ref().is_post_electra()]
     [self.as_ref().is_post_fulu()]
-    [self.as_ref().is_post_gloas()];
+    [self.as_ref().is_post_gloas()]
+    [self.as_ref().is_post_pq()];
 
     [P: Preset]
     [Phase0BeaconState<P>]
@@ -266,6 +270,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [None]
     [None]
     [None]
+    [false]
     [false]
     [false]
     [false]
@@ -284,6 +289,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
+    [false]
     [false];
 
     [P: Preset]
@@ -296,6 +302,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [None]
     [None]
     [None]
+    [false]
     [false]
     [false]
     [false]
@@ -314,6 +321,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
+    [false]
     [false];
 
     [P: Preset]
@@ -327,6 +335,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [None]
     [None]
     [true]
+    [false]
     [false]
     [false]
     [false];
@@ -344,6 +353,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [false]
+    [false]
     [false];
 
     [P: Preset]
@@ -359,6 +369,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [true]
+    [false]
     [false];
 
     [P: Preset]
@@ -374,7 +385,8 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [true]
-    [true];
+    [true]
+    [false];
 
     [P: Preset]
     [PqBeaconState<P>]
@@ -386,6 +398,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [Some(self)]
     [Some(self)]
     [Some(self)]
+    [true]
     [true]
     [true]
     [true]
@@ -472,6 +485,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     ]
     [
         self.phase() >= Phase::Gloas
+    ]
+    [
+        self.phase() >= Phase::Pq
     ];
 )]
 impl<parameters> BeaconState<P> for implementor {
@@ -569,6 +585,10 @@ impl<parameters> BeaconState<P> for implementor {
 
     fn is_post_gloas(&self) -> bool {
         is_post_gloas_body
+    }
+
+    fn is_post_pq(&self) -> bool {
+        is_post_pq_body
     }
 }
 
@@ -1073,8 +1093,9 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     fn payload_expected_withdrawals(&self) -> &PayloadExpectedWithdrawals<P>;
     fn builders(&self) -> &Builders;
     fn next_withdrawal_builder_index(&self) -> BuilderIndex;
-    // TODO(pq): PQ states have a window of `PTC_SIZE_PQ` committees. Give them an accessor.
     fn ptc_window(&self) -> Option<&PtcWindow<P>>;
+    fn ptc_window_pq(&self) -> Option<&PtcWindowPq<P>>;
+    fn attesting_sets(&self) -> Option<&AttestingSets<P>>;
 
     fn latest_execution_payload_bid_mut(&mut self) -> &mut ExecutionPayloadBid<P>;
     fn execution_payload_availability_mut(&mut self) -> &mut BitVector<SlotsPerHistoricalRoot<P>>;
@@ -1094,7 +1115,9 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     get_ref(field)
     get_ref_mut(field, method)
     ptc_ref
-    ptc_ref_mut;
+    ptc_ref_mut
+    ptc_pq_ref
+    attesting_sets_ref;
 
     [P: Preset, S: PostGloasBeaconState<P>]
     [Hc<S>]
@@ -1102,7 +1125,9 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     [self.as_ref().field()]
     [self.as_mut().method()]
     [self.as_ref().ptc_window()]
-    [self.as_mut().ptc_window_mut()];
+    [self.as_mut().ptc_window_mut()]
+    [self.as_ref().ptc_window_pq()]
+    [self.as_ref().attesting_sets()];
 
     [P: Preset]
     [GloasBeaconState<P>]
@@ -1110,7 +1135,9 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     [&self.field]
     [&mut self.field]
     [Some(&self.ptc_window)]
-    [Some(&mut self.ptc_window)];
+    [Some(&mut self.ptc_window)]
+    [None]
+    [None];
 
     [P: Preset]
     [PqBeaconState<P>]
@@ -1118,7 +1145,9 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     [&self.field]
     [&mut self.field]
     [None]
-    [None];
+    [None]
+    [Some(&self.ptc_window)]
+    [Some(&self.attesting_sets)];
 )]
 impl<parameters> PostGloasBeaconState<P> for implementor {
     #[duplicate_item(
@@ -1164,6 +1193,14 @@ impl<parameters> PostGloasBeaconState<P> for implementor {
 
     fn ptc_window_mut(&mut self) -> Option<&mut PtcWindow<P>> {
         ptc_ref_mut
+    }
+
+    fn ptc_window_pq(&self) -> Option<&PtcWindowPq<P>> {
+        ptc_pq_ref
+    }
+
+    fn attesting_sets(&self) -> Option<&AttestingSets<P>> {
+        attesting_sets_ref
     }
 }
 

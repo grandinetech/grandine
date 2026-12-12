@@ -396,13 +396,17 @@ pub fn get_expected_withdrawals<P: Preset>(
             validator,
             validator_effective_balance,
             balance,
+            state.is_post_pq(),
         ) {
             withdrawals.push(Withdrawal {
                 index: withdrawal_index,
                 validator_index,
                 address,
                 amount: balance
-                    .checked_sub(get_max_effective_balance::<P>(validator))
+                    .checked_sub(get_max_effective_balance::<P>(
+                        validator,
+                        state.is_post_pq(),
+                    ))
                     .expect(
                         "is_partially_withdrawable_validator should only \
                          return true if the validator has excess balance",
@@ -911,7 +915,8 @@ pub fn add_validator_to_registry<P: Preset>(
         withdrawable_epoch: FAR_FUTURE_EPOCH,
     };
 
-    let max_effective_balance = get_max_effective_balance::<P>(&(&validator).into());
+    let max_effective_balance =
+        get_max_effective_balance::<P>(&(&validator).into(), state.is_post_pq());
 
     validator.effective_balance = amount
         .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)

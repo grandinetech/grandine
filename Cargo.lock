@@ -3789,6 +3789,7 @@ dependencies = [
  "duplicate",
  "enum-map",
  "enumset",
+ "generic-array",
  "hashing",
  "hex-literal",
  "itertools 0.14.0",
@@ -9688,6 +9689,7 @@ dependencies = [
  "pubkey_cache",
  "rayon",
  "serde",
+ "sha2 0.10.9",
  "spec_test_utils",
  "ssz",
  "static_assertions",
@@ -9700,6 +9702,7 @@ dependencies = [
  "typenum",
  "types",
  "unwrap_none",
+ "xmss",
 ]
 
 [[package]]

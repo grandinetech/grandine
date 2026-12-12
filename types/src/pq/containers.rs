@@ -146,6 +146,19 @@ pub struct BlindedExecutionPayloadEnvelope<P: Preset> {
     pub parent_beacon_block_root: H256,
 }
 
+/// Heze's `ExecutionRequests`, which the bid of a full parent from before the upgrade commits to.
+#[derive(Clone, PartialEq, Eq, Default, Debug, Ssz)]
+#[ssz(derive_read = false, derive_size = false, derive_write = false, stable(active = [1; 7]))]
+pub struct HezeExecutionRequests<P: Preset> {
+    pub deposits: DepositRequests,
+    pub withdrawals: WithdrawalRequests<P>,
+    pub consolidations: ConsolidationRequests<P>,
+    pub builder_deposits: BuilderDepositRequests<P>,
+    pub builder_exits: BuilderExitRequests<P>,
+    pub validator_pq_registrations: ValidatorPqRegistrationRequests<P>,
+    pub builder_pq_registrations: BuilderPqRegistrationRequests<P>,
+}
+
 #[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
 #[serde(bound = "", deny_unknown_fields)]
 #[ssz(stable(active = [1; 10]))]

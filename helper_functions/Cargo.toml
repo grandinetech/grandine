@@ -14,6 +14,7 @@ bls = { workspace = true }
 derive_more = { workspace = true }
 enum-map = { workspace = true }
 enumset = { workspace = true }
+generic-array = { workspace = true }
 hashing = { workspace = true }
 itertools = { workspace = true }
 nonzero_ext = { workspace = true }

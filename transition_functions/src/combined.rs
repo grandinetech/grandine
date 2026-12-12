@@ -531,7 +531,7 @@ pub fn verify_signatures<P: Preset>(
             gloas::verify_signatures(config, pubkey_cache, state, block, verifier)
         }
         (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => {
-            pq::verify_signatures(config, pubkey_cache, state, block, verifier)
+            pq::verify_signatures(config, pubkey_cache, state, block, &verifier)
         }
         _ => {
             // This match arm will silently match any new phases.
@@ -812,8 +812,8 @@ pub fn process_justification_and_finalization(state: &mut BeaconState<impl Prese
             altair::process_justification_and_finalization(state, statistics)?;
         }
         BeaconState::Pq(state) => {
-            let statistics = altair::statistics(state)?;
-            altair::process_justification_and_finalization(state, statistics)?;
+            let (statistics, _, _) = pq::statistics_and_summaries(state)?;
+            pq::process_justification_and_finalization(state, statistics)?;
         }
     }
 
@@ -856,7 +856,7 @@ pub fn epoch_report(
         BeaconState::Electra(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
         BeaconState::Fulu(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
         BeaconState::Gloas(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
-        BeaconState::Pq(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
+        BeaconState::Pq(state) => pq::epoch_report(config, state)?.into(),
     };
 
     post_process_slots_for_epoch_report(config, pubkey_cache, state)?;
@@ -1044,7 +1044,7 @@ fn process_block<P: Preset>(
             gloas::process_block(config, pubkey_cache, state, block, verifier, slot_report)
         }
         (BeaconState::Pq(state), BeaconBlock::Pq(block)) => {
-            pq::process_block(config, pubkey_cache, state, block, verifier, slot_report)
+            pq::process_block(config, pubkey_cache, state, block, &verifier, slot_report)
         }
         (state, _) => {
             // This match arm will silently match any new phases.
@@ -1281,7 +1281,7 @@ pub fn statistics<P: Preset>(state: &BeaconState<P>) -> Result<Statistics> {
         BeaconState::Electra(state) => altair::statistics(state)?.into(),
         BeaconState::Fulu(state) => altair::statistics(state)?.into(),
         BeaconState::Gloas(state) => altair::statistics(state)?.into(),
-        BeaconState::Pq(state) => altair::statistics(state)?.into(),
+        BeaconState::Pq(state) => pq::statistics_and_summaries(state)?.0.altair.into(),
     };
 
     Ok(statistics)
@@ -1320,8 +1320,15 @@ mod spec_tests {
     use arithmetic::UsizeExt as _;
     use duplicate::duplicate_item;
     use spec_test_utils::Case;
+    use ssz::Hc;
     use test_generator::test_resources;
-    use types::preset::{Mainnet, Minimal};
+    use types::{
+        pq::{
+            beacon_state::BeaconState as PqBeaconState,
+            containers::SignedBeaconBlock as PqSignedBeaconBlock,
+        },
+        preset::{Mainnet, Minimal},
+    };
 
     use super::*;
 
@@ -1344,6 +1351,7 @@ mod spec_tests {
         ["consensus-spec-tests/tests/minimal/fulu/sanity/slots/*/*"]      [fulu_minimal_slots]      [Minimal] [Fulu];
         ["consensus-spec-tests/tests/mainnet/gloas/sanity/slots/*/*"]     [gloas_mainnet_slots]     [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/sanity/slots/*/*"]     [gloas_minimal_slots]     [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/pq/sanity/slots/*/*"]        [pq_minimal_slots]        [Minimal] [Pq];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
@@ -1428,6 +1436,60 @@ mod spec_tests {
     #[test_resources(glob)]
     fn function_name(case: Case) {
         run_transition_case::<preset>(case)
+    }
+
+    // Block signatures in the PQ vectors are not real, so only VRF proofs are verified.
+    #[duplicate_item(
+        glob                                                          function_name;
+        ["consensus-spec-tests/tests/minimal/pq/finality/*/*/*"]      [pq_minimal_finality];
+        ["consensus-spec-tests/tests/minimal/pq/sanity/blocks/*/*"]   [pq_minimal_sanity];
+    )]
+    #[test_resources(glob)]
+    fn function_name(case: Case) {
+        run_pq_blocks_case::<Minimal>(case);
+    }
+
+    fn run_pq_blocks_case<P: Preset>(case: Case) {
+        let config = pq::spec_tests::config::<P>(case);
+        let pubkey_cache = PubkeyCache::default();
+        // Some cases put the fork after genesis but start from a PQ state.
+        let pre = BeaconState::from(case.ssz_default::<Hc<PqBeaconState<P>>>("pre"));
+        let blocks_count = case.meta().blocks_count;
+        let blocks = case
+            .numbered_default::<PqSignedBeaconBlock<P>>("blocks", 0..blocks_count)
+            .map(SignedBeaconBlock::Pq);
+        let post = case
+            .try_ssz_default::<Hc<PqBeaconState<P>>>("post")
+            .map(BeaconState::from);
+
+        let run = || -> Result<_> {
+            let mut state = pre.clone();
+
+            for block in blocks {
+                custom_state_transition(
+                    &config,
+                    &pubkey_cache,
+                    &mut state,
+                    &block,
+                    ProcessSlots::Always,
+                    StateRootPolicy::Verify,
+                    NullExecutionEngine,
+                    NullVerifier,
+                    NullSlotReport,
+                )?;
+            }
+
+            Ok(state)
+        };
+
+        if let Some(expected_post) = post {
+            assert_eq!(
+                run().expect("state transition should succeed"),
+                expected_post,
+            );
+        } else {
+            run().expect_err("state transition should fail");
+        }
     }
 
     fn run_slots_case<P: Preset>(config: &Config, case: Case) -> Result<()> {

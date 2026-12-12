@@ -21,6 +21,7 @@ num-integer = { workspace = true }
 prometheus_metrics = { workspace = true, optional = true }
 pubkey_cache = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 ssz = { workspace = true }
 static_assertions = { workspace = true }
 std_ext = { workspace = true }
@@ -29,6 +30,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 try_from_iterator = { workspace = true }
 typenum = { workspace = true }
+xmss = { workspace = true }
 types = { workspace = true }
 unwrap_none = { workspace = true }
 

@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use arithmetic::{U64Ext as _, UsizeExt as _};
-use ssz::ContiguousList;
+use ssz::{BitVector, ContiguousList, SszBitList};
 use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
@@ -10,7 +10,7 @@ use types::{
     nonstandard::{PartialValidator, SlashingKind},
     phase0::{
         consts::FAR_FUTURE_EPOCH,
-        primitives::{Epoch, Gwei, ValidatorIndex},
+        primitives::{Epoch, Gwei, Slot, ValidatorIndex},
     },
     preset::Preset,
     traits::{BeaconState, PostElectraAttestation, PostElectraBeaconState},
@@ -53,8 +53,9 @@ pub fn is_partially_withdrawable_validator<P: Preset>(
     validator: &PartialValidator,
     effective_balance: Gwei,
     balance: Gwei,
+    is_post_pq: bool,
 ) -> bool {
-    let max_effective_balance = get_max_effective_balance::<P>(validator);
+    let max_effective_balance = get_max_effective_balance::<P>(validator, is_post_pq);
     let has_max_effective_balance = effective_balance == max_effective_balance;
     let has_excess_balance = balance > max_effective_balance;
 
@@ -90,18 +91,31 @@ pub fn get_attesting_indices<P: Preset>(
     state: &impl BeaconState<P>,
     attestation: &impl PostElectraAttestation<P>,
 ) -> Result<Vec<ValidatorIndex>> {
-    let aggregation_bits = attestation.aggregation_bits();
+    get_attesting_indices_from_bits(
+        state,
+        attestation.data().slot,
+        attestation.committee_bits(),
+        attestation.aggregation_bits(),
+    )
+}
 
+/// [`get_attesting_indices`] for the fields of an attestation.
+pub fn get_attesting_indices_from_bits<P: Preset>(
+    state: &impl BeaconState<P>,
+    slot: Slot,
+    committee_bits: BitVector<P::MaxCommitteesPerSlot>,
+    aggregation_bits: &dyn SszBitList,
+) -> Result<Vec<ValidatorIndex>> {
     // `count_ones` is an upper bound on the number of attesters, so `output` never reallocates.
     let mut output = Vec::with_capacity(aggregation_bits.count_ones());
 
     let mut bits = aggregation_bits.iter_bits();
 
-    let committee_indices = get_committee_indices::<P>(attestation.committee_bits());
+    let committee_indices = get_committee_indices::<P>(committee_bits);
     let mut committee_offset: usize = 0;
 
     for index in committee_indices {
-        let committee = beacon_committee(state, attestation.data().slot, index)?;
+        let committee = beacon_committee(state, slot, index)?;
         let committee_start = output.len();
 
         for validator_index in committee {

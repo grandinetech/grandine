@@ -5,7 +5,8 @@ use anyhow::{Result, anyhow, bail, ensure};
 use arithmetic::{NonZeroExt as _, U64Ext as _, UsizeExt as _};
 use bit_field::BitField as _;
 use bls::{AggregatePublicKey, PublicKeyBytes, traits::AggregatePublicKey as _};
-use itertools::{EitherOrBoth, Itertools as _};
+use generic_array::ArrayLength;
+use itertools::{Either, EitherOrBoth, Itertools as _};
 use nonzero_ext::nonzero;
 use num_integer::Roots as _;
 use pubkey_cache::PubkeyCache;
@@ -53,7 +54,7 @@ use types::{
     },
 };
 
-use crate::{error::Error, misc, par_utils, predicates};
+use crate::{error::Error, misc, par_utils, pq, predicates};
 
 #[cfg(feature = "metrics")]
 use prometheus_metrics::METRICS;
@@ -218,18 +219,31 @@ pub fn get_active_validator_indices<P: Preset>(
     relative_epoch: RelativeEpoch,
 ) -> Result<impl Iterator<Item = ValidatorIndex> + '_> {
     let epoch = absolute_epoch(state, relative_epoch)?;
-    Ok(get_active_validator_indices_by_epoch(state, epoch))
+    get_active_validator_indices_by_epoch(state, epoch)
 }
 
 fn get_active_validator_indices_by_epoch<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
     epoch: Epoch,
-) -> impl Iterator<Item = ValidatorIndex> + '_ {
-    get_filtered_active_validator_indices_by_epoch(
-        state.validators().partial_validators(),
-        epoch,
-        |_| true,
-    )
+) -> Result<impl Iterator<Item = ValidatorIndex> + '_> {
+    // > [Modified in PQ:EIP8558] Return the attesting set (core and orbit) of ``epoch``
+    if state.is_post_pq() {
+        let attesting_set = pq::get_attesting_set(state, epoch)?;
+
+        let mut indices = pq::attesting_set_indices(attesting_set).collect_vec();
+
+        indices.sort_unstable();
+
+        return Ok(Either::Right(indices.into_iter()));
+    }
+
+    Ok(Either::Left(
+        get_filtered_active_validator_indices_by_epoch(
+            state.validators().partial_validators(),
+            epoch,
+            |_| true,
+        ),
+    ))
 }
 
 fn get_filtered_active_validator_indices_by_epoch<'a>(
@@ -416,7 +430,7 @@ fn get_seed<P: Preset>(
     get_seed_by_epoch(state, epoch, domain_type)
 }
 
-fn get_seed_by_epoch<P: Preset>(
+pub fn get_seed_by_epoch<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
     epoch: Epoch,
     domain_type: DomainType,
@@ -640,7 +654,15 @@ pub fn get_beacon_proposer_index_at_slot<P: Preset>(
                     .copied()
                     .map_err(Into::into);
             }
-            RelativeEpoch::Previous => {}
+            RelativeEpoch::Previous => {
+                // The attesting set is not the set of proposer candidates.
+                if state.is_post_pq() {
+                    return get_beacon_proposer_indices(config, state, epoch)?
+                        .get(usize::try_from(slot % P::SlotsPerEpoch::non_zero())?)
+                        .copied()
+                        .ok_or_else(|| anyhow!("proposer indices cover every slot of the epoch"));
+                }
+            }
         }
     }
 
@@ -706,6 +728,39 @@ pub fn get_or_init_total_active_balance<P: Preset>(
                 }
             }
 
+            let balance = if state.is_post_pq() {
+                // > [Modified in PQ:EIP8558] The attesting set of the current epoch
+                pq::get_attesting_set(state, get_current_epoch(state))
+                    .and_then(|attesting_set| pq::attesting_set_balance(state, attesting_set))
+                    .expect("PQ states hold the attesting set of the current epoch")
+            } else {
+                compute_total_active_balance::<P>(
+                    state.validators().partial_validators(),
+                    state.validators().effective_balances(),
+                    get_current_epoch(state),
+                )
+            };
+
+            balance
+                .try_into()
+                .expect("the value is at least P::EFFECTIVE_BALANCE_INCREMENT, which is nonzero")
+        })
+        .get()
+}
+
+/// [`get_total_active_stake`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_total_active_stake)
+///
+/// The stake of all active validators, including those outside the attesting set.
+/// Equal to [`total_active_balance`] before PQ.
+pub fn total_active_stake<P: Preset>(state: &impl BeaconState<P>) -> Gwei {
+    if !state.is_post_pq() {
+        return total_active_balance(state);
+    }
+
+    state
+        .cache()
+        .total_active_stake
+        .get_or_init(|| {
             compute_total_active_balance::<P>(
                 state.validators().partial_validators(),
                 state.validators().effective_balances(),
@@ -746,7 +801,7 @@ fn get_next_sync_committee_indices_pre_electra<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
 ) -> Result<ContiguousVector<ValidatorIndex, P::SyncCommitteeSize>> {
     let next_epoch = get_next_epoch(state)?;
-    let indices = get_active_validator_indices_by_epoch(state, next_epoch).collect_vec();
+    let indices = get_active_validator_indices_by_epoch(state, next_epoch)?.collect_vec();
 
     let total = indices
         .len()
@@ -800,7 +855,7 @@ fn get_next_sync_committee_indices_post_electra<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
 ) -> Result<ContiguousVector<ValidatorIndex, P::SyncCommitteeSize>> {
     let next_epoch = get_next_epoch(state)?;
-    let indices = get_active_validator_indices_by_epoch(state, next_epoch).collect_vec();
+    let indices = get_active_validator_indices_by_epoch(state, next_epoch)?.collect_vec();
 
     let total = indices
         .len()
@@ -857,7 +912,7 @@ fn get_next_sync_committee_indices_post_gloas<P: Preset>(
     let next_epoch = get_next_epoch(state)?;
     let seed = get_seed_by_epoch(state, next_epoch, DOMAIN_SYNC_COMMITTEE)?;
     let indices = PackedIndices::U64(
-        get_active_validator_indices_by_epoch(state, next_epoch)
+        get_active_validator_indices_by_epoch(state, next_epoch)?
             .collect_vec()
             .into(),
     );
@@ -922,7 +977,8 @@ pub fn compute_base_reward<P: Preset>(
 }
 
 pub fn get_base_reward_per_increment<P: Preset>(state: &impl BeaconState<P>) -> Result<Gwei> {
-    compute_base_reward_per_increment::<P>(total_active_balance(state))
+    // > [Modified in PQ:EIP8558] The base reward is computed from all active stake
+    compute_base_reward_per_increment::<P>(total_active_stake(state))
 }
 
 pub fn compute_base_reward_per_increment<P: Preset>(total_active_balance: Gwei) -> Result<Gwei> {
@@ -1241,20 +1297,22 @@ pub fn get_beacon_proposer_indices<P: Preset>(
 
 pub fn ptc_for_slot<P: Preset>(state: &impl BeaconState<P>, slot: Slot) -> Result<Ptc<P>> {
     let members = beacon_committees(state, slot)?.flatten();
-    ptc_from_committee_members(state, slot, members)
+    ptc_from_committee_members::<P, P::PtcSize>(state, slot, members)
 }
+
+type PtcOfSize<N> = ContiguousVector<ValidatorIndex, N>;
 
 // Compute PTCs for every slot of any epoch, along with the ordered and shuffled active validator
 // indices of that epoch. Used in epoch processing where the target epoch
 // (current + `MinSeedLookahead` + 1) exceeds the range covered by the shuffling cache
 // (prev/current/next only). The indices are returned so that the caller can store them in the cache
 // once the epoch is in range, rather than have them computed a second time.
-pub fn ptc_for_epoch_processing<P: Preset>(
+pub fn ptc_for_epoch_processing<P: Preset, N: ArrayLength<ValidatorIndex>>(
     state: &impl BeaconState<P>,
     epoch: Epoch,
-) -> Result<(Vec<Ptc<P>>, PackedIndices, PackedIndices)> {
+) -> Result<(Vec<PtcOfSize<N>>, PackedIndices, PackedIndices)> {
     let ordered = pack_indices(
-        get_active_validator_indices_by_epoch(state, epoch),
+        get_active_validator_indices_by_epoch(state, epoch)?,
         state.validators().len_usize(),
     );
     let attester_seed = get_seed_by_epoch(state, epoch, DOMAIN_BEACON_ATTESTER)?;
@@ -1300,11 +1358,11 @@ pub fn ptc_for_epoch_processing<P: Preset>(
     Ok((ptcs, ordered, shuffled))
 }
 
-fn ptc_from_committee_members<P: Preset>(
+fn ptc_from_committee_members<P: Preset, N: ArrayLength<ValidatorIndex>>(
     state: &impl BeaconState<P>,
     slot: Slot,
     members: impl Iterator<Item = ValidatorIndex>,
-) -> Result<Ptc<P>> {
+) -> Result<ContiguousVector<ValidatorIndex, N>> {
     let epoch = misc::compute_epoch_at_slot::<P>(slot);
     let seed = get_seed_by_epoch(state, epoch, DOMAIN_PTC_ATTESTER)?;
     let seed = hashing::hash_256_64(seed, slot);
@@ -1313,11 +1371,11 @@ fn ptc_from_committee_members<P: Preset>(
         state,
         &PackedIndices::U64(members.collect()),
         seed,
-        P::PtcSize::USIZE,
+        N::USIZE,
         false,
     )?;
 
-    Ptc::<P>::try_from_iter(selection).map_err(Into::into)
+    ContiguousVector::try_from_iter(selection).map_err(Into::into)
 }
 
 pub fn ptc_window_index<P: Preset>(config: &Config, state_epoch: Epoch, slot: Slot) -> Result<u64> {

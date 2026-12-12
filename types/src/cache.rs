@@ -28,6 +28,8 @@ pub struct Cache {
     pub active_validator_indices_ordered: EnumMap<RelativeEpoch, OnceCell<PackedIndices>>,
     pub active_validator_indices_shuffled: EnumMap<RelativeEpoch, OnceCell<PackedIndices>>,
     pub total_active_balance: EnumMap<RelativeEpoch, OnceCell<NonZeroGwei>>,
+    // Only populated for PQ states, where it differs from `total_active_balance`.
+    pub total_active_stake: OnceCell<NonZeroGwei>,
 }
 
 impl Cache {
@@ -47,6 +49,8 @@ impl Cache {
         ordered[RelativeEpoch::Current] = core::mem::take(&mut ordered[RelativeEpoch::Next]);
         shuffled[RelativeEpoch::Current] = core::mem::take(&mut shuffled[RelativeEpoch::Next]);
         balance[RelativeEpoch::Current] = core::mem::take(&mut balance[RelativeEpoch::Next]);
+
+        self.total_active_stake.take();
     }
 }
 
