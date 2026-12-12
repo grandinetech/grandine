@@ -215,6 +215,8 @@ Beacon node options (not accepted by `grandine vc`):
 - `--builder-url` (default: none): URL of the external block builder or relay multiplexer.
 - `--builder-api-url` (deprecated): old name of `--builder-url`.
 - `--builder-format` (default: `ssz`): data format for the Builder API, `ssz` or `json`.
+- `--builder-bid-timeout` (default: `500`): maximum time in milliseconds to wait for all builders
+  to return bids from Gloas onward. Must be greater than `0`. Sent to each builder in `X-Timeout-Ms`.
 - `--builder-header-timeout` (default: `1000`): timeout in milliseconds for fetching a payload
   header from the builder. Must be greater than `0`. Relevant only until Gloas.
 - `--builder-disable-checks` (default: disabled): always use the builder, without circuit breaker
