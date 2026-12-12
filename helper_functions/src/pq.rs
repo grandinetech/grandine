@@ -13,6 +13,7 @@ use ssz::{H256, Hc, ProgressiveList, SszHash, SszList as _};
 use tap::TryConv as _;
 use tiny_keccak::{Hasher as _, Shake, Xof as _};
 use try_from_iterator::TryFromIterator as _;
+use typenum::Unsigned as _;
 use types::{
     config::Config,
     electra::containers::PendingDeposit,
@@ -23,7 +24,7 @@ use types::{
         primitives::{Domain, Epoch, Gwei, Slot, ValidatorIndex},
     },
     pq::{
-        beacon_state::{BeaconState as PqBeaconState, PtcPq},
+        beacon_state::{BeaconState as PqBeaconState, PtcPq, PtcWindowPq},
         consts::{
             ATTESTING_SET_EPOCHS, DOMAIN_ORBIT, LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN,
             VRF_LEAF_DOMAIN,
@@ -33,7 +34,7 @@ use types::{
         validator_list::{truncated_pubkey, unpadded_pubkey},
     },
     preset::Preset,
-    traits::{BeaconState, PostGloasBeaconState},
+    traits::{BeaconState, PostGloasBeaconState, SszValidatorList as _},
 };
 use xmss::{Bytes36, Message, XmssPublicKey, XmssSignature};
 
@@ -613,6 +614,104 @@ pub fn initialize_attesting_sets<P: Preset>(
     }
 
     state.attesting_sets = Arc::new(Hc::from(attesting_sets));
+
+    Ok(())
+}
+
+/// The attesting sets of a PQ genesis state.
+///
+/// The spec defines no PQ genesis, so this follows `create_genesis_state` in its test helpers.
+/// Every validator active at genesis is in the core of the first two epochs, and their orbits are
+/// empty.
+///
+/// The rule does not cap the core, so genesis fails if more than `CORE_SIZE` validators are
+/// active.
+pub fn initialize_genesis_attesting_sets<P: Preset>(
+    config: &Config,
+    state: &mut PqBeaconState<P>,
+) -> Result<()> {
+    let core = (0..state.validators.len_u64())
+        .filter(|index| {
+            state
+                .validators
+                .partial_validator(*index)
+                .is_ok_and(|validator| validator.activation_epoch == GENESIS_EPOCH)
+        })
+        .collect_vec();
+
+    let active = u64::try_from(core.len())?;
+
+    ensure!(
+        active <= config.core_size,
+        Error::GenesisCoreTooLarge {
+            active,
+            core_size: config.core_size,
+        },
+    );
+
+    let core = AttestingSetIndices::<P>::try_from_iter(core)?;
+
+    let mut attesting_sets = state.attesting_sets.as_ref().as_ref().clone();
+
+    for epoch in [GENESIS_EPOCH, GENESIS_EPOCH.try_add(1)?] {
+        attesting_sets[attesting_set_position(epoch)?] = AttestingSet {
+            epoch,
+            core: core.clone(),
+            ..AttestingSet::default()
+        };
+    }
+
+    state.attesting_sets = Arc::new(Hc::from(attesting_sets));
+
+    Ok(())
+}
+
+/// [`initialize_ptc_window`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/gloas/fork.md#new-initialize_ptc_window)
+/// with the PQ `compute_ptc`.
+pub fn initialize_ptc_window<P: Preset>(state: &PqBeaconState<P>) -> Result<PtcWindowPq<P>> {
+    let current_epoch = accessors::get_current_epoch(state);
+    let mut window = vec![PtcPq::<P>::default(); P::SlotsPerEpoch::USIZE];
+
+    for epoch in current_epoch..=current_epoch.try_add(P::MinSeedLookahead::U64)? {
+        let (ptcs, _, _) = accessors::ptc_for_epoch_processing::<P, P::PtcSizePq>(state, epoch)?;
+        window.extend(ptcs);
+    }
+
+    PtcWindowPq::<P>::try_from_iter(window).map_err(Into::into)
+}
+
+/// Checks what the accessors assume of a PQ state that did not come from a state transition.
+///
+/// The state must hold the attesting sets of the previous, current and next epochs, their
+/// indices must be in range and unique, and their orbits must be sorted.
+pub fn validate_attesting_sets<P: Preset>(state: &PqBeaconState<P>) -> Result<()> {
+    let current_epoch = accessors::get_current_epoch(state);
+    let previous_epoch = accessors::get_previous_epoch(state);
+    let validator_count = state.validators.len_u64();
+
+    for epoch in [previous_epoch, current_epoch, current_epoch.try_add(1)?] {
+        let attesting_set = get_attesting_set(state, epoch)?;
+
+        ensure!(
+            attesting_set_indices(attesting_set).all(|index| index < validator_count),
+            Error::AttestingSetIndexOutOfBounds { epoch },
+        );
+
+        ensure!(
+            attesting_set
+                .orbit
+                .iter()
+                .tuple_windows()
+                .all(|(previous, next)| previous < next),
+            Error::AttestingSetOrbitUnsorted { epoch },
+        );
+
+        // Core indices are unique and none of them is in the orbit.
+        ensure!(
+            attesting_set_indices(attesting_set).all_unique(),
+            Error::AttestingSetIndicesRepeated { epoch },
+        );
+    }
 
     Ok(())
 }

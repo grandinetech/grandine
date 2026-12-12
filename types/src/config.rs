@@ -27,7 +27,7 @@ use crate::{
             H256, NetworkId, Slot, UnixSeconds, Version,
         },
     },
-    preset::{Preset, PresetName},
+    preset::{Mainnet, Preset, PresetName},
 };
 
 /// Gas limit to propose with when neither the operator nor gas limit schedule configured.
@@ -1025,6 +1025,14 @@ impl Config {
             }
         }
 
+        // > `CORE_SIZE + ORBIT_SIZE` must not exceed `ATTESTING_SET_LIMIT`.
+        // Every preset uses the mainnet limit.
+        let attesting_set_size = self.core_size.saturating_add(self.orbit_size);
+
+        if attesting_set_size > <Mainnet as Preset>::AttestingSetLimit::U64 {
+            return Err(Error::AttestingSetTooLarge);
+        }
+
         // Not an interval start, so it has no place in the ordering above.
         // It must still fall within the slot.
         if self.payload_due_bps > BASIS_POINTS {
@@ -1463,6 +1471,8 @@ pub enum Error {
     NameEmpty,
     #[error("configuration name contains illegal characters")]
     NameContainsIllegalCharacters,
+    #[error("CORE_SIZE + ORBIT_SIZE exceeds ATTESTING_SET_LIMIT")]
+    AttestingSetTooLarge,
     #[error("blob schedule is not defined")]
     BlobScheduleUndefined,
     #[error("interval due points are not in order between 0 and BASIS_POINTS")]

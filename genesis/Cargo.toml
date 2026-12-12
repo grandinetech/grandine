@@ -17,6 +17,7 @@ std_ext = { workspace = true }
 thiserror = { workspace = true }
 transition_functions = { workspace = true }
 types = { workspace = true }
+xmss = { workspace = true }
 
 [dev-dependencies]
 bls = { workspace = true }

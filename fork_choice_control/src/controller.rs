@@ -137,6 +137,12 @@ where
         sidecars_construction_started: Arc<SccHashMap<H256, Slot>>,
         thread_pool_size: Option<usize>,
     ) -> Result<(Arc<Self>, MutatorHandle<P, W>)> {
+        // Accessors assume what PQ state transitions maintain. An anchor did not come from one.
+        if let BeaconState::Pq(state) = &*anchor_state {
+            helper_functions::pq::validate_attesting_sets(state)
+                .context("PQ anchor state has invalid attesting sets")?;
+        }
+
         let finished_initial_forward_sync = anchor_block.message().slot() >= tick.slot;
 
         let mut store = Store::new(

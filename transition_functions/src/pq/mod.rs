@@ -32,6 +32,7 @@ pub use block_processing::{
 pub use epoch_processing::{
     epoch_report, process_justification_and_finalization, statistics_and_summaries,
 };
+pub use execution_requests::add_validator_to_registry;
 
 use crate::{
     gloas,
