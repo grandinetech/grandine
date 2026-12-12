@@ -87,6 +87,9 @@ pub struct Config {
     #[serde(with = "serde_utils::string_or_native")]
     pub gloas_fork_epoch: Epoch,
     pub gloas_fork_version: Version,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub pq_fork_epoch: Epoch,
+    pub pq_fork_version: Version,
 
     // Time parameters
     #[serde(with = "serde_utils::string_or_native")]
@@ -125,6 +128,14 @@ pub struct Config {
     pub payload_attestation_due_bps: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub payload_due_bps: u64,
+
+    // PQ
+    #[serde(with = "serde_utils::string_or_native")]
+    pub unregistered_validator_withdrawability_delay: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub core_size: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub orbit_size: u64,
 
     // Validator cycle
     #[serde(with = "serde_utils::string_or_native")]
@@ -173,6 +184,8 @@ pub struct Config {
 
     // Networking
     #[serde(with = "serde_utils::string_or_native")]
+    pub attestation_subnet_count_pq: NonZeroU64,
+    #[serde(with = "serde_utils::string_or_native")]
     pub attestation_subnet_extra_bits: u8,
     #[serde(with = "serde_utils::string_or_native")]
     pub epochs_per_subnet_subscription: NonZeroU64,
@@ -184,6 +197,8 @@ pub struct Config {
     pub message_domain_valid_snappy: DomainType,
     #[serde(with = "serde_utils::string_or_native")]
     pub subnets_per_node: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub subnets_per_node_pq: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub max_blobs_per_block: usize,
     #[serde(with = "serde_utils::string_or_native")]
@@ -282,6 +297,8 @@ impl Default for Config {
             fulu_fork_version: H32(hex!("06000000")),
             gloas_fork_epoch: FAR_FUTURE_EPOCH,
             gloas_fork_version: H32(hex!("07000000")),
+            pq_fork_epoch: FAR_FUTURE_EPOCH,
+            pq_fork_version: H32(hex!("ef000000")),
 
             // Time parameters
             eth1_follow_distance: 2048,
@@ -303,6 +320,11 @@ impl Default for Config {
             contribution_due_bps_gloas: 5000,
             payload_attestation_due_bps: 7500,
             payload_due_bps: 5000,
+
+            // PQ
+            unregistered_validator_withdrawability_delay: 0x4000, // 16_384
+            core_size: 6144,
+            orbit_size: 2048,
 
             // Validator cycle
             churn_limit_quotient: nonzero!(1_u64 << 16),
@@ -332,6 +354,7 @@ impl Default for Config {
             deposit_network_id: 0,
 
             // Networking
+            attestation_subnet_count_pq: NonZeroU64::MIN,
             attestation_subnet_extra_bits: 0,
             epochs_per_subnet_subscription: nonzero!(256_u64),
             max_payload_size: 10_485_760,
@@ -339,6 +362,7 @@ impl Default for Config {
             message_domain_invalid_snappy: H32::zero(),
             message_domain_valid_snappy: H32(hex!("01000000")),
             subnets_per_node: 2,
+            subnets_per_node_pq: 1,
             max_blobs_per_block: 6,
             max_blobs_per_block_electra: 9,
             max_request_blocks: 1024,
@@ -465,6 +489,7 @@ impl Config {
             electra_fork_version: H32(hex!("05000001")),
             fulu_fork_version: H32(hex!("06000001")),
             gloas_fork_version: H32(hex!("07000001")),
+            pq_fork_version: H32(hex!("ef000001")),
 
             // Time parameters
             eth1_follow_distance: 16,
@@ -1033,6 +1058,7 @@ impl Config {
             Phase::Electra => self.electra_fork_version,
             Phase::Fulu => self.fulu_fork_version,
             Phase::Gloas => self.gloas_fork_version,
+            Phase::Pq => self.pq_fork_version,
         }
     }
 
@@ -1117,6 +1143,7 @@ impl Config {
             Phase::Electra => self.electra_fork_epoch,
             Phase::Fulu => self.fulu_fork_epoch,
             Phase::Gloas => self.gloas_fork_epoch,
+            Phase::Pq => self.pq_fork_epoch,
         }
     }
 
@@ -1168,7 +1195,7 @@ impl Config {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella => {
                 self.max_request_blocks
             }
-            Phase::Deneb | Phase::Electra | Phase::Fulu | Phase::Gloas => {
+            Phase::Deneb | Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Pq => {
                 self.max_request_blocks_deneb
             }
         }
@@ -1186,7 +1213,9 @@ impl Config {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
                 self.blob_sidecar_subnet_count
             }
-            Phase::Electra | Phase::Fulu | Phase::Gloas => self.blob_sidecar_subnet_count_electra,
+            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Pq => {
+                self.blob_sidecar_subnet_count_electra
+            }
         }
     }
 
@@ -1196,7 +1225,9 @@ impl Config {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
                 self.max_blobs_per_block
             }
-            Phase::Electra | Phase::Fulu | Phase::Gloas => self.max_blobs_per_block_electra,
+            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Pq => {
+                self.max_blobs_per_block_electra
+            }
         };
 
         self.max_request_blocks(phase).saturating_mul(
@@ -1331,7 +1362,9 @@ impl Config {
                 self.max_blobs_per_block
             }
             Phase::Electra => self.max_blobs_per_block_electra,
-            Phase::Fulu | Phase::Gloas => self.get_blob_schedule_entry(epoch).max_blobs_per_block,
+            Phase::Fulu | Phase::Gloas | Phase::Pq => {
+                self.get_blob_schedule_entry(epoch).max_blobs_per_block
+            }
         };
 
         max_blobs
@@ -1400,6 +1433,7 @@ impl Config {
             self.electra_fork_epoch,
             self.fulu_fork_epoch,
             self.gloas_fork_epoch,
+            self.pq_fork_epoch,
         ];
 
         enum_iterator::all().skip(1).zip(fields)
@@ -1416,6 +1450,7 @@ impl Config {
             &mut self.electra_fork_epoch,
             &mut self.fulu_fork_epoch,
             &mut self.gloas_fork_epoch,
+            &mut self.pq_fork_epoch,
         ];
 
         enum_iterator::all().skip(1).zip(fields)

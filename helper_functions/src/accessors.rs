@@ -1356,7 +1356,12 @@ pub fn get_ptc<P: Preset>(
         error: anyhow!("get_ptc with pre-Gloas beacon state"),
     })?;
 
-    state.ptc_window().get(index).cloned().map_err(Into::into)
+    // TODO(pq): read the PQ window, whose committees have `PTC_SIZE_PQ` members.
+    let ptc_window = state.ptc_window().ok_or(Error::InvalidPhase {
+        error: anyhow!("get_ptc with PQ beacon state"),
+    })?;
+
+    ptc_window.get(index).cloned().map_err(Into::into)
 }
 
 pub fn get_indexed_payload_attestation<P: Preset>(
