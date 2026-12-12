@@ -2,7 +2,7 @@ use anyhow::Error as AnyhowError;
 use parse_display::Display;
 use ssz::H256;
 use thiserror::Error;
-use types::phase0::primitives::{CommitteeIndex, Slot, ValidatorIndex};
+use types::phase0::primitives::{CommitteeIndex, Epoch, Slot, ValidatorIndex};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -15,6 +15,15 @@ pub enum Error {
         index: ValidatorIndex,
         validator_count: u64,
     },
+    #[error("attestation has {signatures} signatures for {attesting_indices} attesting indices")]
+    AttestationSignatureCountMismatch {
+        signatures: usize,
+        attesting_indices: usize,
+    },
+    #[error("state has no attesting sets")]
+    AttestingSetsMissing,
+    #[error("state does not hold the attesting set of epoch {epoch}")]
+    AttestingSetUnavailable { epoch: Epoch },
     #[error("attesting indices are not sorted and unique")]
     AttestingIndicesNotSortedAndUnique,
     #[error(

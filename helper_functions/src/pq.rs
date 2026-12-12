@@ -1,20 +1,47 @@
 //! Helpers added or modified by PQ (`specs/_features/pq/beacon-chain.md`).
 
-use bls::PublicKeyBytes;
-use ssz::{H256, SszHash};
-use tiny_keccak::{Hasher as _, Shake, Xof as _};
-use types::{
-    electra::containers::PendingDeposit,
-    phase0::primitives::{Domain, Slot},
-    pq::{
-        consts::{LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN, VRF_LEAF_DOMAIN},
-        primitives::{VrfProof, VrfRoot},
-        validator_list::unpadded_pubkey,
-    },
-};
-use xmss::{Bytes36, Message, XmssPublicKey};
+use core::num::NonZeroU64;
+use std::{collections::HashSet, sync::Arc};
 
-use crate::misc;
+use anyhow::{Result, anyhow, ensure};
+use arithmetic::U64Ext as _;
+use bls::PublicKeyBytes;
+use itertools::Itertools as _;
+#[cfg(not(target_os = "zkvm"))]
+use rayon::iter::ParallelIterator as _;
+use ssz::{H256, Hc, ProgressiveList, SszHash, SszList as _};
+use tap::TryConv as _;
+use tiny_keccak::{Hasher as _, Shake, Xof as _};
+use try_from_iterator::TryFromIterator as _;
+use types::{
+    config::Config,
+    electra::containers::PendingDeposit,
+    gloas::primitives::BuilderIndex,
+    phase0::{
+        consts::{DOMAIN_BEACON_ATTESTER, FAR_FUTURE_EPOCH, GENESIS_EPOCH},
+        containers::AttestationData,
+        primitives::{Domain, Epoch, Gwei, Slot, ValidatorIndex},
+    },
+    pq::{
+        beacon_state::{BeaconState as PqBeaconState, PtcPq},
+        consts::{
+            ATTESTING_SET_EPOCHS, DOMAIN_ORBIT, LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN,
+            VRF_LEAF_DOMAIN,
+        },
+        containers::{Attestation, AttestingSet, BeaconBlockBody, IndexedAttestation},
+        primitives::{AttestingSetIndices, VrfProof, VrfRoot, XmssSignatures},
+        validator_list::{truncated_pubkey, unpadded_pubkey},
+    },
+    preset::Preset,
+    traits::{BeaconState, PostGloasBeaconState},
+};
+use xmss::{Bytes36, Message, XmssPublicKey, XmssSignature};
+
+use crate::{
+    accessors, electra,
+    error::{Error, SignatureKind},
+    misc, par_iter, predicates,
+};
 
 /// [`shake256`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-shake256)
 #[must_use]
@@ -123,6 +150,549 @@ pub(crate) fn vrf_root_from_branch(secret: Bytes36, index: u64, branch: &[Bytes3
             }
         },
     )
+}
+
+/// The XMSS public key of the validator at `index`. PQ states keep keys padded to 48 bytes.
+pub fn validator_pubkey<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    index: ValidatorIndex,
+) -> Result<XmssPublicKey> {
+    Ok(truncated_pubkey(state.validators().pubkey(index)?))
+}
+
+/// The XMSS public key of the builder at `index`. PQ states keep keys padded to 48 bytes.
+pub fn builder_pubkey<P: Preset>(
+    state: &(impl PostGloasBeaconState<P> + ?Sized),
+    index: BuilderIndex,
+) -> Result<XmssPublicKey> {
+    Ok(truncated_pubkey(&state.builders().get(index)?.pubkey))
+}
+
+/// `xmss_verify` that fails with the kind of signature.
+pub fn verify_signature(
+    public_key: &XmssPublicKey,
+    message: &Message,
+    signature: &XmssSignature,
+    kind: SignatureKind,
+) -> Result<()> {
+    ensure!(
+        xmss::verify(public_key, message, signature),
+        Error::SignatureInvalid(kind),
+    );
+
+    Ok(())
+}
+
+/// [`get_attesting_indices`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/electra/beacon-chain.md#modified-get_attesting_indices)
+/// for a PQ attestation. The indices are unordered.
+pub fn get_attesting_indices<P: Preset>(
+    state: &impl BeaconState<P>,
+    attestation: &Attestation<P>,
+) -> Result<Vec<ValidatorIndex>> {
+    electra::get_attesting_indices_from_bits(
+        state,
+        attestation.data.slot,
+        attestation.committee_bits,
+        &attestation.aggregation_bits,
+    )
+}
+
+/// [`get_indexed_attestation`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/electra/beacon-chain.md#modified-get_indexed_attestation)
+/// for a PQ attestation.
+pub fn get_indexed_attestation<P: Preset>(
+    state: &impl BeaconState<P>,
+    attestation: &Attestation<P>,
+) -> Result<IndexedAttestation<P>> {
+    let mut attesting_indices = get_attesting_indices(state, attestation)?;
+
+    attesting_indices.sort_unstable();
+
+    Ok(IndexedAttestation {
+        attesting_indices: ProgressiveList::try_from_iter(attesting_indices)?,
+        data: attestation.data,
+        signature: attestation.signature.clone(),
+    })
+}
+
+/// The checks of [`is_valid_indexed_attestation`] other than signatures.
+///
+/// [`is_valid_indexed_attestation`]: https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-is_valid_indexed_attestation
+pub fn validate_indexed_attestation_structure<P: Preset>(
+    attesting_indices: &[ValidatorIndex],
+    signatures: &XmssSignatures<P>,
+) -> Result<()> {
+    // > Verify indices are sorted and unique
+    ensure!(
+        !attesting_indices.is_empty()
+            && attesting_indices
+                .iter()
+                .tuple_windows()
+                .all(|(previous, next)| previous < next),
+        Error::AttestingIndicesNotSortedAndUnique,
+    );
+
+    // > Verify one signature for each index
+    ensure!(
+        signatures.len_usize() == attesting_indices.len(),
+        Error::AttestationSignatureCountMismatch {
+            signatures: signatures.len_usize(),
+            attesting_indices: attesting_indices.len(),
+        },
+    );
+
+    Ok(())
+}
+
+/// [`is_valid_indexed_attestation`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-is_valid_indexed_attestation)
+/// for the parts of an indexed attestation. Signatures are verified in parallel.
+pub fn validate_indexed_attestation<P: Preset>(
+    config: &Config,
+    state: &(impl BeaconState<P> + ?Sized),
+    attesting_indices: &[ValidatorIndex],
+    data: AttestationData,
+    signatures: &XmssSignatures<P>,
+) -> Result<()> {
+    validate_indexed_attestation_structure::<P>(attesting_indices, signatures)?;
+
+    let domain = accessors::get_domain(
+        config,
+        state,
+        DOMAIN_BEACON_ATTESTER,
+        Some(data.target.epoch),
+    );
+    let message = compute_signing_root(&data, domain);
+
+    let pairs = attesting_indices
+        .iter()
+        .zip(signatures)
+        .map(|(index, signature)| Ok((validator_pubkey(state, *index)?, signature)))
+        .collect::<Result<Vec<_>>>()?;
+
+    let valid = par_iter!(pairs)
+        .all(|(public_key, signature)| xmss::verify(public_key, &message, signature));
+
+    ensure!(valid, Error::SignatureInvalid(SignatureKind::Attestation));
+
+    Ok(())
+}
+
+/// [`get_attesting_set`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attesting_set)
+pub fn get_attesting_set<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    epoch: Epoch,
+) -> Result<&AttestingSet<P>> {
+    let attesting_sets = state
+        .post_gloas()
+        .and_then(PostGloasBeaconState::attesting_sets)
+        .ok_or(Error::AttestingSetsMissing)?;
+
+    let attesting_set = attesting_sets
+        .get(attesting_set_position(epoch)?)
+        .ok_or(Error::AttestingSetUnavailable { epoch })?;
+
+    ensure!(
+        attesting_set.epoch == epoch,
+        Error::AttestingSetUnavailable { epoch },
+    );
+
+    Ok(attesting_set)
+}
+
+/// The position of the attesting set of `epoch` in `BeaconState.attesting_sets`.
+pub fn attesting_set_position(epoch: Epoch) -> Result<usize> {
+    Ok(usize::try_from(epoch % ATTESTING_SET_EPOCHS)?)
+}
+
+/// `get_total_balance` of the core and orbit of `attesting_set`.
+pub fn attesting_set_balance<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    attesting_set: &AttestingSet<P>,
+) -> Result<Gwei> {
+    total_balance(state, attesting_set_indices(attesting_set))
+}
+
+/// The core and orbit of `attesting_set`, in that order.
+pub fn attesting_set_indices<P: Preset>(
+    attesting_set: &AttestingSet<P>,
+) -> impl Iterator<Item = ValidatorIndex> + '_ {
+    IntoIterator::into_iter(&attesting_set.core)
+        .chain(&attesting_set.orbit)
+        .copied()
+}
+
+/// [`get_total_core_balance`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_total_core_balance)
+pub fn get_total_core_balance<P: Preset>(state: &(impl BeaconState<P> + ?Sized)) -> Result<Gwei> {
+    let attesting_set = get_attesting_set(state, accessors::get_current_epoch(state))?;
+    total_balance(state, IntoIterator::into_iter(&attesting_set.core).copied())
+}
+
+// `get_total_balance` for indices that are known to be unique.
+fn total_balance<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    indices: impl IntoIterator<Item = ValidatorIndex>,
+) -> Result<Gwei> {
+    let mut balance: Gwei = 0;
+
+    for index in indices {
+        balance = balance.try_add(state.validators().effective_balance(index)?)?;
+    }
+
+    Ok(balance.max(P::EFFECTIVE_BALANCE_INCREMENT.get()))
+}
+
+/// [`get_attesting_candidates`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attesting_candidates)
+#[must_use]
+pub fn get_attesting_candidates<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    epoch: Epoch,
+) -> Vec<ValidatorIndex> {
+    (0..)
+        .zip(state.validators().partial_validators())
+        .filter(|(_, validator)| predicates::is_active_validator(validator, epoch))
+        .filter(|(_, validator)| !validator.slashed)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// [`get_core_entry_churn_limit`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_core_entry_churn_limit)
+/// with the total active balance passed in.
+///
+/// Callers in epoch processing must pass a fresh balance, since effective balances change before
+/// `process_attesting_set_update` and the cached one would be stale.
+#[must_use]
+pub fn get_core_entry_churn_limit<P: Preset>(config: &Config, total_active_balance: Gwei) -> Gwei {
+    // > [Modified in Gloas] `get_consolidation_churn_limit`
+    let consolidation_churn_limit = (total_active_balance
+        / config.consolidation_churn_limit_quotient)
+        .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT);
+
+    consolidation_churn_limit / 2
+}
+
+/// [`get_core_rank`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_core_rank)
+/// with the `DOMAIN_ORBIT` seed of the epoch passed in. Lower ranks come first.
+fn core_rank<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    seed: H256,
+    index: ValidatorIndex,
+) -> Result<(Gwei, u64, ValidatorIndex)> {
+    let effective_balance = state.validators().effective_balance(index)?;
+    let hash = hashing::hash_256_64(seed, index);
+    let tiebreaker = u64::from_le_bytes(hash[..8].try_into()?);
+
+    Ok((
+        P::MAX_EFFECTIVE_BALANCE_PQ.saturating_sub(effective_balance),
+        tiebreaker,
+        index,
+    ))
+}
+
+// The lowest-ranked `limit` of `indices`, in rank order.
+fn top_ranked<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    epoch: Epoch,
+    indices: impl IntoIterator<Item = ValidatorIndex>,
+    limit: usize,
+) -> Result<Vec<ValidatorIndex>> {
+    let seed = accessors::get_seed_by_epoch(state, epoch, DOMAIN_ORBIT)?;
+
+    let mut ranked = indices
+        .into_iter()
+        .map(|index| core_rank(state, seed, index))
+        .collect::<Result<Vec<_>>>()?;
+
+    if ranked.len() > limit {
+        ranked.select_nth_unstable(limit);
+        ranked.truncate(limit);
+    }
+
+    ranked.sort_unstable();
+
+    Ok(ranked.into_iter().map(|(_, _, index)| index).collect())
+}
+
+fn is_exiting<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    index: ValidatorIndex,
+) -> Result<bool> {
+    Ok(state.validators().partial_validator(index)?.exit_epoch != FAR_FUTURE_EPOCH)
+}
+
+/// [`compute_core_indices_and_update_churn`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-compute_core_indices_and_update_churn)
+pub fn compute_core_indices_and_update_churn<P: Preset>(
+    config: &Config,
+    state: &mut PqBeaconState<P>,
+    epoch: Epoch,
+) -> Result<Vec<ValidatorIndex>> {
+    let core_size = usize::try_from(config.core_size)?;
+    let candidates = get_attesting_candidates(state, epoch);
+    let candidate_set = candidates.iter().copied().collect::<HashSet<_>>();
+    let previous_core = get_attesting_set(state, epoch.try_sub(1)?)?
+        .core
+        .iter()
+        .copied()
+        .collect_vec();
+
+    // > Core validators that are no longer candidates leave
+    let core = previous_core
+        .iter()
+        .copied()
+        .filter(|index| candidate_set.contains(index))
+        .collect::<HashSet<_>>();
+
+    let departed_balance = total_balance_unclamped(
+        state,
+        previous_core
+            .iter()
+            .copied()
+            .filter(|index| !core.contains(index)),
+    )?;
+
+    // > During an inactivity leak no validator enters a non-empty core
+    if predicates::is_in_inactivity_leak(state)? && !core.is_empty() {
+        state.core_entry_balance = state
+            .core_entry_balance
+            .try_add(departed_balance)?
+            .min(P::MAX_EFFECTIVE_BALANCE_PQ);
+
+        return Ok(previous_core
+            .iter()
+            .copied()
+            .filter(|index| core.contains(index))
+            .collect());
+    }
+
+    let current_attesting_set = get_attesting_set(state, accessors::get_current_epoch(state))?;
+    let total_active_balance = attesting_set_balance(state, current_attesting_set)?;
+
+    let mut budget = state
+        .core_entry_balance
+        .try_add(get_core_entry_churn_limit::<P>(
+            config,
+            total_active_balance,
+        ))?
+        .try_add(departed_balance)?;
+
+    // > The target core is the top of the core and the non-exiting candidates
+    let mut eligible = core.iter().copied().collect::<HashSet<_>>();
+
+    for index in candidates {
+        if !is_exiting(state, index)? {
+            eligible.insert(index);
+        }
+    }
+
+    let target = top_ranked(state, epoch, eligible, core_size)?;
+
+    // > Target validators outside the core enter in rank order while the budget lasts
+    let entrants = target
+        .into_iter()
+        .filter(|index| !core.contains(index))
+        .collect_vec();
+
+    let mut admitted = vec![];
+
+    for index in entrants.iter().copied() {
+        let balance = state.validators().effective_balance(index)?;
+
+        if balance > budget {
+            break;
+        }
+
+        admitted.push(index);
+        budget = budget.try_sub(balance)?;
+    }
+
+    // > The leftover budget is kept only while an entrant waits
+    state.core_entry_balance = if admitted.len() < entrants.len() {
+        budget
+    } else {
+        0
+    };
+
+    // > Each entrant takes a free seat or displaces the lowest-ranked core validator
+    top_ranked(state, epoch, core.into_iter().chain(admitted), core_size)
+}
+
+fn total_balance_unclamped<P: Preset>(
+    state: &(impl BeaconState<P> + ?Sized),
+    indices: impl IntoIterator<Item = ValidatorIndex>,
+) -> Result<Gwei> {
+    let mut balance: Gwei = 0;
+
+    for index in indices {
+        balance = balance.try_add(state.validators().effective_balance(index)?)?;
+    }
+
+    Ok(balance)
+}
+
+/// [`compute_orbit_indices`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-compute_orbit_indices)
+pub fn compute_orbit_indices<P: Preset>(
+    config: &Config,
+    state: &(impl BeaconState<P> + ?Sized),
+    epoch: Epoch,
+    orbit_candidates: &[ValidatorIndex],
+) -> Result<Vec<ValidatorIndex>> {
+    let Some(total) = NonZeroU64::new(orbit_candidates.len().try_into()?) else {
+        return Ok(vec![]);
+    };
+
+    let seed = accessors::get_seed_by_epoch(state, epoch, DOMAIN_ORBIT)?;
+
+    let mut orbit = (0..config.orbit_size.min(total.get()))
+        .map(|i| {
+            let position = misc::compute_shuffled_index::<P>(i, total, seed);
+
+            orbit_candidates
+                .get(usize::try_from(position)?)
+                .copied()
+                .ok_or_else(|| anyhow!("compute_shuffled_index returns an index below total"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    orbit.sort_unstable();
+
+    Ok(orbit)
+}
+
+/// The attesting set of `epoch` for a `core`, with the orbit drawn from the remaining candidates.
+pub fn compute_attesting_set<P: Preset>(
+    config: &Config,
+    state: &(impl BeaconState<P> + ?Sized),
+    epoch: Epoch,
+    core: Vec<ValidatorIndex>,
+) -> Result<AttestingSet<P>> {
+    let core_indices = core.iter().copied().collect::<HashSet<_>>();
+
+    let orbit_candidates = get_attesting_candidates(state, epoch)
+        .into_iter()
+        .filter(|index| !core_indices.contains(index))
+        .collect_vec();
+
+    let orbit = compute_orbit_indices(config, state, epoch, &orbit_candidates)?;
+
+    Ok(AttestingSet {
+        epoch,
+        core: AttestingSetIndices::<P>::try_from_iter(core)?,
+        orbit: AttestingSetIndices::<P>::try_from_iter(orbit)?,
+        orbit_candidate_count: orbit_candidates.len().try_into()?,
+    })
+}
+
+/// [`initialize_attesting_sets`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/fork.md#new-initialize_attesting_sets)
+pub fn initialize_attesting_sets<P: Preset>(
+    config: &Config,
+    state: &mut PqBeaconState<P>,
+) -> Result<()> {
+    let epoch = accessors::get_current_epoch(state);
+    let mut attesting_sets = state.attesting_sets.as_ref().as_ref().clone();
+
+    if epoch > GENESIS_EPOCH {
+        let previous_epoch = epoch.try_sub(1)?;
+
+        attesting_sets[attesting_set_position(previous_epoch)?] = AttestingSet {
+            epoch: previous_epoch,
+            ..AttestingSet::default()
+        };
+    }
+
+    let mut eligible = vec![];
+
+    for index in get_attesting_candidates(state, epoch) {
+        if !is_exiting(state, index)? {
+            eligible.push(index);
+        }
+    }
+
+    let upgrade_core = top_ranked(state, epoch, eligible, usize::try_from(config.core_size)?)?;
+
+    for next_epoch in [epoch, epoch.try_add(1)?] {
+        attesting_sets[attesting_set_position(next_epoch)?] =
+            compute_attesting_set(config, state, next_epoch, upgrade_core.clone())?;
+    }
+
+    state.attesting_sets = Arc::new(Hc::from(attesting_sets));
+
+    Ok(())
+}
+
+/// [`get_attester_base_reward`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attester_base_reward)
+pub fn get_attester_base_reward<P: Preset>(
+    state: &impl BeaconState<P>,
+    index: ValidatorIndex,
+    epoch: Epoch,
+    base_reward_per_increment: Gwei,
+) -> Result<Gwei> {
+    let base_reward = accessors::get_base_reward(state, index, base_reward_per_increment)?;
+    let attesting_set = get_attesting_set(state, epoch)?;
+
+    if attesting_set.orbit.binary_search(&index).is_err() {
+        return Ok(base_reward);
+    }
+
+    scale_orbit_delta(base_reward, attesting_set)
+}
+
+/// A reward or penalty of an orbit validator, multiplied as in `get_flag_index_deltas`.
+pub fn scale_orbit_delta<P: Preset>(delta: Gwei, attesting_set: &AttestingSet<P>) -> Result<Gwei> {
+    let orbit_size = attesting_set.orbit.len_u64();
+
+    delta
+        .try_mul(attesting_set.orbit_candidate_count)?
+        .checked_div(orbit_size)
+        .ok_or_else(|| anyhow!("the orbit of a validator in it is not empty"))
+}
+
+/// [`get_attester_slashing_signature_count`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attester_slashing_signature_count)
+#[must_use]
+pub fn get_attester_slashing_signature_count<P: Preset>(body: &BeaconBlockBody<P>) -> u64 {
+    IntoIterator::into_iter(&body.attester_slashings)
+        .map(|attester_slashing| {
+            attester_slashing
+                .attestation_1
+                .attesting_indices
+                .len_u64()
+                .saturating_add(attester_slashing.attestation_2.attesting_indices.len_u64())
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// [`get_attestation_signature_count`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attestation_signature_count)
+#[must_use]
+pub fn get_attestation_signature_count<P: Preset>(body: &BeaconBlockBody<P>) -> u64 {
+    IntoIterator::into_iter(&body.attestations)
+        .map(|attestation| attestation.aggregation_bits.count_ones().try_conv::<u64>())
+        .map(|count| count.unwrap_or(u64::MAX))
+        .fold(
+            get_attester_slashing_signature_count(body),
+            u64::saturating_add,
+        )
+}
+
+/// [`has_valid_signature_counts`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-has_valid_signature_counts)
+#[must_use]
+pub fn has_valid_signature_counts<P: Preset>(body: &BeaconBlockBody<P>) -> bool {
+    get_attestation_signature_count(body) <= P::MAX_ATTESTATION_SIGNATURES_PER_BLOCK
+        && get_attester_slashing_signature_count(body)
+            <= P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
+}
+
+/// The PTC of `slot` from the PQ window, whose committees have `PTC_SIZE_PQ` members.
+pub fn get_ptc<P: Preset>(
+    config: &Config,
+    state: &(impl BeaconState<P> + ?Sized),
+    slot: Slot,
+) -> Result<PtcPq<P>> {
+    let index =
+        accessors::ptc_window_index::<P>(config, accessors::get_current_epoch(state), slot)?;
+
+    let ptc_window = state
+        .post_gloas()
+        .and_then(PostGloasBeaconState::ptc_window_pq)
+        .ok_or(Error::AttestingSetsMissing)?;
+
+    ptc_window.get(index).cloned().map_err(Into::into)
 }
 
 #[cfg(test)]

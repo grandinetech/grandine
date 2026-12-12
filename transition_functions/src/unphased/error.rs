@@ -136,10 +136,22 @@ pub enum Error<P: Preset> {
         in_attestation: Slot,
         state_slot: Slot,
     },
+    #[error(
+        "PQ attestation targets an epoch other than its slot's (slot: {slot}, target: {target_epoch})"
+    )]
+    PqAttestationTargetsWrongEpoch { slot: Slot, target_epoch: Epoch },
+    #[error("PQ attestation has invalid payload status {index}")]
+    PqAttestationWithInvalidPayloadStatus { index: u64 },
+    #[error("PQ block carries too many attestation or attester slashing signatures")]
+    PqBlockSignatureCountsInvalid,
+    #[error("a full parent from before the PQ upgrade cannot carry PQ execution requests")]
+    PqPreForkParentRequestsInvalid,
     #[error("deposit data cannot be processed after PQ")]
     PqDepositDataUnsupported,
     #[error("the PQ fork transition is not supported")]
     PqForkTransitionUnsupported,
+    #[error("RANDAO reveal is not a valid VRF proof")]
+    RandaoRevealInvalid,
     #[error("proposer (validator {index}) is slashed")]
     ProposerSlashed { index: ValidatorIndex },
     #[error("proposer index is incorrect (in_block: {in_block}, computed: {computed})")]

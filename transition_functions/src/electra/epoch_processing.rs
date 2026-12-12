@@ -416,6 +416,7 @@ pub fn process_pending_consolidations<P: Preset>(
 pub fn process_effective_balance_updates<P: Preset>(
     state: &mut impl PostElectraBeaconState<P>,
 ) -> Result<()> {
+    let is_post_pq = state.is_post_pq();
     let hysteresis_increment = P::EFFECTIVE_BALANCE_INCREMENT.get() / P::HYSTERESIS_QUOTIENT;
     let downward_threshold = hysteresis_increment.try_mul(P::HYSTERESIS_DOWNWARD_MULTIPLIER)?;
     let upward_threshold = hysteresis_increment.try_mul(P::HYSTERESIS_UPWARD_MULTIPLIER)?;
@@ -429,7 +430,7 @@ pub fn process_effective_balance_updates<P: Preset>(
     let mut balances = balances.into_iter().copied();
 
     validators.update_effective_balances(&mut |validator, effective_balance| -> Result<Gwei> {
-        let max_effective_balance = get_max_effective_balance::<P>(validator);
+        let max_effective_balance = get_max_effective_balance::<P>(validator, is_post_pq);
 
         let balance = balances
             .next()

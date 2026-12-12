@@ -202,7 +202,7 @@ pub fn process_ptc_window<P: Preset>(
 
     let target_epoch = get_current_epoch(state).try_add(P::MinSeedLookahead::U64.try_add(1)?)?;
 
-    let (ptcs, ordered, shuffled) = ptc_for_epoch_processing(state, target_epoch)?;
+    let (ptcs, ordered, shuffled) = ptc_for_epoch_processing::<P, P::PtcSize>(state, target_epoch)?;
 
     let refs = ptcs.iter().collect::<Vec<_>>();
     ptc_window[last_epoch_start..].copy_from_slice(&refs);

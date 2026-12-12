@@ -114,7 +114,8 @@ pub mod altair {
         verify_sync_aggregate_signature,
     };
     pub(crate) use epoch_intermediates::{
-        EpochDeltasForTransition, epoch_deltas, statistics, statistics_and_summaries,
+        AltairEpochDeltas, EpochDeltasForTransition, epoch_deltas, statistics,
+        statistics_and_summaries,
     };
     pub(crate) use epoch_processing::{
         epoch_report, process_epoch, process_inactivity_updates,
@@ -247,15 +248,15 @@ pub mod gloas {
     };
     pub(crate) use block_processing::{
         process_block, process_block_for_gossip, process_execution_payload_bid, process_operations,
+        settle_builder_payment,
     };
     pub(crate) use epoch_processing::{
         process_builder_pending_payments, process_epoch, process_pending_deposits,
         process_ptc_window,
     };
     #[cfg(test)]
-    pub(crate) use execution_payload_processing::{
-        process_builder_deposit_request, process_builder_exit_request,
-    };
+    pub(crate) use execution_payload_processing::process_builder_deposit_request;
+    pub(crate) use execution_payload_processing::process_builder_exit_request;
     pub(crate) use slot_processing::{process_slot, process_slots};
     pub(crate) use state_transition::{state_transition, verify_signatures};
 

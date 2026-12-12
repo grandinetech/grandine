@@ -457,13 +457,17 @@ fn process_validators_sweep_withdrawals<P: Preset>(
             validator,
             validator_effective_balance,
             balance,
+            state.is_post_pq(),
         ) {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
                 address,
                 amount: balance
-                    .checked_sub(get_max_effective_balance::<P>(validator))
+                    .checked_sub(get_max_effective_balance::<P>(
+                        validator,
+                        state.is_post_pq(),
+                    ))
                     .expect(
                         "is_partially_withdrawable_validator should only \
                          return true if the validator has excess balance",
@@ -807,7 +811,7 @@ pub fn apply_parent_execution_payload<P: Preset>(
     Ok(())
 }
 
-fn settle_builder_payment<P: Preset>(
+pub fn settle_builder_payment<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
     payment_index: u64,
 ) -> Result<()> {

@@ -298,7 +298,10 @@ impl<'config, P: Preset> Incremental<'config, P> {
 
                 let effective_balance = balance
                     .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
-                    .min(misc::get_max_effective_balance::<P>(validator));
+                    .min(misc::get_max_effective_balance::<P>(
+                        validator,
+                        self.beacon_state.is_post_pq(),
+                    ));
 
                 *self
                     .beacon_state

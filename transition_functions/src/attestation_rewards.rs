@@ -259,7 +259,7 @@ pub fn attestation_rewards<P: Preset>(
         BeaconState::Fulu(state) => post_altair_rewards(config, phase, state),
         BeaconState::Gloas(state) => post_altair_rewards(config, phase, state),
         BeaconState::Heze(state) => post_altair_rewards(config, phase, state),
-        // TODO(PQ): PQ epoch deltas match Gloas but take the PQ state.
+        // TODO(pq): Report the PQ deltas, which weigh the attesting set and scale the orbit.
         BeaconState::Pq(_) => bail!("attestation rewards are not implemented for PQ yet"),
     }
 }

@@ -869,12 +869,30 @@ pub fn get_committee_indices<P: Preset>(
 
 // > Get max effective balance for ``validator``.
 #[must_use]
-pub fn get_max_effective_balance<P: Preset>(validator: &PartialValidator) -> Gwei {
-    if predicates::has_compounding_withdrawal_credential(validator) {
-        P::MAX_EFFECTIVE_BALANCE_ELECTRA
-    } else {
-        P::MIN_ACTIVATION_BALANCE
+pub fn get_max_effective_balance<P: Preset>(
+    validator: &PartialValidator,
+    is_post_pq: bool,
+) -> Gwei {
+    if !predicates::has_compounding_withdrawal_credential(validator) {
+        return P::MIN_ACTIVATION_BALANCE;
     }
+
+    if is_post_pq {
+        // > Bytes 1 and 2 of compounding withdrawal credentials hold the maximum effective
+        // > balance in ETH, little-endian
+        let [_, low, high, ..] = validator.withdrawal_credentials.to_fixed_bytes();
+        let increments = u16::from_le_bytes([low, high]);
+        let max_effective_balance =
+            u64::from(increments).saturating_mul(P::EFFECTIVE_BALANCE_INCREMENT.get());
+
+        if (P::MAX_EFFECTIVE_BALANCE_ELECTRA..=P::MAX_EFFECTIVE_BALANCE_PQ)
+            .contains(&max_effective_balance)
+        {
+            return max_effective_balance;
+        }
+    }
+
+    P::MAX_EFFECTIVE_BALANCE_ELECTRA
 }
 
 pub fn parse_graffiti(string: &str) -> Result<H256> {
@@ -969,6 +987,14 @@ pub fn compute_balance_weighted_selection<P: Preset>(
         .ok_or(Error::NoActiveValidators)?;
 
     let max_random_value = u64::from(u16::MAX);
+
+    // > [Modified in PQ:EIP8558]
+    let max_effective_balance = if state.is_post_pq() {
+        P::MAX_EFFECTIVE_BALANCE_PQ
+    } else {
+        P::MAX_EFFECTIVE_BALANCE_ELECTRA
+    };
+
     let mut random_bytes = [0u8; 32];
     let mut selected = vec![];
     let mut i = 0u64;
@@ -1002,7 +1028,7 @@ pub fn compute_balance_weighted_selection<P: Preset>(
         let effective_balance = state.validators().effective_balance(candidate_index)?;
 
         if effective_balance.try_mul(max_random_value)?
-            >= P::MAX_EFFECTIVE_BALANCE_ELECTRA.try_mul(random_value)?
+            >= max_effective_balance.try_mul(random_value)?
         {
             selected.push(candidate_index);
         }
