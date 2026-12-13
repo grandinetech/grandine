@@ -27,7 +27,7 @@ use crate::{
         primitives::{BlobKzgCommitments, BuilderIndex},
     },
     nonstandard::ExecutionPayloadBody,
-    phase0::primitives::Slot,
+    phase0::primitives::{Slot, ValidatorIndex},
     preset::Preset,
 };
 
@@ -261,6 +261,15 @@ impl<P: Preset> CombinedPayloadAttestation<P> {
         match self {
             Self::Attestation(_) | Self::PqMessage(_) => None,
             Self::Message(message) => Some(message),
+        }
+    }
+    /// The signer of a single payload attestation message.
+    #[must_use]
+    pub fn validator_index(&self) -> Option<ValidatorIndex> {
+        match self {
+            Self::Attestation(_) => None,
+            Self::Message(message) => Some(message.validator_index),
+            Self::PqMessage(message) => Some(message.validator_index),
         }
     }
 }

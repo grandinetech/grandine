@@ -65,7 +65,7 @@ impl<P: Preset> AttestationSubnets<P> {
         let current_epoch = misc::compute_epoch_at_slot::<P>(slot);
         let old = *self;
 
-        if self.subscribe_to_all_if_needed(current_epoch) {
+        if self.subscribe_to_all_if_needed(config, current_epoch) {
             return Ok(self.actions(old, slot));
         }
 
@@ -104,24 +104,25 @@ impl<P: Preset> AttestationSubnets<P> {
             self.persistent_subscriptions_expiration = Some(expiration);
         }
 
-        self.update_states(slot, subscriptions)?;
+        self.update_states(config, slot, subscriptions)?;
 
         Ok(self.actions(old, slot))
     }
 
     pub fn update(
         &mut self,
+        config: &Config,
         current_slot: Slot,
         subscriptions: impl IntoIterator<Item = BeaconCommitteeSubscription>,
     ) -> Result<AttestationSubnetActions> {
         let current_epoch = misc::compute_epoch_at_slot::<P>(current_slot);
         let old = *self;
 
-        if self.subscribe_to_all_if_needed(current_epoch) {
+        if self.subscribe_to_all_if_needed(config, current_epoch) {
             return Ok(self.actions(old, current_slot));
         }
 
-        self.update_states(current_slot, subscriptions)?;
+        self.update_states(config, current_slot, subscriptions)?;
 
         Ok(self.actions(old, current_slot))
     }
@@ -197,20 +198,33 @@ impl<P: Preset> AttestationSubnets<P> {
         }
     }
 
-    fn subscribe_to_all_if_needed(&mut self, current_epoch: Epoch) -> bool {
+    fn subscribe_to_all_if_needed(&mut self, config: &Config, current_epoch: Epoch) -> bool {
         if !Feature::SubscribeToAllAttestationSubnets.is_enabled() {
             return false;
         }
 
-        let expiration = misc::compute_start_slot_at_epoch::<P>(current_epoch.saturating_add(1));
-
-        self.states = [Persistent { expiration }; AttestationSubnetCount::USIZE];
+        self.subscribe_to_all(config, current_epoch);
 
         true
     }
 
+    fn subscribe_to_all(&mut self, config: &Config, current_epoch: Epoch) {
+        let phase = config.phase_at_epoch(current_epoch);
+        let subnet_count = config.attestation_subnet_count_at(phase).get();
+        let expiration = misc::compute_start_slot_at_epoch::<P>(current_epoch.saturating_add(1));
+
+        for (subnet_id, state) in izip!(0.., &mut self.states) {
+            *state = if subnet_id < subnet_count {
+                Persistent { expiration }
+            } else {
+                Irrelevant
+            };
+        }
+    }
+
     fn update_states(
         &mut self,
+        config: &Config,
         current_slot: Slot,
         subscriptions: impl IntoIterator<Item = BeaconCommitteeSubscription>,
     ) -> Result<()> {
@@ -224,6 +238,7 @@ impl<P: Preset> AttestationSubnets<P> {
             } = subscription;
 
             let subnet_id: usize = misc::compute_subnet_for_attestation::<P>(
+                config,
                 committees_at_slot,
                 slot,
                 committee_index,
@@ -271,5 +286,31 @@ impl<P: Preset> AttestationSubnets<P> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+    use types::{nonstandard::Phase, preset::Minimal};
+
+    use super::*;
+
+    #[test_case(Phase::Gloas, 64)]
+    #[test_case(Phase::Pq, 1)]
+    fn all_subnets_are_those_of_the_phase(phase: Phase, expected_count: usize) {
+        let config = Config::minimal().start_and_stay_in(phase);
+        let mut subnets = AttestationSubnets::<Minimal>::new(NodeId::from_u64(0));
+
+        subnets.subscribe_to_all(&config, 0);
+
+        let (subscribed, others) = subnets.states.split_at(expected_count);
+
+        assert!(
+            subscribed
+                .iter()
+                .all(|state| matches!(state, Persistent { .. })),
+        );
+        assert!(others.iter().all(|state| *state == Irrelevant));
     }
 }

@@ -47,7 +47,7 @@ use types::{
     deneb::containers::BlobSidecar,
     fulu::{containers::DataColumnIdentifier, primitives::ColumnIndex},
     gloas::containers::{
-        PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
+        CombinedPayloadAttestation, SignedExecutionPayloadBid, SignedProposerPreferences,
     },
     nonstandard::{ValidationOutcome, ValidationOutcomeWithReason},
     phase0::{
@@ -811,7 +811,7 @@ where
 
     pub fn on_gossip_payload_attestation(
         &self,
-        payload_attestation: Arc<PayloadAttestationMessage>,
+        payload_attestation: impl Into<CombinedPayloadAttestation<P>>,
         gossip_id: GossipId,
     ) {
         self.spawn(PayloadAttestationTask {

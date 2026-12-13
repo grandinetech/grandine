@@ -3065,10 +3065,11 @@ where
                 // Two messages from one validator may pass validation in parallel.
                 // Only the first one to get here counts.
                 if payload_attestation.origin.must_be_first_from_validator()
-                    && let Some(message) = payload_attestation.item.message()
-                    && !self
-                        .store
-                        .observe_payload_attester(message.validator_index, message.data.slot)
+                    && let Some(validator_index) = payload_attestation.item.validator_index()
+                    && !self.store.observe_payload_attester(
+                        validator_index,
+                        payload_attestation.item.data().slot,
+                    )
                 {
                     if let Some(metrics) = self.metrics.as_ref() {
                         metrics.register_mutator_payload_attestation(&["ignored"]);

@@ -65,9 +65,7 @@ use types::{
         primitives::ColumnIndex,
     },
     gloas::containers::{
-        PayloadAttestationMessage, SignedExecutionPayloadBid,
-        SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
     },
     nonstandard::{CustodyMode, Phase, RelativeEpoch, StorageMode, WithStatus},
     phase0::{
@@ -868,12 +866,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
             envelope.builder_index(),
         );
 
-        // TODO(pq): gossip PQ envelopes.
-        let Some(envelope) = gloas_envelope(envelope) else {
-            warn_with_peers!("PQ execution payload envelopes cannot be gossiped yet");
-            return;
-        };
-
         self.publish(PubsubMessage::ExecutionPayload(envelope));
     }
 
@@ -892,9 +884,14 @@ impl<P: Preset, W: Wait> Network<P, W> {
         );
 
         match Arc::unwrap_or_clone(attestation) {
-            // TODO(pq): gossip PQ attestations.
-            Attestation::Pq(_) | Attestation::PqSingle(_) => {
-                warn_with_peers!("PQ attestations cannot be gossiped yet");
+            Attestation::PqSingle(single_attestation) => {
+                self.publish(PubsubMessage::PqSingleAttestation(
+                    subnet_id,
+                    single_attestation,
+                ));
+            }
+            Attestation::Pq(_) => {
+                error_with_peers!("attempted to publish a PQ attestation that is not single");
             }
             Attestation::Phase0(phase0_attestation) => {
                 self.publish(PubsubMessage::Attestation(
@@ -1711,11 +1708,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
                         envelope.slot(),
                     );
 
-                    // TODO(pq): serve PQ envelopes.
-                    let Some(envelope) = gloas_envelope(envelope) else {
-                        continue;
-                    };
-
                     ServiceInboundMessage::SendResponse(
                         peer_id,
                         inbound_request_id,
@@ -1818,11 +1810,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
                         block_root: {:?})",
                         envelope.block_root(),
                     );
-
-                    // TODO(pq): serve PQ envelopes.
-                    let Some(envelope) = gloas_envelope(envelope) else {
-                        continue;
-                    };
 
                     ServiceInboundMessage::SendResponse(
                         peer_id,
@@ -2470,7 +2457,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
 
                 P2pToSync::RequestedExecutionPayloadEnvelope(
-                    Arc::new(Arc::unwrap_or_clone(envelope).into()),
+                    envelope,
                     peer_id,
                     app_request_id,
                     RPCRequestType::Range,
@@ -2494,7 +2481,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 );
 
                 P2pToSync::RequestedExecutionPayloadEnvelope(
-                    Arc::new(Arc::unwrap_or_clone(envelope).into()),
+                    envelope,
                     peer_id,
                     app_request_id,
                     RPCRequestType::Root,
@@ -2638,6 +2625,22 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 self.controller
                     .on_gossip_singular_attestation(attestation, subnet_id, gossip_id);
             }
+            PubsubMessage::PqSingleAttestation(subnet_id, single_attestation) => {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.register_gossip_object(&["attestation"]);
+                }
+
+                trace_with_peers!(
+                    "received PQ single attestation as gossip in subnet {subnet_id}: \
+                    {single_attestation:?} from {source}",
+                );
+
+                let attestation = Arc::new(Attestation::PqSingle(single_attestation));
+                let gossip_id = GossipId { source, message_id };
+
+                self.controller
+                    .on_gossip_singular_attestation(attestation, subnet_id, gossip_id);
+            }
             PubsubMessage::VoluntaryExit(signed_voluntary_exit) => {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["voluntary_exit"]);
@@ -2753,10 +2756,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 let gossip_id = GossipId { source, message_id };
 
-                self.controller.on_gossip_execution_payload(
-                    Arc::new(Arc::unwrap_or_clone(execution_payload_envelope).into()),
-                    gossip_id,
-                );
+                self.controller
+                    .on_gossip_execution_payload(execution_payload_envelope, gossip_id);
             }
             PubsubMessage::ExecutionPayloadBid(payload_bid) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -2785,6 +2786,30 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 self.controller
                     .on_gossip_payload_attestation(payload_attestation_message, gossip_id);
+            }
+            PubsubMessage::PqPayloadAttestationMessage(payload_attestation_message) => {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.register_gossip_object(&["payload_attestation_message"]);
+                }
+
+                trace_with_peers!(
+                    "received PQ payload attestation message as gossip: \
+                    {payload_attestation_message:?} from {source}",
+                );
+
+                let gossip_id = GossipId { source, message_id };
+
+                self.controller
+                    .on_gossip_payload_attestation(payload_attestation_message, gossip_id);
+            }
+            // TODO(pq): validate and pool these. Proposer slashings go to the block producer, bids
+            //           and preferences to the builder flow.
+            PubsubMessage::PqProposerSlashing(_)
+            | PubsubMessage::PqExecutionPayloadBid(_)
+            | PubsubMessage::PqProposerPreferences(_) => {
+                debug_with_peers!("ignoring unsupported PQ gossip message from {source}");
+
+                self.report_outcome(GossipId { source, message_id }, MessageAcceptance::Ignore);
             }
             PubsubMessage::ProposerPreferences(signed_preferences) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -3467,16 +3492,6 @@ fn run_network_service<P: Preset>(
             }
         }
     });
-}
-
-// TODO(pq): remove once the network carries PQ envelopes.
-fn gloas_envelope<P: Preset>(
-    envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
-) -> Option<Arc<GloasSignedExecutionPayloadEnvelope<P>>> {
-    match Arc::unwrap_or_clone(envelope) {
-        SignedExecutionPayloadEnvelope::Gloas(envelope) => Some(Arc::new(envelope)),
-        SignedExecutionPayloadEnvelope::Pq(_) => None,
-    }
 }
 
 #[cfg(test)]
