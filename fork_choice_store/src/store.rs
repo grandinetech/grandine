@@ -2514,47 +2514,76 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return Ok(Either::Right(BlockAction::Ignore(false)));
         }
 
+        // > [REJECT] The block's signature counts are within the limits
+        if let SignedBeaconBlock::Pq(pq_block) = block.item.as_ref() {
+            ensure!(
+                pq::has_valid_signature_counts(&pq_block.message.body),
+                Error::<P>::BlockWithInvalidSignatureCounts { block_root },
+            );
+        }
+
         if !block.base_signature_status.is_verified() {
             let state = state_for_signature().unwrap_or_else(|| self.head().state(self));
+            let proposer_index = block.item.message().proposer_index();
 
-            let pubkey = accessors::public_key(&state, block.item.message().proposer_index())
-                 .inspect_err(|error| {
-                     debug_with_peers!(
-                         "unable to verify block {block_root:?} signature for gossip validation: {error:?}"
-                     )})
-                 .ok()
-                 .and_then(|pubkey| self.pubkey_cache.get(pubkey));
+            // # [REJECT] The proposer signature is valid
+            // Slots are not preprocessed here, so manual signing_root calculation is required
+            // to correctly handle hard-forks
+            let epoch = misc::compute_epoch_at_slot::<P>(block.item.message().slot());
+            let fork_version = self.chain_config.version_at_epoch(epoch);
 
-            if let Some(pubkey) = pubkey {
-                // # [REJECT] The proposer signature is valid
-                // Slots are not preprocessed here, so manual signing_root calculation is required
-                // to correctly handle hard-forks
-                let epoch = misc::compute_epoch_at_slot::<P>(block.item.message().slot());
-                let fork_version = self.chain_config.version_at_epoch(epoch);
+            let domain = misc::compute_domain(
+                &self.chain_config,
+                DOMAIN_BEACON_PROPOSER,
+                Some(fork_version),
+                Some(state.genesis_validators_root()),
+            );
 
-                let domain = misc::compute_domain(
-                    &self.chain_config,
-                    DOMAIN_BEACON_PROPOSER,
-                    Some(fork_version),
-                    Some(state.genesis_validators_root()),
-                );
+            if let SignedBeaconBlock::Pq(pq_block) = block.item.as_ref() {
+                match pq::validator_pubkey(&*state, proposer_index) {
+                    Ok(pubkey) => {
+                        pq::verify_signature(
+                            &pubkey,
+                            &pq::compute_signing_root(&pq_block.message, domain),
+                            &pq_block.signature,
+                            SignatureKind::Block,
+                        )
+                        .context(Error::<P>::BlockWithoutValidProposerSignature { block_root })?;
 
-                let signing_root = misc::compute_signing_root(block.item.message(), domain);
-
-                SingleVerifier
-                    .verify_singular(
-                        signing_root,
-                        block.item.signature(),
-                        pubkey,
-                        SignatureKind::Block,
-                    )
-                    .context(Error::<P>::BlockWithoutValidProposerSignature { block_root })?;
-
-                block = block.into_base_verified();
+                        block = block.into_base_verified();
+                    }
+                    Err(error) => debug_with_peers!(
+                        "unable to verify block {block_root:?} signature for gossip validation: {error:?}"
+                    ),
+                }
             } else {
-                debug_with_peers!(
-                    "unable to verify block {block_root:?} signature for gossip validation: pubkey not found in cache"
-                );
+                let pubkey = accessors::public_key(&state, proposer_index)
+                    .inspect_err(|error| {
+                        debug_with_peers!(
+                            "unable to verify block {block_root:?} signature for gossip validation: {error:?}"
+                        )
+                    })
+                    .ok()
+                    .and_then(|pubkey| self.pubkey_cache.get(pubkey));
+
+                if let Some(pubkey) = pubkey {
+                    let signing_root = misc::compute_signing_root(block.item.message(), domain);
+
+                    SingleVerifier
+                        .verify_singular(
+                            signing_root,
+                            block.item.signature(),
+                            pubkey,
+                            SignatureKind::Block,
+                        )
+                        .context(Error::<P>::BlockWithoutValidProposerSignature { block_root })?;
+
+                    block = block.into_base_verified();
+                } else {
+                    debug_with_peers!(
+                        "unable to verify block {block_root:?} signature for gossip validation: pubkey not found in cache"
+                    );
+                }
             }
         }
 
@@ -3525,16 +3554,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     }
                 };
 
-            let expected =
-                match misc::compute_subnet_for_attestation::<P>(committees_per_slot, slot, index) {
-                    Ok(subnet) => subnet,
-                    Err(source) => {
-                        return Err(AttestationValidationError::Other {
-                            attestation: Box::new(attestation),
-                            source,
-                        });
-                    }
-                };
+            let expected = match misc::compute_subnet_for_attestation::<P>(
+                &self.chain_config,
+                committees_per_slot,
+                slot,
+                index,
+            ) {
+                Ok(subnet) => subnet,
+                Err(source) => {
+                    return Err(AttestationValidationError::Other {
+                        attestation: Box::new(attestation),
+                        source,
+                    });
+                }
+            };
 
             // > The attestation is for the correct subnet
             if actual != expected {
@@ -3999,6 +4032,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 }
             }
             AttesterSlashing::Pq(attester_slashing) => {
+                // > [REJECT] The attester slashing carries no more signatures than a block can
+                // Blocks bound the total in `has_valid_signature_counts`.
+                ensure!(
+                    matches!(origin, AttesterSlashingOrigin::Block)
+                        || pq::attester_slashing_signature_count(attester_slashing)
+                            <= P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+                    Error::<P>::AttesterSlashingWithTooManySignatures,
+                );
+
                 transition_functions::pq::validate_attester_slashing(
                     &self.chain_config,
                     self.justified_state(),
@@ -5169,8 +5211,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // [IGNORE] This is the first valid payload attestation from this validator index
         // The mutator checks again when it accepts one, since messages are validated in parallel.
         if payload_attestation.origin.must_be_first_from_validator()
-            && let Some(message) = payload_attestation.item.message()
-            && self.is_payload_attester_known(message.validator_index, data.slot)
+            && let Some(validator_index) = payload_attestation.item.validator_index()
+            && self.is_payload_attester_known(validator_index, data.slot)
         {
             return Ok(PayloadAttestationAction::Ignore(payload_attestation));
         }

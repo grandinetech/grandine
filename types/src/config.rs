@@ -1,7 +1,7 @@
 use core::{cmp::Ordering, num::NonZeroU64, time::Duration};
 use std::{borrow::Cow, collections::BTreeMap};
 
-use arithmetic::UsizeExt as _;
+use arithmetic::{NonZeroExt as _, U64Ext as _};
 use derive_more::Constructor;
 use enum_iterator::Sequence as _;
 use hex_literal::hex;
@@ -1061,9 +1061,34 @@ impl Config {
 
     #[must_use]
     pub fn attestation_subnet_prefix_bits(&self) -> u8 {
-        AttestationSubnetCount::USIZE
+        self.attestation_subnet_prefix_bits_at(Phase::Phase0)
+    }
+
+    /// `compute_attestation_subnet_prefix_bits` in `phase`.
+    #[must_use]
+    pub fn attestation_subnet_prefix_bits_at(&self, phase: Phase) -> u8 {
+        self.attestation_subnet_count_at(phase)
+            .get()
             .ilog2_ceil()
             .saturating_add(self.attestation_subnet_extra_bits)
+    }
+
+    #[must_use]
+    pub fn attestation_subnet_count_at(&self, phase: Phase) -> NonZeroU64 {
+        if phase >= Phase::Pq {
+            self.attestation_subnet_count_pq
+        } else {
+            AttestationSubnetCount::non_zero()
+        }
+    }
+
+    #[must_use]
+    pub const fn subnets_per_node_at(&self, phase: Phase) -> u64 {
+        if phase as u8 >= Phase::Pq as u8 {
+            self.subnets_per_node_pq
+        } else {
+            self.subnets_per_node
+        }
     }
 
     #[inline]

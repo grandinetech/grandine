@@ -827,17 +827,23 @@ pub fn scale_orbit_delta<P: Preset>(delta: Gwei, attesting_set: &AttestingSet<P>
         .ok_or_else(|| anyhow!("the orbit of a validator in it is not empty"))
 }
 
+/// The number of signatures one attester slashing carries.
+#[must_use]
+pub fn attester_slashing_signature_count<P: Preset>(
+    attester_slashing: &AttesterSlashing<P>,
+) -> u64 {
+    attester_slashing
+        .attestation_1
+        .attesting_indices
+        .len_u64()
+        .saturating_add(attester_slashing.attestation_2.attesting_indices.len_u64())
+}
+
 /// [`get_attester_slashing_signature_count`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_attester_slashing_signature_count)
 #[must_use]
 pub fn get_attester_slashing_signature_count<P: Preset>(body: &BeaconBlockBody<P>) -> u64 {
     IntoIterator::into_iter(&body.attester_slashings)
-        .map(|attester_slashing| {
-            attester_slashing
-                .attestation_1
-                .attesting_indices
-                .len_u64()
-                .saturating_add(attester_slashing.attestation_2.attesting_indices.len_u64())
-        })
+        .map(attester_slashing_signature_count)
         .fold(0, u64::saturating_add)
 }
 
