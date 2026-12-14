@@ -71,8 +71,8 @@ Grandine sends the `block` event only after fork choice can return the block as 
 so a client that reacts to a `block` event by querying the API sees consistent data.
 
 The `payload_attributes` topic fires only when the next proposer is one of the validators that
-registered through `POST /eth/v1/validator/prepare_beacon_proposer` (or the integrated validator
-client), unless the `AlwaysPrepareExecutionPayload` runtime feature is enabled. External block
+registered through `POST /eth/v1/validator/prepare_beacon_proposer`, from the Gloas fork on also
+`POST /eth/v1/validator/proposer_preferences` (or the integrated validator client), unless the `AlwaysPrepareExecutionPayload` runtime feature is enabled. External block
 builders that need attributes for every slot should enable that feature. See
 [Runtime features](./runtime_features.md).
 

@@ -50,8 +50,9 @@ needs about half of that.
 The protocol asks nodes with validators to custody more. Grandine computes the requirement from the
 total effective balance of the validators registered with the node: the keys of the built-in
 validator client and the validators that validator clients, such as `grandine vc` or another
-client's, announce to it through the Beacon Node API with `prepare_beacon_proposer` or
-`register_validator`. Beacon committee subscriptions alone do not count:
+client's, announce to it through the Beacon Node API with `prepare_beacon_proposer`,
+`register_validator` or, from the Gloas fork on, `proposer_preferences`. Beacon committee
+subscriptions alone do not count:
 
 
 ```text

@@ -5694,6 +5694,7 @@ pub async fn validator_register_validator<P: Preset>(
 )]
 pub async fn validator_proposer_preferences<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
+    State(block_producer): State<Arc<BlockProducer<P, W>>>,
     State(api_to_p2p_tx): State<UnboundedSender<ApiToP2p<P>>>,
     EthJsonOrSsz(preferences, _): EthJsonOrSsz<
         ContiguousList<Arc<SignedProposerPreferences>, ProposerLookaheadLength<P>>,
@@ -5723,11 +5724,27 @@ pub async fn validator_proposer_preferences<P: Preset, W: Wait>(
         .into_iter()
         .partition_result();
 
+    let mut proposers = vec![];
+
     for (signed_preferences, validation_outcome) in successes {
-        if validation_outcome == ValidationOutcome::Accept {
-            ApiToP2p::PublishProposerPreferences(signed_preferences).send(&api_to_p2p_tx);
+        let validator_index = signed_preferences.message.validator_index;
+        let fee_recipient = signed_preferences.message.fee_recipient;
+
+        match validation_outcome {
+            ValidationOutcome::Accept => {
+                ApiToP2p::PublishProposerPreferences(signed_preferences).send(&api_to_p2p_tx);
+            }
+            ValidationOutcome::Ignore(true) => {}
+            ValidationOutcome::Ignore(false) => continue,
         }
+
+        proposers.push(ProposerData {
+            validator_index,
+            fee_recipient,
+        });
     }
+
+    block_producer.add_new_prepared_proposers(proposers).await;
 
     if !failures.is_empty() {
         return Err(Error::InvalidProposerPreferences(failures));

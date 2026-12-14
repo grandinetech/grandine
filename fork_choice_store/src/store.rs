@@ -3113,12 +3113,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         //  _[IGNORE]_ The `signed_proposer_preferences` is the first valid message seen
         // for the tuple `(preferences.dependent_root, preferences.proposal_slot, preferences.validator_index)`
-        if self.accepted_proposer_preferences.contains_key(&(
+        if let Some(accepted) = self.accepted_proposer_preferences.get(&(
             dependent_root,
             proposal_slot,
             validator_index,
         )) {
-            return Ok(ProposerPreferencesAction::Ignore(true));
+            return Ok(ProposerPreferencesAction::Ignore(
+                accepted.message == *preferences,
+            ));
         }
 
         // [REJECT] signed_proposer_preferences.signature is valid with respect to the validator's public key

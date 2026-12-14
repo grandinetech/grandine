@@ -79,11 +79,15 @@ For a validator run by the integrated validator client, the first match wins:
 
 When a Grandine beacon node builds a block for a validator, it uses, in order:
 
-1. the address a validator client sent through `POST /eth/v1/validator/prepare_beacon_proposer`
-   (remote validator clients send this; the integrated one does not need to);
-2. the `validators.yml` entry on the beacon node, if it has one for that validator;
-3. the beacon node's `--suggested-fee-recipient`;
-4. the Grandine donation address.
+1. from the Gloas fork on, the `fee_recipient` in the signed proposer preferences the node accepted
+   for that slot, whether a validator client sent them through
+   `POST /eth/v1/validator/proposer_preferences` or they arrived over gossip;
+2. the address a validator client sent through `POST /eth/v1/validator/prepare_beacon_proposer` or,
+   from Gloas on, `POST /eth/v1/validator/proposer_preferences`
+   (remote validator clients send these; the integrated one does not need to);
+3. the `validators.yml` entry on the beacon node, if it has one for that validator;
+4. the beacon node's `--suggested-fee-recipient`;
+5. the Grandine donation address.
 
 ### Default behavior when none is set
 
@@ -169,7 +173,8 @@ Per validator, set `gas_limit` in `validators.yml`:
 ```
 
 Precedence: the `validators.yml` entry (or the Keymanager API), then `--default-gas-limit`, then the
-scheduled limit, then 60,000,000.
+scheduled limit, then 60,000,000. From the Gloas fork on, a beacon node building a block first uses
+the `target_gas_limit` in the signed proposer preferences it accepted for that slot.
 
 The gas limit goes into builder registrations and, from the Gloas fork on, into the proposer
 preferences that Grandine publishes. If a configured limit exceeds the scheduled one, Grandine warns
