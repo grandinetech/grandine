@@ -322,7 +322,7 @@ pub struct AggregateAttestationV2Query {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationDataQuery {
-    committee_index: CommitteeIndex,
+    committee_index: Option<CommitteeIndex>,
     slot: Slot,
 }
 
@@ -5069,6 +5069,12 @@ pub async fn validator_attestation_data<P: Preset, W: Wait>(
     } = query;
 
     let phase_at_slot = controller.chain_config().phase_at_slot::<P>(slot);
+
+    let committee_index = match committee_index {
+        Some(committee_index) => committee_index,
+        None if phase_at_slot < Phase::Electra => return Err(Error::CommitteeIndexMissing),
+        None => 0,
+    };
 
     let WithStatus {
         value: head,
