@@ -3067,7 +3067,23 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         )
     }
 
+    fn proposer_preferences(&self) -> Option<ProposerPreferences> {
+        self.producer_context
+            .controller
+            .snapshot()
+            .proposer_preferences(
+                self.head_block_root,
+                self.beacon_state.slot(),
+                self.proposer_index,
+            )
+            .map(|preferences| preferences.message)
+    }
+
     async fn fee_recipient(&self) -> Result<ExecutionAddress> {
+        if let Some(preferences) = self.proposer_preferences() {
+            return Ok(preferences.fee_recipient);
+        }
+
         self.producer_context
             .prepared_proposers
             .lock()
@@ -3087,6 +3103,10 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     }
 
     fn gas_limit(&self) -> Result<Gas> {
+        if let Some(preferences) = self.proposer_preferences() {
+            return Ok(preferences.target_gas_limit);
+        }
+
         let proposer_pubkey = accessors::public_key(&self.beacon_state, self.proposer_index)?;
         let epoch = accessors::get_current_epoch(&self.beacon_state);
 
@@ -4891,6 +4911,93 @@ mod payload_id_tests {
 
         // The exit stays in the pool.
         assert_eq!(producer_context.voluntary_exits.lock().await.len(), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gloas_payload_attributes_follow_proposer_preferences() -> Result<()> {
+        use helper_functions::signing::SignForSingleFork as _;
+
+        let fixture = Fixture::new(Phase::Gloas, false)?;
+        let producer_context = fixture.context.producer_context.clone_arc();
+        let config = &producer_context.chain_config;
+        let controller = &producer_context.controller;
+
+        let proposal_state =
+            controller.preprocessed_state_at_next_slot_blocking(fixture.parent_root)?;
+        let proposer_index = accessors::get_beacon_proposer_index(config, &proposal_state)?;
+
+        let preferences = ProposerPreferences {
+            dependent_root: controller
+                .shuffling_dependent_root(fixture.parent_root, 0)
+                .expect("genesis is in fork choice"),
+            proposal_slot: proposal_state.slot(),
+            validator_index: proposer_index,
+            fee_recipient: ExecutionAddress::repeat_byte(1),
+            target_gas_limit: 45_000_000,
+        };
+
+        let signed_preferences = types::gloas::containers::SignedProposerPreferences {
+            signature: preferences
+                .sign(
+                    config,
+                    &proposal_state,
+                    &interop::secret_key(proposer_index),
+                )
+                .into(),
+            message: preferences,
+        };
+
+        let conflicting_preferences = types::gloas::containers::SignedProposerPreferences {
+            signature: SignatureBytes::empty(),
+            message: ProposerPreferences {
+                fee_recipient: ExecutionAddress::repeat_byte(2),
+                ..preferences
+            },
+        };
+
+        for (submitted, expected_outcome) in [
+            (
+                signed_preferences,
+                types::nonstandard::ValidationOutcome::Accept,
+            ),
+            (
+                signed_preferences,
+                types::nonstandard::ValidationOutcome::Ignore(true),
+            ),
+            (
+                conflicting_preferences,
+                types::nonstandard::ValidationOutcome::Ignore(false),
+            ),
+        ] {
+            let (tx, rx) = futures::channel::oneshot::channel();
+
+            controller.on_api_proposer_preferences(Arc::new(submitted), tx);
+
+            assert_eq!(rx.await??, expected_outcome);
+
+            controller.wait_for_tasks();
+        }
+
+        let context = fixture.producer.new_build_context(
+            proposal_state,
+            fixture.parent_root,
+            proposer_index,
+            BlockBuildOptions::default(),
+        );
+
+        let Some(PayloadAttributes::Gloas(attributes)) =
+            context.prepare_execution_payload_attributes().await?
+        else {
+            anyhow::bail!("expected Gloas payload attributes");
+        };
+
+        assert_eq!(
+            attributes.suggested_fee_recipient,
+            preferences.fee_recipient
+        );
+        assert_eq!(attributes.target_gas_limit, preferences.target_gas_limit);
 
         Ok(())
     }
