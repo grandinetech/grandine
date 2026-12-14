@@ -595,6 +595,27 @@ impl ProvingRate {
 
         Some(signatures)
     }
+
+    // How many signatures an aggregate proves in `budget`, or in `time_left` if no proof fits in
+    // `budget`. Without a base it proves at least `MIN_SIGNATURES_PER_PROOF`: only a proof times
+    // the rate again, so a slow one must not stop proving for good.
+    fn aggregate_limit(
+        &self,
+        budget: Duration,
+        time_left: Duration,
+        extends: bool,
+    ) -> Option<usize> {
+        let limit = match self.signatures_within(budget, extends) {
+            Some(0) => self.signatures_within(time_left, extends),
+            limit => limit,
+        };
+
+        if extends {
+            limit
+        } else {
+            limit.map(|limit| limit.max(MIN_SIGNATURES_PER_PROOF))
+        }
+    }
 }
 
 // Proves bases for the aggregates of `slot` until `cutoff`, one committee at a time: whichever has
@@ -698,7 +719,8 @@ async fn prove_pq_bases<P: Preset, W: Wait>(
 
 // Proves `input` and pools the aggregate if it is proven before `deadline`. Returns whether there
 // may be time to prove more. If fewer signatures prove in `budget` than lack a base proof, or in
-// the time left if no proof fits in `budget`, the aggregate has only the first that do.
+// the time left if no proof fits in `budget`, the aggregate has only the first that do, but at
+// least `MIN_SIGNATURES_PER_PROOF` without a base.
 #[expect(clippy::too_many_arguments)]
 async fn prove_and_pool<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
@@ -712,23 +734,13 @@ async fn prove_and_pool<P: Preset, W: Wait>(
 ) -> bool {
     let unproven = input.unproven_signature_count();
     let extends = input.has_base();
-    let limit = match rate.signatures_within(budget, extends) {
-        Some(0) => {
-            rate.signatures_within(deadline.saturating_duration_since(Instant::now()), extends)
-        }
-        limit => limit,
-    };
+    let limit = rate.aggregate_limit(
+        budget,
+        deadline.saturating_duration_since(Instant::now()),
+        extends,
+    );
 
     if let Some(limit) = limit.filter(|limit| *limit < unproven) {
-        if limit == 0 && !input.has_base() {
-            warn_with_peers!(
-                "no time to prove the PQ aggregate of committee {} in slot {slot} \
-                 for aggregator position {position}",
-                input.committee_index(),
-            );
-            return false;
-        }
-
         debug_with_peers!(
             "proving {limit} of the {unproven} unproven PQ signatures of committee {} \
              in slot {slot} for aggregator position {position}, to prove the aggregate in time",
@@ -866,6 +878,38 @@ mod tests {
         assert_eq!(
             rate.signatures_within(Duration::from_millis(640), false),
             Some(256),
+        );
+    }
+
+    #[test]
+    fn an_aggregate_without_a_base_proves_despite_a_slow_rate() {
+        let rate = ProvingRate::default();
+        let budget = Duration::from_millis(2400);
+
+        assert_eq!(rate.aggregate_limit(budget, budget, false), None);
+
+        // 16 ms per signature: not even `MIN_SIGNATURES_PER_PROOF` fit in the time left.
+        rate.record(Duration::from_millis(4096), 256, false);
+        rate.record(Duration::from_millis(4096), 256, true);
+
+        assert_eq!(rate.signatures_within(budget, false), Some(0));
+        assert_eq!(
+            rate.aggregate_limit(budget, budget, false),
+            Some(MIN_SIGNATURES_PER_PROOF),
+        );
+        assert_eq!(rate.aggregate_limit(budget, budget, true), Some(0));
+
+        // The time left is used only if nothing fits in the budget.
+        rate.record(Duration::from_millis(1024), 512, false);
+
+        assert_eq!(
+            rate.aggregate_limit(Duration::from_millis(600), budget, false),
+            Some(960),
+        );
+        assert_eq!(rate.aggregate_limit(budget, budget, false), Some(960));
+        assert_eq!(
+            rate.aggregate_limit(Duration::from_millis(1600), budget, false),
+            Some(640),
         );
     }
 }
