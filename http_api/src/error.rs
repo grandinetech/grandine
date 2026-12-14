@@ -54,6 +54,8 @@ pub enum Error {
          the expected number of committees ({computed})"
     )]
     CommitteesAtSlotMismatch { requested: u64, computed: u64 },
+    #[error("committee_index is required before Electra")]
+    CommitteeIndexMissing,
     #[error("committee index {index} does not exist in epoch {epoch}")]
     CommitteeIndexOutOfRange { index: CommitteeIndex, epoch: Epoch },
     #[error("current slot has no sync committee")]
@@ -308,6 +310,7 @@ impl Error {
             | Self::BlockPreFulu
             | Self::BlockPreGloas
             | Self::CommitteesAtSlotMismatch { .. }
+            | Self::CommitteeIndexMissing
             | Self::CommitteeIndexOutOfRange { .. }
             | Self::ContentTypeHeaderInvalid(_)
             | Self::CurrentSlotHasNoSyncCommittee
