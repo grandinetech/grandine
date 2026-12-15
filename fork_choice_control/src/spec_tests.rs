@@ -258,6 +258,15 @@ struct ViableHeadRootAndWeight {
 )]
 #[test_resources(glob)]
 fn function_name(case: Case<'_>) {
+    // TODO(PQ): Remove when fixed in `consensus-specs`. This case applies an attester slashing with
+    //           more signatures than a block or gossip can carry.
+    if case.case_path_relative_to_workspace_root.ends_with(
+        "pq/fast_confirmation/revert_finality/pyspec_tests/\
+         fcr_reverts_when_reconfirmation_fails_at_epoch_start_due_to_late_equivocations",
+    ) {
+        return;
+    }
+
     let rt = tokio::runtime::Runtime::new().expect("Tokio runtime starts successfully in tests");
     let config = Arc::new(preset::default_config().start_and_stay_in(Phase::phase));
 

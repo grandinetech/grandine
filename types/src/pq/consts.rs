@@ -23,6 +23,7 @@ pub const XMSS_DEPOSIT_PREFIX: [u8; 12] = [0; 12];
 // Legacy domains
 pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
 pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
+pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 
 // Execution-layer triggered requests
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x05;

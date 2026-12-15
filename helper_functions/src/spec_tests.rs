@@ -6,9 +6,11 @@ use bls::{
 };
 use serde::Deserialize;
 use spec_test_utils::Case;
-use ssz::H256;
+use ssz::{ByteList, H256};
 use tap::Conv as _;
 use test_generator::test_resources;
+use typenum::U2048;
+use xmss::{Bytes36, XmssPublicKey, XmssSignature};
 
 use crate::{
     error::SignatureKind,
@@ -34,6 +36,22 @@ struct FastAggregateVerifyInput {
 #[serde(deny_unknown_fields)]
 struct FastAggregateVerifyData {
     input: FastAggregateVerifyInput,
+    output: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XmssVerifyInput {
+    pubkey: XmssPublicKey,
+    message: Bytes36,
+    // Not `XmssSignature`, as one case has a signature of the wrong length.
+    signature: ByteList<U2048>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XmssVerifyData {
+    input: XmssVerifyInput,
     output: bool,
 }
 
@@ -96,4 +114,20 @@ fn eth_fast_aggregate_verify(case: Case) {
             .and_then(core::convert::identity)
             .expect_err("either decompression or verification should fail");
     }
+}
+
+#[test_resources("consensus-spec-tests/tests/general/pq/xmss/verify/*/*")]
+fn xmss_verify(case: Case) {
+    let XmssVerifyData { input, output } = case.yaml("data");
+
+    let XmssVerifyInput {
+        pubkey,
+        message,
+        signature,
+    } = input;
+
+    let result = XmssSignature::from_slice(signature.as_bytes())
+        .is_ok_and(|signature| xmss::verify(&pubkey, message.as_array(), &signature));
+
+    assert_eq!(result, output);
 }

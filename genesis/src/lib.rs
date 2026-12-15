@@ -276,10 +276,7 @@ impl<'config, P: Preset> Incremental<'config, P> {
 
                 let effective_balance = balance
                     .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
-                    .min(misc::get_max_effective_balance::<P>(
-                        validator,
-                        self.beacon_state.is_post_pq(),
-                    ));
+                    .min(misc::get_max_effective_balance::<P>(validator));
 
                 *self
                     .beacon_state
@@ -358,7 +355,7 @@ impl<'config, P: Preset> Incremental<'config, P> {
 
         let effective_balance = balance
             .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
-            .min(misc::get_max_effective_balance::<P>(validator, true));
+            .min(misc::get_max_effective_balance::<P>(validator));
 
         *state.validators.effective_balance_mut(validator_index)? = effective_balance;
 
@@ -404,11 +401,10 @@ impl<'config, P: Preset> Incremental<'config, P> {
         // > Set genesis validators root for domain separation and chain versioning
         *beacon_state.genesis_validators_root_mut() = beacon_state.validators().hash_tree_root();
 
-        // PQ has no sync committees. Its attesting sets and the windows computed from them are
-        // filled in as the spec's test helpers do.
+        // PQ has attesting sets instead of sync committees.
         if let BeaconState::Pq(state) = &mut beacon_state {
             let state: &mut PqBeaconState<P> = state;
-            helper_functions::pq::initialize_genesis_attesting_sets(self_config, state)?;
+            helper_functions::pq::initialize_attesting_sets(self_config, state)?;
             state.ptc_window = helper_functions::pq::initialize_ptc_window(state)?;
             state.proposer_lookahead = fork::initialize_proposer_lookahead(self_config, state)?;
             state.cache = Cache::default();
@@ -815,15 +811,15 @@ mod extra_tests {
     }
 
     #[test]
-    fn pq_genesis_fails_with_more_active_validators_than_core_size() -> Result<()> {
+    fn pq_genesis_puts_validators_beyond_core_size_in_orbit() -> Result<()> {
         let config = Config {
-            core_size: 2,
+            core_size: 24,
             ..Config::minimal().start_and_stay_in(Phase::Pq)
         };
 
         let mut incremental = Incremental::<Minimal>::new(&config);
 
-        for index in 0..3 {
+        for index in 1..=64 {
             incremental.add_pq_validator(
                 XmssPublicKey::from_array([index; 36]),
                 VrfRoot::default(),
@@ -832,13 +828,19 @@ mod extra_tests {
             )?;
         }
 
-        let result =
-            incremental.finish(&PubkeyCache::default(), ExecutionBlockHash::default(), None);
+        let (genesis_state, _) =
+            incremental.finish(&PubkeyCache::default(), ExecutionBlockHash::default(), None)?;
 
-        assert!(
-            result.is_err(),
-            "3 active validators do not fit in a core of 2",
-        );
+        let BeaconState::Pq(pq_state) = &genesis_state else {
+            bail!("genesis state should be a PQ state");
+        };
+
+        for epoch in [0, 1] {
+            let attesting_set = helper_functions::pq::get_attesting_set(&**pq_state, epoch)?;
+            assert_eq!(attesting_set.core.len_u64(), 24);
+            assert_eq!(attesting_set.orbit.len_u64(), 40);
+            assert_eq!(attesting_set.orbit_candidate_count, 40);
+        }
 
         Ok(())
     }

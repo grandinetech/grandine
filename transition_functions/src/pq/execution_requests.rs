@@ -7,8 +7,8 @@ use helper_functions::{
     misc::{compute_epoch_at_slot, get_max_effective_balance},
     mutators::{balance, increase_balance},
     pq::{
-        builder_exit_pubkey, compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey,
-        vrf_root_from_signature_field,
+        builder_exit_pubkey, compute_deposit_pubkey, compute_deposit_vrf_root,
+        compute_validator_deposit_pubkey, is_legacy_pubkey, vrf_root_from_signature_field,
     },
     predicates::{is_active_validator, is_builder_withdrawal_credential},
 };
@@ -35,7 +35,7 @@ use types::{
             ValidatorPreregistration, ValidatorPreregistrationRequest, VoluntaryExitRequest,
         },
         primitives::VrfRoot,
-        validator_list::padded_pubkey,
+        validator_list::{padded_pubkey, unpadded_pubkey},
     },
     preset::Preset,
     traits::{PostGloasBeaconState as _, SszValidatorList as _},
@@ -86,7 +86,7 @@ pub fn process_execution_requests<P: Preset>(
     Ok(())
 }
 
-/// [`process_deposit_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_deposit_request)
+/// [`process_deposit_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_deposit_request)
 pub(super) fn process_deposit_request<P: Preset>(
     state: &mut BeaconState<P>,
     deposit_request: DepositRequest,
@@ -99,7 +99,10 @@ pub(super) fn process_deposit_request<P: Preset>(
         ..
     } = deposit_request;
 
-    let deposit_pubkey = compute_deposit_pubkey(&pubkey);
+    // > [New in PQ:EIP8530]
+    let Some(deposit_pubkey) = unpadded_pubkey(&pubkey) else {
+        return Ok(());
+    };
 
     if let Some(preregistration) = get_validator_preregistration(state, deposit_pubkey) {
         if withdrawal_credentials != preregistration.withdrawal_credentials {
@@ -126,7 +129,7 @@ pub(super) fn process_deposit_request<P: Preset>(
     Ok(())
 }
 
-/// [`process_withdrawal_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_withdrawal_request)
+/// [`process_withdrawal_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_withdrawal_request)
 ///
 /// Validators are keyed by `XMSS_DEPOSIT_PREFIX + pubkey`, which a request with a non-legacy key
 /// names exactly.
@@ -142,7 +145,7 @@ pub(super) fn process_withdrawal_request<P: Preset>(
     electra::process_withdrawal_request(config, state, withdrawal_request)
 }
 
-/// [`process_consolidation_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_consolidation_request)
+/// [`process_consolidation_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_consolidation_request)
 pub(super) fn process_consolidation_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -157,7 +160,7 @@ pub(super) fn process_consolidation_request<P: Preset>(
     electra::process_consolidation_request(config, state, consolidation_request)
 }
 
-/// [`process_builder_deposit_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_builder_deposit_request)
+/// [`process_builder_deposit_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_builder_deposit_request)
 pub(super) fn process_builder_deposit_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -222,7 +225,7 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
     Ok(())
 }
 
-/// [`process_builder_exit_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_builder_exit_request)
+/// [`process_builder_exit_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_builder_exit_request)
 pub(super) fn process_builder_exit_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -240,7 +243,7 @@ pub(super) fn process_builder_exit_request<P: Preset>(
     )
 }
 
-/// [`process_validator_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-process_validator_preregistration_request)
+/// [`process_validator_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-process_validator_preregistration_request)
 pub(super) fn process_validator_preregistration_request<P: Preset>(
     state: &mut BeaconState<P>,
     request: ValidatorPreregistrationRequest,
@@ -274,7 +277,7 @@ pub(super) fn process_validator_preregistration_request<P: Preset>(
         .map_err(Into::into)
 }
 
-/// [`process_builder_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-process_builder_preregistration_request)
+/// [`process_builder_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-process_builder_preregistration_request)
 pub(super) fn process_builder_preregistration_request<P: Preset>(
     state: &mut BeaconState<P>,
     request: BuilderPreregistrationRequest,
@@ -309,7 +312,7 @@ pub(super) fn process_builder_preregistration_request<P: Preset>(
         .map_err(Into::into)
 }
 
-/// [`process_voluntary_exit_request`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-process_voluntary_exit_request)
+/// [`process_voluntary_exit_request`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-process_voluntary_exit_request)
 pub(super) fn process_voluntary_exit_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -345,7 +348,7 @@ pub(super) fn process_voluntary_exit_request<P: Preset>(
     initiate_validator_exit(config, state, index)
 }
 
-/// [`get_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_validator_preregistration)
+/// [`get_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-get_validator_preregistration)
 fn get_validator_preregistration<P: Preset>(
     state: &BeaconState<P>,
     pubkey: XmssPublicKey,
@@ -357,7 +360,7 @@ fn get_validator_preregistration<P: Preset>(
         .copied()
 }
 
-/// [`get_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_builder_preregistration)
+/// [`get_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-get_builder_preregistration)
 fn get_builder_preregistration<P: Preset>(
     state: &BeaconState<P>,
     pubkey: XmssPublicKey,
@@ -369,7 +372,7 @@ fn get_builder_preregistration<P: Preset>(
         .copied()
 }
 
-/// [`remove_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-remove_validator_preregistration)
+/// [`remove_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-remove_validator_preregistration)
 fn remove_validator_preregistration<P: Preset>(
     state: &mut BeaconState<P>,
     pubkey: XmssPublicKey,
@@ -385,7 +388,7 @@ fn remove_validator_preregistration<P: Preset>(
     Ok(())
 }
 
-/// [`remove_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-remove_builder_preregistration)
+/// [`remove_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-remove_builder_preregistration)
 fn remove_builder_preregistration<P: Preset>(
     state: &mut BeaconState<P>,
     pubkey: XmssPublicKey,
@@ -401,7 +404,7 @@ fn remove_builder_preregistration<P: Preset>(
     Ok(())
 }
 
-/// [`process_preregistration_expiry`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-process_preregistration_expiry)
+/// [`process_preregistration_expiry`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-process_preregistration_expiry)
 pub fn process_preregistration_expiry<P: Preset>(state: &mut BeaconState<P>) -> Result<()> {
     let latest_payload_epoch = compute_epoch_at_slot::<P>(state.latest_execution_payload_bid.slot);
 
@@ -427,21 +430,21 @@ pub fn process_preregistration_expiry<P: Preset>(state: &mut BeaconState<P>) -> 
     Ok(())
 }
 
-/// [`is_pending_validator`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-is_pending_validator)
+/// [`is_pending_validator`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-is_pending_validator)
 fn is_pending_validator<P: Preset>(state: &BeaconState<P>, pubkey: XmssPublicKey) -> bool {
     state
         .pending_deposits
         .into_iter()
-        .any(|deposit| compute_deposit_pubkey(&deposit.pubkey) == pubkey)
+        .any(|deposit| compute_validator_deposit_pubkey(deposit) == pubkey)
 }
 
-/// [`apply_pending_deposit`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-apply_pending_deposit)
+/// [`apply_pending_deposit`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-apply_pending_deposit)
 pub fn apply_pending_deposit<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
     deposit: &PendingDeposit,
 ) -> Result<()> {
-    let pubkey = compute_deposit_pubkey(&deposit.pubkey);
+    let pubkey = compute_validator_deposit_pubkey(deposit);
 
     if let Some(validator_index) = index_of_public_key(state, &padded_pubkey(pubkey)) {
         return increase_balance(balance(state, validator_index)?, deposit.amount);
@@ -477,7 +480,7 @@ pub fn apply_pending_deposit<P: Preset>(
     Ok(())
 }
 
-/// [`add_validator_to_registry`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-add_validator_to_registry)
+/// [`add_validator_to_registry`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-add_validator_to_registry)
 pub fn add_validator_to_registry<P: Preset>(
     state: &mut BeaconState<P>,
     pubkey: XmssPublicKey,
@@ -496,7 +499,7 @@ pub fn add_validator_to_registry<P: Preset>(
 
     let effective_balance = amount
         .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
-        .min(get_max_effective_balance::<P>(&partial, true));
+        .min(get_max_effective_balance::<P>(&partial));
 
     state.validators.push_pq(Validator {
         pubkey,

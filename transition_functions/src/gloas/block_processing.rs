@@ -457,17 +457,13 @@ fn process_validators_sweep_withdrawals<P: Preset>(
             validator,
             validator_effective_balance,
             balance,
-            state.is_post_pq(),
         ) {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
                 address,
                 amount: balance
-                    .checked_sub(get_max_effective_balance::<P>(
-                        validator,
-                        state.is_post_pq(),
-                    ))
+                    .checked_sub(get_max_effective_balance::<P>(validator))
                     .expect(
                         "is_partially_withdrawable_validator should only \
                          return true if the validator has excess balance",

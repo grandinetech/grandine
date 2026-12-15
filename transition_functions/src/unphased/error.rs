@@ -142,6 +142,8 @@ pub enum Error<P: Preset> {
     PqAttesterSlashingSignatureCountInvalid,
     #[error("PQ block carries too many attestation or attester slashing signatures")]
     PqBlockSignatureCountsInvalid,
+    #[error("PQ block carries too many attestation signatures of orbit validators")]
+    PqBlockOrbitSignatureCountInvalid,
     #[error("a full parent from before the PQ upgrade cannot carry PQ execution requests")]
     PqPreForkParentRequestsInvalid,
     #[error("deposit data cannot be processed after PQ")]

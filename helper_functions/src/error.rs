@@ -20,11 +20,6 @@ pub enum Error {
         signatures: usize,
         attesting_indices: usize,
     },
-    #[error(
-        "{active} validators are active at genesis, more than the CORE_SIZE of {core_size} \
-         that a PQ genesis core can hold"
-    )]
-    GenesisCoreTooLarge { active: u64, core_size: u64 },
     #[error("state has no attesting sets")]
     AttestingSetsMissing,
     #[error("attesting set of epoch {epoch} lists a validator more than once")]

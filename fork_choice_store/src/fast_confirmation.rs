@@ -1307,7 +1307,7 @@ impl<P: Preset> BalanceSource<P> {
     ///
     /// Unlike the balances in [`BalanceSource::balance`], this includes slashed validators.
     ///
-    /// [`get_total_core_balance`]: https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-get_total_core_balance
+    /// [`get_total_core_balance`]: https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-get_total_core_balance
     fn total_active_balance(&self) -> Result<Gwei> {
         if self.state.is_post_pq() {
             return pq::get_total_core_balance(self.state.as_ref());
@@ -1316,7 +1316,7 @@ impl<P: Preset> BalanceSource<P> {
         Ok(accessors::total_active_balance(&self.state))
     }
 
-    /// [`get_fork_choice_indices`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/fork-choice.md#new-get_fork_choice_indices)
+    /// [`get_fork_choice_indices`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/fork-choice.md#new-get_fork_choice_indices)
     /// after PQ.
     fn voters(&self) -> Result<Option<&HashSet<ValidatorIndex>>> {
         if let Some(voters) = self.voters.get() {

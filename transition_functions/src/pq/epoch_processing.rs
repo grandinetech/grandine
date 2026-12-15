@@ -12,7 +12,7 @@ use helper_functions::{
     misc::{self, vec_of_default},
     pq::{
         attesting_set_position, compute_attesting_set, compute_core_indices_and_update_churn,
-        compute_deposit_pubkey, get_attesting_set,
+        compute_validator_deposit_pubkey, get_attesting_set,
     },
     predicates::is_in_inactivity_leak,
 };
@@ -53,7 +53,7 @@ use crate::{
 #[cfg(feature = "metrics")]
 use prometheus_metrics::METRICS;
 
-/// [`process_epoch`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_epoch)
+/// [`process_epoch`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_epoch)
 pub fn process_epoch<P: Preset>(config: &Config, state: &mut BeaconState<P>) -> Result<()> {
     #[cfg(feature = "metrics")]
     let _timer = METRICS
@@ -373,7 +373,7 @@ pub fn statistics_and_summaries<P: Preset>(
     Ok((statistics, summaries, participation))
 }
 
-/// [`process_justification_and_finalization`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_justification_and_finalization)
+/// [`process_justification_and_finalization`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_justification_and_finalization)
 pub fn process_justification_and_finalization<P: Preset>(
     state: &mut BeaconState<P>,
     statistics: Statistics,
@@ -390,7 +390,7 @@ pub fn process_justification_and_finalization<P: Preset>(
     )
 }
 
-/// [`get_flag_index_deltas`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-get_flag_index_deltas)
+/// [`get_flag_index_deltas`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-get_flag_index_deltas)
 /// for all flags, with `get_inactivity_penalty_deltas`.
 ///
 /// Orbit flag deltas are scaled per flag, as the spec scales each flag's deltas before they are
@@ -498,7 +498,7 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
         .collect()
 }
 
-/// [`process_attesting_set_update`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-process_attesting_set_update)
+/// [`process_attesting_set_update`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-process_attesting_set_update)
 pub fn process_attesting_set_update<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -519,7 +519,7 @@ pub fn process_attesting_set_update<P: Preset>(
     Ok(())
 }
 
-/// [`process_ptc_window`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/gloas/beacon-chain.md#new-process_ptc_window)
+/// [`process_ptc_window`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/gloas/beacon-chain.md#new-process_ptc_window)
 /// with the PQ `compute_ptc`. Returns the indices of the epoch it fills in for the cache.
 pub fn process_ptc_window<P: Preset>(
     state: &mut BeaconState<P>,
@@ -542,7 +542,7 @@ pub fn process_ptc_window<P: Preset>(
     Ok((ordered, shuffled))
 }
 
-/// [`process_pending_deposits`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_pending_deposits)
+/// [`process_pending_deposits`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_pending_deposits)
 pub(super) fn process_pending_deposits<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -573,7 +573,7 @@ pub(super) fn process_pending_deposits<P: Preset>(
         let mut is_validator_withdrawn = false;
 
         // > [Modified in PQ:EIP8530]
-        let pubkey = padded_pubkey(compute_deposit_pubkey(&deposit.pubkey));
+        let pubkey = padded_pubkey(compute_validator_deposit_pubkey(deposit));
 
         if let Some(validator_index) = index_of_public_key(state, &pubkey) {
             let validator = state.validators.partial_validator(validator_index)?;

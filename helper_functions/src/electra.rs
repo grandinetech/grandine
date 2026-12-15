@@ -53,9 +53,8 @@ pub fn is_partially_withdrawable_validator<P: Preset>(
     validator: &PartialValidator,
     effective_balance: Gwei,
     balance: Gwei,
-    is_post_pq: bool,
 ) -> bool {
-    let max_effective_balance = get_max_effective_balance::<P>(validator, is_post_pq);
+    let max_effective_balance = get_max_effective_balance::<P>(validator);
     let has_max_effective_balance = effective_balance == max_effective_balance;
     let has_excess_balance = balance > max_effective_balance;
 

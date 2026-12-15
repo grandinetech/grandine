@@ -1355,12 +1355,17 @@ mod spec_tests {
         ["consensus-spec-tests/tests/minimal/fulu/sanity/slots/*/*"]      [fulu_minimal_slots]      [Minimal] [Fulu];
         ["consensus-spec-tests/tests/mainnet/gloas/sanity/slots/*/*"]     [gloas_mainnet_slots]     [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/sanity/slots/*/*"]     [gloas_minimal_slots]     [Minimal] [Gloas];
-        ["consensus-spec-tests/tests/minimal/pq/sanity/slots/*/*"]        [pq_minimal_slots]        [Minimal] [Pq];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
         let config = preset::default_config().start_and_stay_in(Phase::phase);
         run_slots_case::<preset>(&config, case).expect("slot processing should succeed")
+    }
+
+    #[test_resources("consensus-spec-tests/tests/minimal/pq/sanity/slots/*/*")]
+    fn pq_minimal_slots(case: Case) {
+        let config = pq::spec_tests::config::<Minimal>(case);
+        run_slots_case::<Minimal>(&config, case).expect("slot processing should succeed")
     }
 
     #[duplicate_item(
@@ -1446,6 +1451,7 @@ mod spec_tests {
     #[duplicate_item(
         glob                                                          function_name;
         ["consensus-spec-tests/tests/minimal/pq/finality/*/*/*"]      [pq_minimal_finality];
+        ["consensus-spec-tests/tests/minimal/pq/random/*/*/*"]        [pq_minimal_random];
         ["consensus-spec-tests/tests/minimal/pq/sanity/blocks/*/*"]   [pq_minimal_sanity];
     )]
     #[test_resources(glob)]

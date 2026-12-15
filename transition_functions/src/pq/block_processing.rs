@@ -16,9 +16,10 @@ use helper_functions::{
     mutators::{balance, increase_balance},
     pq::{
         attester_slashing_signature_count, builder_pubkey, compute_signing_root,
-        get_attester_base_reward, get_attesting_indices, has_valid_signature_counts,
-        is_valid_vrf_proof, slashable_indices, validate_attestation, validate_indexed_attestation,
-        validate_indexed_attestation_structure, validator_pubkey, verify_signature,
+        get_attester_base_reward, get_attesting_indices, get_orbit_attestation_signature_count,
+        has_valid_signature_counts, is_valid_vrf_proof, slashable_indices, validate_attestation,
+        validate_indexed_attestation, validate_indexed_attestation_structure, validator_pubkey,
+        verify_signature,
     },
     predicates::{
         can_builder_cover_bid, is_active_builder, is_attestation_same_slot,
@@ -90,7 +91,7 @@ pub fn process_block_for_gossip<P: Preset>(
     verify_block_signature(config, state, block)
 }
 
-/// [`verify_block_signature`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-verify_block_signature)
+/// [`verify_block_signature`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-verify_block_signature)
 pub fn verify_block_signature<P: Preset>(
     config: &Config,
     state: &BeaconState<P>,
@@ -184,7 +185,7 @@ pub fn custom_process_block<P: Preset>(
     process_operations(config, state, &block.body, parent_slot, &mut slot_report)
 }
 
-/// [`process_randao`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_randao)
+/// [`process_randao`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_randao)
 pub(super) fn process_randao<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -216,7 +217,7 @@ pub(super) fn process_randao<P: Preset>(
     Ok(())
 }
 
-/// [`process_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_parent_execution_payload)
+/// [`process_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_parent_execution_payload)
 pub fn process_parent_execution_payload<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -263,7 +264,7 @@ pub fn process_parent_execution_payload<P: Preset>(
     apply_parent_execution_payload(config, state, parent_execution_requests)
 }
 
-/// [`compute_pre_fork_execution_requests_root`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#new-compute_pre_fork_execution_requests_root)
+/// [`compute_pre_fork_execution_requests_root`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-compute_pre_fork_execution_requests_root)
 fn compute_pre_fork_execution_requests_root<P: Preset>(requests: &ExecutionRequests<P>) -> H256 {
     HezeExecutionRequests::<P> {
         deposits: requests.deposits.clone(),
@@ -277,7 +278,7 @@ fn compute_pre_fork_execution_requests_root<P: Preset>(requests: &ExecutionReque
     .hash_tree_root()
 }
 
-/// [`apply_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-apply_parent_execution_payload)
+/// [`apply_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-apply_parent_execution_payload)
 pub fn apply_parent_execution_payload<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -319,7 +320,7 @@ pub fn apply_parent_execution_payload<P: Preset>(
     Ok(())
 }
 
-/// [`process_execution_payload_bid`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_execution_payload_bid)
+/// [`process_execution_payload_bid`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_execution_payload_bid)
 ///
 /// The bid signature is checked by [`verify_body_signatures`].
 #[expect(clippy::too_many_lines)]
@@ -457,7 +458,7 @@ pub(super) fn process_execution_payload_bid<P: Preset>(
     Ok(())
 }
 
-/// [`verify_execution_payload_bid_signature`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-verify_execution_payload_bid_signature)
+/// [`verify_execution_payload_bid_signature`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-verify_execution_payload_bid_signature)
 pub fn verify_execution_payload_bid_signature<P: Preset>(
     config: &Config,
     state: &impl BeaconStateTrait<P>,
@@ -477,7 +478,7 @@ pub fn verify_execution_payload_bid_signature<P: Preset>(
     )
 }
 
-/// [`process_operations`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_operations)
+/// [`process_operations`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_operations)
 ///
 /// Signatures are checked by [`verify_body_signatures`].
 fn process_operations<P: Preset>(
@@ -505,10 +506,17 @@ fn process_operations<P: Preset>(
         process_attestation(config, state, attestation, parent_slot, &mut slot_report)?;
     }
 
+    // > [New in PQ:EIP8558]
+    ensure!(
+        get_orbit_attestation_signature_count(state, body)?
+            <= P::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+        Error::<P>::PqBlockOrbitSignatureCountInvalid,
+    );
+
     Ok(())
 }
 
-/// [`process_proposer_slashing`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_proposer_slashing)
+/// [`process_proposer_slashing`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_proposer_slashing)
 /// without the signature checks.
 pub(super) fn process_proposer_slashing<P: Preset>(
     config: &Config,
@@ -739,7 +747,7 @@ pub fn verify_attestation_signatures<P: Preset>(
     validate_attestation(config, state, attestation, true).map(drop)
 }
 
-/// [`process_attestation`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/beacon-chain.md#modified-process_attestation)
+/// [`process_attestation`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_attestation)
 /// without the signature checks.
 pub(super) fn process_attestation<P: Preset>(
     config: &Config,

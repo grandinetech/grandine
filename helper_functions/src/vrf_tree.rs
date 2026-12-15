@@ -4,8 +4,8 @@
 //! [`VrfTree`] builds it once and keeps the nodes at [`CACHE_HEIGHT`]. A proof rebuilds only the
 //! subtree under the cached node above its leaf.
 //!
-//! [`compute_vrf_root`]: https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/validator.md#new-compute_vrf_root
-//! [`compute_vrf_proof`]: https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/validator.md#new-compute_vrf_proof
+//! [`compute_vrf_root`]: https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_root
+//! [`compute_vrf_proof`]: https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_proof
 
 use anyhow::{Result, ensure};
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
@@ -32,7 +32,7 @@ const BATCH_HEIGHT: u32 = VRF_SECRET_BATCH_SIZE.trailing_zeros();
 
 const _: () = assert!(VRF_SECRET_BATCH_SIZE.is_power_of_two());
 
-/// [`compute_vrf_secret`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/validator.md#new-compute_vrf_secret)
+/// [`compute_vrf_secret`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_secret)
 #[must_use]
 pub fn compute_vrf_secret(vrf_seed: H256, index: u64) -> Bytes36 {
     let offset = index % VRF_SECRET_BATCH_SIZE;
@@ -198,7 +198,7 @@ impl VrfTree {
         }
     }
 
-    /// [`compute_vrf_root`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/validator.md#new-compute_vrf_root)
+    /// [`compute_vrf_root`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_root)
     #[must_use]
     pub fn root(&self) -> Bytes36 {
         match &self.upper {
@@ -218,7 +218,7 @@ impl VrfTree {
         }
     }
 
-    /// [`compute_vrf_proof`](https://github.com/ethereum/consensus-specs/blob/152c7cdd0c/specs/_features/pq/validator.md#new-compute_vrf_proof)
+    /// [`compute_vrf_proof`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_proof)
     pub fn proof(&self, slot: Slot) -> Result<VrfProof> {
         VrfProof::try_from_iter(self.secret_and_branch(slot)?).map_err(Into::into)
     }
