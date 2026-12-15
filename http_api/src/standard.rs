@@ -144,7 +144,7 @@ use types::{
 };
 use validator::{
     ApiToValidator, ValidatorConfig, attester_duties_from_shuffling, proposer_duties_at_epoch,
-    proposer_lookahead_applies, ptc_duties_at_epoch,
+    proposer_lookahead_applies, ptc_dependent_epoch, ptc_duties_at_epoch,
 };
 
 use crate::{
@@ -4171,6 +4171,12 @@ pub async fn validator_ptc_duties<P: Preset, W: Wait>(
         )));
     }
 
+    if epoch == controller.chain_config().gloas_fork_epoch && current_epoch < epoch {
+        return Err(Error::InvalidEpoch(anyhow!(
+            "PTC duties for the Gloas fork epoch {epoch} are not available until the fork"
+        )));
+    }
+
     let head_state = controller.head_state();
     let head_epoch = accessors::get_current_epoch(&head_state.value);
 
@@ -4202,10 +4208,8 @@ pub async fn validator_ptc_duties<P: Preset, W: Wait>(
         (state, status)
     };
 
-    // Unlike `GET /eth/v1/validator/duties/proposer/{epoch}`,
-    // this endpoint is supposed to return the dependent root for the previous epoch.
-    let previous_epoch = misc::previous_epoch(epoch);
-    let dependent_root = controller.dependent_root(&state, previous_epoch)?;
+    let dependent_epoch = ptc_dependent_epoch(controller.chain_config(), epoch);
+    let dependent_root = controller.dependent_root(&state, dependent_epoch)?;
 
     let indices = validator_indices
         .into_iter()

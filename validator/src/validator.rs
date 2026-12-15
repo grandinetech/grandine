@@ -107,6 +107,7 @@ use crate::{
     beacon_nodes::{BeaconNodes, RemoteNodes},
     local_beacon_node::{
         BlindedBlockNotPublished, LocalBeaconNode, LocalContext, proposer_dependent_epoch,
+        ptc_dependent_epoch,
     },
     messages::{ApiToValidator, InternalMessage, SyncCommitteeDuty},
     misc::{Aggregator, Chain, ChainSource, LocalChain, OwnDuties, SyncCommitteeMember},
@@ -2421,8 +2422,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
         let own_members = match self.chain_source.controller().zip(beacon_nodes.state()) {
             Some((controller, beacon_state)) => {
-                let dependent_root =
-                    controller.attestation_committee_dependent_root_for_slot(beacon_state, slot)?;
+                let dependent_epoch =
+                    ptc_dependent_epoch(&self.chain_source.chain_config, slot_head.current_epoch());
+                let dependent_root = controller.dependent_root(beacon_state, dependent_epoch)?;
 
                 self.own_duties
                     .ptc_members
@@ -2492,23 +2494,28 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let slot = slot_head.slot();
         let epoch = slot_head.current_epoch();
 
-        // The same dependent root attester duties were fetched under, as the committees are drawn
-        // from the same shuffling.
-        let Some(dependent_root) = self
+        let validator_indices = self.own_duties.validator_indices.sorted();
+
+        let Some(first_index) = validator_indices.first().copied() else {
+            return Ok(None);
+        };
+
+        // Attester duties for the epoch after the PTC's dependent epoch have the same root.
+        let attester_epoch =
+            ptc_dependent_epoch(&self.chain_source.chain_config, epoch).saturating_add(1);
+
+        let dependent_root = match self
             .own_duties
             .beacon_committee_members
-            .cached_dependent_root(epoch)
+            .cached_dependent_root(attester_epoch)
             .await
-        else {
-            // Without a validator index there are no duties to prefetch.
-            if !self.own_duties.validator_indices.sorted().is_empty() {
-                warn_with_peers!(
-                    "no attester duties were prefetched for slot {slot}, so no payload \
-                     attestation will be produced",
-                );
+        {
+            Some(dependent_root) => dependent_root,
+            None => {
+                beacon_nodes
+                    .dependent_root(attester_epoch, first_index)
+                    .await?
             }
-
-            return Ok(None);
         };
 
         if let Some(members) = self
@@ -2518,12 +2525,6 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .await
         {
             return Ok(Some(members));
-        }
-
-        let validator_indices = self.own_duties.validator_indices.sorted();
-
-        if validator_indices.is_empty() {
-            return Ok(None);
         }
 
         let mut fetched = self

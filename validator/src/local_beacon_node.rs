@@ -556,7 +556,10 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
         epoch: Epoch,
         validator_indices: &[ValidatorIndex],
     ) -> Result<PtcDuties> {
-        let dependent_root = self.dependent_root_at(epoch)?;
+        let dependent_root = self.context.chain.controller.dependent_root(
+            &self.beacon_state,
+            ptc_dependent_epoch(&self.slot_head.config, epoch),
+        )?;
         let indices = validator_indices.iter().copied().collect::<HashSet<_>>();
 
         let duties = tokio::task::block_in_place(|| {
@@ -1072,6 +1075,15 @@ pub fn proposer_dependent_epoch(config: &Config, epoch: Epoch) -> Epoch {
     }
 }
 
+#[must_use]
+pub fn ptc_dependent_epoch(config: &Config, epoch: Epoch) -> Epoch {
+    if epoch == config.gloas_fork_epoch {
+        epoch
+    } else {
+        misc::previous_epoch(epoch)
+    }
+}
+
 pub fn proposer_duties_at_epoch<P: Preset>(
     config: &Config,
     state: &BeaconState<P>,
@@ -1221,5 +1233,17 @@ mod tests {
         assert_eq!(proposer_dependent_epoch(&config, fulu), fulu + 1);
         assert_eq!(proposer_dependent_epoch(&config, fulu + 1), fulu + 1);
         assert_eq!(proposer_dependent_epoch(&config, fulu + 2), fulu + 2);
+    }
+
+    #[test]
+    fn ptc_duties_of_the_gloas_fork_epoch_depend_on_its_previous_block() {
+        let config = Config {
+            gloas_fork_epoch: 5,
+            ..Config::mainnet()
+        };
+
+        assert_eq!(ptc_dependent_epoch(&config, 5), 5);
+        assert_eq!(ptc_dependent_epoch(&config, 6), 5);
+        assert_eq!(ptc_dependent_epoch(&config, 7), 6);
     }
 }
