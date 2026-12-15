@@ -1,17 +1,16 @@
-// Block processing checks signatures in a separate pass, so these runners only check them in
-// cases with `bls_setting: 1`. VRF proofs are always checked by `process_randao`.
-//
 // Only minimal vectors exist for PQ transitions. Mainnet has only `ssz_static`.
 
 use anyhow::Result;
-use helper_functions::{slot_report::NullSlotReport, verifier::NullVerifier};
+use helper_functions::{
+    slot_report::NullSlotReport,
+    verifier::{NullVerifier, SingleVerifier},
+};
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::{BlsSetting, Case, Meta};
 use ssz::{Hc, SszReadDefault};
 use test_generator::test_resources;
 use types::{
     config::Config,
-    gloas::consts::BUILDER_INDEX_SELF_BUILD,
     nonstandard::Phase,
     phase0::consts::FAR_FUTURE_EPOCH,
     pq::{
@@ -30,10 +29,6 @@ use crate::{
     electra, fulu, gloas,
     unphased::{self, TestDeltas},
 };
-
-const fn signatures_required(meta: &Meta) -> bool {
-    matches!(meta.bls_setting, BlsSetting::Required)
-}
 
 // Some cases override `CORE_SIZE`, `ORBIT_SIZE` and other configuration values.
 // Cases with a full parent from before the upgrade set `PQ_FORK_EPOCH` to 1.
@@ -95,12 +90,8 @@ operation_tests! {
 
 operation_tests! {
     proposer_slashing,
-    |config, state, slashing: ProposerSlashing, meta: &Meta| {
-        if signatures_required(meta) {
-            block_processing::validate_proposer_slashing(config, state, &slashing)?;
-        }
-
-        block_processing::process_proposer_slashing(config, state, &slashing, NullSlotReport)
+    |config, state, slashing: ProposerSlashing, _| {
+        block_processing::process_proposer_slashing(config, state, &slashing, SingleVerifier, NullSlotReport)
     },
     "proposer_slashing",
     "consensus-spec-tests/tests/minimal/pq/operations/proposer_slashing/*/*",
@@ -108,12 +99,8 @@ operation_tests! {
 
 operation_tests! {
     attester_slashing,
-    |config, state, slashing: AttesterSlashing<P>, meta: &Meta| {
-        if signatures_required(meta) {
-            block_processing::validate_attester_slashing(config, state, &slashing, true)?;
-        }
-
-        block_processing::process_attester_slashing(config, state, &slashing, NullSlotReport)
+    |config, state, slashing: AttesterSlashing<P>, _| {
+        block_processing::process_attester_slashing(config, state, &slashing, SingleVerifier, NullSlotReport)
     },
     "attester_slashing",
     "consensus-spec-tests/tests/minimal/pq/operations/attester_slashing/*/*",
@@ -122,13 +109,26 @@ operation_tests! {
 operation_tests! {
     attestation,
     |config, state, attestation: Attestation<P>, meta: &Meta| {
-        if signatures_required(meta) {
-            block_processing::verify_attestation_signatures(config, state, &attestation)?;
+        let parent_slot = meta.parent_slot.expect("PQ attestation cases should have parent_slot");
+
+        match meta.bls_setting {
+            BlsSetting::Optional | BlsSetting::Required => block_processing::process_attestation(
+                config,
+                state,
+                &attestation,
+                parent_slot,
+                SingleVerifier,
+                NullSlotReport,
+            ),
+            BlsSetting::Ignored => block_processing::process_attestation(
+                config,
+                state,
+                &attestation,
+                parent_slot,
+                NullVerifier,
+                NullSlotReport,
+            ),
         }
-
-        let parent_slot = meta.parent_slot.unwrap_or(state.latest_execution_payload_bid.slot);
-
-        block_processing::process_attestation(config, state, &attestation, parent_slot, NullSlotReport)
     },
     "attestation",
     "consensus-spec-tests/tests/minimal/pq/operations/attestation/*/*",
@@ -136,12 +136,8 @@ operation_tests! {
 
 operation_tests! {
     execution_payload_bid,
-    |config, state, bid: SignedExecutionPayloadBid<P>, meta: &Meta| {
-        if signatures_required(meta) && bid.message.builder_index != BUILDER_INDEX_SELF_BUILD {
-            block_processing::verify_execution_payload_bid_signature(config, state, &bid)?;
-        }
-
-        block_processing::process_execution_payload_bid(config, state, &bid)
+    |config, state, bid: SignedExecutionPayloadBid<P>, _| {
+        block_processing::process_execution_payload_bid(config, state, &bid, SingleVerifier)
     },
     "execution_payload_bid",
     "consensus-spec-tests/tests/minimal/pq/operations/execution_payload_bid/*/*",

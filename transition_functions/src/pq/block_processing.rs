@@ -16,7 +16,7 @@ use helper_functions::{
     mutators::{balance, increase_balance},
     pq::{
         attester_slashing_signature_count, builder_pubkey, compute_signing_root,
-        get_attester_base_reward, get_attesting_indices, get_orbit_attestation_signature_count,
+        get_attester_base_reward, get_orbit_attestation_signature_count,
         has_valid_signature_counts, is_valid_vrf_proof, slashable_indices, validate_attestation,
         validate_indexed_attestation, validate_indexed_attestation_structure, validator_pubkey,
         verify_signature,
@@ -26,7 +26,7 @@ use helper_functions::{
         is_slashable_attestation_data, is_slashable_validator,
     },
     slot_report::SlotReport,
-    verifier::{Verifier, VerifierOption},
+    verifier::{NullVerifier, Verifier, VerifierOption},
 };
 use sha2::{Digest as _, Sha256};
 use ssz::{Hc, SszHash as _, SszList as _, SszListMut as _};
@@ -145,7 +145,7 @@ pub fn verify_body_signatures<P: Preset>(
     }
 
     for attestation in &block.body.attestations {
-        verify_attestation_signatures(config, state, attestation)?;
+        validate_attestation(config, state, attestation, true)?;
     }
 
     Ok(())
@@ -180,7 +180,12 @@ pub fn custom_process_block<P: Preset>(
 
     unphased::process_block_header(config, state, block)?;
     gloas::process_withdrawals(state)?;
-    process_execution_payload_bid(config, state, &block.body.signed_execution_payload_bid)?;
+    process_execution_payload_bid(
+        config,
+        state,
+        &block.body.signed_execution_payload_bid,
+        NullVerifier,
+    )?;
     process_randao(config, state, &block.body, verifier)?;
     process_operations(config, state, &block.body, parent_slot, &mut slot_report)
 }
@@ -322,12 +327,13 @@ pub fn apply_parent_execution_payload<P: Preset>(
 
 /// [`process_execution_payload_bid`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_execution_payload_bid)
 ///
-/// The bid signature is checked by [`verify_body_signatures`].
+/// Blocks have the bid signature checked by [`verify_body_signatures`].
 #[expect(clippy::too_many_lines)]
-pub(super) fn process_execution_payload_bid<P: Preset>(
+pub(super) fn process_execution_payload_bid<P: Preset, V: Verifier>(
     config: &Config,
     state: &mut BeaconState<P>,
     signed_bid: &SignedExecutionPayloadBid<P>,
+    _verifier: V,
 ) -> Result<()> {
     let bid = &signed_bid.message;
     let ExecutionPayloadBid {
@@ -376,6 +382,10 @@ pub(super) fn process_execution_payload_bid<P: Preset>(
                 amount,
             },
         );
+
+        if !V::IS_NULL {
+            verify_execution_payload_bid_signature(config, state, signed_bid)?;
+        }
     }
 
     // > Verify commitments are under limit
@@ -480,7 +490,7 @@ pub fn verify_execution_payload_bid_signature<P: Preset>(
 
 /// [`process_operations`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_operations)
 ///
-/// Signatures are checked by [`verify_body_signatures`].
+/// Blocks have signatures checked by [`verify_body_signatures`].
 fn process_operations<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -495,15 +505,34 @@ fn process_operations<P: Preset>(
     );
 
     for proposer_slashing in &body.proposer_slashings {
-        process_proposer_slashing(config, state, proposer_slashing, &mut slot_report)?;
+        process_proposer_slashing(
+            config,
+            state,
+            proposer_slashing,
+            NullVerifier,
+            &mut slot_report,
+        )?;
     }
 
     for attester_slashing in &body.attester_slashings {
-        process_attester_slashing(config, state, attester_slashing, &mut slot_report)?;
+        process_attester_slashing(
+            config,
+            state,
+            attester_slashing,
+            NullVerifier,
+            &mut slot_report,
+        )?;
     }
 
     for attestation in &body.attestations {
-        process_attestation(config, state, attestation, parent_slot, &mut slot_report)?;
+        process_attestation(
+            config,
+            state,
+            attestation,
+            parent_slot,
+            NullVerifier,
+            &mut slot_report,
+        )?;
     }
 
     // > [New in PQ:EIP8558]
@@ -517,14 +546,18 @@ fn process_operations<P: Preset>(
 }
 
 /// [`process_proposer_slashing`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_proposer_slashing)
-/// without the signature checks.
-pub(super) fn process_proposer_slashing<P: Preset>(
+pub(super) fn process_proposer_slashing<P: Preset, V: Verifier>(
     config: &Config,
     state: &mut BeaconState<P>,
     proposer_slashing: &ProposerSlashing,
+    _verifier: V,
     slot_report: impl SlotReport,
 ) -> Result<()> {
     let index = validate_proposer_slashing_without_signatures(state, proposer_slashing)?;
+
+    if !V::IS_NULL {
+        verify_proposer_slashing_signatures(config, state, proposer_slashing)?;
+    }
 
     slash_validator(
         config,
@@ -619,14 +652,15 @@ fn verify_proposer_slashing_signatures<P: Preset>(
 }
 
 /// [`process_attester_slashing`](https://github.com/ethereum/consensus-specs/blob/v1.5.0/specs/phase0/beacon-chain.md#attester-slashings)
-/// with the PQ `is_valid_indexed_attestation`, without the signature checks.
-pub(super) fn process_attester_slashing<P: Preset>(
+/// with the PQ `is_valid_indexed_attestation`.
+pub(super) fn process_attester_slashing<P: Preset, V: Verifier>(
     config: &Config,
     state: &mut BeaconState<P>,
     attester_slashing: &AttesterSlashing<P>,
+    _verifier: V,
     mut slot_report: impl SlotReport,
 ) -> Result<()> {
-    for index in validate_attester_slashing(config, state, attester_slashing, false)? {
+    for index in validate_attester_slashing(config, state, attester_slashing, !V::IS_NULL)? {
         slash_validator(
             config,
             state,
@@ -738,22 +772,13 @@ fn verify_indexed_attestation<P: Preset>(
     )
 }
 
-/// The signature checks of [`process_attestation`].
-pub fn verify_attestation_signatures<P: Preset>(
-    config: &Config,
-    state: &impl BeaconStateTrait<P>,
-    attestation: &Attestation<P>,
-) -> Result<()> {
-    validate_attestation(config, state, attestation, true).map(drop)
-}
-
 /// [`process_attestation`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_attestation)
-/// without the signature checks.
-pub(super) fn process_attestation<P: Preset>(
+pub(super) fn process_attestation<P: Preset, V: Verifier>(
     config: &Config,
     state: &mut BeaconState<P>,
     attestation: &Attestation<P>,
     parent_slot: Slot,
+    _verifier: V,
     mut slot_report: impl SlotReport,
 ) -> Result<()> {
     let AttestationData {
@@ -788,10 +813,9 @@ pub(super) fn process_attestation<P: Preset>(
         Error::<P>::PqAttestationWithInvalidPayloadStatus { index },
     );
 
-    // Committee bounds, non-empty committees and the length of the aggregation bits.
-    let mut attesting_indices = get_attesting_indices(state, attestation)?;
-
-    attesting_indices.sort_unstable();
+    // > Verify signature
+    // Also checks committee bounds, empty committees and the length of the aggregation bits.
+    let attesting_indices = validate_attestation(config, state, attestation, !V::IS_NULL)?;
 
     // > Participation flag indices
     let inclusion_delay = state.slot.try_sub(attestation_slot)?;
@@ -801,9 +825,6 @@ pub(super) fn process_attestation<P: Preset>(
         inclusion_delay,
         Some(parent_slot),
     )?;
-
-    // > Verify signature
-    validate_indexed_attestation_structure::<P>(&attesting_indices, &attestation.signature)?;
 
     let base_reward_per_increment = get_base_reward_per_increment(state)?;
 

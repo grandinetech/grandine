@@ -26,8 +26,7 @@ use types::{
 
 pub use block_processing::{
     apply_parent_execution_payload, process_parent_execution_payload, validate_attester_slashing,
-    validate_proposer_slashing, verify_attestation_signatures, verify_block_signature,
-    verify_execution_payload_bid_signature,
+    validate_proposer_slashing, verify_block_signature, verify_execution_payload_bid_signature,
 };
 pub use epoch_processing::{
     epoch_report, process_justification_and_finalization, statistics_and_summaries,
