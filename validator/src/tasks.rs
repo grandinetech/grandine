@@ -18,7 +18,7 @@ use types::{
 use crate::{
     beacon_node_api::BeaconNodeApi as _,
     beacon_nodes::BeaconNodes,
-    local_beacon_node::proposer_dependent_epoch,
+    local_beacon_node::{proposer_dependent_epoch, ptc_dependent_epoch},
     misc::{OwnDuties, slots_by_epoch, slots_to_compute_in_advance},
     own_beacon_committee_members::OwnBeaconCommitteeMembers,
     own_proposer_duties::OwnProposerDuties,
@@ -190,7 +190,7 @@ async fn prefetch_ptc_duties<P: Preset, W: Wait + Sync>(
 
     // PTC duties share the attester shuffling, so they are refetched with the dependent root.
     let Some(dependent_root) = own_beacon_committee_members
-        .cached_dependent_root(epoch)
+        .cached_dependent_root(ptc_dependent_epoch(chain_config, epoch).saturating_add(1))
         .await
     else {
         return;
