@@ -81,4 +81,11 @@ pub enum InterchangeCommand {
     /// Export slashing protection interchange file
     /// (example: grandine interchange export file.json)
     Export { file_path: PathBuf },
+    /// Import XMSS keys' leaf counters and slashing protection, exported with `export-xmss`
+    /// (example: grandine interchange import-xmss file.json)
+    ImportXmss { file_path: PathBuf },
+    /// Move XMSS keys' leaf counters and slashing protection to a file.
+    /// The keys cannot sign here anymore.
+    /// (example: grandine interchange export-xmss file.json)
+    ExportXmss { file_path: PathBuf },
 }
