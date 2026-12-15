@@ -102,8 +102,6 @@ pub enum Error<P: Preset> {
     BlockWithoutValidProposerSignature { block_root: H256 },
     #[error("block carries too many signatures (block root: {block_root:?})")]
     BlockWithInvalidSignatureCounts { block_root: H256 },
-    #[error("attester slashing carries more signatures than a block can")]
-    AttesterSlashingWithTooManySignatures,
     #[error("block parent rejected (block: {block:?}")]
     BlockParentRejectedBlock { block: Arc<SignedBeaconBlock<P>> },
     #[error("the current finalized_checkpoint is not an ancestor of the block: {block:?}")]

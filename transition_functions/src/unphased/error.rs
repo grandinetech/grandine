@@ -138,6 +138,8 @@ pub enum Error<P: Preset> {
     PqAttestationTargetsWrongEpoch { slot: Slot, target_epoch: Epoch },
     #[error("PQ attestation has invalid payload status {index}")]
     PqAttestationWithInvalidPayloadStatus { index: u64 },
+    #[error("PQ attester slashing carries more signatures than a block can")]
+    PqAttesterSlashingSignatureCountInvalid,
     #[error("PQ block carries too many attestation or attester slashing signatures")]
     PqBlockSignatureCountsInvalid,
     #[error("a full parent from before the PQ upgrade cannot carry PQ execution requests")]

@@ -15,10 +15,10 @@ use helper_functions::{
     },
     mutators::{balance, increase_balance},
     pq::{
-        builder_pubkey, compute_signing_root, get_attester_base_reward, get_attesting_indices,
-        has_valid_signature_counts, is_valid_vrf_proof, slashable_indices, validate_attestation,
-        validate_indexed_attestation, validate_indexed_attestation_structure, validator_pubkey,
-        verify_signature,
+        attester_slashing_signature_count, builder_pubkey, compute_signing_root,
+        get_attester_base_reward, get_attesting_indices, has_valid_signature_counts,
+        is_valid_vrf_proof, slashable_indices, validate_attestation, validate_indexed_attestation,
+        validate_indexed_attestation_structure, validator_pubkey, verify_signature,
     },
     predicates::{
         can_builder_cover_bid, is_active_builder, is_attestation_same_slot,
@@ -645,6 +645,13 @@ pub fn validate_attester_slashing<P: Preset>(
         attestation_1,
         attestation_2,
     } = attester_slashing;
+
+    // > [REJECT] The attester slashing carries no more signatures than a block can
+    ensure!(
+        attester_slashing_signature_count(attester_slashing)
+            <= P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+        Error::<P>::PqAttesterSlashingSignatureCountInvalid,
+    );
 
     ensure!(
         is_slashable_attestation_data(attestation_1.data, attestation_2.data),

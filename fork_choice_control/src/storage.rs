@@ -30,7 +30,7 @@ use typenum::Unsigned as _;
 use types::{
     combined::{
         BeaconState, DataColumnSidecar, EnvelopeExecutionRequests, SignedBeaconBlock,
-        SignedBlindedBeaconBlock, SignedBlindedExecutionPayloadEnvelope,
+        SignedBeaconBlockHeader, SignedBlindedBeaconBlock, SignedBlindedExecutionPayloadEnvelope,
         SignedExecutionPayloadEnvelope,
     },
     config::Config,
@@ -45,7 +45,6 @@ use types::{
     },
     phase0::{
         consts::{FAR_FUTURE_EPOCH, GENESIS_SLOT},
-        containers::SignedBeaconBlockHeader,
         primitives::{Epoch, H256, Slot},
     },
     preset::{Preset, SlotsPerHistoricalRoot},
@@ -2556,7 +2555,14 @@ impl<P: Preset> StoredBlock<P> {
 
     #[must_use]
     pub fn to_header(&self) -> SignedBeaconBlockHeader {
-        self.message().to_header().with_signature(self.signature())
+        match self {
+            Self::Full(block) => block.as_ref().into(),
+            Self::Blinded(block) => block
+                .message()
+                .to_header()
+                .with_signature(block.signature())
+                .into(),
+        }
     }
 }
 

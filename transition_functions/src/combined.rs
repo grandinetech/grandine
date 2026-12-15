@@ -476,6 +476,10 @@ pub fn verify_base_signature_with_head_state<P: Preset>(
     head_state: &BeaconState<P>,
     block: &SignedBeaconBlock<P>,
 ) -> Result<()> {
+    if let (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) = (head_state, block) {
+        return pq::verify_block_signature(config, state, block);
+    }
+
     let phase = config.phase_at_slot::<P>(block.message().slot());
     let fork_version = config.version(phase);
 
@@ -1655,5 +1659,67 @@ mod spec_tests {
             .expect("blinded block processing should succeed");
 
         assert_eq!(state, expected_post_state);
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use helper_functions::pq::compute_signing_root;
+    use ssz::Hc;
+    use types::{
+        phase0::containers::Fork,
+        pq::{
+            beacon_state::BeaconState as PqBeaconState,
+            containers::{
+                BeaconBlock as PqBeaconBlock, SignedBeaconBlock as PqSignedBeaconBlock, Validator,
+            },
+        },
+        preset::Minimal,
+    };
+    use xmss::{XmssSecretKey, XmssSignature};
+
+    use super::*;
+
+    #[test]
+    fn verifies_base_signature_of_pq_block_with_head_state() -> Result<()> {
+        let config = Config::minimal().start_and_stay_in(Phase::Pq);
+        let version = config.version(Phase::Pq);
+        let key = XmssSecretKey::pruned(&[1; xmss::SEED_SIZE], 0..=0)?;
+
+        let mut state = PqBeaconState::<Minimal> {
+            fork: Fork {
+                previous_version: version,
+                current_version: version,
+                ..Fork::default()
+            },
+            ..PqBeaconState::default()
+        };
+
+        state.validators.push_pq(Validator {
+            pubkey: key.public_key(),
+            ..Validator::default()
+        })?;
+
+        let state = BeaconState::from(Hc::from(state));
+        let message = Hc::from(PqBeaconBlock::default());
+        let domain = accessors::get_domain(&config, &state, DOMAIN_BEACON_PROPOSER, None);
+        let signature = key.sign(&compute_signing_root(&message, domain), 0)?;
+
+        let verify = |signature| {
+            verify_base_signature_with_head_state(
+                &config,
+                &PubkeyCache::default(),
+                &state,
+                &SignedBeaconBlock::Pq(PqSignedBeaconBlock {
+                    message: message.clone(),
+                    signature,
+                }),
+            )
+        };
+
+        verify(signature)?;
+        verify(XmssSignature::empty()).expect_err("an empty signature is invalid");
+
+        Ok(())
     }
 }

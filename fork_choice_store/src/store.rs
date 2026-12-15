@@ -3489,8 +3489,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             // so the check can be done early before the expensive target state resolution.
             // For Phase0 the index requires committee resolution; the check is deferred and
             // done after `attesting_indices` is resolved below.
-            if let Attestation::Single(single) = attestation.item.as_ref()
-                && self.is_gossip_attester_known(single.attester_index, target.epoch)
+            let attester_index = match attestation.item.as_ref() {
+                Attestation::Single(single) => Some(single.attester_index),
+                Attestation::PqSingle(single) => Some(single.attester_index),
+                _ => None,
+            };
+
+            if let Some(attester_index) = attester_index
+                && self.is_gossip_attester_known(attester_index, target.epoch)
             {
                 return Ok(AttestationAction::Ignore(attestation));
             }
@@ -4020,15 +4026,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 }
             }
             AttesterSlashing::Pq(attester_slashing) => {
-                // > [REJECT] The attester slashing carries no more signatures than a block can
-                // Blocks bound the total in `has_valid_signature_counts`.
-                ensure!(
-                    matches!(origin, AttesterSlashingOrigin::Block)
-                        || pq::attester_slashing_signature_count(attester_slashing)
-                            <= P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
-                    Error::<P>::AttesterSlashingWithTooManySignatures,
-                );
-
                 transition_functions::pq::validate_attester_slashing(
                     &self.chain_config,
                     self.justified_state(),

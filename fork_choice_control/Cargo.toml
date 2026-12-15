@@ -75,6 +75,7 @@ tempfile = { workspace = true }
 test-generator = { workspace = true }
 try_from_iterator = { workspace = true }
 unwrap_none = { workspace = true }
+xmss = { workspace = true }
 
 [features]
 eth2-cache = []
