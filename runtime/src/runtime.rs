@@ -2227,6 +2227,26 @@ where
 
                     info_with_peers!("interchange file exported to {}", file_path.display());
                 }
+                InterchangeCommand::ImportXmss { file_path } => {
+                    let import_report =
+                        slashing_protector.import_xmss_keys(&file_path, genesis_validators_root)?;
+
+                    info_with_peers!(
+                        "XMSS keys imported (imported records: {}, failed records: {})",
+                        import_report.imported_records(),
+                        import_report.failed_records(),
+                    );
+                }
+                InterchangeCommand::ExportXmss { file_path } => {
+                    let interchange =
+                        slashing_protector.export_xmss_keys(&file_path, genesis_validators_root)?;
+
+                    info_with_peers!(
+                        "{} XMSS key(s) moved to {}, they cannot sign here anymore",
+                        interchange.next_leaves.len(),
+                        file_path.display(),
+                    );
+                }
             }
         }
     }

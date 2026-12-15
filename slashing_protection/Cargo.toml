@@ -25,6 +25,7 @@ ssz = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 types = { workspace = true }
+xmss = { workspace = true }
 
 [dev-dependencies]
 duplicate = { workspace = true }

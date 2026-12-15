@@ -3874,6 +3874,27 @@ mod tests {
     }
 
     #[test]
+    fn interchange_xmss_subcommands() {
+        let file_path = PathBuf::from("test.json");
+
+        assert_eq!(
+            config_from_args(["interchange", "import-xmss", "test.json"]).command(),
+            Some(&GrandineCommand::Interchange(
+                InterchangeCommand::ImportXmss {
+                    file_path: file_path.clone(),
+                }
+            )),
+        );
+
+        assert_eq!(
+            config_from_args(["interchange", "export-xmss", "test.json"]).command(),
+            Some(&GrandineCommand::Interchange(
+                InterchangeCommand::ExportXmss { file_path }
+            )),
+        );
+    }
+
+    #[test]
     fn export_subcommand() {
         let config = config_from_args([
             "export",

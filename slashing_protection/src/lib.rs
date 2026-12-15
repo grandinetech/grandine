@@ -1,11 +1,11 @@
 use core::ops::ControlFlow;
 use std::{collections::HashMap, path::Path};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bls::PublicKeyBytes;
 use derivative::Derivative;
 use fs_err::File;
-use helper_functions::misc;
+use helper_functions::{misc, pq::is_legacy_pubkey};
 use itertools::Itertools as _;
 use logging::{debug_with_peers, info_with_peers, warn_with_peers};
 use rusqlite::{Connection, OptionalExtension, Rows, Transaction, TransactionBehavior};
@@ -20,7 +20,11 @@ use crate::interchange_format::{
     InterchangeAttestation, InterchangeBlock, InterchangeData, InterchangeFormat,
 };
 
+pub use crate::xmss_leaves::{XmssInterchange, XmssLeafError};
+
 pub mod interchange_format;
+
+mod xmss_leaves;
 
 mod schema {
     use refinery::embed_migrations;
@@ -67,6 +71,15 @@ pub enum SlashingValidationError {
 #[derive(Debug, Error)]
 #[error("validator not found in database (pubkey: {pubkey:?})")]
 pub struct DbError {
+    pubkey: PublicKeyBytes,
+}
+
+#[derive(Debug, Error)]
+#[error(
+    "EIP-3076 files do not say which leaves an XMSS key has used, \
+     import it with `interchange import-xmss` instead (pubkey: {pubkey:?})"
+)]
+struct XmssKeyInInterchangeError {
     pubkey: PublicKeyBytes,
 }
 
@@ -204,6 +217,11 @@ impl SlashingProtector {
         // See <https://sqlite.org/pragma.html#pragma_cache_size>.
         connection.pragma_update(None, "cache_size", -20000)?;
 
+        // Sync every commit to disk. A commit lost in a power failure would let XMSS keys reuse
+        // leaves. This is the default, but builds of SQLite may change it.
+        // See <https://sqlite.org/pragma.html#pragma_synchronous>.
+        connection.pragma_update(None, "synchronous", "FULL")?;
+
         // Prevent other processes from accessing the database file.
         // See <https://eips.ethereum.org/EIPS/eip-3076#general-recommendations>.
         connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
@@ -241,9 +259,20 @@ impl SlashingProtector {
     // Decision 3: Ordering - UNORDERED
     // Decision 4: Signing Roots - OPTIONAL
     pub fn import(&mut self, interchange: InterchangeFormat) -> Result<ImportReport> {
+        for InterchangeData { pubkey, .. } in &interchange.data {
+            ensure!(
+                is_legacy_pubkey(pubkey),
+                XmssKeyInInterchangeError { pubkey: *pubkey },
+            );
+        }
+
+        self.import_records(interchange.data)
+    }
+
+    fn import_records(&mut self, records: Vec<InterchangeData>) -> Result<ImportReport> {
         let mut report = ImportReport::default();
 
-        for interchange_record in interchange.data {
+        for interchange_record in records {
             let transaction = self.transaction()?;
             let pubkey = interchange_record.pubkey;
             let result = Self::find_or_store_validator(&transaction, pubkey);
@@ -332,9 +361,13 @@ impl SlashingProtector {
         &mut self,
         genesis_validators_root: H256,
     ) -> Result<InterchangeFormat> {
-        let mut builder = InterchangeBuilder::default();
+        let records = Self::interchange_records(&self.transaction()?)?;
 
-        let transaction = self.transaction()?;
+        Ok(build_interchange(genesis_validators_root, records))
+    }
+
+    fn interchange_records(transaction: &Transaction) -> Result<Vec<InterchangeData>> {
+        let mut builder = InterchangeBuilder::default();
 
         // export proposed blocks
         let mut stmt = transaction.prepare(
@@ -358,7 +391,7 @@ impl SlashingProtector {
 
         builder.append_attestations_from_rows(rows)?;
 
-        Ok(builder.build(genesis_validators_root))
+        Ok(builder.build())
     }
 
     pub fn build_interchange_data_for_validators(
@@ -396,7 +429,7 @@ impl SlashingProtector {
             builder.append_attestations_from_rows(rows)?;
         }
 
-        Ok(builder.build(genesis_validators_root))
+        Ok(build_interchange(genesis_validators_root, builder.build()))
     }
 
     pub fn register_validators(
@@ -915,9 +948,8 @@ impl InterchangeBuilder {
         Ok(())
     }
 
-    fn build(self, genesis_validators_root: H256) -> InterchangeFormat {
-        let data = self
-            .map
+    fn build(self) -> Vec<InterchangeData> {
+        self.map
             .into_values()
             .map(
                 |(pubkey, signed_blocks, signed_attestations)| InterchangeData {
@@ -926,10 +958,27 @@ impl InterchangeBuilder {
                     signed_attestations,
                 },
             )
-            .collect();
-
-        InterchangeFormat::new(genesis_validators_root, data)
+            .collect()
     }
+}
+
+fn build_interchange(
+    genesis_validators_root: H256,
+    records: Vec<InterchangeData>,
+) -> InterchangeFormat {
+    let (data, xmss) = records
+        .into_iter()
+        .partition::<Vec<_>, _>(|record| is_legacy_pubkey(&record.pubkey));
+
+    if !xmss.is_empty() {
+        warn_with_peers!(
+            "left {} XMSS key(s) out of the interchange data because the format has no place for \
+             their leaf counters, use `interchange export-xmss` to move them",
+            xmss.len(),
+        );
+    }
+
+    InterchangeFormat::new(genesis_validators_root, data)
 }
 
 fn remove_fork_version_from_validators_if_needed(
@@ -1191,8 +1240,16 @@ mod tests {
             |row| row.get::<_, String>(0),
         )?;
 
+        let synchronous = slashing_protector.connection.query_row(
+            "SELECT synchronous FROM pragma_synchronous",
+            (),
+            |row| row.get::<_, i64>(0),
+        )?;
+
         assert!(foreign_keys);
         assert_eq!(cache_size, -20000);
+        // 2 is `FULL`.
+        assert_eq!(synchronous, 2);
         assert_eq!(locking_mode, "exclusive");
 
         Ok(())
