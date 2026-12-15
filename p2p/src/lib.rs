@@ -18,6 +18,7 @@ mod attestation_subnets;
 mod back_sync;
 mod beacon_committee_subscriptions;
 mod block_sync_service;
+mod gossip_block_limit;
 mod messages;
 mod misc;
 mod network;
