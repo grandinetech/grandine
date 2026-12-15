@@ -134,9 +134,10 @@ use crate::{
         containers::{
             AggregateAndProof as Phase0AggregateAndProof, Attestation as Phase0Attestation,
             AttestationData, AttesterSlashing as Phase0AttesterSlashing,
-            BeaconBlock as Phase0BeaconBlock,
+            BeaconBlock as Phase0BeaconBlock, BeaconBlockHeader,
             SignedAggregateAndProof as Phase0SignedAggregateAndProof,
-            SignedBeaconBlock as Phase0SignedBeaconBlock, SignedBeaconBlockHeader,
+            SignedBeaconBlock as Phase0SignedBeaconBlock,
+            SignedBeaconBlockHeader as Phase0SignedBeaconBlockHeader,
         },
         primitives::{
             DepositIndex, ExecutionBlockHash, ExecutionBlockNumber, Slot, UnixSeconds,
@@ -149,6 +150,7 @@ use crate::{
             Attestation as PqAttestation, AttesterSlashing as PqAttesterSlashing,
             BeaconBlock as PqBeaconBlock, ExecutionRequests as PqExecutionRequests,
             SignedBeaconBlock as PqSignedBeaconBlock,
+            SignedBeaconBlockHeader as PqSignedBeaconBlockHeader,
             SignedBlindedExecutionPayloadEnvelope as PqSignedBlindedExecutionPayloadEnvelope,
             SignedExecutionPayloadEnvelope as PqSignedExecutionPayloadEnvelope,
             SingleAttestation as PqSingleAttestation,
@@ -868,7 +870,7 @@ impl<P: Preset> SignedBeaconBlock<P> {
         }
     }
 
-    pub fn to_header(&self) -> SignedBeaconBlockHeader {
+    pub fn to_header(&self) -> Phase0SignedBeaconBlockHeader {
         self.message().to_header().with_signature(self.signature())
     }
 
@@ -3034,6 +3036,35 @@ impl<P: Preset> Attestation<P> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SignedBeaconBlockHeader {
+    Phase0(Phase0SignedBeaconBlockHeader),
+    Pq(PqSignedBeaconBlockHeader),
+}
+
+impl<P: Preset> From<&SignedBeaconBlock<P>> for SignedBeaconBlockHeader {
+    fn from(block: &SignedBeaconBlock<P>) -> Self {
+        match block.xmss_signature() {
+            Some(signature) => Self::Pq(PqSignedBeaconBlockHeader {
+                message: block.message().to_header(),
+                signature: signature.clone(),
+            }),
+            None => block.to_header().into(),
+        }
+    }
+}
+
+impl SignedBeaconBlockHeader {
+    #[must_use]
+    pub const fn message(&self) -> &BeaconBlockHeader {
+        match self {
+            Self::Phase0(header) => &header.message,
+            Self::Pq(header) => &header.message,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, From, Serialize)]
 #[serde(bound = "", untagged)]
 pub enum AttesterSlashing<P: Preset> {
@@ -3194,7 +3225,7 @@ impl<P: Preset> DataColumnSidecar<P> {
         }
     }
 
-    pub const fn signed_block_header(&self) -> Option<&SignedBeaconBlockHeader> {
+    pub const fn signed_block_header(&self) -> Option<&Phase0SignedBeaconBlockHeader> {
         match self {
             Self::Fulu(sidecar) => Some(&sidecar.signed_block_header),
             Self::Gloas(_) => None,
@@ -3549,6 +3580,29 @@ mod extra_tests {
     use crate::preset::Mainnet;
 
     use super::*;
+
+    #[test]
+    fn pq_block_header_has_xmss_signature() -> Result<()> {
+        let block = BeaconBlock::<Mainnet>::Pq(Hc::default()).with_zero_signature();
+        let header = SignedBeaconBlockHeader::from(&block);
+
+        assert_eq!(
+            header,
+            SignedBeaconBlockHeader::Pq(PqSignedBeaconBlockHeader {
+                message: block.message().to_header(),
+                ..PqSignedBeaconBlockHeader::default()
+            }),
+        );
+
+        let json = serde_json::to_string(&header)?;
+
+        assert_eq!(
+            serde_json::from_str::<SignedBeaconBlockHeader>(&json)?,
+            header,
+        );
+
+        Ok(())
+    }
 
     #[test_case(
         json!({

@@ -3275,6 +3275,7 @@ dependencies = [
  "typenum",
  "types",
  "unwrap_none",
+ "xmss",
  "zstd",
 ]
 

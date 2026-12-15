@@ -5021,6 +5021,40 @@ mod payload_id_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn pq_attester_slashing_with_too_many_signatures_is_rejected() -> Result<()> {
+        use transition_functions::unphased::Error;
+        use types::pq::containers::{AttesterSlashing as PqAttesterSlashing, IndexedAttestation};
+
+        let fixture = Fixture::new(Phase::Gloas, false)?;
+
+        let attestation = IndexedAttestation::<Minimal> {
+            attesting_indices: (0..=Minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK / 2)
+                .collect_vec()
+                .try_into()?,
+            ..IndexedAttestation::default()
+        };
+
+        let outcome = fixture
+            .producer
+            .handle_external_attester_slashing(AttesterSlashing::Pq(PqAttesterSlashing {
+                attestation_1: attestation.clone(),
+                attestation_2: attestation,
+            }))
+            .await?;
+
+        let PoolAdditionOutcome::Reject(_, error) = outcome else {
+            panic!("the slashing should be rejected");
+        };
+
+        assert!(matches!(
+            error.downcast_ref::<Error<Minimal>>(),
+            Some(Error::PqAttesterSlashingSignatureCountInvalid),
+        ));
+
+        Ok(())
+    }
+
     // A slashed validator is already exiting, so a voluntary exit of it would make the block invalid.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn voluntary_exit_of_validator_slashed_in_same_block_is_left_out() -> Result<()> {

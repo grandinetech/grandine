@@ -16,6 +16,7 @@ use p2p::P2pToSlasher;
 use thiserror::Error;
 use types::{
     combined::{Attestation, AttesterSlashing as CombinedAttesterSlashing, SignedBeaconBlock},
+    nonstandard::Phase,
     phase0::{
         containers::{AttesterSlashing, IndexedAttestation, ProposerSlashing},
         primitives::{Epoch, Version},
@@ -129,6 +130,11 @@ impl<P: Preset> Slasher<P> {
     }
 
     fn process_block(&self, block: &SignedBeaconBlock<P>) -> Result<()> {
+        // TODO(PQ): Store XMSS signatures in block records and construct PQ proposer slashings.
+        if block.phase() >= Phase::Pq {
+            return Ok(());
+        }
+
         debug_with_peers!(
             "processing block record \
              (slot: {}, proposer: {}, fork_version: {:?}, state_root: {:?})",

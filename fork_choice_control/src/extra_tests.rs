@@ -19,7 +19,7 @@ use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
 use eth2_libp2p::{GossipId, PeerId};
-use helper_functions::{accessors, misc, signing::SignForSingleFork as _};
+use helper_functions::{accessors, misc, pq, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
@@ -58,11 +58,13 @@ use types::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
             IndexedAttestation,
         },
-        primitives::{H256, Slot},
+        primitives::{ExecutionBlockHash, H256, Slot},
     },
+    pq::containers::SingleAttestation,
     preset::{Minimal, Preset},
     traits::{BeaconState as _, SignedBeaconBlock as _},
 };
+use xmss::XmssSecretKey;
 
 use fork_choice_store::{
     Error as StoreError, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
@@ -5111,6 +5113,84 @@ fn rejects_single_attestation_from_validator_outside_committee() {
     assert!(matches!(
         context.on_gossip_attestation(forged, subnet_id),
         Some(P2pMessage::Reject(_, _)),
+    ));
+}
+
+#[test]
+fn ignores_second_pq_attestation_from_validator_in_target_epoch() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Pq));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let keys = (0..64)
+        .map(|index| XmssSecretKey::pruned(&[index; xmss::SEED_SIZE], 0..=1))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("the range of leaves is valid");
+
+    let mut incremental = genesis::Incremental::<Minimal>::new(&config);
+
+    for key in &keys {
+        incremental
+            .add_pq_validator(
+                key.public_key(),
+                xmss::Bytes36::default(),
+                H256::zero(),
+                Minimal::MIN_ACTIVATION_BALANCE,
+            )
+            .expect("validator should be added successfully");
+    }
+
+    let (state, _) = incremental
+        .finish(&pubkey_cache, ExecutionBlockHash::repeat_byte(1), None)
+        .expect("genesis state should be constructed successfully");
+
+    let state = Arc::new(state);
+    let block = Arc::new(genesis::beacon_block(&state));
+    let root = block.message().hash_tree_root();
+
+    let attester_index = accessors::beacon_committee(&state, GENESIS_SLOT, 0)
+        .expect("slot 0 has a committee")
+        .into_iter()
+        .next()
+        .expect("committees are not empty");
+
+    let data = AttestationData {
+        slot: GENESIS_SLOT,
+        index: 0,
+        beacon_block_root: root,
+        source: state.current_justified_checkpoint(),
+        target: Checkpoint {
+            epoch: GENESIS_EPOCH,
+            root,
+        },
+    };
+
+    let message = pq::signing_root_message(data.signing_root(&config, &state));
+    let key = &keys[usize::try_from(attester_index).expect("there are 64 validators")];
+
+    let attestation = |leaf_index| {
+        Attestation::PqSingle(SingleAttestation {
+            committee_index: 0,
+            attester_index,
+            data,
+            signature: key
+                .sign(&message, leaf_index)
+                .expect("the key covers the leaf"),
+        })
+    };
+
+    let mut context = Context::new(config, pubkey_cache, block, state, true, None);
+
+    context.on_slot(1);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation(0), 0),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    // The same vote signed at another leaf is a different message.
+    assert!(matches!(
+        context.on_gossip_attestation(attestation(1), 0),
+        Some(P2pMessage::Ignore(_)),
     ));
 }
 
