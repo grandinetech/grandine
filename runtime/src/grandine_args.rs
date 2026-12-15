@@ -6,7 +6,7 @@
 
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::{NonZeroU16, NonZeroU64},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     ops::{Not as _, RangeInclusive},
     time::Duration,
 };
@@ -27,8 +27,8 @@ use builder_api::{
 };
 use bytesize::ByteSize;
 use clap::{
-    Arg, ArgMatches, Args, Command as ClapCommand, CommandFactory as _, Error as ClapError,
-    FromArgMatches as _, Parser, Subcommand, ValueEnum,
+    Arg, ArgGroup, ArgMatches, Args, Command as ClapCommand, CommandFactory as _,
+    Error as ClapError, FromArgMatches as _, Parser, Subcommand, ValueEnum,
     builder::{PossibleValuesParser, TypedValueParser},
     error::ErrorKind,
     parser::ValueSource,
@@ -162,7 +162,10 @@ enum Command {
     reason = "False positive. The `bool`s are independent."
 )]
 #[derive(Debug, Args)]
-#[command(next_help_heading = "Beacon node")]
+#[command(
+    next_help_heading = "Beacon node",
+    group = ArgGroup::new("era_source").multiple(true),
+)]
 pub struct BeaconNodeOptions {
     /// Enable validator liveness tracking
     /// [default: disabled]
@@ -266,6 +269,7 @@ pub struct BeaconNodeOptions {
     #[clap(
         long,
         requires = "archive_storage",
+        group = "era_source",
         conflicts_with_all = ["checkpoint_sync_url", "back_sync", "back_sync_enabled"],
     )]
     era_sync_url: Option<RedactingUrl>,
@@ -275,6 +279,7 @@ pub struct BeaconNodeOptions {
     #[clap(
         long,
         requires = "archive_storage",
+        group = "era_source",
         conflicts_with_all = ["checkpoint_sync_url", "back_sync", "back_sync_enabled"],
     )]
     era_dir: Option<PathBuf>,
@@ -283,6 +288,11 @@ pub struct BeaconNodeOptions {
     /// [default: disabled]
     #[clap(long, requires = "era_sync_url")]
     keep_downloaded_eras: bool,
+
+    /// Number of threads used to import ERA files
+    /// [default: half of available CPUs]
+    #[clap(long, requires = "era_source")]
+    era_import_concurrency: Option<NonZeroUsize>,
 
     /// Forcefully deletes the existing local beacon node databases on startup, allowing a fresh sync.
     /// WARNING: This is destructive and will remove local eth1, beacon_fork_choice, sync, pubkey_cache databases.
@@ -535,6 +545,7 @@ impl BeaconNodeOptions {
             era_sync_url,
             era_dir,
             keep_downloaded_eras,
+            era_import_concurrency,
             force_reset_beacon_db,
             sync_without_reconstruction,
             fast_confirmation,
@@ -739,6 +750,7 @@ impl BeaconNodeOptions {
             era_sync_url,
             era_dir,
             keep_downloaded_eras,
+            era_import_concurrency,
             execution_endpoint,
             auth_options,
             network_config: network_config_options.into_config(
@@ -3149,6 +3161,7 @@ mod tests {
         assert_eq!(node.era_sync_url, None);
         assert_eq!(node.era_dir, None);
         assert!(!node.keep_downloaded_eras);
+        assert_eq!(node.era_import_concurrency, None);
     }
 
     #[test]
@@ -3159,6 +3172,8 @@ mod tests {
             "--era-dir",
             "/eras",
             "--keep-downloaded-eras",
+            "--era-import-concurrency",
+            "4",
             "--archive-storage",
         ]);
 
@@ -3170,6 +3185,7 @@ mod tests {
         );
         assert_eq!(node.era_dir, Some(PathBuf::from("/eras")));
         assert!(node.keep_downloaded_eras);
+        assert_eq!(node.era_import_concurrency, NonZeroUsize::new(4));
     }
 
     #[test]
@@ -3228,6 +3244,37 @@ mod tests {
     fn keep_downloaded_eras_requires_era_sync_url() {
         try_config_from_args(["--keep-downloaded-eras"])
             .expect_err("--keep-downloaded-eras without --era-sync-url should fail");
+    }
+
+    #[test]
+    fn era_import_concurrency_requires_era_source() {
+        try_config_from_args(["--era-import-concurrency", "4"])
+            .expect_err("--era-import-concurrency without --era-sync-url or --era-dir should fail");
+
+        let config = config_from_args([
+            "--era-dir",
+            "/eras",
+            "--era-import-concurrency",
+            "4",
+            "--archive-storage",
+        ]);
+
+        assert_eq!(
+            beacon_node(&config).era_import_concurrency,
+            NonZeroUsize::new(4),
+        );
+    }
+
+    #[test]
+    fn era_import_concurrency_must_be_positive() {
+        try_config_from_args([
+            "--era-dir",
+            "/eras",
+            "--era-import-concurrency",
+            "0",
+            "--archive-storage",
+        ])
+        .expect_err("--era-import-concurrency 0 should fail");
     }
 
     #[test]

@@ -3700,6 +3700,7 @@ mod tests {
             None,
             Some(era_dir),
             false,
+            None,
             directory.path().join("era_downloads"),
         ));
 

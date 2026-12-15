@@ -1,4 +1,4 @@
-use core::{net::SocketAddr, time::Duration};
+use core::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use binary_utils::TelemetryConfig;
@@ -101,6 +101,7 @@ pub struct BeaconNodeConfig {
     pub era_sync_url: Option<RedactingUrl>,
     pub era_dir: Option<PathBuf>,
     pub keep_downloaded_eras: bool,
+    pub era_import_concurrency: Option<NonZeroUsize>,
     pub execution_endpoint: Option<RedactingUrl>,
     pub auth_options: AuthOptions,
     pub network_config: NetworkConfig,
@@ -376,6 +377,7 @@ impl BeaconNodeConfig {
             era_sync_url,
             era_dir,
             keep_downloaded_eras,
+            era_import_concurrency,
             execution_endpoint,
             network_config,
             storage_config,
@@ -448,6 +450,10 @@ impl BeaconNodeConfig {
 
         if *keep_downloaded_eras {
             info!("keeping downloaded era files");
+        }
+
+        if let Some(era_import_concurrency) = era_import_concurrency {
+            info!("era import concurrency: {era_import_concurrency}");
         }
 
         if store_config.sync_without_reconstruction {

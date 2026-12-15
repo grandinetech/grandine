@@ -1,6 +1,6 @@
 mod downloader;
 
-use core::{mem, ops::Range, sync::atomic::Ordering};
+use core::{mem, num::NonZeroUsize, ops::Range, sync::atomic::Ordering};
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Result, anyhow, ensure};
@@ -40,6 +40,7 @@ use crate::{
 
 pub struct EraSyncer<P: Preset> {
     downloader: EraDownloader<P>,
+    concurrent_imports: Option<NonZeroUsize>,
 }
 
 impl<P: Preset> EraSyncer<P> {
@@ -50,6 +51,7 @@ impl<P: Preset> EraSyncer<P> {
         url: Option<RedactingUrl>,
         era_dir: Option<PathBuf>,
         keep_downloaded: bool,
+        concurrent_imports: Option<NonZeroUsize>,
         download_dir: PathBuf,
     ) -> Self {
         Self {
@@ -61,6 +63,7 @@ impl<P: Preset> EraSyncer<P> {
                 era_dir,
                 download_dir,
             ),
+            concurrent_imports,
         }
     }
 
@@ -76,7 +79,9 @@ impl<P: Preset> EraSyncer<P> {
         storage: Arc<Storage<P>>,
         store_snapshot: Arc<ArcSwap<Store<P, Storage<P>>>>,
     ) -> Result<()> {
-        let concurrent_imports = (num_cpus::get() / 2).max(1);
+        let concurrent_imports = self
+            .concurrent_imports
+            .map_or_else(|| (num_cpus::get() / 2).max(1), NonZeroUsize::get);
         let executor = DedicatedExecutor::new("era-sync", concurrent_imports, None, None);
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
