@@ -404,9 +404,9 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
     const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 1 << 14;
 
     // PQ
-    const MAX_EFFECTIVE_BALANCE_PQ: Gwei = 8_192_000_000_000;
     const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 10;
     const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
+    const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 8;
     const PREREGISTRATIONS_LIMIT: u64 = 1 << 19;
     const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 13;
 
@@ -654,6 +654,7 @@ impl Preset for Minimal {
     // PQ
     const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
     const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 1 << 6;
+    const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 5;
     const PREREGISTRATIONS_LIMIT: u64 = 1 << 6;
     const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 3;
 }
@@ -1328,13 +1329,13 @@ pub struct PqPreset {
     #[serde(with = "serde_utils::string_or_native")]
     attesting_set_limit: u64,
     #[serde(with = "serde_utils::string_or_native")]
-    max_effective_balance_pq: Gwei,
-    #[serde(with = "serde_utils::string_or_native")]
     max_attestations_pq: u64,
     #[serde(with = "serde_utils::string_or_native")]
     max_attestation_signatures_per_block: u64,
     #[serde(with = "serde_utils::string_or_native")]
     max_attester_slashing_signatures_per_block: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_orbit_attestation_signatures_per_block: u64,
     #[serde(with = "serde_utils::string_or_native")]
     max_attester_slashings_pq: u64,
     #[serde(with = "serde_utils::string_or_native")]
@@ -1356,11 +1357,12 @@ impl PqPreset {
             ptc_size_pq: P::PtcSizePq::non_zero(),
             attesting_set_epochs: ATTESTING_SET_EPOCHS,
             attesting_set_limit: P::AttestingSetLimit::U64,
-            max_effective_balance_pq: P::MAX_EFFECTIVE_BALANCE_PQ,
             max_attestations_pq: P::MaxAttestationsPq::U64,
             max_attestation_signatures_per_block: P::MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
             max_attester_slashing_signatures_per_block:
                 P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+            max_orbit_attestation_signatures_per_block:
+                P::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
             max_attester_slashings_pq: P::MaxAttesterSlashingsPq::U64,
             max_voluntary_exit_requests_per_payload: P::MaxVoluntaryExitRequestsPerPayload::U64,
             max_validator_preregistration_requests_per_payload:
