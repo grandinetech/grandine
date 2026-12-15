@@ -940,17 +940,25 @@ pub struct EngineGetPayloadV6Response<P: Preset> {
     pub execution_requests: RawExecutionRequests<P>,
 }
 
-impl<P: Preset> TryFrom<EngineGetPayloadV6Response<P>> for WithBlobsAndMev<ExecutionPayload<P>, P> {
-    type Error = ReadError;
-
-    fn try_from(response: EngineGetPayloadV6Response<P>) -> Result<Self, Self::Error> {
-        let EngineGetPayloadV6Response {
+impl<P: Preset> EngineGetPayloadV6Response<P> {
+    /// The phase of `payload_id` decides which execution requests the payload can have.
+    pub fn try_into_payload(
+        self,
+        payload_id: PayloadId,
+    ) -> Result<WithBlobsAndMev<ExecutionPayload<P>, P>, ReadError> {
+        let Self {
             execution_payload,
             block_value,
             blobs_bundle,
             execution_requests,
             ..
-        } = response;
+        } = self;
+
+        let execution_requests = match payload_id {
+            PayloadId::Pq(_) => ExecutionRequests::Pq(execution_requests.into()),
+            // Heze keeps the Gloas Engine API methods.
+            _ => execution_requests.try_into()?,
+        };
 
         let execution_payload = ExecutionPayload::Gloas(execution_payload.into());
 
@@ -960,13 +968,13 @@ impl<P: Preset> TryFrom<EngineGetPayloadV6Response<P>> for WithBlobsAndMev<Execu
             blobs,
         } = blobs_bundle;
 
-        Ok(Self::new(
+        Ok(WithBlobsAndMev::new(
             execution_payload,
             Some(commitments),
             Some(KzgProofs::Fulu(proofs)),
             Some(blobs),
             Some(block_value),
-            Some(execution_requests.try_into()?),
+            Some(execution_requests),
         ))
     }
 }
@@ -980,6 +988,8 @@ pub enum PayloadAttributes<P: Preset> {
     Electra(PayloadAttributesV3<P>),
     Fulu(PayloadAttributesV3<P>),
     Gloas(PayloadAttributesV4<P>),
+    // The same as Gloas. Its own variant so that the payload it starts is a PQ one.
+    Pq(PayloadAttributesV4<P>),
 }
 
 impl<P: Preset> PayloadAttributes<P> {
@@ -992,6 +1002,7 @@ impl<P: Preset> PayloadAttributes<P> {
             Self::Electra(_) => Phase::Electra,
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
+            Self::Pq(_) => Phase::Pq,
         }
     }
 }
@@ -1098,6 +1109,8 @@ pub enum PayloadId {
     Electra(H64),
     Fulu(H64),
     Gloas(H64),
+    // PQ uses the Gloas engine methods. Only the execution requests differ.
+    Pq(H64),
 }
 
 #[derive(Deserialize, Debug)]
@@ -1932,6 +1945,37 @@ mod tests {
 
         GloasExecutionRequests::try_from(raw_execution_requests)
             .expect_err("dropping the exit would change the requests hash");
+    }
+
+    #[test]
+    fn pq_payload_keeps_pq_requests() -> Result<()> {
+        let voluntary_exits = [VoluntaryExitRequest::default()].try_into()?;
+
+        let response = EngineGetPayloadV6Response::<Mainnet> {
+            execution_payload: GloasExecutionPayload::default().try_into()?,
+            block_value: Wei::ZERO,
+            blobs_bundle: BlobsBundleV2 {
+                commitments: ContiguousList::default(),
+                proofs: ContiguousList::default(),
+                blobs: ContiguousList::default(),
+            },
+            should_override_builder: false,
+            execution_requests: RawExecutionRequests {
+                7: voluntary_exits,
+                ..RawExecutionRequests::default()
+            },
+        };
+
+        let Some(ExecutionRequests::Pq(execution_requests)) = response
+            .try_into_payload(PayloadId::Pq(H64::zero()))?
+            .execution_requests
+        else {
+            panic!("the payload should have PQ execution requests");
+        };
+
+        assert_eq!(execution_requests.voluntary_exits.len(), 1);
+
+        Ok(())
     }
 
     #[test]

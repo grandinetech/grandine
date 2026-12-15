@@ -647,7 +647,9 @@ impl Eth1Api {
 
                 let payload_attributes = payload_attributes
                     .map(|value| {
-                        if let PayloadAttributes::Gloas(value) = value {
+                        if let PayloadAttributes::Gloas(value) | PayloadAttributes::Pq(value) =
+                            value
+                        {
                             Ok(value)
                         } else {
                             Err(Error::InvalidParameters)
@@ -675,7 +677,8 @@ impl Eth1Api {
             Phase::Deneb => payload_id.map(PayloadId::Deneb),
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
-            Phase::Gloas | Phase::Heze | Phase::Pq => payload_id.map(PayloadId::Gloas),
+            Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
+            Phase::Pq => payload_id.map(PayloadId::Pq),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -802,7 +805,7 @@ impl Eth1Api {
 
                 value.into()
             }
-            PayloadId::Gloas(payload_id) => {
+            PayloadId::Gloas(id) | PayloadId::Pq(id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
                     prometheus_metrics::start_timer_vec(
                         &metrics.eth1_api_request_times,
@@ -811,7 +814,7 @@ impl Eth1Api {
                 });
 
                 let value = self
-                    .exec(move |adapter| adapter.engine_get_payload_v6(payload_id))
+                    .exec(move |adapter| adapter.engine_get_payload_v6(id))
                     .await?;
 
                 let value: &dyn std::any::Any = &value;
@@ -819,7 +822,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.try_into()?
+                value.try_into_payload(payload_id)?
             }
         };
 

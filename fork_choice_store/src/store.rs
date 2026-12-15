@@ -53,8 +53,8 @@ use types::{
     bellatrix::primitives::Gas,
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, EnvelopeExecutionRequests,
-        EnvelopeSignature, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedExecutionPayloadEnvelope,
+        SignatureRef, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -74,7 +74,6 @@ use types::{
         },
         containers::{
             Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayloadBid,
-            SignedExecutionPayloadBid, SignedProposerPreferences,
         },
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
@@ -577,11 +576,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 // filtering out those bids whose builder is exiting or has exited, those bids may have
                 // been accepted if the bid arrived before its parent payload envelope was accepted in
                 // the store.
-                parent_execution_requests.is_none_or(|builder_exits| {
+                parent_execution_requests.is_none_or(|execution_requests| {
                     state
                         .builders()
-                        .get(bid.message.builder_index)
-                        .is_ok_and(|builder| !is_builder_exiting::<P>(builder, builder_exits))
+                        .get(bid.message().builder_index)
+                        .is_ok_and(|builder| !is_builder_exiting(builder, execution_requests))
                 })
             })
     }
@@ -2848,7 +2847,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         origin: &ExecutionPayloadBidOrigin,
         received_before_payload_attestation_deadline: bool,
     ) -> Result<ExecutionPayloadBidAction<P>> {
-        let bid = &payload_bid.message;
+        let bid = payload_bid.message();
         let builder_index = bid.builder_index;
 
         // Deviation from the spec: a self-build bid is included in a block by the proposer that
@@ -2967,7 +2966,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         };
 
         // > `bid.fee_recipient` matches the `fee_recipient` from the proposer's `SignedProposerPreferences` associated with `bid.slot`.
-        if bid.fee_recipient != proposer_preference.message.fee_recipient {
+        if bid.fee_recipient != proposer_preference.message().fee_recipient {
             return Ok(ExecutionPayloadBidAction::Unusable(
                 "`bid.fee_recipient` does not match the `fee_recipient` from the proposer's `SignedProposerPreferences` associated with `bid.slot`",
             ));
@@ -2993,7 +2992,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         if !predicates::is_gas_limit_target_compatible(
             parent_gas_limit,
             bid.gas_limit,
-            proposer_preference.message.target_gas_limit,
+            proposer_preference.message().target_gas_limit,
         ) {
             return Ok(ExecutionPayloadBidAction::Unusable(
                 "bid gas_limit is not compatible with target_gas_limit",
@@ -3066,7 +3065,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let is_past_bid_limit = bid_count >= bid_limit;
 
         if is_past_bid_limit
-            && builder_bids.is_some_and(|builder_bids| bid.value <= builder_bids.best.message.value)
+            && builder_bids
+                .is_some_and(|builder_bids| bid.value <= builder_bids.best.message().value)
         {
             return Ok(ExecutionPayloadBidAction::Ignore(BID_LIMIT_REACHED));
         }
@@ -3091,13 +3091,28 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         }
 
-        if origin.verify_signatures() {
-            let pubkey = self.pubkey_cache.get_or_insert(builder.pubkey)?;
+        // BLS verification would decompress the padded XMSS keys of a PQ state as BLS keys.
+        ensure!(
+            (payload_bid.phase() == Phase::Pq) == state.is_post_pq(),
+            Error::<P>::InvalidExecutionPayloadBidSignature { payload_bid },
+        );
 
+        if origin.verify_signatures() {
             // > `signed_execution_payload_bid.signature` is valid builder's signature
-            if let Err(error) =
-                bid.verify(&self.chain_config, &state, payload_bid.signature, pubkey)
-            {
+            let result = match payload_bid.signature() {
+                SignatureRef::Bls(signature) => {
+                    let pubkey = self.pubkey_cache.get_or_insert(builder.pubkey)?;
+
+                    bid.verify(&self.chain_config, &state, signature, pubkey)
+                }
+                SignatureRef::Xmss(signature) => {
+                    pq::builder_pubkey(post_gloas_state, builder_index).and_then(|public_key| {
+                        bid.verify_xmss(&self.chain_config, &state, signature, &public_key)
+                    })
+                }
+            };
+
+            if let Err(error) = result {
                 // Deviation from the spec: a bid past the limit with an invalid signature is
                 // rejected, not ignored. `consensus-specs` checks the limit before the signature,
                 // but the signature is verified here to keep bids past the limit for the proposer.
@@ -3133,7 +3148,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         signed_preferences: Arc<SignedProposerPreferences>,
         origin: &ProposerPreferencesOrigin,
     ) -> Result<ProposerPreferencesAction> {
-        let preferences = &signed_preferences.message;
+        let preferences = signed_preferences.message();
         let validator_index = preferences.validator_index;
         let proposal_slot = preferences.proposal_slot;
         let dependent_root = preferences.dependent_root;
@@ -3150,6 +3165,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // [IGNORE] The proposal epoch is after the Gloas upgrade
         if proposal_epoch < self.chain_config.gloas_fork_epoch {
+            return Ok(ProposerPreferencesAction::Ignore(false));
+        }
+
+        // > [New in PQ:EIP8558]
+        // > [IGNORE] The proposal epoch is not the upgrade epoch, whose proposers the
+        // > upgrade draws again from the state at its start
+        if proposal_epoch == self.chain_config.pq_fork_epoch && proposal_epoch != GENESIS_EPOCH {
             return Ok(ProposerPreferencesAction::Ignore(false));
         }
 
@@ -3207,21 +3229,32 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             validator_index,
         )) {
             return Ok(ProposerPreferencesAction::Ignore(
-                accepted.message == *preferences,
+                accepted.message() == preferences,
             ));
         }
 
         // [REJECT] signed_proposer_preferences.signature is valid with respect to the validator's public key
-        if origin.verify_signatures() {
-            let validator = state.validators().get(validator_index)?;
-            let pubkey = self.pubkey_cache.get_or_insert(validator.pubkey)?;
+        // BLS verification would decompress the padded XMSS keys of a PQ state as BLS keys.
+        ensure!(
+            (signed_preferences.phase() == Phase::Pq) == state.is_post_pq(),
+            Error::<P>::InvalidProposerPreferencesSignature { signed_preferences },
+        );
 
-            if let Err(error) = preferences.verify(
-                &self.chain_config,
-                &state,
-                signed_preferences.signature,
-                pubkey,
-            ) {
+        if origin.verify_signatures() {
+            let result = match signed_preferences.signature() {
+                SignatureRef::Bls(signature) => {
+                    let validator = state.validators().get(validator_index)?;
+                    let pubkey = self.pubkey_cache.get_or_insert(validator.pubkey)?;
+
+                    preferences.verify(&self.chain_config, &state, signature, pubkey)
+                }
+                SignatureRef::Xmss(signature) => pq::validator_pubkey(&state, validator_index)
+                    .and_then(|public_key| {
+                        preferences.verify_xmss(&self.chain_config, &state, signature, &public_key)
+                    }),
+            };
+
+            if let Err(error) = result {
                 bail!(
                     error.context(Error::<P>::InvalidProposerPreferencesSignature {
                         signed_preferences
@@ -5115,13 +5148,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
             // [REJECT] The builder signature envelope.signature is valid
             match envelope.signature() {
-                EnvelopeSignature::Bls(signature) => SingleVerifier.verify_singular(
+                SignatureRef::Bls(signature) => SingleVerifier.verify_singular(
                     signing_root,
                     signature,
                     self.pubkey_cache.get_or_insert(pubkey)?,
                     SignatureKind::ExecutionPayloadEnvelope,
                 )?,
-                EnvelopeSignature::Xmss(signature) => {
+                SignatureRef::Xmss(signature) => {
                     let public_key = if builder_index == BUILDER_INDEX_SELF_BUILD {
                         pq::validator_pubkey(state, block.message().proposer_index())?
                     } else {
@@ -5355,11 +5388,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 let validator_index = payload_attestation.validator_index;
 
                 if validate_signature {
-                    pq::verify_signature(
-                        &pq::validator_pubkey(state, validator_index)?,
-                        &pq::signing_root_message(data.signing_root(&self.chain_config, state)),
+                    data.verify_xmss(
+                        &self.chain_config,
+                        state,
                         &payload_attestation.signature,
-                        SignatureKind::PayloadAttestation,
+                        &pq::validator_pubkey(state, validator_index)?,
                     )?;
                 }
 
@@ -5912,7 +5945,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     ) -> ExecutionPayloadBidOutcome {
         let bids = self
             .accepted_payload_bids
-            .entry(payload_bid.message.slot)
+            .entry(payload_bid.message().slot)
             .or_default();
 
         apply_payload_bid(bids, payload_bid, bid_limit)
@@ -5922,9 +5955,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &mut self,
         signed_preferences: Arc<SignedProposerPreferences>,
     ) {
-        let slot = signed_preferences.message.proposal_slot;
-        let dependent_root = signed_preferences.message.dependent_root;
-        let validator_index = signed_preferences.message.validator_index;
+        let slot = signed_preferences.message().proposal_slot;
+        let dependent_root = signed_preferences.message().dependent_root;
+        let validator_index = signed_preferences.message().validator_index;
 
         self.accepted_proposer_preferences
             .insert((dependent_root, slot, validator_index), signed_preferences);
@@ -8522,7 +8555,7 @@ fn builder_bids_for_parent<P: Preset>(
 fn is_bid_value_not_highest<P: Preset>(bids: &BidsAtSlot<P>, bid: &ExecutionPayloadBid<P>) -> bool {
     builder_bids_for_parent(bids, bid.parent_block_hash, bid.parent_block_root)
         .filter_map(|builder_bids| builder_bids.counted.as_ref())
-        .map(|counted| counted.message.value)
+        .map(|counted| counted.message().value)
         .max()
         .is_some_and(|highest_value| bid.value <= highest_value)
 }
@@ -8533,7 +8566,7 @@ fn apply_payload_bid<P: Preset>(
     payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     bid_limit: u64,
 ) -> ExecutionPayloadBidOutcome {
-    let bid = &payload_bid.message;
+    let bid = payload_bid.message();
 
     // > [IGNORE] This is the highest value bid seen for the slot and parent
     if is_bid_value_not_highest(bids, bid) {
@@ -8578,7 +8611,7 @@ fn apply_payload_bid<P: Preset>(
     // > A bid past the builder's bid limit is still ignored for gossip,
     // > so the proposer does not forward it.
     if builder_bids.count >= bid_limit {
-        if bid.value <= builder_bids.best.message.value {
+        if bid.value <= builder_bids.best.message().value {
             return ExecutionPayloadBidOutcome::Ignored(BID_LIMIT_REACHED);
         }
 
@@ -8593,7 +8626,7 @@ fn apply_payload_bid<P: Preset>(
     // highest counted bid, which this one exceeds. Values are compared anyway to be safe.
     builder_bids.count = builder_bids.count.saturating_add(1);
 
-    if bid.value > builder_bids.best.message.value {
+    if bid.value > builder_bids.best.message().value {
         builder_bids.best = payload_bid.clone_arc();
     }
 
@@ -8604,7 +8637,12 @@ fn apply_payload_bid<P: Preset>(
 
 #[cfg(test)]
 mod payload_bid_tests {
-    use types::{gloas::containers::ExecutionPayloadBid, preset::Minimal};
+    use types::{
+        gloas::containers::{
+            ExecutionPayloadBid, SignedExecutionPayloadBid as GloasSignedExecutionPayloadBid,
+        },
+        preset::Minimal,
+    };
 
     use super::*;
 
@@ -8612,21 +8650,24 @@ mod payload_bid_tests {
     const PARENT_BLOCK_ROOT: H256 = H256::repeat_byte(2);
 
     fn bid(builder_index: BuilderIndex, value: Gwei) -> Arc<SignedExecutionPayloadBid<Minimal>> {
-        Arc::new(SignedExecutionPayloadBid {
-            message: ExecutionPayloadBid {
-                builder_index,
-                parent_block_hash: PARENT_BLOCK_HASH,
-                parent_block_root: PARENT_BLOCK_ROOT,
-                value,
-                ..ExecutionPayloadBid::default()
-            },
-            ..SignedExecutionPayloadBid::default()
-        })
+        Arc::new(
+            GloasSignedExecutionPayloadBid {
+                message: ExecutionPayloadBid {
+                    builder_index,
+                    parent_block_hash: PARENT_BLOCK_HASH,
+                    parent_block_root: PARENT_BLOCK_ROOT,
+                    value,
+                    ..ExecutionPayloadBid::default()
+                },
+                ..GloasSignedExecutionPayloadBid::default()
+            }
+            .into(),
+        )
     }
 
     fn best_value(bids: &BidsAtSlot<Minimal>, builder_index: BuilderIndex) -> Option<Gwei> {
         bids.get(&(builder_index, PARENT_BLOCK_HASH, PARENT_BLOCK_ROOT))
-            .map(|builder_bids| builder_bids.best.message.value)
+            .map(|builder_bids| builder_bids.best.message().value)
     }
 
     // Bids validated concurrently may be applied in any order. A lower bid validated before a
@@ -8708,6 +8749,7 @@ mod envelope_phase_tests {
         gloas::containers::{
             BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
             ExecutionRequests as GloasExecutionRequests,
+            SignedExecutionPayloadBid as GloasSignedExecutionPayloadBid,
             SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
         },
         heze::containers::{
@@ -8740,13 +8782,13 @@ mod envelope_phase_tests {
     // The bid commits to the root of the envelope's own layout, so only the phase check can fail.
     fn signed_execution_payload_bid(
         execution_requests_root: H256,
-    ) -> SignedExecutionPayloadBid<Minimal> {
-        SignedExecutionPayloadBid {
+    ) -> GloasSignedExecutionPayloadBid<Minimal> {
+        GloasSignedExecutionPayloadBid {
             message: ExecutionPayloadBid {
                 execution_requests_root,
                 ..ExecutionPayloadBid::default()
             },
-            ..SignedExecutionPayloadBid::default()
+            ..GloasSignedExecutionPayloadBid::default()
         }
     }
 

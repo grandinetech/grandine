@@ -931,6 +931,7 @@ dependencies = [
  "tynm",
  "typenum",
  "types",
+ "xmss",
 ]
 
 [[package]]
@@ -6249,6 +6250,7 @@ dependencies = [
  "fork_choice_control",
  "fork_choice_store",
  "futures",
+ "genesis",
  "helper_functions",
  "itertools 0.14.0",
  "logging",
@@ -6268,6 +6270,7 @@ dependencies = [
  "typenum",
  "types",
  "validator_statistics",
+ "xmss",
 ]
 
 [[package]]

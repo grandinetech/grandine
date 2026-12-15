@@ -20,7 +20,10 @@ use types::{
     altair::containers::SignedContributionAndProof,
     bellatrix::primitives::Gas,
     capella::{containers::SignedBlsToExecutionChange, primitives::WithdrawalIndex},
-    combined::{Attestation, AttesterSlashing, DataColumnSidecar},
+    combined::{
+        Attestation, AttesterSlashing, DataColumnSidecar, ProposerSlashing,
+        SignedExecutionPayloadBid, SignedProposerPreferences,
+    },
     deneb::{
         containers::BlobSidecar,
         primitives::{BlobIndex, KzgCommitment, VersionedHash},
@@ -28,15 +31,12 @@ use types::{
     electra::containers::SingleAttestation,
     fulu::primitives::ColumnIndex,
     gloas::{
-        containers::{
-            ExecutionPayloadBid, PayloadAttestationMessage, SignedExecutionPayloadBid,
-            SignedProposerPreferences,
-        },
+        containers::{ExecutionPayloadBid, PayloadAttestationMessage},
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{PayloadStatus, Phase},
     phase0::{
-        containers::{Checkpoint, ProposerSlashing, SignedVoluntaryExit},
+        containers::{Checkpoint, SignedVoluntaryExit},
         primitives::{
             Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber, Gwei, H256, Slot,
             UnixSeconds, ValidatorIndex,
@@ -1377,7 +1377,8 @@ impl<P: Preset> From<PayloadAttributes<P>> for CombinedPayloadAttributesEventDat
             PayloadAttributes::Fulu(payload_attributes_v3) => {
                 Self::Fulu(payload_attributes_v3.into())
             }
-            PayloadAttributes::Gloas(payload_attributes_v4) => {
+            PayloadAttributes::Gloas(payload_attributes_v4)
+            | PayloadAttributes::Pq(payload_attributes_v4) => {
                 Self::Gloas(payload_attributes_v4.into())
             }
         }

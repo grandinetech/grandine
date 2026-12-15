@@ -100,8 +100,10 @@ use types::{
     capella::containers::{SignedBlsToExecutionChange, Withdrawal},
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
-        ExecutionPayloadEnvelope, SignedBeaconBlock, SignedBlindedBeaconBlock,
+        ExecutionPayloadEnvelope, ProposerSlashing, RandaoReveal, SignedBeaconBlock,
+        SignedBlindedBeaconBlock, SignedExecutionPayloadBid as CombinedSignedExecutionPayloadBid,
         SignedExecutionPayloadEnvelope,
+        SignedProposerPreferences as CombinedSignedProposerPreferences,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -129,7 +131,7 @@ use types::{
         consts::{DOMAIN_BEACON_ATTESTER, GENESIS_SLOT},
         containers::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint, Fork,
-            ProposerSlashing, SignedVoluntaryExit, Validator,
+            SignedVoluntaryExit, Validator,
         },
         primitives::{
             ChainId, CommitteeIndex, Epoch, ExecutionAddress, Gwei, H256, Slot, SubnetId, Uint256,
@@ -288,7 +290,7 @@ pub struct ValidatorBlockQueryV3 {
 // This is required for Lodestar interoperability.
 // #[serde(deny_unknown_fields)]
 pub struct ValidatorBlockQueryV4 {
-    randao_reveal: SignatureBytes,
+    randao_reveal: RandaoReveal,
     graffiti: Option<H256>,
     #[serde(default, with = "serde_utils::bool_as_empty_string")]
     skip_randao_verification: bool,
@@ -2690,6 +2692,10 @@ pub async fn publish_execution_payload_bid<P: Preset, W: Wait>(
         SignedExecutionPayloadBidPhaseDeserializer<P>,
     >,
 ) -> Result<StatusCode, Error> {
+    // TODO(PQ): Accept PQ bids.
+    let signed_payload_bid = Arc::new(CombinedSignedExecutionPayloadBid::from(
+        Arc::unwrap_or_clone(signed_payload_bid),
+    ));
     let (sender, receiver) = futures::channel::oneshot::channel();
 
     controller.on_api_execution_payload_bid(signed_payload_bid.clone_arc(), sender);
@@ -3277,11 +3283,11 @@ pub async fn submit_pool_proposer_slashing<P: Preset, W: Wait>(
     EthJson(proposer_slashing): EthJson<Box<ProposerSlashing>>,
 ) -> Result<(), Error> {
     let outcome = block_producer
-        .handle_external_proposer_slashing(*proposer_slashing)
+        .handle_external_proposer_slashing((*proposer_slashing).clone())
         .await?;
 
     if outcome.is_publishable() {
-        event_channels.send_proposer_slashing_event(*proposer_slashing);
+        event_channels.send_proposer_slashing_event((*proposer_slashing).clone());
         ApiToP2p::PublishProposerSlashing(proposer_slashing).send(&api_to_p2p_tx);
     }
 
@@ -3666,14 +3672,34 @@ pub async fn proposer_preferences<P: Preset, W: Wait>(
     let min_slot = controller.slot().max(gloas_fork_slot);
     let phase = chain_config.phase_at_slot::<P>(min_slot);
 
-    let proposer_preferences = ProgressiveList::<_>::try_from(
-        controller.accepted_proposer_preferences(min_slot, slot, dependent_root),
-    )
-    .map_err(AnyhowError::new)?;
+    let proposer_preferences =
+        controller.accepted_proposer_preferences(min_slot, slot, dependent_root);
 
-    Ok(EthResponse::json_or_ssz(proposer_preferences, &headers)?
-        .version(phase)
-        .into_response())
+    // The variants of the combined type have different sizes, so SSZ would encode a list of it with
+    // offsets. Clients expect a list of the fixed-size container of `phase`.
+    let response = if phase < Phase::Pq {
+        let proposer_preferences = proposer_preferences
+            .iter()
+            .filter_map(|preferences| preferences.gloas())
+            .pipe(ProgressiveList::<_>::try_from_iter)
+            .map_err(AnyhowError::new)?;
+
+        EthResponse::json_or_ssz(proposer_preferences, &headers)?
+            .version(phase)
+            .into_response()
+    } else {
+        let proposer_preferences = proposer_preferences
+            .iter()
+            .filter_map(|preferences| preferences.pq())
+            .pipe(ProgressiveList::<_>::try_from_iter)
+            .map_err(AnyhowError::new)?;
+
+        EthResponse::json_or_ssz(proposer_preferences, &headers)?
+            .version(phase)
+            .into_response()
+    };
+
+    Ok(response)
 }
 
 /// `POST /eth/v1/beacon/pool/payload_attestations`
@@ -4667,7 +4693,7 @@ pub async fn validator_blinded_block<P: Preset, W: Wait>(
 
     let blinded_block = block_build_context
         .build_blinded_beacon_block(
-            randao_reveal,
+            randao_reveal.into(),
             execution_payload_header_handle,
             local_execution_payload_handle,
             None,
@@ -4812,7 +4838,7 @@ pub async fn validator_block<P: Preset, W: Wait>(
     let local_execution_payload_handle = block_build_context.get_local_execution_payload();
 
     let (beacon_block, _, _) = block_build_context
-        .build_beacon_block(randao_reveal, local_execution_payload_handle, None)
+        .build_beacon_block(randao_reveal.into(), local_execution_payload_handle, None)
         .await?
         .ok_or(Error::UnableToProduceBeaconBlock)?;
 
@@ -4892,7 +4918,7 @@ pub async fn validator_block_v3<P: Preset, W: Wait>(
 
     let (validator_block, block_rewards, _) = block_build_context
         .build_blinded_beacon_block(
-            randao_reveal,
+            randao_reveal.into(),
             execution_payload_header_handle,
             local_execution_payload_handle,
             None,
@@ -5719,6 +5745,10 @@ pub async fn validator_proposer_preferences<P: Preset, W: Wait>(
         .into_iter()
         .enumerate()
         .map(|(index, signed_preferences)| {
+            // TODO(PQ): Accept PQ proposer preferences.
+            let signed_preferences = Arc::new(CombinedSignedProposerPreferences::from(
+                *signed_preferences.as_ref(),
+            ));
             let (sender, receiver) = futures::channel::oneshot::channel();
 
             controller.on_api_proposer_preferences(signed_preferences.clone_arc(), sender);
@@ -5741,8 +5771,8 @@ pub async fn validator_proposer_preferences<P: Preset, W: Wait>(
     let mut proposers = vec![];
 
     for (signed_preferences, validation_outcome) in successes {
-        let validator_index = signed_preferences.message.validator_index;
-        let fee_recipient = signed_preferences.message.fee_recipient;
+        let validator_index = signed_preferences.message().validator_index;
+        let fee_recipient = signed_preferences.message().fee_recipient;
 
         match validation_outcome {
             ValidationOutcome::Accept => {

@@ -11,6 +11,7 @@ use eth1_api::ApiController;
 use features::Feature;
 use fork_choice_control::Wait;
 use prometheus_metrics::Metrics;
+use ssz::Hc;
 use std_ext::ArcExt as _;
 use tracing::instrument;
 use types::{
@@ -18,6 +19,7 @@ use types::{
     config::Config,
     gloas::containers::Attestation as GloasAttestation,
     phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
+    pq::{beacon_state::BeaconState as PqBeaconState, containers::Attestation as PqAttestation},
     preset::Preset,
 };
 use validator_statistics::ValidatorStatistics;
@@ -28,7 +30,8 @@ use crate::{
         tasks::{
             BestProposableAttestationsTask, ComputeProposerIndicesTask,
             GloasProposableAttestationsTask, InsertAttestationTask, PackProposableAttestationsTask,
-            SetCommitteesWithAggregatorsTask, SetRegisteredValidatorsTask,
+            PqProposableAttestationsTask, SetCommitteesWithAggregatorsTask,
+            SetRegisteredValidatorsTask,
         },
         types::{AttestationKey, PoolAttestation},
     },
@@ -191,6 +194,23 @@ impl<P: Preset, W: Wait> Manager<P, W> {
             controller: self.controller.clone_arc(),
             metrics: self.metrics.clone(),
         });
+    }
+
+    /// The state must reflect parent processing for the final proposal bid.
+    ///
+    /// `reserved_signatures` is the number of signatures in the attester slashings of the block.
+    pub async fn pq_proposable_attestations(
+        &self,
+        scoring_state: Hc<PqBeaconState<P>>,
+        reserved_signatures: u64,
+    ) -> Result<Vec<PqAttestation<P>>> {
+        self.spawn_task(PqProposableAttestationsTask {
+            pool: self.pool.clone_arc(),
+            scoring_state,
+            reserved_signatures,
+            metrics: self.metrics.clone(),
+        })
+        .await
     }
 
     pub async fn registered_validator_indices(&self) -> HashSet<ValidatorIndex> {

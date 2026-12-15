@@ -116,7 +116,7 @@ pub fn convert_attestation_for_pool<P: Preset, W: Wait>(
                 signature,
             }
         }
-        // TODO(pq): PQ attestations get their own pool.
+        // PQ attestations are pooled separately. See `PqAttestations`.
         Attestation::Pq(_) | Attestation::PqSingle(_) => {
             bail!(AttestationConversionError::Irrelevant)
         }

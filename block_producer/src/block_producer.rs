@@ -68,7 +68,8 @@ use types::{
     combined::{
         AttesterSlashing, BeaconBlock, BeaconState, BlindedBeaconBlock, EnvelopeExecutionRequests,
         ExecutionPayload, ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope,
-        ExecutionPayloadHeader, ExecutionRequests, SignedBlindedBeaconBlock,
+        ExecutionPayloadHeader, ExecutionRequests, ProposerSlashing, RandaoReveal,
+        SignedBlindedBeaconBlock, SignedExecutionPayloadBid as CombinedSignedExecutionPayloadBid,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -109,16 +110,29 @@ use types::{
         containers::{
             Attestation, AttestationData, AttesterSlashing as Phase0AttesterSlashing,
             BeaconBlock as Phase0BeaconBlock, BeaconBlockBody as Phase0BeaconBlockBody,
-            ProposerSlashing, SignedVoluntaryExit, VoluntaryExit,
+            ProposerSlashing as Phase0ProposerSlashing, SignedVoluntaryExit, VoluntaryExit,
         },
         primitives::{
             CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber,
             Gwei, H256, Slot, Uint256, UnixSeconds, ValidatorIndex,
         },
     },
+    pq::{
+        beacon_state::BeaconState as PqBeaconState,
+        containers::{
+            BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody,
+            ExecutionRequests as PqExecutionRequests,
+            SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
+        },
+        primitives::{
+            AttesterSlashings as PqAttesterSlashings, ProposerSlashings as PqProposerSlashings,
+            VrfProof,
+        },
+    },
     preset::{Preset, SyncSubcommitteeSize},
     traits::{BeaconBlock as _, BeaconState as _, PostBellatrixBeaconState, PostGloasBeaconState},
 };
+use xmss::XmssSignature;
 
 use crate::misc::{
     BlindedBlockPublication, PayloadIdEntry, ProposerData, ValidatorBlindedBlock, build_graffiti,
@@ -311,7 +325,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             .lock()
             .await
             .retain(|slashing| {
-                let proposer_index = slashing.signed_header_1.message.proposer_index;
+                let proposer_index = slashing.proposer_index();
 
                 let proposer = match finalized_state
                     .validators()
@@ -425,6 +439,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
     ) -> Result<PoolAdditionOutcome> {
         let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
 
+        // TODO(PQ): Do not let slashings from before the fork hide PQ ones.
         let seen_indices = attester_slashings
             .iter()
             .flat_map(|attester_slashing| match attester_slashing {
@@ -527,10 +542,11 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
     ) -> Result<PoolAdditionOutcome> {
         let mut proposer_slashings = self.producer_context.proposer_slashings.lock().await;
 
+        // TODO(PQ): Do not let slashings from before the fork hide PQ ones.
         let index_seen = proposer_slashings
             .iter()
-            .map(|proposer_slashing| proposer_slashing.signed_header_1.message.proposer_index)
-            .contains(&slashing.signed_header_1.message.proposer_index);
+            .map(ProposerSlashing::proposer_index)
+            .contains(&slashing.proposer_index());
 
         if index_seen {
             return Ok(PoolAdditionOutcome::Ignore);
@@ -542,12 +558,11 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             .preprocessed_state_at_current_slot()
             .await?;
 
-        let outcome = match unphased::validate_proposer_slashing(
-            &self.producer_context.chain_config,
-            &self.producer_context.pubkey_cache,
-            &state,
-            slashing,
-        ) {
+        let result = self
+            .producer_context
+            .validate_proposer_slashing(&state, &slashing);
+
+        let outcome = match result {
             Ok(()) => {
                 proposer_slashings.push(slashing);
                 PoolAdditionOutcome::Accept
@@ -847,6 +862,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             ..
         } = local_payload.result;
 
+        // TODO(PQ): Build PQ envelopes once the validator signs them with XMSS.
         let ExecutionPayload::Gloas(payload) = execution_payload else {
             warn_with_peers!("unexpected non-Gloas payload format in envelope data");
             return None;
@@ -951,6 +967,40 @@ struct ProducerContext<P: Preset, W: Wait> {
     fake_execution_payloads: bool,
 }
 
+impl<P: Preset, W: Wait> ProducerContext<P, W> {
+    fn validate_proposer_slashing(
+        &self,
+        state: &BeaconState<P>,
+        slashing: &ProposerSlashing,
+    ) -> Result<()> {
+        match slashing {
+            ProposerSlashing::Phase0(slashing) => {
+                // Phase0 validation would decompress the padded XMSS keys of a PQ state as BLS keys.
+                ensure!(!state.is_post_pq(), "proposer slashing is from before PQ");
+
+                unphased::validate_proposer_slashing(
+                    &self.chain_config,
+                    &self.pubkey_cache,
+                    state,
+                    *slashing,
+                )
+            }
+            ProposerSlashing::Pq(slashing) => {
+                ensure!(
+                    state.is_post_pq(),
+                    "PQ proposer slashing for a state before PQ"
+                );
+
+                transition_functions::pq::validate_proposer_slashing(
+                    &self.chain_config,
+                    state,
+                    slashing,
+                )
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct BlockBuildOptions {
     pub graffiti: Option<H256>,
@@ -997,7 +1047,7 @@ pub struct BlockBuildContext<P: Preset, W: Wait> {
 impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     pub async fn build_beacon_block(
         &self,
-        randao_reveal: SignatureBytes,
+        randao_reveal: RandaoReveal,
         local_execution_payload_handle: Option<LocalExecutionPayloadJoinHandle<P>>,
         builder_api_bids_handle: Option<BuilderApiBidsJoinHandle<P>>,
     ) -> Result<
@@ -1040,7 +1090,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
     pub async fn build_blinded_beacon_block(
         &self,
-        randao_reveal: SignatureBytes,
+        randao_reveal: RandaoReveal,
         execution_payload_header_handle: Option<ExecutionPayloadHeaderJoinHandle<P>>,
         local_execution_payload_handle: Option<LocalExecutionPayloadJoinHandle<P>>,
         builder_api_bids_handle: Option<BuilderApiBidsJoinHandle<P>>,
@@ -1150,14 +1200,26 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     #[expect(clippy::too_many_lines)]
     async fn build_beacon_block_without_state_root(
         &self,
-        randao_reveal: SignatureBytes,
+        randao_reveal: RandaoReveal,
     ) -> Result<BeaconBlock<P>> {
         info_with_peers!("block producer starting build beacon block without state root task");
+
+        let randao_reveal = match randao_reveal {
+            RandaoReveal::Bls(signature) => signature,
+            RandaoReveal::Vrf(proof) => {
+                return self.build_pq_beacon_block_without_state_root(proof).await;
+            }
+        };
 
         let eth1_data = self.beacon_state.eth1_data();
         let deposits = ContiguousList::default();
 
-        let proposer_slashings = self.prepare_proposer_slashings().await;
+        let proposer_slashings = self
+            .select_proposer_slashings()
+            .await
+            .iter()
+            .filter_map(|slashing| slashing.phase0().copied())
+            .pipe(ContiguousList::try_from_iter)?;
 
         // Validators slashed by the proposer slashings of the block.
         // Attester slashings run after them and must slash at least one other validator.
@@ -1291,8 +1353,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     blob_kzg_commitments: ContiguousList::default(),
                 },
             })),
-            // TODO(PQ): Build PQ blocks.
-            Phase::Pq => return Err(anyhow!("building PQ blocks is not implemented yet")),
+            Phase::Pq => return Err(anyhow!("a PQ block needs a VRF proof as its RANDAO reveal")),
             Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                 // Store results in a vec to preserve insertion order and thus the results of the packing algorithm
                 let mut results: Vec<(
@@ -1645,41 +1706,41 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let has_local_payload = execution_payload.is_some();
         let mut builder_url = None;
 
-        let mut without_state_root_with_payload = if let Some(state) =
-            self.beacon_state.post_gloas()
-        {
-            let builder_bid = self.select_best_builder_bid(
-                state,
-                &block_without_state_root,
-                &builder_api_bids,
-                block_mev,
-                has_local_payload,
-            );
+        let mut without_state_root_with_payload =
+            if let Some(state) = self.beacon_state.post_gloas() {
+                let builder_bid = self.select_best_builder_bid(
+                    state,
+                    &block_without_state_root,
+                    &builder_api_bids,
+                    block_mev,
+                    has_local_payload,
+                );
 
-            let signed_payload_bid = if let Some((bid, url)) = builder_bid {
-                // Set block_mev value to the in-protocol builder bid value
-                block_mev = Some(Uint256::from_u64(bid.message.value).saturating_mul(WEI_IN_GWEI));
-                builder_url = url;
+                let signed_payload_bid = if let Some((bid, url)) = builder_bid {
+                    // Set block_mev value to the in-protocol builder bid value
+                    block_mev =
+                        Some(Uint256::from_u64(bid.message().value).saturating_mul(WEI_IN_GWEI));
+                    builder_url = url;
 
-                Some(bid)
+                    Some(bid)
+                } else {
+                    // No builder bid selected — self-build using the local payload that was
+                    // already prepared via engine_forkchoiceUpdated
+                    self.cache_and_build_self_payload_bid(state, execution_payload, commitments)
+                        .await?
+                };
+
+                let Some(signed_payload_bid) = signed_payload_bid else {
+                    return Ok(None);
+                };
+
+                block_without_state_root.with_signed_execution_payload_bid(Some(signed_payload_bid))
             } else {
-                // No builder bid selected — self-build using the local payload that was
-                // already prepared via engine_forkchoiceUpdated
-                self.cache_and_build_self_payload_bid(state, execution_payload, commitments)
-                    .await?
+                block_without_state_root
+                    .with_execution_payload(execution_payload)?
+                    .with_blob_kzg_commitments(commitments)
+                    .with_execution_requests(execution_requests)
             };
-
-            let Some(signed_payload_bid) = signed_payload_bid else {
-                return Ok(None);
-            };
-
-            block_without_state_root.with_signed_execution_payload_bid(Some(signed_payload_bid))
-        } else {
-            block_without_state_root
-                .with_execution_payload(execution_payload)?
-                .with_blob_kzg_commitments(commitments)
-                .with_execution_requests(execution_requests)
-        };
 
         let started_at = std::time::Instant::now();
         let config = &self.producer_context.chain_config;
@@ -1739,6 +1800,12 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 "Gloas proposal parent processing and packing elapsed {} us",
                 started_at.elapsed().as_micros()
             );
+        }
+
+        if let (BeaconState::Pq(state), BeaconBlock::Pq(block)) =
+            (&*self.beacon_state, &mut without_state_root_with_payload)
+        {
+            self.add_pq_attestations(state, block).await?;
         }
 
         if !self.options.disable_blockprint_graffiti {
@@ -1805,9 +1872,116 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         }
     }
 
-    async fn prepare_proposer_slashings(
+    /// The bid, the parent execution requests and the attestations are added once the payload is
+    /// known.
+    async fn build_pq_beacon_block_without_state_root(
         &self,
-    ) -> ContiguousList<ProposerSlashing, P::MaxProposerSlashings> {
+        randao_reveal: Arc<VrfProof>,
+    ) -> Result<BeaconBlock<P>> {
+        ensure!(
+            self.beacon_state.is_post_pq(),
+            "a VRF proof as the RANDAO reveal of a block before PQ",
+        );
+
+        let proposer_slashings: PqProposerSlashings<P> = self
+            .select_proposer_slashings()
+            .await
+            .iter()
+            .filter_map(|slashing| slashing.pq().cloned())
+            .pipe(ProgressiveList::try_from_iter)?;
+
+        let slashed_indices = IntoIterator::into_iter(&proposer_slashings)
+            .map(|slashing| slashing.signed_header_1.message.proposer_index)
+            .collect();
+
+        let attester_slashings = self.prepare_attester_slashings_pq(slashed_indices).await;
+
+        info_with_peers!("block producer prepared PQ slashings");
+
+        Ok(BeaconBlock::from(Hc::new(PqBeaconBlock {
+            slot: self.beacon_state.slot(),
+            proposer_index: self.proposer_index,
+            parent_root: self.head_block_root,
+            // This is a placeholder that is overwritten later using `with_state_root`.
+            state_root: H256::zero(),
+            body: PqBeaconBlockBody {
+                randao_reveal,
+                graffiti: self.options.graffiti.unwrap_or_default(),
+                proposer_slashings,
+                attester_slashings,
+                attestations: ProgressiveList::default(),
+                signed_execution_payload_bid: PqSignedExecutionPayloadBid::default(),
+                parent_execution_requests: PqExecutionRequests::default(),
+            },
+        })))
+    }
+
+    /// Adds the parent execution requests and the attestations, which depend on them.
+    async fn add_pq_attestations(
+        &self,
+        state: &Hc<PqBeaconState<P>>,
+        block: &mut PqBeaconBlock<P>,
+    ) -> Result<()> {
+        let started_at = std::time::Instant::now();
+
+        let parent_block_hash = block
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_hash;
+
+        // TODO(PQ): Convert the requests of a Gloas envelope at the fork boundary.
+        if parent_block_hash == state.latest_execution_payload_bid.block_hash {
+            block.body.parent_execution_requests = self
+                .producer_context
+                .controller
+                .snapshot()
+                .stored_envelope_by_root(block.parent_root)?
+                .and_then(|envelope| envelope.execution_requests().pq().cloned())
+                .ok_or_else(|| anyhow!("missing FULL parent payload envelope"))?;
+        }
+
+        let mut scoring_state = state.clone();
+
+        transition_functions::pq::process_parent_execution_payload(
+            &self.producer_context.chain_config,
+            &mut scoring_state,
+            parent_block_hash,
+            &block.body.parent_execution_requests,
+        )?;
+
+        // Attestation packing is optional. The block is valid without attestations.
+        block.body.attestations = match self
+            .producer_context
+            .attestation_agg_pool
+            .pq_proposable_attestations(
+                scoring_state,
+                pq::get_attester_slashing_signature_count(&block.body),
+            )
+            .await
+            .and_then(|attestations| ProgressiveList::try_from(attestations).map_err(Into::into))
+        {
+            Ok(attestations) => attestations,
+            Err(error) => {
+                warn_with_peers!(
+                    "unable to prepare PQ attestations for slot {} with parent {:?}; \
+                     proposing without attestations: {error:?}",
+                    block.slot,
+                    block.parent_root,
+                );
+                ProgressiveList::default()
+            }
+        };
+
+        info_with_peers!(
+            "PQ proposal parent processing and packing elapsed {} us",
+            started_at.elapsed().as_micros()
+        );
+
+        Ok(())
+    }
+
+    async fn select_proposer_slashings(&self) -> Vec<ProposerSlashing> {
         let _timer = self
             .producer_context
             .metrics
@@ -1820,27 +1994,100 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         // A validator can be slashed only once.
         // A second slashing of the same proposer would make the block invalid.
         // Slashings left out stay in the pool.
-        let slashings = ContiguousList::try_from_iter(
-            slashings
-                .extract_if(.., |slashing| {
-                    unphased::validate_proposer_slashing(
-                        &self.producer_context.chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &self.beacon_state,
-                        *slashing,
-                    )
+        let slashings = slashings
+            .extract_if(.., |slashing| {
+                self.producer_context
+                    .validate_proposer_slashing(&self.beacon_state, slashing)
                     .is_ok()
-                        && slashed_indices.insert(slashing.signed_header_1.message.proposer_index)
-                })
-                .take(P::MaxProposerSlashings::USIZE),
-        )
-        .expect("Iterator::take limits the iterator to P::MaxProposerSlashings::USIZE elements");
+                    && slashed_indices.insert(slashing.proposer_index())
+            })
+            .take(P::MaxProposerSlashings::USIZE)
+            .collect_vec();
 
         log_with_feature(format_args!(
             "proposer slashings for proposal: {slashings:?}"
         ));
 
         slashings
+    }
+
+    // The signatures of a slashing count towards a limit for the whole block. A slashing is cut
+    // down to the validators it would newly slash, and to as many of them as fit.
+    // It stays in the pool until it has slashed all of them.
+    async fn prepare_attester_slashings_pq(
+        &self,
+        mut slashed_indices: HashSet<ValidatorIndex>,
+    ) -> PqAttesterSlashings<P> {
+        let _timer = self
+            .producer_context
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.prepare_attester_slashings_times.start_timer());
+
+        let config = &self.producer_context.chain_config;
+        let state = &self.beacon_state;
+
+        let mut slashings = self.producer_context.attester_slashings.lock().await;
+        let mut signatures_left = P::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK;
+        let mut selected = vec![];
+
+        slashings.retain(|slashing| {
+            let AttesterSlashing::Pq(slashing) = slashing else {
+                return true;
+            };
+
+            if selected.len() == P::MaxAttesterSlashingsPq::USIZE {
+                return true;
+            }
+
+            let Ok(slashable_indices) = transition_functions::pq::validate_attester_slashing(
+                config, state, slashing, false,
+            ) else {
+                return true;
+            };
+
+            let new_indices = slashable_indices
+                .into_iter()
+                .filter(|index| !slashed_indices.contains(index))
+                .collect_vec();
+
+            // Each validator has a signature in both attestations.
+            let max_indices = usize::try_from(signatures_left / 2).unwrap_or(usize::MAX);
+            let included_indices = new_indices
+                .iter()
+                .copied()
+                .take(max_indices)
+                .collect::<HashSet<_>>();
+
+            let restricted = pq::restrict_attester_slashing(slashing, &included_indices);
+
+            // This fails if no validators are left.
+            if transition_functions::pq::validate_attester_slashing(
+                config,
+                state,
+                &restricted,
+                true,
+            )
+            .is_err()
+            {
+                return true;
+            }
+
+            signatures_left =
+                signatures_left.saturating_sub(pq::attester_slashing_signature_count(&restricted));
+            selected.push(restricted);
+
+            slashed_indices.extend(included_indices);
+
+            new_indices.len() > max_indices
+        });
+
+        log_with_feature(format_args!(
+            "attester slashings for proposal: {selected:?}"
+        ));
+
+        ProgressiveList::try_from(selected)
+            .expect("the number of slashings is limited to P::MaxAttesterSlashingsPq::USIZE above")
     }
 
     // Selects attester slashings in pool order, as `process_operations` applies them.
@@ -1885,14 +2132,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                             attester_slashing,
                         )
                     }
-                    AttesterSlashing::Pq(attester_slashing) => {
-                        transition_functions::pq::validate_attester_slashing(
-                            config,
-                            state,
-                            attester_slashing,
-                            true,
-                        )
-                    }
+                    // `prepare_attester_slashings_pq` selects these.
+                    AttesterSlashing::Pq(_) => return false,
                 };
 
                 let Ok(slashable_indices) = result else {
@@ -2044,7 +2285,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     // Attester slashings are prepared after voluntary exits, so all of those in the pool count.
     async fn slashed_validator_indices(
         &self,
-        proposer_slashings: &ContiguousList<ProposerSlashing, P::MaxProposerSlashings>,
+        proposer_slashings: &ContiguousList<Phase0ProposerSlashing, P::MaxProposerSlashings>,
     ) -> HashSet<ValidatorIndex> {
         let mut indices = proposer_slashings
             .iter()
@@ -2249,7 +2490,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         state: &(impl PostGloasBeaconState<P> + ?Sized),
         execution_payload: Option<ExecutionPayload<P>>,
         commitments: Option<ContiguousList<KzgCommitment, P::MaxBlobCommitmentsPerBlock>>,
-    ) -> Result<Option<SignedExecutionPayloadBid<P>>> {
+    ) -> Result<Option<CombinedSignedExecutionPayloadBid<P>>> {
         // Cache payload root so compute_execution_payload_envelope can retrieve the full payload
         // after the block is signed and published (external builders publish their own envelope)
         if let Some(ref payload) = execution_payload {
@@ -2271,7 +2512,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         blob_kzg_commitments_opt: Option<
             ContiguousList<KzgCommitment, P::MaxBlobCommitmentsPerBlock>,
         >,
-    ) -> Result<Option<SignedExecutionPayloadBid<P>>> {
+    ) -> Result<Option<CombinedSignedExecutionPayloadBid<P>>> {
         let Some(payload) = execution_payload_opt else {
             return Ok(None);
         };
@@ -2300,12 +2541,24 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             execution_requests_root,
         };
 
-        Ok(Some(SignedExecutionPayloadBid {
-            message: payload_bid,
-            signature: SignatureBytes::empty(),
-        }))
+        let signed_bid = if self.beacon_state.is_post_pq() {
+            PqSignedExecutionPayloadBid {
+                message: payload_bid,
+                signature: XmssSignature::empty(),
+            }
+            .into()
+        } else {
+            SignedExecutionPayloadBid {
+                message: payload_bid,
+                signature: SignatureBytes::empty(),
+            }
+            .into()
+        };
+
+        Ok(Some(signed_bid))
     }
 
+    #[expect(clippy::too_many_lines)]
     #[instrument(skip_all, level = "debug")]
     pub async fn prepare_execution_payload_attributes(
         &self,
@@ -2398,35 +2651,68 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     parent_beacon_block_root,
                 })
             }
-            BeaconState::Gloas(state) => self.post_gloas_payload_attributes(
-                state,
-                timestamp,
-                prev_randao,
-                suggested_fee_recipient,
-            )?,
-            BeaconState::Heze(state) => self.post_gloas_payload_attributes(
-                state,
-                timestamp,
-                prev_randao,
-                suggested_fee_recipient,
-            )?,
-            // TODO(PQ): Prepare payload attributes for PQ.
-            BeaconState::Pq(_) => {
-                return Err(anyhow!("PQ payload attributes are not implemented yet"));
+            BeaconState::Gloas(state) => {
+                PayloadAttributes::Gloas(self.post_gloas_payload_attributes(
+                    state,
+                    timestamp,
+                    prev_randao,
+                    suggested_fee_recipient,
+                    |state, execution_requests| {
+                        gloas::apply_parent_execution_payload(
+                            chain_config,
+                            &self.producer_context.pubkey_cache,
+                            state,
+                            execution_requests,
+                        )
+                    },
+                )?)
             }
+            // Heze keeps the Gloas Engine API methods.
+            BeaconState::Heze(state) => {
+                PayloadAttributes::Gloas(self.post_gloas_payload_attributes(
+                    state,
+                    timestamp,
+                    prev_randao,
+                    suggested_fee_recipient,
+                    |state, execution_requests| {
+                        gloas::apply_parent_execution_payload(
+                            chain_config,
+                            &self.producer_context.pubkey_cache,
+                            state,
+                            execution_requests,
+                        )
+                    },
+                )?)
+            }
+            BeaconState::Pq(state) => PayloadAttributes::Pq(self.post_gloas_payload_attributes(
+                state,
+                timestamp,
+                prev_randao,
+                suggested_fee_recipient,
+                |state, execution_requests| {
+                    // TODO(PQ): Convert the requests of a Gloas envelope at the fork boundary.
+                    transition_functions::pq::apply_parent_execution_payload(
+                        chain_config,
+                        state,
+                        execution_requests
+                            .pq()
+                            .ok_or_else(|| anyhow!("Gloas envelope after a PQ block"))?,
+                    )
+                },
+            )?),
         };
 
         Ok(Some(payload_attributes))
     }
 
-    fn post_gloas_payload_attributes(
+    fn post_gloas_payload_attributes<S: PostGloasBeaconState<P> + Clone>(
         &self,
-        state: &(impl PostGloasBeaconState<P> + Clone),
+        state: &S,
         timestamp: UnixSeconds,
         prev_randao: H256,
         suggested_fee_recipient: ExecutionAddress,
-    ) -> Result<PayloadAttributes<P>> {
-        let chain_config = &self.producer_context.chain_config;
+        apply_parent_execution_payload: impl FnOnce(&mut S, EnvelopeExecutionRequests<P>) -> Result<()>,
+    ) -> Result<PayloadAttributesV4<P>> {
         let head_root = self.head_block_root;
         let target_gas_limit = self.gas_limit()?;
         let snapshot = self.producer_context.controller.snapshot();
@@ -2442,18 +2728,13 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
             let mut state_copy = state.clone();
 
-            gloas::apply_parent_execution_payload(
-                chain_config,
-                &self.producer_context.pubkey_cache,
-                &mut state_copy,
-                envelope.execution_requests(),
-            )?;
+            apply_parent_execution_payload(&mut state_copy, envelope.execution_requests())?;
 
             gloas::get_expected_withdrawals(&state_copy)?.0
         } else if state.latest_execution_payload_bid().block_hash == state.latest_block_hash() {
             debug_with_peers!(
                 "fork boundary case for payload attributes preparation \
-                    (head slot: {}, head root: {head_root:?})",
+                 (head slot: {}, head root: {head_root:?})",
                 state.slot(),
             );
 
@@ -2477,7 +2758,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .map_into()
             .pipe(ContiguousList::try_from_iter)?;
 
-        PayloadAttributes::Gloas(PayloadAttributesV4 {
+        Ok(PayloadAttributesV4 {
             timestamp,
             prev_randao,
             suggested_fee_recipient,
@@ -2486,7 +2767,6 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             slot_number: state.slot(),
             target_gas_limit,
         })
-        .pipe(Ok)
     }
 
     /// Execution block that the payload prepared for this context will extend.
@@ -2792,7 +3072,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         &self,
         builders: ContiguousList<BuilderEntry, MaxBuilderEntries>,
     ) -> Option<BuilderApiBidsJoinHandle<P>> {
-        if builders.is_empty() {
+        // Builder API bids have BLS signatures.
+        if builders.is_empty() || self.beacon_state.is_post_pq() {
             return None;
         }
 
@@ -2835,7 +3116,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         builder_api_bids: &[BuilderApiBid<P>],
         local_mev: Option<Uint256>,
         local_payload_available: bool,
-    ) -> Option<(SignedExecutionPayloadBid<P>, Option<BuilderUrl>)> {
+    ) -> Option<(CombinedSignedExecutionPayloadBid<P>, Option<BuilderUrl>)> {
         let snapshot = self.producer_context.controller.snapshot();
 
         if local_payload_available && snapshot.builder_circuit_breaker_tripped() {
@@ -2868,12 +3149,17 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
         let candidates = snapshot
             .selectable_payload_bids(state, state.slot(), parent_block_hash, self.head_block_root)
-            .map(|bid| (bid, p2p_weighting, None))
-            .chain(builder_api_bids);
+            .map(|bid| (bid.message(), p2p_weighting, Either::Left(bid)))
+            .chain(
+                builder_api_bids.into_iter().map(|(bid, weighting, url)| {
+                    (&bid.message, weighting, Either::Right((bid, url)))
+                }),
+            );
 
-        let (bid, url) = select_weighted_bid(candidates, local_mev)?;
-
-        Some((bid.clone(), url.cloned()))
+        Some(match select_weighted_bid(candidates, local_mev)? {
+            Either::Left(bid) => (bid.clone(), None),
+            Either::Right((bid, url)) => (bid.clone().into(), url.cloned()),
+        })
     }
 
     fn valid_builder_api_bids<'bids>(
@@ -2908,7 +3194,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             fee_recipient,
             target_gas_limit,
             ..
-        } = proposer_preferences.message;
+        } = *proposer_preferences.message();
 
         let Some(parent_gas_limit) = self
             .producer_context
@@ -3177,7 +3463,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 self.beacon_state.slot(),
                 self.proposer_index,
             )
-            .map(|preferences| preferences.message)
+            .map(|preferences| *preferences.message())
     }
 
     async fn fee_recipient(&self) -> Result<ExecutionAddress> {
@@ -3595,12 +3881,12 @@ fn matches_proposer_preferences<P: Preset>(
     true
 }
 
-/// Returns the winning bid along with the `source` it came with.
+/// Returns the `source` of the winning bid.
 fn select_weighted_bid<'bid, P: Preset, S>(
-    candidates: impl IntoIterator<Item = (&'bid SignedExecutionPayloadBid<P>, BidWeighting, S)>,
+    candidates: impl IntoIterator<Item = (&'bid ExecutionPayloadBid<P>, BidWeighting, S)>,
     local_mev: Option<Uint256>,
-) -> Option<(&'bid SignedExecutionPayloadBid<P>, S)> {
-    let (bid, source, builder_mev, builder_boost_factor, weighted_builder_mev) = candidates
+) -> Option<S> {
+    let (source, builder_mev, builder_boost_factor, weighted_builder_mev) = candidates
         .into_iter()
         .filter_map(|(bid, weighting, source)| {
             let BidWeighting {
@@ -3610,9 +3896,8 @@ fn select_weighted_bid<'bid, P: Preset, S>(
             } = weighting;
 
             let payment = bid
-                .message
                 .value
-                .saturating_add(bid.message.execution_payment.min(max_execution_payment));
+                .saturating_add(bid.execution_payment.min(max_execution_payment));
 
             if payment < min_bid {
                 return None;
@@ -3622,14 +3907,13 @@ fn select_weighted_bid<'bid, P: Preset, S>(
             let weighted_builder_mev = builder_mev.saturating_mul(builder_boost_factor);
 
             Some((
-                bid,
                 source,
                 builder_mev,
                 builder_boost_factor,
                 weighted_builder_mev,
             ))
         })
-        .max_by_key(|(_, _, builder_mev, _, weighted_builder_mev)| {
+        .max_by_key(|(_, builder_mev, _, weighted_builder_mev)| {
             (*weighted_builder_mev, *builder_mev)
         })?;
 
@@ -3645,7 +3929,7 @@ fn select_weighted_bid<'bid, P: Preset, S>(
         return None;
     }
 
-    Some((bid, source))
+    Some(source)
 }
 
 #[cfg(test)]
@@ -3923,6 +4207,7 @@ mod gloas_scoring_tests {
             );
         let randao = helper_functions::signing::RandaoEpoch::from(2)
             .sign(&config, &proposal_state, &keys[0])
+            .pipe(SignatureBytes::from)
             .into();
         if scenario == ProposalScenario::PackingFailure {
             assert!(
@@ -4130,12 +4415,15 @@ mod gloas_scoring_tests {
         };
         let (tx, rx) = futures::channel::oneshot::channel();
         controller.on_api_proposer_preferences(
-            Arc::new(types::gloas::containers::SignedProposerPreferences {
-                signature: preferences
-                    .sign(&config, &proposal_state, &keys[usize::try_from(proposer)?])
-                    .into(),
-                message: preferences,
-            }),
+            Arc::new(
+                types::gloas::containers::SignedProposerPreferences {
+                    signature: preferences
+                        .sign(&config, &proposal_state, &keys[usize::try_from(proposer)?])
+                        .into(),
+                    message: preferences,
+                }
+                .into(),
+            ),
             tx,
         );
         assert_eq!(rx.await??, types::nonstandard::ValidationOutcome::Accept);
@@ -4156,10 +4444,13 @@ mod gloas_scoring_tests {
         };
         let (tx, rx) = futures::channel::oneshot::channel();
         controller.on_api_execution_payload_bid(
-            Arc::new(SignedExecutionPayloadBid {
-                signature: bid.sign(&config, &proposal_state, &keys[63]).into(),
-                message: bid.clone(),
-            }),
+            Arc::new(
+                SignedExecutionPayloadBid {
+                    signature: bid.sign(&config, &proposal_state, &keys[63]).into(),
+                    message: bid.clone(),
+                }
+                .into(),
+            ),
             tx,
         );
         assert_eq!(
@@ -4173,7 +4464,7 @@ mod gloas_scoring_tests {
                 .snapshot()
                 .accepted_payload_bids_at_slot(26)
                 .iter()
-                .any(|bid| bid.message.builder_index == 0)
+                .any(|bid| bid.message().builder_index == 0)
         );
         let submit_bid = |value, signer: &SecretKey| {
             let bid = ExecutionPayloadBid {
@@ -4182,10 +4473,13 @@ mod gloas_scoring_tests {
             };
             let (tx, rx) = futures::channel::oneshot::channel();
             controller.on_api_execution_payload_bid(
-                Arc::new(SignedExecutionPayloadBid {
-                    signature: bid.sign(&config, &proposal_state, signer).into(),
-                    message: bid,
-                }),
+                Arc::new(
+                    SignedExecutionPayloadBid {
+                        signature: bid.sign(&config, &proposal_state, signer).into(),
+                        message: bid,
+                    }
+                    .into(),
+                ),
                 tx,
             );
             rx
@@ -4195,8 +4489,8 @@ mod gloas_scoring_tests {
                 .snapshot()
                 .accepted_payload_bids_at_slot(26)
                 .iter()
-                .find(|bid| bid.message.builder_index == 0)
-                .map(|bid| bid.message.value)
+                .find(|bid| bid.message().builder_index == 0)
+                .map(|bid| bid.message().value)
         };
         let accept = types::nonstandard::ValidationOutcomeWithReason::Accept;
         // Bids validated concurrently are applied one at a time. Whichever order they are applied
@@ -4294,6 +4588,7 @@ mod gloas_scoring_tests {
         );
         let randao = helper_functions::signing::RandaoEpoch::from(3)
             .sign(&config, &proposal_state, &keys[usize::try_from(proposer)?])
+            .pipe(SignatureBytes::from)
             .into();
         let result = context
             .build_blinded_beacon_block(randao, None, None, None)
@@ -4536,9 +4831,20 @@ mod payload_id_tests {
         }
 
         fn with_config(config: ChainConfig, fake_execution_payloads: bool) -> Result<Self> {
-            let config = Arc::new(config);
-            let pubkey_cache = Arc::new(PubkeyCache::default());
+            let pubkey_cache = PubkeyCache::default();
             let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)?;
+
+            Self::with_genesis_state(config, pubkey_cache, genesis_state, fake_execution_payloads)
+        }
+
+        fn with_genesis_state(
+            config: ChainConfig,
+            pubkey_cache: PubkeyCache,
+            genesis_state: Arc<BeaconState<Minimal>>,
+            fake_execution_payloads: bool,
+        ) -> Result<Self> {
+            let config = Arc::new(config);
+            let pubkey_cache = Arc::new(pubkey_cache);
             let genesis_block = Arc::new(genesis::beacon_block(&genesis_state));
             let genesis_root = genesis_block.message().hash_tree_root();
 
@@ -4883,7 +5189,7 @@ mod payload_id_tests {
             SignedBeaconBlockHeader { message, signature }
         };
 
-        let proposer_slashing = ProposerSlashing {
+        let proposer_slashing = Phase0ProposerSlashing {
             signed_header_1: signed_header(H256::repeat_byte(1)),
             signed_header_2: signed_header(H256::repeat_byte(2)),
         };
@@ -4928,7 +5234,7 @@ mod payload_id_tests {
             .proposer_slashings
             .lock()
             .await
-            .extend([proposer_slashing, proposer_slashing]);
+            .extend([proposer_slashing.into(), proposer_slashing.into()]);
 
         producer_context
             .attester_slashings
@@ -4938,6 +5244,7 @@ mod payload_id_tests {
 
         let randao_reveal = RandaoEpoch::from(0)
             .sign(config, state, &interop::secret_key(fixture.proposer_index))
+            .pipe(SignatureBytes::from)
             .into();
 
         let (block, _, _) = context
@@ -5088,14 +5395,13 @@ mod payload_id_tests {
             SignedBeaconBlockHeader { message, signature }
         };
 
-        producer_context
-            .proposer_slashings
-            .lock()
-            .await
-            .push(ProposerSlashing {
+        producer_context.proposer_slashings.lock().await.push(
+            Phase0ProposerSlashing {
                 signed_header_1: signed_header(H256::repeat_byte(1)),
                 signed_header_2: signed_header(H256::repeat_byte(2)),
-            });
+            }
+            .into(),
+        );
 
         let exit = VoluntaryExit {
             epoch: 0,
@@ -5113,6 +5419,7 @@ mod payload_id_tests {
 
         let randao_reveal = RandaoEpoch::from(0)
             .sign(config, state, &interop::secret_key(fixture.proposer_index))
+            .pipe(SignatureBytes::from)
             .into();
 
         let (block, _, _) = context
@@ -5187,7 +5494,7 @@ mod payload_id_tests {
         ] {
             let (tx, rx) = futures::channel::oneshot::channel();
 
-            controller.on_api_proposer_preferences(Arc::new(submitted), tx);
+            controller.on_api_proposer_preferences(Arc::new(submitted.into()), tx);
 
             assert_eq!(rx.await??, expected_outcome);
 
@@ -5212,6 +5519,234 @@ mod payload_id_tests {
             preferences.fee_recipient
         );
         assert_eq!(attributes.target_gas_limit, preferences.target_gas_limit);
+
+        Ok(())
+    }
+
+    // Block processing verifies every signature in the block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(clippy::too_many_lines)]
+    async fn pq_block_is_self_built_with_slashings_and_attestations() -> Result<()> {
+        use types::{
+            combined::Attestation as CombinedAttestation,
+            phase0::{
+                consts::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER},
+                containers::BeaconBlockHeader,
+            },
+            pq::containers::{
+                AttesterSlashing as PqAttesterSlashing, IndexedAttestation,
+                ProposerSlashing as PqProposerSlashing, SignedBeaconBlockHeader, SingleAttestation,
+            },
+        };
+        use xmss::XmssSecretKey;
+
+        let config = ChainConfig::minimal().start_and_stay_in(Phase::Pq);
+        let pubkey_cache = PubkeyCache::default();
+        let mut incremental = genesis::Incremental::<Minimal>::new(&config);
+
+        let keys = (0..64)
+            .map(|index| XmssSecretKey::pruned(&[index; xmss::SEED_SIZE], 0..=3))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for key in &keys {
+            incremental.add_pq_validator(
+                key.public_key(),
+                xmss::Bytes36::default(),
+                H256::zero(),
+                Minimal::MIN_ACTIVATION_BALANCE,
+            )?;
+        }
+
+        let (genesis_state, _) =
+            incremental.finish(&pubkey_cache, ExecutionBlockHash::repeat_byte(1), None)?;
+
+        let fixture =
+            Fixture::with_genesis_state(config, pubkey_cache, Arc::new(genesis_state), false)?;
+
+        let producer_context = &fixture.context.producer_context;
+        let config = &producer_context.chain_config;
+        let state = fixture.context.beacon_state.clone_arc();
+
+        // A key signs at a different leaf every time.
+        let sign = |index: ValidatorIndex, message: &xmss::Message, leaf_index| {
+            keys[usize::try_from(index).expect("there are 64 validators")]
+                .sign(message, leaf_index)
+                .expect("the key covers the leaf")
+        };
+
+        let mut validators = (0..).filter(|index| *index != fixture.proposer_index);
+        let first = validators.next().expect("the range is infinite");
+        let second = validators.next().expect("the range is infinite");
+
+        let proposer_domain =
+            accessors::get_domain(config, state.as_ref(), DOMAIN_BEACON_PROPOSER, None);
+        let attester_domain =
+            accessors::get_domain(config, state.as_ref(), DOMAIN_BEACON_ATTESTER, None);
+
+        let signed_header = |body_root, leaf_index| {
+            let message = BeaconBlockHeader {
+                proposer_index: first,
+                body_root,
+                ..BeaconBlockHeader::default()
+            };
+
+            SignedBeaconBlockHeader {
+                message,
+                signature: sign(
+                    first,
+                    &pq::compute_signing_root(&message, proposer_domain),
+                    leaf_index,
+                ),
+            }
+        };
+
+        let proposer_slashing = PqProposerSlashing {
+            signed_header_1: signed_header(H256::repeat_byte(1), 1),
+            signed_header_2: signed_header(H256::repeat_byte(2), 2),
+        };
+
+        let indexed_attestation = |attesters: &[ValidatorIndex], beacon_block_root, leaf_index| {
+            let data = AttestationData {
+                beacon_block_root,
+                ..AttestationData::default()
+            };
+            let message = pq::compute_signing_root(&data, attester_domain);
+
+            IndexedAttestation::<Minimal> {
+                attesting_indices: attesters
+                    .to_vec()
+                    .try_into()
+                    .expect("attesters fit in an indexed attestation"),
+                data,
+                signature: attesters
+                    .iter()
+                    .map(|index| sign(*index, &message, leaf_index))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("signatures fit in an indexed attestation"),
+            }
+        };
+
+        let attester_slashing = |attesters: &[ValidatorIndex]| PqAttesterSlashing {
+            attestation_1: indexed_attestation(attesters, H256::repeat_byte(1), 2),
+            attestation_2: indexed_attestation(attesters, H256::repeat_byte(2), 3),
+        };
+
+        producer_context
+            .proposer_slashings
+            .lock()
+            .await
+            .push(proposer_slashing.clone().into());
+
+        producer_context
+            .attester_slashings
+            .lock()
+            .await
+            .push(AttesterSlashing::Pq(attester_slashing(&[first, second])));
+
+        let data = AttestationData {
+            slot: 0,
+            index: 0,
+            beacon_block_root: fixture.parent_root,
+            source: state.current_justified_checkpoint(),
+            target: types::phase0::containers::Checkpoint {
+                epoch: 0,
+                root: fixture.parent_root,
+            },
+        };
+        let message = pq::compute_signing_root(&data, attester_domain);
+
+        let mut attesters = accessors::beacon_committees(state.as_ref(), 0)?
+            .flatten()
+            .collect_vec();
+
+        let wait_group = WaitGroup::new();
+
+        for attester_index in attesters.iter().copied() {
+            producer_context.attestation_agg_pool.insert_attestation(
+                wait_group.clone(),
+                Arc::new(CombinedAttestation::PqSingle(SingleAttestation {
+                    committee_index: 0,
+                    attester_index,
+                    data,
+                    signature: sign(attester_index, &message, 0),
+                })),
+                None,
+            );
+        }
+
+        tokio::task::spawn_blocking(move || wait_group.wait()).await?;
+
+        let payload = ExecutionPayload::Gloas(types::gloas::containers::ExecutionPayload {
+            parent_hash: fixture
+                .context
+                .gloas_payload_parent_hash(state.post_gloas().expect("PQ is after Gloas")),
+            block_hash: ExecutionBlockHash::repeat_byte(3),
+            slot_number: 1,
+            timestamp: misc::compute_timestamp_at_slot(config, state.as_ref(), 1)?,
+            prev_randao: accessors::get_randao_mix(state.as_ref(), 0),
+            ..Default::default()
+        });
+
+        let mut response = WithBlobsAndMev::with_default(payload.clone());
+        response.execution_requests = Some(ExecutionRequests::Pq(PqExecutionRequests::default()));
+
+        producer_context.payload_cache.lock().await.cache_set(
+            payload.hash_tree_root(),
+            WithClientVersions::none(response.clone()),
+        );
+
+        let context = fixture.producer.new_build_context(
+            state.clone_arc(),
+            fixture.parent_root,
+            fixture.proposer_index,
+            BlockBuildOptions {
+                skip_randao_verification: true,
+                ..BlockBuildOptions::default()
+            },
+        );
+
+        let (block, _, _) = context
+            .build_beacon_block(
+                RandaoReveal::Vrf(Arc::default()),
+                Some(tokio::spawn(async move {
+                    Some(WithClientVersions::none(response))
+                })),
+                None,
+            )
+            .await?
+            .expect("the block should be valid");
+
+        let BeaconBlock::Pq(block) = block.value else {
+            panic!("the block should be a PQ block");
+        };
+
+        let body = &block.body;
+
+        assert_eq!(body.proposer_slashings.as_ref(), [proposer_slashing]);
+
+        // `first` is slashed by the proposer slashing already.
+        assert_eq!(
+            body.attester_slashings.as_ref(),
+            [attester_slashing(&[second])],
+        );
+        assert!(producer_context.attester_slashings.lock().await.is_empty());
+
+        assert_eq!(body.attestations.len(), 1);
+
+        attesters.sort_unstable();
+
+        assert_eq!(
+            pq::get_indexed_attestation(state.as_ref(), &body.attestations.as_ref()[0])?
+                .attesting_indices
+                .as_ref(),
+            attesters,
+        );
+
+        let signed_bid = &body.signed_execution_payload_bid;
+
+        assert_eq!(signed_bid.message.builder_index, BUILDER_INDEX_SELF_BUILD);
+        assert_eq!(signed_bid.signature, XmssSignature::empty());
 
         Ok(())
     }

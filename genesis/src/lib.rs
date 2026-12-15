@@ -144,14 +144,7 @@ impl<'config, P: Preset> Incremental<'config, P> {
                 ..HezeBeaconBlockBody::default()
             }
             .hash_tree_root(),
-            Phase::Pq => PqBeaconBlockBody::<P> {
-                signed_execution_payload_bid: PqSignedExecutionPayloadBid {
-                    message: pq_execution_payload_bid.clone(),
-                    ..PqSignedExecutionPayloadBid::default()
-                },
-                ..PqBeaconBlockBody::default()
-            }
-            .hash_tree_root(),
+            Phase::Pq => pq_beacon_block_body(pq_execution_payload_bid.clone()).hash_tree_root(),
         };
 
         let latest_block_header = BeaconBlockHeader {
@@ -432,6 +425,13 @@ impl<'config, P: Preset> Incremental<'config, P> {
         // PQ has attesting sets instead of sync committees.
         if let BeaconState::Pq(state) = &mut beacon_state {
             let state: &mut PqBeaconState<P> = state;
+
+            // Blocks on the empty genesis block extend this payload.
+            let bid = &mut state.latest_execution_payload_bid;
+            bid.parent_block_hash = eth1_block_hash;
+            state.latest_block_header.body_root =
+                pq_beacon_block_body(bid.clone()).hash_tree_root();
+
             helper_functions::pq::initialize_attesting_sets(self_config, state)?;
             state.ptc_window = helper_functions::pq::initialize_ptc_window(state)?;
             state.proposer_lookahead = fork::initialize_proposer_lookahead(self_config, state)?;
@@ -560,18 +560,24 @@ fn beacon_block_internal<P: Preset>(
             ..Default::default()
         })),
         Phase::Pq => BeaconBlock::from(Hc::new(PqBeaconBlock {
-            body: PqBeaconBlockBody {
-                signed_execution_payload_bid: PqSignedExecutionPayloadBid {
-                    message: execution_payload_bid.unwrap_or_default(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            body: pq_beacon_block_body(execution_payload_bid.unwrap_or_default()),
             ..Default::default()
         })),
     }
     .with_state_root(state_root)
     .with_zero_signature()
+}
+
+fn pq_beacon_block_body<P: Preset>(
+    execution_payload_bid: ExecutionPayloadBid<P>,
+) -> PqBeaconBlockBody<P> {
+    PqBeaconBlockBody {
+        signed_execution_payload_bid: PqSignedExecutionPayloadBid {
+            message: execution_payload_bid,
+            ..PqSignedExecutionPayloadBid::default()
+        },
+        ..PqBeaconBlockBody::default()
+    }
 }
 
 /// <https://github.com/ethereum/consensus-specs/blob/2fa396f67df35df236b6aa6fe714a59ee1032dc8/specs/phase0/beacon-chain.md#genesis-state>

@@ -30,12 +30,12 @@ use tracing::{Span, instrument};
 use types::{
     combined::{
         AttesterSlashing, BeaconState as CombinedBeaconState, DataColumnSidecar,
-        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config,
     deneb::containers::{BlobIdentifier, BlobSidecar},
     fulu::containers::DataColumnIdentifier,
-    gloas::containers::{SignedExecutionPayloadBid, SignedProposerPreferences},
     nonstandard::{RelativeEpoch, ValidationOutcome},
     phase0::{
         containers::Checkpoint,

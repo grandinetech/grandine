@@ -346,6 +346,37 @@ pub fn slashable_indices<P: Preset>(
         .map(|(index, _)| *index)
 }
 
+/// `attester_slashing` with only the attesters in `indices`.
+#[must_use]
+pub fn restrict_attester_slashing<P: Preset>(
+    attester_slashing: &AttesterSlashing<P>,
+    indices: &HashSet<ValidatorIndex>,
+) -> AttesterSlashing<P> {
+    let restrict = |attestation: &IndexedAttestation<P>| {
+        let (attesting_indices, signatures): (Vec<_>, Vec<_>) = attestation
+            .attesting_indices
+            .iter()
+            .copied()
+            .zip(&attestation.signature)
+            .filter(|(index, _)| indices.contains(index))
+            .map(|(index, signature)| (index, signature.clone()))
+            .unzip();
+
+        IndexedAttestation {
+            attesting_indices: ProgressiveList::try_from_iter(attesting_indices)
+                .expect("a subset of the attesters fits"),
+            data: attestation.data,
+            signature: ProgressiveList::try_from_iter(signatures)
+                .expect("a subset of the signatures fits"),
+        }
+    };
+
+    AttesterSlashing {
+        attestation_1: restrict(&attester_slashing.attestation_1),
+        attestation_2: restrict(&attester_slashing.attestation_2),
+    }
+}
+
 /// The signature check of a single PQ attestation.
 pub fn verify_single_attestation<P: Preset>(
     config: &Config,

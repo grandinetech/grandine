@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use core::str::FromStr;
+use std::{borrow::Cow, sync::Arc};
 
-use bls::SignatureBytes;
+use anyhow::Error as AnyhowError;
+use bls::{SignatureBytes, traits::SignatureBytes as _};
 use derive_more::From;
 use duplicate::duplicate_item;
 use enum_iterator::Sequence as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use ssz::{
     BitVector, ContiguousList, H256, Hc, Offset, ReadError, Size, SszHash, SszList, SszRead,
     SszReadDefault, SszSize, SszWrite, WriteError,
@@ -110,11 +112,12 @@ use crate::{
             LightClientFinalityUpdate as GloasLightClientFinalityUpdate,
             LightClientOptimisticUpdate as GloasLightClientOptimisticUpdate,
             LightClientUpdate as GloasLightClientUpdate, PayloadEnvelopeIdentifier,
-            SignedAggregateAndProof as GloasSignedAggregateAndProof,
+            ProposerPreferences, SignedAggregateAndProof as GloasSignedAggregateAndProof,
             SignedBeaconBlock as GloasSignedBeaconBlock,
             SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
-            SignedExecutionPayloadBid,
+            SignedExecutionPayloadBid as GloasSignedExecutionPayloadBid,
             SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
+            SignedProposerPreferences as GloasSignedProposerPreferences,
         },
         primitives::{BuilderExitRequests, BuilderIndex, DepositRequests as GloasDepositRequests},
     },
@@ -135,6 +138,7 @@ use crate::{
             AggregateAndProof as Phase0AggregateAndProof, Attestation as Phase0Attestation,
             AttestationData, AttesterSlashing as Phase0AttesterSlashing,
             BeaconBlock as Phase0BeaconBlock, BeaconBlockHeader,
+            ProposerSlashing as Phase0ProposerSlashing,
             SignedAggregateAndProof as Phase0SignedAggregateAndProof,
             SignedBeaconBlock as Phase0SignedBeaconBlock,
             SignedBeaconBlockHeader as Phase0SignedBeaconBlockHeader,
@@ -149,12 +153,15 @@ use crate::{
         containers::{
             Attestation as PqAttestation, AttesterSlashing as PqAttesterSlashing,
             BeaconBlock as PqBeaconBlock, ExecutionRequests as PqExecutionRequests,
-            SignedBeaconBlock as PqSignedBeaconBlock,
+            ProposerSlashing as PqProposerSlashing, SignedBeaconBlock as PqSignedBeaconBlock,
             SignedBeaconBlockHeader as PqSignedBeaconBlockHeader,
             SignedBlindedExecutionPayloadEnvelope as PqSignedBlindedExecutionPayloadEnvelope,
+            SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
             SignedExecutionPayloadEnvelope as PqSignedExecutionPayloadEnvelope,
+            SignedProposerPreferences as PqSignedProposerPreferences,
             SingleAttestation as PqSingleAttestation,
         },
+        primitives::VrfProof,
     },
     preset::{Mainnet, Preset},
     traits::{
@@ -1176,9 +1183,16 @@ impl<P: Preset> BeaconBlock<P> {
             return self;
         };
 
-        match &mut self {
-            Self::Gloas(block) => block.body.signed_execution_payload_bid = payload_bid,
-            Self::Heze(block) => block.body.signed_execution_payload_bid = payload_bid,
+        match (&mut self, payload_bid) {
+            (Self::Gloas(block), SignedExecutionPayloadBid::Gloas(payload_bid)) => {
+                block.body.signed_execution_payload_bid = payload_bid;
+            }
+            (Self::Heze(block), SignedExecutionPayloadBid::Gloas(payload_bid)) => {
+                block.body.signed_execution_payload_bid = payload_bid;
+            }
+            (Self::Pq(block), SignedExecutionPayloadBid::Pq(payload_bid)) => {
+                block.body.signed_execution_payload_bid = payload_bid;
+            }
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -2125,6 +2139,14 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
     }
 
     #[must_use]
+    pub const fn pq(self) -> Option<&'requests PqExecutionRequests<P>> {
+        match self {
+            Self::Gloas(_) | Self::Heze(_) => None,
+            Self::Pq(execution_requests) => Some(execution_requests),
+        }
+    }
+
+    #[must_use]
     pub fn payload_params(
         self,
         versioned_hashes: Vec<VersionedHash>,
@@ -2145,9 +2167,9 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
     }
 }
 
-/// The signature of a payload envelope.
+/// A BLS signature before PQ, an XMSS signature from PQ.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EnvelopeSignature<'signature> {
+pub enum SignatureRef<'signature> {
     Bls(SignatureBytes),
     Xmss(&'signature XmssSignature),
 }
@@ -2341,11 +2363,11 @@ duplicate::duplicate! {
 
         #[expect(clippy::same_name_method)]
         #[must_use]
-        pub const fn signature(&self) -> EnvelopeSignature<'_> {
+        pub const fn signature(&self) -> SignatureRef<'_> {
             match self {
-                Self::Gloas(envelope) => EnvelopeSignature::Bls(envelope.signature),
-                Self::Heze(envelope) => EnvelopeSignature::Bls(envelope.signature),
-                Self::Pq(envelope) => EnvelopeSignature::Xmss(&envelope.signature),
+                Self::Gloas(envelope) => SignatureRef::Bls(envelope.signature),
+                Self::Heze(envelope) => SignatureRef::Bls(envelope.signature),
+                Self::Pq(envelope) => SignatureRef::Xmss(&envelope.signature),
             }
         }
 
@@ -3129,6 +3151,212 @@ impl<P: Preset> AttesterSlashing<P> {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ProposerSlashing {
+    Phase0(Phase0ProposerSlashing),
+    Pq(PqProposerSlashing),
+}
+
+impl SszSize for ProposerSlashing {
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
+        Phase0ProposerSlashing::SIZE,
+        PqProposerSlashing::SIZE,
+    ]);
+}
+
+impl SszWrite for ProposerSlashing {
+    fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::Phase0(proposer_slashing) => proposer_slashing.write_variable(bytes),
+            Self::Pq(proposer_slashing) => proposer_slashing.write_variable(bytes),
+        }
+    }
+}
+
+impl ProposerSlashing {
+    #[must_use]
+    pub const fn proposer_index(&self) -> ValidatorIndex {
+        match self {
+            Self::Phase0(proposer_slashing) => {
+                proposer_slashing.signed_header_1.message.proposer_index
+            }
+            Self::Pq(proposer_slashing) => proposer_slashing.signed_header_1.message.proposer_index,
+        }
+    }
+
+    #[must_use]
+    pub const fn phase0(&self) -> Option<&Phase0ProposerSlashing> {
+        match self {
+            Self::Phase0(proposer_slashing) => Some(proposer_slashing),
+            Self::Pq(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn pq(&self) -> Option<&PqProposerSlashing> {
+        match self {
+            Self::Phase0(_) => None,
+            Self::Pq(proposer_slashing) => Some(proposer_slashing),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
+#[serde(bound = "", untagged)]
+pub enum SignedExecutionPayloadBid<P: Preset> {
+    Gloas(GloasSignedExecutionPayloadBid<P>),
+    Pq(PqSignedExecutionPayloadBid<P>),
+}
+
+impl<P: Preset> SszSize for SignedExecutionPayloadBid<P> {
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
+        GloasSignedExecutionPayloadBid::<P>::SIZE,
+        PqSignedExecutionPayloadBid::<P>::SIZE,
+    ]);
+}
+
+impl<P: Preset> SszWrite for SignedExecutionPayloadBid<P> {
+    fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::Gloas(bid) => bid.write_variable(bytes),
+            Self::Pq(bid) => bid.write_variable(bytes),
+        }
+    }
+}
+
+impl<P: Preset> SignedExecutionPayloadBid<P> {
+    #[must_use]
+    pub const fn phase(&self) -> Phase {
+        match self {
+            Self::Gloas(_) => Phase::Gloas,
+            Self::Pq(_) => Phase::Pq,
+        }
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> &ExecutionPayloadBid<P> {
+        match self {
+            Self::Gloas(bid) => &bid.message,
+            Self::Pq(bid) => &bid.message,
+        }
+    }
+
+    #[must_use]
+    pub const fn signature(&self) -> SignatureRef<'_> {
+        match self {
+            Self::Gloas(bid) => SignatureRef::Bls(bid.signature),
+            Self::Pq(bid) => SignatureRef::Xmss(&bid.signature),
+        }
+    }
+}
+
+/// The RANDAO reveal of a proposal: a BLS signature before PQ, a VRF proof from PQ.
+#[derive(Clone, PartialEq, Eq, Debug, From)]
+pub enum RandaoReveal {
+    Bls(SignatureBytes),
+    Vrf(Arc<VrfProof>),
+}
+
+impl FromStr for RandaoReveal {
+    type Err = AnyhowError;
+
+    fn from_str(string: &str) -> Result<Self, Self::Err> {
+        let digits = string.strip_prefix("0x").unwrap_or(string);
+        let bytes = hex::decode(digits)?;
+
+        if bytes.len() == SignatureBytes::SIZE.get() {
+            return Ok(Self::Bls(SignatureBytes::from_ssz_default(bytes)?));
+        }
+
+        Ok(Self::Vrf(Arc::new(VrfProof::from_ssz_default(bytes)?)))
+    }
+}
+
+impl<'de> Deserialize<'de> for RandaoReveal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let string = <Cow<str>>::deserialize(deserializer)?;
+        string.parse().map_err(D::Error::custom)
+    }
+}
+
+impl RandaoReveal {
+    /// Whether this is the empty BLS signature, which a request sends when it asks to skip RANDAO
+    /// verification. PQ verifies every VRF proof.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bls(signature) => (*signature).is_empty(),
+            Self::Vrf(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SignedProposerPreferences {
+    Gloas(GloasSignedProposerPreferences),
+    Pq(PqSignedProposerPreferences),
+}
+
+impl SszSize for SignedProposerPreferences {
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
+        GloasSignedProposerPreferences::SIZE,
+        PqSignedProposerPreferences::SIZE,
+    ]);
+}
+
+impl SszWrite for SignedProposerPreferences {
+    fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::Gloas(preferences) => preferences.write_variable(bytes),
+            Self::Pq(preferences) => preferences.write_variable(bytes),
+        }
+    }
+}
+
+impl SignedProposerPreferences {
+    #[must_use]
+    pub const fn phase(&self) -> Phase {
+        match self {
+            Self::Gloas(_) => Phase::Gloas,
+            Self::Pq(_) => Phase::Pq,
+        }
+    }
+
+    #[must_use]
+    pub const fn gloas(&self) -> Option<&GloasSignedProposerPreferences> {
+        match self {
+            Self::Gloas(preferences) => Some(preferences),
+            Self::Pq(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn pq(&self) -> Option<&PqSignedProposerPreferences> {
+        match self {
+            Self::Gloas(_) => None,
+            Self::Pq(preferences) => Some(preferences),
+        }
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> &ProposerPreferences {
+        match self {
+            Self::Gloas(preferences) => &preferences.message,
+            Self::Pq(preferences) => &preferences.message,
+        }
+    }
+
+    #[must_use]
+    pub const fn signature(&self) -> SignatureRef<'_> {
+        match self {
+            Self::Gloas(preferences) => SignatureRef::Bls(preferences.signature),
+            Self::Pq(preferences) => SignatureRef::Xmss(&preferences.signature),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
 #[serde(bound = "", untagged)]
 pub enum DataColumnSidecar<P: Preset> {
     Fulu(FuluDataColumnSidecar<P>),
@@ -3576,6 +3804,7 @@ mod spec_tests {
 mod extra_tests {
     use serde_json::{Result, Value, json};
     use test_case::test_case;
+    use xmss::Bytes36;
 
     use crate::preset::Mainnet;
 
@@ -3600,6 +3829,28 @@ mod extra_tests {
             serde_json::from_str::<SignedBeaconBlockHeader>(&json)?,
             header,
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn randao_reveal_is_parsed_by_length() -> anyhow::Result<()> {
+        let signature = format!("0x{}", "11".repeat(SignatureBytes::SIZE.get()));
+        let vrf_proof = format!("0x{}", "22".repeat(VrfProof::SIZE.get()));
+
+        assert!(matches!(signature.parse()?, RandaoReveal::Bls(_)));
+
+        let RandaoReveal::Vrf(proof) = vrf_proof.parse()? else {
+            panic!("a reveal longer than a BLS signature is a VRF proof");
+        };
+
+        assert_eq!(proof[0], Bytes36::from_array([0x22; 36]));
+
+        assert!(RandaoReveal::Bls(SignatureBytes::empty()).is_empty());
+        assert!(!RandaoReveal::Vrf(proof).is_empty());
+        "0x1234"
+            .parse::<RandaoReveal>()
+            .expect_err("a reveal is a BLS signature or a VRF proof");
 
         Ok(())
     }
