@@ -368,6 +368,10 @@ impl<P: Preset> Storage<P> {
             StateLoadStrategy::Remote {
                 checkpoint_sync_url,
             } => {
+                if get::<u64>(&self.database, EraSyncProgress)?.is_some() {
+                    bail!(Error::CheckpointSyncOverEraSync);
+                }
+
                 let FinalizedCheckpoint { block, state } =
                     checkpoint_sync::load_finalized_from_remote(
                         &self.config,
@@ -3280,6 +3284,11 @@ pub enum Error {
     )]
     EraSyncOverExistingAnchor { anchor_slot: Slot },
     #[error(
+        "checkpoint sync conflicts with database built by era sync; \
+         clear it with --force-reset-beacon-db"
+    )]
+    CheckpointSyncOverEraSync,
+    #[error(
         "execution payload of block {block_root:?} is pruned; \
          payloads of blocks older than the latest checkpoint are kept only with --store-payloads"
     )]
@@ -3751,6 +3760,40 @@ mod tests {
         }
 
         assert_eq!(storage.get::<Slot>(StateAnchorKey)?, Some(2048));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forced_checkpoint_sync_refuses_a_database_built_by_era_sync() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = storage_with_hierarchy(&directory, [11, 9, 5])?;
+
+        load_anchor(&storage, state_with_slot(2048))?;
+
+        storage
+            .database
+            .put_batch_raw(vec![serialize(EraSyncProgress, 2_u64)?])?;
+
+        let Err(error) = storage
+            .load(
+                &Client::new(),
+                StateLoadStrategy::Remote {
+                    checkpoint_sync_url: "http://127.0.0.1:1".parse()?,
+                },
+            )
+            .await
+        else {
+            panic!("forced checkpoint sync must refuse a database built by era sync");
+        };
+
+        assert!(
+            matches!(error.downcast_ref(), Some(Error::CheckpointSyncOverEraSync)),
+            "{error:?}",
+        );
+
+        assert_eq!(storage.get::<Slot>(StateAnchorKey)?, Some(2048));
+        assert_eq!(get::<u64>(&storage.database, EraSyncProgress)?, Some(2));
 
         Ok(())
     }

@@ -1299,6 +1299,7 @@ impl Context {
                         Some(
                             StorageError::StateHierarchyMismatch { .. }
                                 | StorageError::EraSyncOverExistingAnchor { .. }
+                                | StorageError::CheckpointSyncOverEraSync
                         )
                     ) {
                         break Err(error);
