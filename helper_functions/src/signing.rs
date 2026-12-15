@@ -55,11 +55,12 @@ use types::{
     preset::Preset,
     traits::{self, BeaconBlock, BeaconState},
 };
+use xmss::{XmssPublicKey, XmssSignature};
 
 use crate::{
     accessors,
     error::SignatureKind,
-    misc,
+    misc, pq,
     verifier::{SingleVerifier, Verifier as _},
 };
 
@@ -179,6 +180,21 @@ pub trait SignForSingleFork<P: Preset>: SszHash {
             self.signing_root(config, beacon_state),
             signature_bytes,
             public_key,
+            Self::SIGNATURE_KIND,
+        )
+    }
+
+    fn verify_xmss(
+        &self,
+        config: &Config,
+        beacon_state: &(impl BeaconState<P> + ?Sized),
+        signature: &XmssSignature,
+        public_key: &XmssPublicKey,
+    ) -> Result<()> {
+        pq::verify_signature(
+            public_key,
+            &pq::signing_root_message(self.signing_root(config, beacon_state)),
+            signature,
             Self::SIGNATURE_KIND,
         )
     }

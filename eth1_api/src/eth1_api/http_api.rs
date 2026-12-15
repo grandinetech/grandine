@@ -461,7 +461,8 @@ impl Eth1Api {
             Phase::Deneb => payload_id.map(PayloadId::Deneb),
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
-            Phase::Gloas | Phase::Pq => payload_id.map(PayloadId::Gloas),
+            Phase::Gloas => payload_id.map(PayloadId::Gloas),
+            Phase::Pq => payload_id.map(PayloadId::Pq),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -553,8 +554,8 @@ impl Eth1Api {
                 .await
                 .map(|with_client_info| with_client_info.map(Into::into))
             }
-            PayloadId::Gloas(payload_id) => {
-                let params = vec![serde_json::to_value(payload_id)?];
+            PayloadId::Gloas(id) | PayloadId::Pq(id) => {
+                let params = vec![serde_json::to_value(id)?];
 
                 let WithClientVersions {
                     client_versions,
@@ -570,7 +571,7 @@ impl Eth1Api {
 
                 Ok(WithClientVersions {
                     client_versions,
-                    result: result.try_into()?,
+                    result: result.try_into_payload(payload_id)?,
                 })
             }
         }

@@ -12,12 +12,14 @@ use fork_choice_store::StateCacheError;
 use helper_functions::{accessors, misc};
 use logging::{exception, info_with_peers, warn_with_peers};
 use prometheus_metrics::Metrics;
+use ssz::Hc;
 use std_ext::ArcExt as _;
 use types::{
     combined::{Attestation as CombinedAttestation, BeaconState},
     electra::error::AttestationConversionError,
     gloas::containers::Attestation as GloasAttestation,
     phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
+    pq::{beacon_state::BeaconState as PqBeaconState, containers::Attestation as PqAttestation},
     preset::Preset,
     traits::BeaconState as _,
 };
@@ -152,6 +154,29 @@ impl<P: Preset, W: Wait> PoolTask for GloasProposableAttestationsTask<P, W> {
     }
 }
 
+pub struct PqProposableAttestationsTask<P: Preset> {
+    pub pool: Arc<Pool<P>>,
+    pub scoring_state: Hc<PqBeaconState<P>>,
+    pub reserved_signatures: u64,
+    pub metrics: Option<Arc<Metrics>>,
+}
+
+impl<P: Preset> PoolTask for PqProposableAttestationsTask<P> {
+    type Output = Vec<PqAttestation<P>>;
+
+    async fn run(self) -> Result<Self::Output> {
+        let _timer = self.metrics.as_ref().map(|metrics| {
+            metrics
+                .att_pool_best_proposable_attestations_times
+                .start_timer()
+        });
+
+        self.pool
+            .pack_pq_attestations(&self.scoring_state, self.reserved_signatures)
+            .await
+    }
+}
+
 impl<P: Preset> PoolTask for ComputeProposerIndicesTask<P> {
     type Output = ();
 
@@ -243,6 +268,7 @@ pub struct InsertAttestationTask<P: Preset, W: Wait> {
 impl<P: Preset, W: Wait> PoolTask for InsertAttestationTask<P, W> {
     type Output = ();
 
+    #[expect(clippy::too_many_lines)]
     async fn run(self) -> Result<Self::Output> {
         let Self {
             wait_group,
@@ -257,6 +283,18 @@ impl<P: Preset, W: Wait> PoolTask for InsertAttestationTask<P, W> {
         let _timer = metrics
             .as_ref()
             .map(|metrics| metrics.att_pool_insert_attestation_task_times.start_timer());
+
+        if let CombinedAttestation::PqSingle(attestation) = attestation.as_ref() {
+            if let Some(validator_statistics) = validator_statistics.as_ref() {
+                validator_statistics
+                    .track_attestation_vote::<P>(attestation.data, attestation.attester_index)
+                    .await;
+            }
+
+            pool.insert_pq_attestation(attestation).await;
+
+            return Ok(());
+        }
 
         if let CombinedAttestation::Single(single_attestation) = attestation.as_ref() {
             attester_index = Some(single_attestation.attester_index);

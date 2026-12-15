@@ -15,12 +15,19 @@ use tokio::sync::{Mutex, RwLock};
 use types::{
     config::Config as ChainConfig,
     phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
+    pq::{
+        beacon_state::BeaconState as PqBeaconState,
+        containers::{Attestation as PqAttestation, SingleAttestation as PqSingleAttestation},
+    },
     preset::Preset,
     traits::BeaconState,
 };
 
-use crate::attestation_agg_pool::types::{
-    Aggregate, AggregateMap, AttestationKey, AttestationMap, AttestationSet, PoolAttestation,
+use crate::attestation_agg_pool::{
+    pq::PqAttestations,
+    types::{
+        Aggregate, AggregateMap, AttestationKey, AttestationMap, AttestationSet, PoolAttestation,
+    },
 };
 
 // Attestations packed for proposals in one slot, keyed by the parent of the block.
@@ -39,6 +46,7 @@ pub struct Pool<P: Preset> {
     committees_with_aggregators: RwLock<BTreeMap<Slot, BTreeSet<CommitteeIndex>>>,
     proposer_indices: RwLock<BTreeMap<Slot, ValidatorIndex>>,
     registered_validator_indices: RwLock<HashSet<ValidatorIndex>>,
+    pq_attestations: RwLock<PqAttestations>,
 }
 
 impl<P: Preset> Pool<P> {
@@ -52,6 +60,7 @@ impl<P: Preset> Pool<P> {
             committees_with_aggregators: RwLock::default(),
             proposer_indices: RwLock::default(),
             registered_validator_indices: RwLock::default(),
+            pq_attestations: RwLock::default(),
         }
     }
 
@@ -68,6 +77,11 @@ impl<P: Preset> Pool<P> {
 
             let mut singular_attestations = self.singular_attestations.write().await;
             *singular_attestations = singular_attestations.split_off(&previous_epoch);
+
+            self.pq_attestations
+                .write()
+                .await
+                .prune_before(previous_epoch);
         }
 
         let mut proposer_indices = self.proposer_indices.write().await;
@@ -339,11 +353,26 @@ impl<P: Preset> Pool<P> {
             .any(|(_, validator_index)| registered_indices.contains(validator_index))
     }
 
+    pub async fn insert_pq_attestation(&self, attestation: &PqSingleAttestation) {
+        self.pq_attestations.write().await.insert(attestation);
+    }
+
     pub async fn is_registered_validator(&self, validator_index: ValidatorIndex) -> bool {
         self.registered_validator_indices
             .read()
             .await
             .contains(&validator_index)
+    }
+
+    pub async fn pack_pq_attestations(
+        &self,
+        state: &PqBeaconState<P>,
+        reserved_signatures: u64,
+    ) -> Result<Vec<PqAttestation<P>>> {
+        self.pq_attestations
+            .read()
+            .await
+            .pack(state, reserved_signatures)
     }
 
     pub async fn registered_validator_indices(&self) -> HashSet<ValidatorIndex> {

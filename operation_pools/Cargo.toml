@@ -38,9 +38,11 @@ tynm = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
 validator_statistics = { workspace = true }
+xmss = { workspace = true }
 
 [dev-dependencies]
 eth2_cache_utils = { workspace = true }
+genesis = { workspace = true }
 
 [features]
 eth2-cache = []

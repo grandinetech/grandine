@@ -55,8 +55,9 @@ use types::{
     altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
     capella::containers::SignedBlsToExecutionChange,
     combined::{
-        Attestation, AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof,
-        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+        Attestation, AttesterSlashing, DataColumnSidecar, ProposerSlashing,
+        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config,
     deneb::containers::BlobIdentifier,
@@ -64,13 +65,11 @@ use types::{
         containers::{DataColumnIdentifier, DataColumnsByRootIdentifier},
         primitives::ColumnIndex,
     },
-    gloas::containers::{
-        PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
-    },
+    gloas::containers::PayloadAttestationMessage,
     nonstandard::{CustodyMode, Phase, RelativeEpoch, StorageMode, WithStatus},
     phase0::{
         consts::{FAR_FUTURE_EPOCH, GENESIS_EPOCH},
-        containers::{ProposerSlashing, SignedVoluntaryExit},
+        containers::SignedVoluntaryExit,
         primitives::{Epoch, ForkDigest, H256, NodeId, Slot, SubnetId},
     },
     preset::Preset,
@@ -832,9 +831,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
     fn publish_execution_payload_bid(&self, payload_bid: Arc<SignedExecutionPayloadBid<P>>) {
         debug_with_peers!(
             "publishing signed execution payload bid (slot: {}, parent_block_root: {:?}, parent block hash: {:?})",
-            payload_bid.message.slot,
-            payload_bid.message.parent_block_root,
-            payload_bid.message.parent_block_hash
+            payload_bid.message().slot,
+            payload_bid.message().parent_block_root,
+            payload_bid.message().parent_block_hash
         );
 
         self.publish(PubsubMessage::ExecutionPayloadBid(payload_bid));
@@ -986,14 +985,14 @@ impl<P: Preset, W: Wait> Network<P, W> {
     ) {
         trace_with_peers!(
             "publishing proposer preferences: (validator_index: {}, slot: {})",
-            signed_proposer_preferences.message.validator_index,
-            signed_proposer_preferences.message.proposal_slot
+            signed_proposer_preferences.message().validator_index,
+            signed_proposer_preferences.message().proposal_slot
         );
 
         // Proposer preferences are published on the fork digest of their proposal epoch,
         // which may be the next fork digest.
         let proposal_epoch =
-            misc::compute_epoch_at_slot::<P>(signed_proposer_preferences.message.proposal_slot);
+            misc::compute_epoch_at_slot::<P>(signed_proposer_preferences.message().proposal_slot);
         let fork_digest = self.fork_context.context_bytes(proposal_epoch);
         let message = PubsubMessage::ProposerPreferences(signed_proposer_preferences);
 
@@ -2801,15 +2800,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 self.controller
                     .on_gossip_payload_attestation(payload_attestation_message, gossip_id);
-            }
-            // TODO(pq): validate and pool these. Proposer slashings go to the block producer, bids
-            //           and preferences to the builder flow.
-            PubsubMessage::PqProposerSlashing(_)
-            | PubsubMessage::PqExecutionPayloadBid(_)
-            | PubsubMessage::PqProposerPreferences(_) => {
-                debug_with_peers!("ignoring unsupported PQ gossip message from {source}");
-
-                self.report_outcome(GossipId { source, message_id }, MessageAcceptance::Ignore);
             }
             PubsubMessage::ProposerPreferences(signed_preferences) => {
                 if let Some(metrics) = self.metrics.as_ref() {
