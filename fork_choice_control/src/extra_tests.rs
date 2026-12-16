@@ -4028,6 +4028,26 @@ fn gloas_first_proposal_on_unvalidated_pre_gloas_parent_is_not_signable_until_va
     context.assert_extended_payload_status(&block_8, Some(PayloadStatus::Valid));
 }
 
+// A Gloas-slot vote for a Fulu block with `index = 1`.
+// The envelope it waits for never comes, so the vote is ignored at once.
+// No envelope request goes out for it.
+#[test]
+fn gloas_full_vote_for_pre_gloas_block_is_ignored_without_requesting_envelope() {
+    let mut context = Context::gloas_at_epoch_1_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+
+    assert_eq!(block_1.phase(), Phase::Fulu);
+
+    context.on_slot(block_1.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    context.on_slot(16);
+    context.on_ignorable_singular_attestation_for_payload(&state_1, 1, 0);
+}
+
 // An envelope from too far in the future is ignored right away.
 // Even if its block is unknown. No point asking peers for that block.
 #[test]
