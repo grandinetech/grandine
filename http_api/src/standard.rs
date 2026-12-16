@@ -3102,18 +3102,19 @@ pub async fn sync_committee_rewards<P: Preset, W: Wait>(
 
     let block_slot = block.message().slot();
 
-    if block_slot == GENESIS_SLOT || block.phase() < Phase::Altair {
-        return Ok(EthResponse::json(vec![])
-            .execution_optimistic(status.is_optimistic())
-            .finalized(finalized));
-    }
-
+    // Blocks before Altair and from PQ on have no sync aggregate.
     let sync_aggregate = block
         .message()
         .body()
         .with_sync_aggregate()
         .map(BlockBodyWithSyncAggregate::sync_aggregate)
-        .expect("post-Altair blocks have a sync aggregate");
+        .filter(|_| block_slot != GENESIS_SLOT);
+
+    let Some(sync_aggregate) = sync_aggregate else {
+        return Ok(EthResponse::json(vec![])
+            .execution_optimistic(status.is_optimistic())
+            .finalized(finalized));
+    };
 
     let total_active_balance =
         tokio::task::block_in_place(|| controller.total_active_balance_at_slot(block_slot))?
