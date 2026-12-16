@@ -10,7 +10,7 @@ use execution_engine::{
     EngineGetPayloadV6Response, ExecutionPayloadBodyV1, ExecutionPayloadBodyV2, ExecutionPayloadV1,
     ExecutionPayloadV2, ExecutionPayloadV3, ExecutionPayloadV4, ForkChoiceStateV1,
     ForkChoiceUpdatedResponse, PayloadAttributes, PayloadAttributesV1, PayloadAttributesV2,
-    PayloadAttributesV3, PayloadAttributesV4, PayloadId, PayloadStatusV1,
+    PayloadAttributesV3, PayloadAttributesV4, PayloadId, PayloadStatusV1, RawExecutionRequests,
 };
 use futures::channel::mpsc::UnboundedSender;
 use prometheus_metrics::Metrics;
@@ -28,8 +28,6 @@ use types::{
     combined::{ExecutionPayload, ExecutionPayloadParams},
     config::Config,
     deneb::primitives::VersionedHash,
-    electra::containers::ExecutionRequests as ElectraExecutionRequests,
-    gloas::containers::ExecutionRequests as GloasExecutionRequests,
     nonstandard::{ExecutionPayloadBody, Phase, WithBlobsAndMev},
     phase0::primitives::{ExecutionBlockHash, ExecutionBlockNumber},
     preset::{Mainnet, Preset},
@@ -84,14 +82,14 @@ pub trait EmbedAdapter: Send + Sync {
         payload: ExecutionPayloadV3<Mainnet>,
         versioned_hashes: Vec<H256>,
         parent_beacon_block_root: H256,
-        execution_requests: ElectraExecutionRequests<Mainnet>,
+        execution_requests: RawExecutionRequests<Mainnet>,
     ) -> Result<PayloadStatusV1>;
     fn engine_new_payload_v5(
         &self,
         payload: ExecutionPayloadV4<Mainnet>,
         versioned_hashes: Vec<H256>,
         parent_beacon_block_root: H256,
-        execution_requests: GloasExecutionRequests<Mainnet>,
+        execution_requests: RawExecutionRequests<Mainnet>,
     ) -> Result<PayloadStatusV1>;
 
     fn engine_forkchoice_updated_v1(
@@ -472,7 +470,7 @@ impl Eth1Api {
                         payload_v3,
                         versioned_hashes,
                         parent_beacon_block_root,
-                        execution_requests,
+                        execution_requests.into(),
                     )
                 })
                 .await
@@ -494,13 +492,14 @@ impl Eth1Api {
 
                 let payload_v4 = ExecutionPayloadV4::try_from(payload)
                     .context("Gloas execution payload exceeds engine API limits")?;
+                let raw_execution_requests = RawExecutionRequests::from(execution_requests);
 
                 self.exec(move |adapter| {
                     adapter.engine_new_payload_v5(
                         payload_v4,
                         versioned_hashes,
                         parent_beacon_block_root,
-                        execution_requests,
+                        raw_execution_requests,
                     )
                 })
                 .await
@@ -769,7 +768,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.into()
+                value.try_into()?
             }
             PayloadId::Fulu(payload_id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
@@ -788,7 +787,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.into()
+                value.try_into()?
             }
             PayloadId::Gloas(id) | PayloadId::Pq(id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {

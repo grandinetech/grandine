@@ -1918,12 +1918,7 @@ pub enum ExecutionPayloadParams<P: Preset> {
     Gloas {
         versioned_hashes: Vec<VersionedHash>,
         parent_beacon_block_root: H256,
-        execution_requests: GloasExecutionRequests<P>,
-    },
-    Pq {
-        versioned_hashes: Vec<VersionedHash>,
-        parent_beacon_block_root: H256,
-        execution_requests: PqExecutionRequests<P>,
+        execution_requests: ExecutionRequests<P>,
     },
 }
 
@@ -2013,16 +2008,12 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         versioned_hashes: Vec<VersionedHash>,
         parent_beacon_block_root: H256,
     ) -> ExecutionPayloadParams<P> {
-        match self {
-            Self::Gloas(execution_requests) => ExecutionPayloadParams::Gloas {
-                versioned_hashes,
-                parent_beacon_block_root,
-                execution_requests: execution_requests.clone(),
-            },
-            Self::Pq(execution_requests) => ExecutionPayloadParams::Pq {
-                versioned_hashes,
-                parent_beacon_block_root,
-                execution_requests: execution_requests.clone(),
+        ExecutionPayloadParams::Gloas {
+            versioned_hashes,
+            parent_beacon_block_root,
+            execution_requests: match self {
+                Self::Gloas(execution_requests) => execution_requests.clone().into(),
+                Self::Pq(execution_requests) => execution_requests.clone().into(),
             },
         }
     }

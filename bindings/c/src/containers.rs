@@ -11,17 +11,11 @@ use execution_engine::{
     PayloadStatusV1, PayloadValidationStatus, RawExecutionRequests, RequestType, WithdrawalV1,
 };
 use generic_array::ArrayLength;
-use ssz::{ByteVector, ContiguousList, ContiguousVector, SszReadDefault, SszWrite};
+use ssz::{ByteVector, ContiguousList, ContiguousVector, ProgressiveList, SszReadDefault};
 use try_from_iterator::TryFromIterator;
 use types::{
-    bellatrix::primitives::Transaction,
-    deneb::primitives::Blob,
-    electra::containers::ExecutionRequests as ElectraExecutionRequests,
-    gloas::{
-        containers::ExecutionRequests as GloasExecutionRequests,
-        primitives::Transaction as GloasTransaction,
-    },
-    preset::Mainnet,
+    bellatrix::primitives::Transaction, deneb::primitives::Blob,
+    gloas::primitives::Transaction as GloasTransaction, preset::Mainnet,
 };
 
 use crate::{
@@ -637,77 +631,18 @@ impl Into<eth1_api::RawForkChoiceUpdatedResponse> for CForkChoiceUpdatedResponse
 #[repr(C)]
 pub struct CExecutionRequests(CVec<CVec<u8>>);
 
-impl TryFrom<ElectraExecutionRequests<Mainnet>> for CExecutionRequests {
+impl TryFrom<RawExecutionRequests<Mainnet>> for CExecutionRequests {
     type Error = ssz::WriteError;
 
-    fn try_from(value: ElectraExecutionRequests<Mainnet>) -> Result<Self, Self::Error> {
-        let mut execution_requests: Vec<CVec<u8>> = Vec::new();
-
-        let mut deposits = value.deposits.to_ssz()?;
-        deposits.insert(0, RequestType::Deposits.request_type_byte());
-
-        let mut withdrawals = value.withdrawals.to_ssz()?;
-        withdrawals.insert(0, RequestType::Withdrawals.request_type_byte());
-
-        let mut consolidations = value.consolidations.to_ssz()?;
-        consolidations.insert(0, RequestType::Consolidations.request_type_byte());
-
-        if !value.deposits.is_empty() {
-            execution_requests.push(deposits.into());
-        }
-
-        if !value.withdrawals.is_empty() {
-            execution_requests.push(withdrawals.into());
-        }
-
-        if !value.consolidations.is_empty() {
-            execution_requests.push(consolidations.into());
-        }
-
-        Ok(Self(execution_requests.into()))
-    }
-}
-
-impl TryFrom<GloasExecutionRequests<Mainnet>> for CExecutionRequests {
-    type Error = ssz::WriteError;
-
-    fn try_from(value: GloasExecutionRequests<Mainnet>) -> Result<Self, Self::Error> {
-        let mut execution_requests: Vec<CVec<u8>> = Vec::new();
-
-        let mut deposits = value.deposits.to_ssz()?;
-        deposits.insert(0, RequestType::Deposits.request_type_byte());
-
-        let mut withdrawals = value.withdrawals.to_ssz()?;
-        withdrawals.insert(0, RequestType::Withdrawals.request_type_byte());
-
-        let mut consolidations = value.consolidations.to_ssz()?;
-        consolidations.insert(0, RequestType::Consolidations.request_type_byte());
-
-        let mut builder_deposits = value.builder_deposits.to_ssz()?;
-        builder_deposits.insert(0, RequestType::BuilderDeposits.request_type_byte());
-
-        let mut builder_exits = value.builder_exits.to_ssz()?;
-        builder_exits.insert(0, RequestType::BuilderExits.request_type_byte());
-
-        if !value.deposits.is_empty() {
-            execution_requests.push(deposits.into());
-        }
-
-        if !value.withdrawals.is_empty() {
-            execution_requests.push(withdrawals.into());
-        }
-
-        if !value.consolidations.is_empty() {
-            execution_requests.push(consolidations.into());
-        }
-
-        if !value.builder_deposits.is_empty() {
-            execution_requests.push(builder_deposits.into());
-        }
-
-        if !value.builder_exits.is_empty() {
-            execution_requests.push(builder_exits.into());
-        }
+    fn try_from(value: RawExecutionRequests<Mainnet>) -> Result<Self, Self::Error> {
+        let execution_requests = value
+            .to_list()?
+            .into_iter()
+            .map(|(request_type, mut bytes)| {
+                bytes.insert(0, request_type.request_type_byte());
+                bytes.into()
+            })
+            .collect::<Vec<CVec<u8>>>();
 
         Ok(Self(execution_requests.into()))
     }
@@ -718,11 +653,11 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
 
     fn try_into(self) -> Result<RawExecutionRequests<Mainnet>, Self::Error> {
         let mut prev_request_type = None;
-        let mut deposit_requests = ContiguousList::default();
-        let mut withdrawal_requests = ContiguousList::default();
-        let mut consolidation_requests = ContiguousList::default();
-        let mut builder_deposit_requests = ContiguousList::default();
-        let mut builder_exit_requests = ContiguousList::default();
+        let mut deposit_requests = ProgressiveList::default();
+        let mut withdrawal_requests = ProgressiveList::default();
+        let mut consolidation_requests = ProgressiveList::default();
+        let mut builder_deposit_requests = ProgressiveList::default();
+        let mut builder_exit_requests = ProgressiveList::default();
         for i in self.0 {
             let Some((ty, bytes)) = i.split_first() else {
                 anyhow::bail!("Invalid execution requests - request must have type byte");
@@ -749,19 +684,19 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
 
             match ty {
                 RequestType::Deposits => {
-                    deposit_requests = ContiguousList::from_ssz_default(bytes)?;
+                    deposit_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::Withdrawals => {
-                    withdrawal_requests = ContiguousList::from_ssz_default(bytes)?;
+                    withdrawal_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::Consolidations => {
-                    consolidation_requests = ContiguousList::from_ssz_default(bytes)?;
+                    consolidation_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::BuilderDeposits => {
-                    builder_deposit_requests = ContiguousList::from_ssz_default(bytes)?;
+                    builder_deposit_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::BuilderExits => {
-                    builder_exit_requests = ContiguousList::from_ssz_default(bytes)?;
+                    builder_exit_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::ValidatorPqRegistrations
                 | RequestType::BuilderPqRegistrations

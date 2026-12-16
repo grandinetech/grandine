@@ -346,8 +346,7 @@ impl Eth1Api {
             ) => {
                 let payload_v4 = ExecutionPayloadV4::try_from(payload)
                     .context("Gloas execution payload exceeds engine API limits")?;
-                let raw_execution_requests = RawExecutionRequests::try_from(execution_requests)
-                    .context("Gloas execution requests exceed engine API limits")?;
+                let raw_execution_requests = RawExecutionRequests::from(execution_requests);
 
                 let params = vec![
                     serde_json::to_value(payload_v4)?,
@@ -539,8 +538,10 @@ impl Eth1Api {
                     Some(ENGINE_GET_PAYLOAD_TIMEOUT),
                     None,
                 )
-                .await
-                .map(|with_client_info| with_client_info.map(Into::into))
+                .await?
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(Into::into)
             }
             PayloadId::Fulu(payload_id) => {
                 let params = vec![serde_json::to_value(payload_id)?];
@@ -551,28 +552,24 @@ impl Eth1Api {
                     Some(ENGINE_GET_PAYLOAD_TIMEOUT),
                     None,
                 )
-                .await
-                .map(|with_client_info| with_client_info.map(Into::into))
+                .await?
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(Into::into)
             }
             PayloadId::Gloas(id) | PayloadId::Pq(id) => {
                 let params = vec![serde_json::to_value(id)?];
 
-                let WithClientVersions {
-                    client_versions,
-                    result,
-                } = self
-                    .execute::<EngineGetPayloadV6Response<P>>(
-                        ENGINE_GET_PAYLOAD_V6,
-                        params,
-                        Some(ENGINE_GET_PAYLOAD_TIMEOUT),
-                        None,
-                    )
-                    .await?;
-
-                Ok(WithClientVersions {
-                    client_versions,
-                    result: result.try_into_payload(payload_id)?,
-                })
+                self.execute::<EngineGetPayloadV6Response<P>>(
+                    ENGINE_GET_PAYLOAD_V6,
+                    params,
+                    Some(ENGINE_GET_PAYLOAD_TIMEOUT),
+                    None,
+                )
+                .await?
+                .map(|response| response.try_into_payload(payload_id))
+                .transpose()
+                .map_err(Into::into)
             }
         }
     }
@@ -787,8 +784,13 @@ mod tests {
     use ssz::ContiguousList;
     use types::{
         bellatrix::containers::ExecutionPayload as BellatrixExecutionPayload,
+        combined::EnvelopeExecutionRequests,
         electra::containers::{DepositRequest, ExecutionRequests},
+        gloas::containers::ExecutionPayload as GloasExecutionPayload,
         phase0::primitives::H256,
+        pq::containers::{
+            ExecutionRequests as PqExecutionRequests, ValidatorPqRegistrationRequest,
+        },
         preset::Mainnet,
     };
 
@@ -1309,6 +1311,56 @@ mod tests {
         };
 
         assert_eq!(actual_status, expected_status);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pq_payloads_are_sent_with_their_execution_requests() -> Result<()> {
+        let server = MockServer::start();
+
+        let mock = server.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/")
+                .body_includes(ENGINE_NEW_PAYLOAD_V5)
+                .body_includes(format!("[\"0x05{}\"]", "00".repeat(148)));
+            then.status(200).body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "result": {
+                        "latestValidHash": null,
+                        "status": "SYNCING",
+                        "validationError": null,
+                    },
+                })
+                .to_string(),
+            );
+        });
+
+        let eth1_api = Eth1Api::new(
+            Arc::new(Config::mainnet()),
+            Client::new(),
+            Arc::default(),
+            Some(server.url("/").parse()?),
+            None,
+            None,
+        );
+
+        let execution_requests = PqExecutionRequests {
+            validator_pq_registrations: [ValidatorPqRegistrationRequest::default()].try_into()?,
+            ..PqExecutionRequests::default()
+        };
+
+        let params =
+            EnvelopeExecutionRequests::Pq(&execution_requests).payload_params(vec![], H256::zero());
+
+        let status = eth1_api
+            .new_payload::<Mainnet>(GloasExecutionPayload::default().into(), Some(params))
+            .await?;
+
+        assert_eq!(status.status, PayloadValidationStatus::Syncing);
+        mock.assert();
 
         Ok(())
     }

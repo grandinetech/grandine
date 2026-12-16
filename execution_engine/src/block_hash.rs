@@ -14,7 +14,7 @@ use hex_literal::hex;
 use keccak_hasher::KeccakHasher;
 use rlp::RlpStream;
 use sha2::{Digest as _, Sha256};
-use ssz::{ProgressiveByteList, SszWrite as _, WriteError};
+use ssz::{ProgressiveByteList, WriteError};
 use tiny_keccak::{Hasher as _, Keccak};
 use types::{
     capella::containers::Withdrawal,
@@ -24,7 +24,7 @@ use types::{
     preset::Preset,
 };
 
-use crate::RequestType;
+use crate::RawExecutionRequests;
 
 // Keccak-256 of an empty RLP list. Post-merge blocks have no ommers.
 const EMPTY_OMMERS_HASH: H256 = H256(hex!(
@@ -129,64 +129,14 @@ fn withdrawal_rlp(withdrawal: &Withdrawal) -> Vec<u8> {
 fn requests_hash<P: Preset>(
     execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> Result<H256, WriteError> {
-    // Request types have fixed-size SSZ encodings.
-    // An empty list is exactly an empty encoding.
     let requests = match execution_requests {
-        EnvelopeExecutionRequests::Gloas(requests) => vec![
-            (RequestType::Deposits, requests.deposits.to_ssz()?),
-            (RequestType::Withdrawals, requests.withdrawals.to_ssz()?),
-            (
-                RequestType::Consolidations,
-                requests.consolidations.to_ssz()?,
-            ),
-            (
-                RequestType::BuilderDeposits,
-                requests.builder_deposits.to_ssz()?,
-            ),
-            (RequestType::BuilderExits, requests.builder_exits.to_ssz()?),
-        ],
-        EnvelopeExecutionRequests::Pq(requests) => vec![
-            (RequestType::Deposits, requests.deposits.to_ssz()?),
-            (RequestType::Withdrawals, requests.withdrawals.to_ssz()?),
-            (
-                RequestType::Consolidations,
-                requests.consolidations.to_ssz()?,
-            ),
-            (
-                RequestType::BuilderDeposits,
-                requests.builder_deposits.to_ssz()?,
-            ),
-            (RequestType::BuilderExits, requests.builder_exits.to_ssz()?),
-            (
-                RequestType::ValidatorPqRegistrations,
-                requests.validator_pq_registrations.to_ssz()?,
-            ),
-            (
-                RequestType::BuilderPqRegistrations,
-                requests.builder_pq_registrations.to_ssz()?,
-            ),
-            (
-                RequestType::ValidatorPreregistrations,
-                requests.validator_preregistrations.to_ssz()?,
-            ),
-            (
-                RequestType::BuilderPreregistrations,
-                requests.builder_preregistrations.to_ssz()?,
-            ),
-            (
-                RequestType::VoluntaryExits,
-                requests.voluntary_exits.to_ssz()?,
-            ),
-        ],
+        EnvelopeExecutionRequests::Gloas(requests) => RawExecutionRequests::from(requests.clone()),
+        EnvelopeExecutionRequests::Pq(requests) => RawExecutionRequests::from(requests.clone()),
     };
 
     let mut hasher = Sha256::new();
 
-    for (request_type, request_data) in requests {
-        if request_data.is_empty() {
-            continue;
-        }
-
+    for (request_type, request_data) in requests.to_list()? {
         let request_hash = Sha256::new()
             .chain_update([request_type.request_type_byte()])
             .chain_update(request_data)
@@ -211,11 +161,14 @@ mod tests {
     use std::sync::Arc;
 
     use anyhow::Result;
+    use ssz::SszWrite as _;
     use types::{
         electra::containers::DepositRequest,
         gloas::containers::{BuilderExitRequest, ExecutionPayloadEnvelope, ExecutionRequests},
         preset::{Mainnet, Minimal},
     };
+
+    use crate::RequestType;
 
     use super::*;
 
