@@ -736,14 +736,10 @@ mod extra_tests {
 
         let mut incremental = Incremental::<Minimal>::new(&config);
 
-        for index in 0..validator_count {
-            let mut pubkey = [0; 36];
-            pubkey[0] = index;
-            pubkey[35] = 1;
-
+        for index in 1..=validator_count {
             incremental.add_pq_validator(
-                XmssPublicKey::from_array(pubkey),
-                VrfRoot::from_array([index; 36]),
+                XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]),
+                VrfRoot::from_array([index; xmss::MESSAGE_SIZE]),
                 H256::default(),
                 Minimal::MIN_ACTIVATION_BALANCE,
             )?;
@@ -751,7 +747,7 @@ mod extra_tests {
 
         // Too little for activation, so outside the attesting sets.
         incremental.add_pq_validator(
-            XmssPublicKey::from_array([0xff; 36]),
+            XmssPublicKey::from_array([0xff; xmss::PUBLIC_KEY_SIZE]),
             VrfRoot::default(),
             H256::default(),
             Minimal::MIN_ACTIVATION_BALANCE / 2,
@@ -827,7 +823,7 @@ mod extra_tests {
 
         for index in 1..=64 {
             incremental.add_pq_validator(
-                XmssPublicKey::from_array([index; 36]),
+                XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]),
                 VrfRoot::default(),
                 H256::default(),
                 Minimal::MIN_ACTIVATION_BALANCE,

@@ -6,6 +6,7 @@
 
 CONSENSUS_SPEC_TESTS = 'consensus-spec-tests'
 
+# TODO(PQ): Stop ignoring the `pq` globs when the upgrade from Gloas to PQ is implemented.
 CONSENSUS_IGNORED_GLOBS = %w[
   .version
   **/*.md

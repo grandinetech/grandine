@@ -19,7 +19,7 @@ use core::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use ssz::{H256, MerkleTree, ReadError, Size, SszHash, SszRead, SszSize, SszWrite};
 use thiserror::Error;
-use typenum::{U1, U6};
+use typenum::{U1, U7};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "fake_crypto")]
@@ -32,10 +32,10 @@ mod fake;
 #[cfg(not(feature = "fake_crypto"))]
 mod lean;
 
-pub const PUBLIC_KEY_SIZE: usize = 36;
-pub const SIGNATURE_SIZE: usize = 1894;
+pub const PUBLIC_KEY_SIZE: usize = 40;
+pub const SIGNATURE_SIZE: usize = 2264;
 pub const SEED_SIZE: usize = 32;
-pub const MESSAGE_SIZE: usize = 36;
+pub const MESSAGE_SIZE: usize = 40;
 
 /// Whether this build uses the insecure `fake_crypto` stand-in.
 pub const FAKE_CRYPTO: bool = cfg!(feature = "fake_crypto");
@@ -43,7 +43,7 @@ pub const FAKE_CRYPTO: bool = cfg!(feature = "fake_crypto");
 /// The spec's `Uint64` leaf indices must fit in this.
 pub type LeafIndex = u32;
 
-/// The spec's `Bytes36` messages.
+/// The spec's `Bytes40` messages.
 pub type Message = [u8; MESSAGE_SIZE];
 
 const LEAF_INDEX_SIZE: usize = size_of::<LeafIndex>();
@@ -66,17 +66,17 @@ pub enum Error {
     SigningFailed,
 }
 
-/// The spec's `Bytes36`: the messages leanXMSS signs, and VRF roots and nodes.
+/// The spec's `Bytes40`: the messages leanXMSS signs, and VRF roots and nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Bytes36([u8; MESSAGE_SIZE]);
+pub struct Bytes40([u8; MESSAGE_SIZE]);
 
-impl Default for Bytes36 {
+impl Default for Bytes40 {
     fn default() -> Self {
         Self::zero()
     }
 }
 
-impl Bytes36 {
+impl Bytes40 {
     #[must_use]
     pub const fn from_array(bytes: [u8; MESSAGE_SIZE]) -> Self {
         Self(bytes)
@@ -244,14 +244,14 @@ macro_rules! impl_bytes {
     };
 }
 
-impl_bytes!(Bytes36, MESSAGE_SIZE);
+impl_bytes!(Bytes40, MESSAGE_SIZE);
 impl_bytes!(XmssPublicKey, PUBLIC_KEY_SIZE);
 impl_bytes!(XmssSignature, SIGNATURE_SIZE);
 
-impl SszHash for Bytes36 {
+impl SszHash for Bytes40 {
     type PackingFactor = U1;
 
-    // 36 bytes are 2 chunks.
+    // 40 bytes are 2 chunks.
     fn hash_tree_root(&self) -> H256 {
         MerkleTree::<U1>::merkleize_bytes(self.as_array())
     }
@@ -260,7 +260,7 @@ impl SszHash for Bytes36 {
 impl SszHash for XmssPublicKey {
     type PackingFactor = U1;
 
-    // 36 bytes are 2 chunks.
+    // 40 bytes are 2 chunks.
     fn hash_tree_root(&self) -> H256 {
         MerkleTree::<U1>::merkleize_bytes(self.as_array())
     }
@@ -269,9 +269,9 @@ impl SszHash for XmssPublicKey {
 impl SszHash for XmssSignature {
     type PackingFactor = U1;
 
-    // 1894 bytes are 60 chunks, padded to 64 = 2^6.
+    // 2264 bytes are 71 chunks, padded to 128 = 2^7.
     fn hash_tree_root(&self) -> H256 {
-        MerkleTree::<U6>::merkleize_bytes(self.as_array())
+        MerkleTree::<U7>::merkleize_bytes(self.as_array())
     }
 }
 
@@ -404,12 +404,9 @@ mod tests {
             u8::try_from(index % 251).expect("remainder fits in u8")
         }));
 
-        let byte_vector = ssz::ByteVector::<
-            typenum::Sum<
-                typenum::Sum<typenum::Sum<typenum::U1024, typenum::U512>, typenum::U256>,
-                typenum::Sum<typenum::Sum<typenum::U64, typenum::U32>, U6>,
-            >,
-        >::try_from(signature.as_ref())
+        let byte_vector = ssz::ByteVector::<typenum::Sum<typenum::U2048, typenum::U216>>::try_from(
+            signature.as_ref(),
+        )
         .expect("length matches");
 
         assert_eq!(signature.hash_tree_root(), byte_vector.hash_tree_root());
@@ -419,7 +416,7 @@ mod tests {
         }));
 
         let byte_vector =
-            ssz::ByteVector::<typenum::U36>::try_from(public_key.as_ref()).expect("length matches");
+            ssz::ByteVector::<typenum::U40>::try_from(public_key.as_ref()).expect("length matches");
 
         assert_eq!(public_key.hash_tree_root(), byte_vector.hash_tree_root());
     }
@@ -509,11 +506,13 @@ mod tests {
     fn pyspec_test_keys() -> Result<(), Error> {
         assert_eq!(
             test_key(1).public_key(),
-            "0x7f8abc18ba616720b335e230cdc0f6c5610c5a4e7035c8023432693c29383b153524f149".parse()?,
+            "0x097c0cc96c9fe9d510b3dd47689da578d281341a2911692487572306935c0b40dfd959bfe2fa906c"
+                .parse()?,
         );
         assert_eq!(
             test_key(2).public_key(),
-            "0x59b4c68778b3141ad20536263a5907086093edc892b9f15454a71fee8a87fa33e7f96c50".parse()?,
+            "0x82a50229203a20d237aa6b190f5c5ce90a27df625c24aba98d2b7590f128c8f29467f39abd1fa502"
+                .parse()?,
         );
 
         Ok(())

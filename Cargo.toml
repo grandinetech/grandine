@@ -367,8 +367,8 @@ itertools = '0.14'
 jwt-simple = { version = '0.15', default-features = false, features = ['pure-rust'] }
 keccak-hasher = '0.15'
 kzg = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
-# leanVM `bindings-v0.23.0`. Its leanXMSS is the one py-lean-pq 0.23.0b3 wraps, which the PQ spec pins.
-lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = '549c90a78fec7eb4a74efc0d5b986fc7f69eac06' }
+# leanVM `bindings-v0.24.0-beta.1`. Its leanXMSS is the one py-lean-pq 0.24.0b1 wraps, which the PQ spec pins.
+lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = 'bf2fbc09607809b6f000755e0a2d435c1005b074' }
 libmdbx = { git = 'https://github.com/paradigmxyz/reth.git', package = 'reth-libmdbx', rev = 'd6324d63e27ef6b7c49cdc9b1977c1b808234c7b' }
 libp2p = { git = 'https://github.com/libp2p/rust-libp2p.git', default-features = false, features = ['metrics', 'dns', 'identify', 'macros', 'noise', 'plaintext', 'secp256k1', 'serde', 'tcp', 'tokio', 'yamux', 'quic', 'upnp', 'gossipsub'] }
 libp2p-identity = { version = '0.3', features = ['peerid'] }

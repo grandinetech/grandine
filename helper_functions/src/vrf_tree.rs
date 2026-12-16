@@ -4,8 +4,8 @@
 //! [`VrfTree`] builds it once and keeps the nodes at [`CACHE_HEIGHT`]. A proof rebuilds only the
 //! subtree under the cached node above its leaf.
 //!
-//! [`compute_vrf_root`]: https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_root
-//! [`compute_vrf_proof`]: https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_proof
+//! [`compute_vrf_root`]: https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-compute_vrf_root
+//! [`compute_vrf_proof`]: https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-compute_vrf_proof
 
 use anyhow::{Result, ensure};
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
@@ -19,12 +19,12 @@ use types::{
         primitives::VrfProof,
     },
 };
-use xmss::Bytes36;
+use xmss::{Bytes40, MESSAGE_SIZE};
 
 use crate::pq::{compute_vrf_leaf, shake256, shake256_xof};
 
 /// The height of the nodes a [`VrfTree`] keeps. A proof rebuilds a subtree of `2^CACHE_HEIGHT`
-/// leaves, and a tree of depth `VRF_TREE_DEPTH` keeps `2^12` nodes (144 KiB).
+/// leaves, and a tree of depth `VRF_TREE_DEPTH` keeps `2^12` nodes (160 KiB).
 pub const CACHE_HEIGHT: u32 = 20;
 
 // Secrets come in batches of `VRF_SECRET_BATCH_SIZE`, so subtrees this high share one batch.
@@ -32,18 +32,18 @@ const BATCH_HEIGHT: u32 = VRF_SECRET_BATCH_SIZE.trailing_zeros();
 
 const _: () = assert!(VRF_SECRET_BATCH_SIZE.is_power_of_two());
 
-/// [`compute_vrf_secret`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_secret)
+/// [`compute_vrf_secret`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-compute_vrf_secret)
 #[must_use]
-pub fn compute_vrf_secret(vrf_seed: H256, index: u64) -> Bytes36 {
+pub fn compute_vrf_secret(vrf_seed: H256, index: u64) -> Bytes40 {
     let offset = index % VRF_SECRET_BATCH_SIZE;
     let mut reader = secret_batch_reader(vrf_seed, index / VRF_SECRET_BATCH_SIZE);
-    let mut secret = [0; 36];
+    let mut secret = [0; MESSAGE_SIZE];
 
     for _ in 0..=offset {
         reader.squeeze(&mut secret);
     }
 
-    Bytes36::from_array(secret)
+    Bytes40::from_array(secret)
 }
 
 fn secret_batch_reader(vrf_seed: H256, batch: u64) -> tiny_keccak::Shake {
@@ -51,21 +51,21 @@ fn secret_batch_reader(vrf_seed: H256, batch: u64) -> tiny_keccak::Shake {
 }
 
 // The secrets of batch `batch`, in index order.
-fn secret_batch(vrf_seed: H256, batch: u64) -> Vec<Bytes36> {
+fn secret_batch(vrf_seed: H256, batch: u64) -> Vec<Bytes40> {
     let mut reader = secret_batch_reader(vrf_seed, batch);
 
     (0..VRF_SECRET_BATCH_SIZE)
         .map(|_| {
-            let mut secret = [0; 36];
+            let mut secret = [0; MESSAGE_SIZE];
             reader.squeeze(&mut secret);
-            Bytes36::from_array(secret)
+            Bytes40::from_array(secret)
         })
         .collect()
 }
 
 /// The leaf at `index` of the VRF tree derived from `vrf_seed`.
 #[must_use]
-pub fn compute_vrf_seed_leaf(vrf_seed: H256, index: u64) -> Bytes36 {
+pub fn compute_vrf_seed_leaf(vrf_seed: H256, index: u64) -> Bytes40 {
     compute_vrf_leaf(compute_vrf_secret(vrf_seed, index), index)
 }
 
@@ -79,12 +79,12 @@ pub struct VrfTree {
 // What a tree keeps above `cache_height`. Below it, nodes are rebuilt from the seed.
 enum Upper {
     // The nodes at `cache_height`, left to right.
-    Full(Vec<Bytes36>),
+    Full(Vec<Bytes40>),
     // The leftmost node at `cache_height` and the siblings above it on the path of slot 0, from a
     // VRF state artifact. Proofs cover the slots under that node.
     SlotZero {
-        subtree_root: Bytes36,
-        siblings: Vec<Bytes36>,
+        subtree_root: Bytes40,
+        siblings: Vec<Bytes40>,
     },
 }
 
@@ -97,7 +97,7 @@ impl VrfTree {
     }
 
     /// A tree whose cached nodes were saved by [`Self::cached_nodes`].
-    pub fn from_cached_nodes(vrf_seed: H256, cached_nodes: Vec<Bytes36>) -> Result<Self> {
+    pub fn from_cached_nodes(vrf_seed: H256, cached_nodes: Vec<Bytes40>) -> Result<Self> {
         Self::from_cached_nodes_with_depth(vrf_seed, depth(), CACHE_HEIGHT, cached_nodes)
     }
 
@@ -105,8 +105,8 @@ impl VrfTree {
     /// `root`. Cheap. Proves only slots among the leftmost `2^CACHE_HEIGHT` leaves.
     pub fn from_slot_zero_branch(
         vrf_seed: H256,
-        root: Bytes36,
-        branch: &[Bytes36],
+        root: Bytes40,
+        branch: &[Bytes40],
     ) -> Result<Self> {
         Self::from_slot_zero_branch_with_depth(vrf_seed, depth(), CACHE_HEIGHT, root, branch)
     }
@@ -115,8 +115,8 @@ impl VrfTree {
         vrf_seed: H256,
         depth: u32,
         cache_height: u32,
-        root: Bytes36,
-        branch: &[Bytes36],
+        root: Bytes40,
+        branch: &[Bytes40],
     ) -> Result<Self> {
         let cache_height = cache_height.min(depth);
 
@@ -170,7 +170,7 @@ impl VrfTree {
         vrf_seed: H256,
         depth: u32,
         cache_height: u32,
-        cached_nodes: Vec<Bytes36>,
+        cached_nodes: Vec<Bytes40>,
     ) -> Result<Self> {
         let cache_height = cache_height.min(depth);
         let expected = 1_usize << depth.saturating_sub(cache_height);
@@ -191,16 +191,16 @@ impl VrfTree {
 
     /// The nodes a built tree keeps, to be saved and loaded with [`Self::from_cached_nodes`].
     #[must_use]
-    pub fn cached_nodes(&self) -> Option<&[Bytes36]> {
+    pub fn cached_nodes(&self) -> Option<&[Bytes40]> {
         match &self.upper {
             Upper::Full(cached_nodes) => Some(cached_nodes),
             Upper::SlotZero { .. } => None,
         }
     }
 
-    /// [`compute_vrf_root`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_root)
+    /// [`compute_vrf_root`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-compute_vrf_root)
     #[must_use]
-    pub fn root(&self) -> Bytes36 {
+    pub fn root(&self) -> Bytes40 {
         match &self.upper {
             Upper::Full(cached_nodes) => {
                 let mut level = cached_nodes.clone();
@@ -218,19 +218,19 @@ impl VrfTree {
         }
     }
 
-    /// [`compute_vrf_proof`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-compute_vrf_proof)
+    /// [`compute_vrf_proof`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-compute_vrf_proof)
     pub fn proof(&self, slot: Slot) -> Result<VrfProof> {
         VrfProof::try_from_iter(self.secret_and_branch(slot)?).map_err(Into::into)
     }
 
-    fn secret_and_branch(&self, slot: Slot) -> Result<Vec<Bytes36>> {
+    fn secret_and_branch(&self, slot: Slot) -> Result<Vec<Bytes40>> {
         ensure!(
             slot >> self.depth == 0,
             "slot {slot} is past the VRF tree of depth {}",
             self.depth,
         );
 
-        let mut lower_branch = vec![Bytes36::zero(); usize::try_from(self.cache_height)?];
+        let mut lower_branch = vec![Bytes40::zero(); usize::try_from(self.cache_height)?];
 
         compute_node(
             self.vrf_seed,
@@ -278,18 +278,18 @@ fn depth() -> u32 {
     u32::try_from(VRF_TREE_DEPTH).expect("VRF_TREE_DEPTH fits in u32")
 }
 
-fn hash_pair(left: Bytes36, right: Bytes36) -> Bytes36 {
+fn hash_pair(left: Bytes40, right: Bytes40) -> Bytes40 {
     shake256(&[left.as_array(), right.as_array()])
 }
 
 // Slot 0 is the leftmost leaf, so every sibling on its path is a right child.
-fn fold_slot_zero_branch(node: Bytes36, siblings: &[Bytes36]) -> Bytes36 {
+fn fold_slot_zero_branch(node: Bytes40, siblings: &[Bytes40]) -> Bytes40 {
     siblings
         .iter()
         .fold(node, |node, sibling| hash_pair(node, *sibling))
 }
 
-fn parents(level: &[Bytes36]) -> Vec<Bytes36> {
+fn parents(level: &[Bytes40]) -> Vec<Bytes40> {
     let (pairs, _) = level.as_chunks::<2>();
 
     pairs
@@ -305,8 +305,8 @@ fn compute_node(
     height: u32,
     index: u64,
     path: Option<u64>,
-    branch: &mut [Bytes36],
-) -> Bytes36 {
+    branch: &mut [Bytes40],
+) -> Bytes40 {
     if height <= BATCH_HEIGHT {
         return compute_batched_node(vrf_seed, height, index, path, branch);
     }
@@ -329,8 +329,8 @@ fn compute_batched_node(
     height: u32,
     index: u64,
     path: Option<u64>,
-    branch: &mut [Bytes36],
-) -> Bytes36 {
+    branch: &mut [Bytes40],
+) -> Bytes40 {
     let first_leaf = index << height;
     let leaf_count = 1_usize << height;
     let secrets = secret_batch(vrf_seed, first_leaf / VRF_SECRET_BATCH_SIZE);
@@ -374,9 +374,9 @@ fn record_sibling(
     path: Option<u64>,
     child_height: u32,
     index: u64,
-    left: Bytes36,
-    right: Bytes36,
-    branch: &mut [Bytes36],
+    left: Bytes40,
+    right: Bytes40,
+    branch: &mut [Bytes40],
 ) {
     let Some(path) = path else {
         return;
@@ -400,20 +400,20 @@ mod tests {
     use super::*;
 
     // The spec's `compute_vrf_secret`, transcribed.
-    fn spec_compute_vrf_secret(vrf_seed: H256, index: u64) -> Bytes36 {
+    fn spec_compute_vrf_secret(vrf_seed: H256, index: u64) -> Bytes40 {
         let batch = index / VRF_SECRET_BATCH_SIZE;
         let offset = usize::try_from(index % VRF_SECRET_BATCH_SIZE)
             .expect("fits")
-            .saturating_mul(36);
-        let mut secrets = vec![0; offset.saturating_add(36)];
+            .saturating_mul(MESSAGE_SIZE);
+        let mut secrets = vec![0; offset.saturating_add(MESSAGE_SIZE)];
 
         secret_batch_reader(vrf_seed, batch).squeeze(&mut secrets);
 
-        Bytes36::from_array(secrets[offset..].try_into().expect("36 bytes"))
+        Bytes40::from_array(secrets[offset..].try_into().expect("length matches"))
     }
 
     // The spec's `compute_vrf_node`, transcribed.
-    fn spec_compute_vrf_node(vrf_seed: H256, height: u32, index: u64) -> Bytes36 {
+    fn spec_compute_vrf_node(vrf_seed: H256, height: u32, index: u64) -> Bytes40 {
         let Some(child_height) = height.checked_sub(1) else {
             return compute_vrf_leaf(spec_compute_vrf_secret(vrf_seed, index), index);
         };
@@ -510,7 +510,7 @@ mod tests {
             vrf_seed,
             depth,
             cache_height,
-            Bytes36::zero(),
+            Bytes40::zero(),
             &branch,
         )
         .err()
@@ -527,7 +527,7 @@ mod tests {
         .expect("a branch must match the seed");
 
         let mut tampered = branch;
-        tampered[0] = Bytes36::from_array([7; 36]);
+        tampered[0] = Bytes40::from_array([7; MESSAGE_SIZE]);
 
         VrfTree::from_slot_zero_branch_with_depth(
             vrf_seed,

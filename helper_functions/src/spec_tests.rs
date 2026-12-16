@@ -9,8 +9,8 @@ use spec_test_utils::Case;
 use ssz::{ByteList, H256};
 use tap::Conv as _;
 use test_generator::test_resources;
-use typenum::U2048;
-use xmss::{Bytes36, XmssPublicKey, XmssSignature};
+use typenum::U4096;
+use xmss::{Bytes40, XmssPublicKey, XmssSignature};
 
 use crate::{
     error::SignatureKind,
@@ -43,9 +43,9 @@ struct FastAggregateVerifyData {
 #[serde(deny_unknown_fields)]
 struct XmssVerifyInput {
     pubkey: XmssPublicKey,
-    message: Bytes36,
+    message: Bytes40,
     // Not `XmssSignature`, as one case has a signature of the wrong length.
-    signature: ByteList<U2048>,
+    signature: ByteList<U4096>,
 }
 
 #[derive(Deserialize)]

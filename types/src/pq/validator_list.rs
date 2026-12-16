@@ -44,10 +44,10 @@ pub fn unpadded_pubkey(pubkey: &PublicKeyBytes) -> Option<XmssPublicKey> {
         .then(|| truncated_pubkey(pubkey))
 }
 
-/// The last 36 bytes of `pubkey`, the spec's `XMSSPubkey(pubkey[12:])`, whatever the first 12 are.
+/// The last 40 bytes of `pubkey`, the spec's `XMSSPubkey(pubkey[8:])`, whatever the first 8 are.
 #[must_use]
 pub fn truncated_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
-    let mut bytes = [0; 36];
+    let mut bytes = [0; xmss::PUBLIC_KEY_SIZE];
     bytes.copy_from_slice(&pubkey.as_bytes()[XMSS_DEPOSIT_PREFIX.len()..]);
     XmssPublicKey::from_array(bytes)
 }
@@ -310,8 +310,8 @@ mod tests {
 
     fn validator(byte: u8) -> Validator {
         Validator {
-            pubkey: XmssPublicKey::from_array([byte; 36]),
-            vrf_root: VrfRoot::from_array([byte.wrapping_add(1); 36]),
+            pubkey: XmssPublicKey::from_array([byte; xmss::PUBLIC_KEY_SIZE]),
+            vrf_root: VrfRoot::from_array([byte.wrapping_add(1); xmss::MESSAGE_SIZE]),
             effective_balance: u64::from(byte),
             ..Validator::default()
         }
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn unpadded_pubkey_rejects_bls_pubkeys() {
-        let pubkey = XmssPublicKey::from_array([3; 36]);
+        let pubkey = XmssPublicKey::from_array([3; xmss::PUBLIC_KEY_SIZE]);
         let mut bls_pubkey = padded_pubkey(pubkey);
         bls_pubkey.0[0] = 0x80;
 
@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(list.hash_tree_root(), expected.hash_tree_root());
         assert_eq!(
             list.pubkey(3)?,
-            &padded_pubkey(XmssPublicKey::from_array([3; 36]))
+            &padded_pubkey(XmssPublicKey::from_array([3; xmss::PUBLIC_KEY_SIZE]))
         );
 
         Ok(())

@@ -211,7 +211,7 @@ mod tests {
 
         for index in 1..=64 {
             incremental.add_pq_validator(
-                XmssPublicKey::from_array([index; 36]),
+                XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]),
                 VrfRoot::default(),
                 H256::default(),
                 Minimal::MIN_ACTIVATION_BALANCE,

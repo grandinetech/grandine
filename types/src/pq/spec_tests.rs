@@ -22,12 +22,12 @@ mod tested_types {
         },
         gloas::primitives::{
             AggregationBits, AttestingIndices, BlobKzgCommitments, BuilderDepositRequests,
-            BuilderExitRequests, ConsolidationRequests, DataColumn, Deposits, KzgProofs,
-            Transactions, WithdrawalRequests, Withdrawals,
+            BuilderExitRequests, ConsolidationRequests, DataColumn, KzgProofs, Transactions,
+            WithdrawalRequests, Withdrawals,
         },
         phase0::containers::{
-            AttestationData, BeaconBlockHeader, Checkpoint, Deposit, DepositData, DepositMessage,
-            Eth1Data, Fork, ForkData, SigningData,
+            AttestationData, BeaconBlockHeader, Checkpoint, DepositData, DepositMessage, Fork,
+            ForkData, SigningData,
         },
         pq::{
             beacon_state::BeaconState,
@@ -36,7 +36,7 @@ mod tested_types {
                 Attestations, AttesterSlashings, AttestingSetIndices,
                 BuilderPqRegistrationRequests, BuilderPreregistrationRequests, ProposerSlashings,
                 ValidatorPqRegistrationRequests, ValidatorPreregistrationRequests,
-                VoluntaryExitRequests, XmssSignatures,
+                VoluntaryExitRequests,
             },
         },
     };
@@ -64,9 +64,6 @@ macro_rules! tests_for_type {
         }
     };
 }
-
-// We do not run `consensus-spec-tests/tests/*/pq/ssz_static/Eth1Block/*/*`.
-// `Eth1Block` as defined in `consensus-specs` is meant as an example (an "abstract object").
 
 tests_for_type! {
     AggregationBits<_>,
@@ -261,12 +258,6 @@ tests_for_type! {
 }
 
 tests_for_type! {
-    Deposit,
-    "consensus-spec-tests/tests/mainnet/pq/ssz_static/Deposit/*/*",
-    "consensus-spec-tests/tests/minimal/pq/ssz_static/Deposit/*/*",
-}
-
-tests_for_type! {
     DepositData,
     "consensus-spec-tests/tests/mainnet/pq/ssz_static/DepositData/*/*",
     "consensus-spec-tests/tests/minimal/pq/ssz_static/DepositData/*/*",
@@ -282,18 +273,6 @@ tests_for_type! {
     DepositRequest,
     "consensus-spec-tests/tests/mainnet/pq/ssz_static/DepositRequest/*/*",
     "consensus-spec-tests/tests/minimal/pq/ssz_static/DepositRequest/*/*",
-}
-
-tests_for_type! {
-    Deposits,
-    "consensus-spec-tests/tests/mainnet/pq/ssz_static/Deposits/*/*",
-    "consensus-spec-tests/tests/minimal/pq/ssz_static/Deposits/*/*",
-}
-
-tests_for_type! {
-    Eth1Data,
-    "consensus-spec-tests/tests/mainnet/pq/ssz_static/Eth1Data/*/*",
-    "consensus-spec-tests/tests/minimal/pq/ssz_static/Eth1Data/*/*",
 }
 
 tests_for_type! {
@@ -530,13 +509,5 @@ tests_for_type! {
     "consensus-spec-tests/tests/minimal/pq/ssz_static/Withdrawals/*/*",
 }
 
-// There are no mainnet cases: they would be too large.
-#[expect(non_snake_case)]
-mod XmssSignatures {
-    use super::*;
-
-    #[test_resources("consensus-spec-tests/tests/minimal/pq/ssz_static/XMSSSignatures/*/*")]
-    fn minimal(case: Case) {
-        spec_tests::run_spec_test_case::<tested_types::XmssSignatures<Minimal>>(case);
-    }
-}
+// TODO(PQ): Test `XmssSignatures` when `consensus-specs` generates cases for it again. A full list
+//           of 2264-byte signatures is over the size limit for its `ssz_limit` cases.
