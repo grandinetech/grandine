@@ -94,11 +94,13 @@ pub async fn load_from_remote<P: Preset>(
                 });
             }
 
-            let finalized_state = fetch_state(config, client, url, StateId::Root(checkpoint.root))
-                .await?
-                .ok_or(Error::ProtocolFinalizedStateNotFound {
-                    block_root: checkpoint.root,
-                })?;
+            let finalized_state_root = finalized_block.message().state_root();
+            let finalized_state =
+                fetch_state(config, client, url, StateId::Root(finalized_state_root))
+                    .await?
+                    .ok_or(Error::ProtocolFinalizedStateNotFound {
+                        state_root: finalized_state_root,
+                    })?;
 
             validate_block_and_state(&finalized_block, &finalized_state)?;
 
@@ -212,8 +214,8 @@ enum Error {
     NoBlockUsableAsAnchor,
     #[error("remote beacon node does not have protocol-finalized block {block_root:?}")]
     ProtocolFinalizedBlockNotFound { block_root: H256 },
-    #[error("remote beacon node does not have protocol-finalized state for block {block_root:?}")]
-    ProtocolFinalizedStateNotFound { block_root: H256 },
+    #[error("remote beacon node does not have protocol-finalized state {state_root:?}")]
+    ProtocolFinalizedStateNotFound { state_root: H256 },
     #[error(
         "downloaded protocol-finalized block root {fetched_root:?} does not match checkpoint root {checkpoint_root:?}"
     )]
@@ -221,4 +223,120 @@ enum Error {
         checkpoint_root: H256,
         fetched_root: H256,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use httpmock::{Method, MockServer};
+    use pubkey_cache::PubkeyCache;
+    use ssz::SszWrite as _;
+    use std_ext::ArcExt as _;
+    use types::preset::Minimal;
+
+    use super::*;
+
+    // Regression test for a bug found during Hoodi testing: the protocol-finalized state was
+    // requested using the checkpoint's block root instead of the finalized block's state root.
+    #[tokio::test]
+    async fn non_finalized_selection_fetches_protocol_finalized_state_by_state_root() -> Result<()>
+    {
+        let config = Arc::new(Config::minimal());
+        let pubkey_cache = PubkeyCache::default();
+        let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)?;
+
+        // Every block starts an epoch and fully attests the previous one,
+        // so the last state finalizes a block older than itself.
+        let mut chain = vec![];
+        let mut state = genesis_state;
+
+        for epoch in 1..=5 {
+            let (block, post_state) = factory::block_justifying_previous_epoch(
+                &config,
+                &pubkey_cache,
+                state,
+                epoch,
+                H256::zero(),
+            )?;
+
+            state = post_state.clone_arc();
+            chain.push((block, post_state));
+        }
+
+        let (anchor_block, anchor_state) = chain.last().expect("chain should not be empty").clone();
+        let anchor_slot = anchor_block.message().slot();
+        let checkpoint = anchor_state.finalized_checkpoint();
+
+        let (finalized_block, finalized_state) = chain
+            .iter()
+            .find(|(block, _)| block.message().hash_tree_root() == checkpoint.root)
+            .expect("finalized checkpoint should point to a block in the chain")
+            .clone();
+        let finalized_state_root = finalized_block.message().state_root();
+
+        assert!(checkpoint.epoch < misc::compute_epoch_at_slot::<Minimal>(anchor_slot));
+        assert_ne!(checkpoint.root, H256::zero());
+        assert_ne!(checkpoint.root, finalized_state_root);
+        assert_eq!(finalized_state.hash_tree_root(), finalized_state_root);
+
+        let server = MockServer::start();
+
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path(format!("/eth/v2/beacon/blocks/{anchor_slot}"));
+            then.status(200)
+                .body(anchor_block.to_ssz().expect("block should encode"));
+        });
+
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path(format!("/eth/v2/debug/beacon/states/{anchor_slot}"));
+            then.status(200)
+                .body(anchor_state.to_ssz().expect("state should encode"));
+        });
+
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path(format!("/eth/v2/beacon/blocks/{:?}", checkpoint.root));
+            then.status(200)
+                .body(finalized_block.to_ssz().expect("block should encode"));
+        });
+
+        let state_by_state_root = server.mock(|when, then| {
+            when.method(Method::GET).path(format!(
+                "/eth/v2/debug/beacon/states/{finalized_state_root:?}"
+            ));
+            then.status(200)
+                .body(finalized_state.to_ssz().expect("state should encode"));
+        });
+
+        let state_by_block_root = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path(format!("/eth/v2/debug/beacon/states/{:?}", checkpoint.root));
+            then.status(404);
+        });
+
+        let url = server.url("/").parse::<RedactingUrl>()?;
+        let loaded =
+            load_from_remote::<Minimal>(&config, &Client::new(), &url, BlockId::Slot(anchor_slot))
+                .await?;
+
+        state_by_state_root.assert();
+        state_by_block_root.assert_calls(0);
+
+        let protocol_finalized = loaded
+            .protocol_finalized
+            .expect("non-finalized selection should load protocol finality");
+
+        assert_eq!(loaded.anchor.block.message().slot(), anchor_slot);
+        assert_eq!(protocol_finalized.checkpoint, checkpoint);
+        assert_eq!(
+            protocol_finalized
+                .state
+                .expect("protocol-finalized state should be loaded")
+                .hash_tree_root(),
+            finalized_state_root,
+        );
+
+        Ok(())
+    }
 }
