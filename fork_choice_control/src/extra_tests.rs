@@ -11,7 +11,6 @@
 #![expect(clippy::similar_names)]
 #![expect(clippy::too_many_lines)]
 
-#[cfg(feature = "eth2-cache")]
 use std::sync::Arc;
 
 #[cfg(feature = "eth2-cache")]
@@ -19,24 +18,150 @@ use eth2_cache_utils::medalla;
 #[cfg(feature = "eth2-cache")]
 use eth2_libp2p::GossipId;
 use helper_functions::misc;
-#[cfg(feature = "eth2-cache")]
+use spec_test_utils::BlsSetting;
 use std_ext::ArcExt as _;
-#[cfg(feature = "eth2-cache")]
-use types::{config::Config, preset::Medalla};
 use types::{
+    config::Config,
     nonstandard::PayloadStatus,
     phase0::{
         consts::{GENESIS_EPOCH, GENESIS_SLOT},
+        containers::Checkpoint,
         primitives::H256,
     },
     preset::Minimal,
-    traits::SignedBeaconBlock as _,
+    traits::{BeaconState as _, SignedBeaconBlock as _},
 };
+
+#[cfg(feature = "eth2-cache")]
+use types::preset::Medalla;
 
 use crate::helpers::{Context, Status, epoch_at_slot, is_at_start_of_epoch, start_of_epoch};
 
-#[cfg(feature = "eth2-cache")]
 use crate::specialized::TestController;
+
+#[test]
+fn non_finalized_startup_reports_protocol_finality_separately_from_anchor() {
+    let source = Context::minimal();
+    let (_, genesis_state) = source.genesis();
+    let anchor_epoch = 3;
+    let (anchor_block, anchor_state) = source.empty_block(
+        &genesis_state,
+        start_of_epoch(anchor_epoch),
+        H256::repeat_byte(1),
+    );
+    let anchor_root = anchor_block.message().hash_tree_root();
+    drop(source);
+
+    let protocol_finalized_checkpoint = Checkpoint {
+        epoch: 1,
+        root: H256::repeat_byte(2),
+    };
+    let (controller, _mutator_handle) = TestController::quiet_with_protocol_finality(
+        Arc::new(Config::minimal()),
+        anchor_block.clone(),
+        anchor_state.clone(),
+        protocol_finalized_checkpoint,
+    );
+
+    assert_eq!(
+        controller.store_snapshot().finalized_checkpoint(),
+        Checkpoint {
+            epoch: anchor_epoch,
+            root: anchor_root,
+        },
+    );
+    assert_eq!(
+        controller.finalized_epoch(),
+        protocol_finalized_checkpoint.epoch
+    );
+    assert_eq!(
+        controller.finalized_root(),
+        protocol_finalized_checkpoint.root
+    );
+    assert!(!controller.head().finalized);
+
+    // The unrealized checkpoints in the store are initialized to the anchor.
+    // Pulling them up at the start of an epoch must not make the anchor protocol-finalized.
+    controller.on_slot(start_of_epoch(anchor_epoch + 1));
+    controller.wait_for_tasks();
+
+    assert_eq!(
+        controller.finalized_epoch(),
+        protocol_finalized_checkpoint.epoch
+    );
+    assert_eq!(
+        controller.finalized_root(),
+        protocol_finalized_checkpoint.root
+    );
+    assert!(!controller.head().finalized);
+
+    let (finalized_controller, _finalized_mutator_handle) =
+        TestController::quiet(Arc::new(Config::minimal()), anchor_block, anchor_state);
+
+    assert_eq!(finalized_controller.finalized_epoch(), anchor_epoch);
+    assert_eq!(finalized_controller.finalized_root(), anchor_root);
+    assert!(finalized_controller.head().finalized);
+}
+
+#[test]
+fn protocol_finality_follows_the_chain_after_non_finalized_startup() {
+    let source = Context::minimal();
+    let (_, mut state) = source.genesis();
+    let anchor_epoch = 5;
+    let last_epoch = 10;
+
+    // Every block starts an epoch and fully attests the previous one.
+    let mut chain = vec![];
+
+    for epoch in 1..=last_epoch {
+        let (block, post_state) =
+            source.block_justifying_previous_epoch(&state, epoch, H256::zero());
+
+        state = post_state.clone_arc();
+
+        if epoch >= anchor_epoch {
+            chain.push((epoch, block, post_state));
+        }
+    }
+
+    drop(source);
+
+    let mut chain = chain.into_iter();
+    let (_, anchor_block, anchor_state) = chain.next().expect("chain should contain the anchor");
+    let mut expected_checkpoint = anchor_state.finalized_checkpoint();
+
+    assert_ne!(expected_checkpoint.root, H256::zero());
+    assert!(expected_checkpoint.epoch < anchor_epoch);
+
+    let (controller, _mutator_handle) = TestController::quiet_with_protocol_finality(
+        Arc::new(Config::minimal()),
+        anchor_block,
+        anchor_state,
+        expected_checkpoint,
+    );
+
+    for (epoch, block, post_state) in chain {
+        controller.on_slot(start_of_epoch(epoch));
+        controller.wait_for_tasks();
+
+        // After the anchor is finalized, ticks can pull up finality as usual.
+        if expected_checkpoint.epoch < anchor_epoch {
+            assert_eq!(controller.finalized_epoch(), expected_checkpoint.epoch);
+            assert_eq!(controller.finalized_root(), expected_checkpoint.root);
+        }
+
+        controller.on_test_block(block, BlsSetting::Required);
+        controller.wait_for_tasks();
+
+        expected_checkpoint = post_state.finalized_checkpoint();
+
+        assert_eq!(controller.finalized_epoch(), expected_checkpoint.epoch);
+        assert_eq!(controller.finalized_root(), expected_checkpoint.root);
+    }
+
+    // Finality should have moved through the epochs before the anchor and then past it.
+    assert!(expected_checkpoint.epoch > anchor_epoch);
+}
 
 // This test was added to reproduce the bug described in
 // <https://github.com/ethereum/consensus-specs/issues/1887>.
