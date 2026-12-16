@@ -9,10 +9,13 @@
 
 use core::marker::PhantomData;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use arithmetic::U64Ext as _;
 use helper_functions::{
-    accessors::{compute_base_reward, compute_base_reward_per_increment, get_current_epoch},
+    accessors::{
+        compute_base_reward, compute_base_reward_per_increment, get_current_epoch,
+        total_active_stake,
+    },
     misc,
     predicates::is_in_inactivity_leak,
 };
@@ -34,6 +37,10 @@ use types::{
         consts::BASE_REWARDS_PER_EPOCH,
         primitives::{Epoch, Gwei},
     },
+    pq::{
+        beacon_state::BeaconState as PqBeaconState,
+        consts::{TIMELY_HEAD_WEIGHT_PQ, TIMELY_SOURCE_WEIGHT_PQ},
+    },
     preset::Preset,
     traits::{BeaconState as _, PostAltairBeaconState},
 };
@@ -47,6 +54,7 @@ use crate::{
         self, EpochDeltasForReport as Phase0EpochDeltasForReport, Statistics as _,
         StatisticsForTransition,
     },
+    pq,
 };
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -119,6 +127,8 @@ enum IdealRewardParameters {
     },
     PostAltair {
         in_inactivity_leak: bool,
+        source_weight: u64,
+        head_weight: u64,
         base_reward_per_increment: Gwei,
         active_increments: u64,
         source_increments: u64,
@@ -180,6 +190,8 @@ impl IdealRewardParameters {
             }
             Self::PostAltair {
                 in_inactivity_leak,
+                source_weight,
+                head_weight,
                 base_reward_per_increment,
                 active_increments,
                 source_increments,
@@ -205,9 +217,9 @@ impl IdealRewardParameters {
                 };
 
                 Ok(AttestationReward {
-                    head: component_reward(TIMELY_HEAD_WEIGHT, head_increments)?,
+                    head: component_reward(head_weight, head_increments)?,
                     target: component_reward(TIMELY_TARGET_WEIGHT, target_increments)?,
-                    source: component_reward(TIMELY_SOURCE_WEIGHT, source_increments)?,
+                    source: component_reward(source_weight, source_increments)?,
                     inclusion_delay: None,
                     inactivity: 0,
                 })
@@ -259,8 +271,7 @@ pub fn attestation_rewards<P: Preset>(
         BeaconState::Fulu(state) => post_altair_rewards(config, phase, state),
         BeaconState::Gloas(state) => post_altair_rewards(config, phase, state),
         BeaconState::Heze(state) => post_altair_rewards(config, phase, state),
-        // TODO(pq): Report the PQ deltas, which weigh the attesting set and scale the orbit.
-        BeaconState::Pq(_) => bail!("attestation rewards are not implemented for PQ yet"),
+        BeaconState::Pq(state) => pq_rewards(config, state),
     }
 }
 
@@ -372,26 +383,14 @@ pub fn post_altair_rewards_from_inputs<P: Preset>(
             .map(|validator| validator.inactivity_score),
     )?;
 
-    let validators = izip!(validators, deltas)
-        .map(|(validator, deltas)| {
-            Ok(ValidatorAttestationReward {
-                effective_balance: validator.effective_balance,
-                eligible: validator.eligible_for_penalties,
-                reward: AttestationReward {
-                    head: signed(deltas.head_reward, 0)?,
-                    target: signed(deltas.target_reward, deltas.target_penalty)?,
-                    source: signed(deltas.source_reward, deltas.source_penalty)?,
-                    inclusion_delay: None,
-                    inactivity: signed(0, deltas.inactivity_penalty)?,
-                },
-            })
-        })
-        .collect::<Result<_>>()?;
+    let validators = validator_rewards(validators.iter().copied(), deltas)?;
 
     let increment = P::EFFECTIVE_BALANCE_INCREMENT;
 
     let ideal = IdealRewardParameters::PostAltair {
         in_inactivity_leak: scalars.in_inactivity_leak,
+        source_weight: TIMELY_SOURCE_WEIGHT,
+        head_weight: TIMELY_HEAD_WEIGHT,
         base_reward_per_increment: compute_base_reward_per_increment::<P>(
             scalars.total_active_balance,
         )?,
@@ -406,6 +405,85 @@ pub fn post_altair_rewards_from_inputs<P: Preset>(
         ideal,
         phantom: PhantomData,
     })
+}
+
+/// The rewards of orbit validators are scaled up, so they can be higher than the ideal reward for
+/// their effective balance, which is the reward of a core validator.
+fn pq_rewards<P: Preset>(
+    config: &Config,
+    state: &mut PqBeaconState<P>,
+) -> Result<AttestationRewards<P>> {
+    let (statistics, summaries, participation) = pq::statistics_and_summaries(state)?;
+
+    pq::process_justification_and_finalization(state, statistics)?;
+
+    altair::process_inactivity_updates(
+        config,
+        state,
+        summaries.iter().map(|summary| summary.altair),
+        participation.iter().copied(),
+    )?;
+
+    let deltas = pq::epoch_deltas(
+        config,
+        state,
+        statistics,
+        &summaries,
+        participation
+            .iter()
+            .map(|participation| participation.previous),
+    )?;
+
+    let validators = validator_rewards(summaries.iter().map(|summary| summary.altair), deltas)?;
+
+    let increment = P::EFFECTIVE_BALANCE_INCREMENT;
+
+    let altair::Statistics {
+        previous_epoch_source_participating_balance,
+        previous_epoch_target_participating_balance,
+        previous_epoch_head_participating_balance,
+        ..
+    } = statistics.altair;
+
+    let ideal = IdealRewardParameters::PostAltair {
+        in_inactivity_leak: is_in_inactivity_leak(state)?,
+        source_weight: TIMELY_SOURCE_WEIGHT_PQ,
+        head_weight: TIMELY_HEAD_WEIGHT_PQ,
+        base_reward_per_increment: compute_base_reward_per_increment::<P>(total_active_stake(
+            state,
+        ))?,
+        active_increments: statistics.previous_attesting_balance / increment,
+        source_increments: previous_epoch_source_participating_balance / increment,
+        target_increments: previous_epoch_target_participating_balance / increment,
+        head_increments: previous_epoch_head_participating_balance / increment,
+    };
+
+    Ok(AttestationRewards {
+        validators,
+        ideal,
+        phantom: PhantomData,
+    })
+}
+
+fn validator_rewards(
+    summaries: impl IntoIterator<Item = impl RewardSummary>,
+    deltas: Vec<AltairEpochDeltasForReport>,
+) -> Result<Vec<ValidatorAttestationReward>> {
+    izip!(summaries, deltas)
+        .map(|(summary, deltas)| {
+            Ok(ValidatorAttestationReward {
+                effective_balance: summary.effective_balance(),
+                eligible: summary.eligible_for_penalties(),
+                reward: AttestationReward {
+                    head: signed(deltas.head_reward, 0)?,
+                    target: signed(deltas.target_reward, deltas.target_penalty)?,
+                    source: signed(deltas.source_reward, deltas.source_penalty)?,
+                    inclusion_delay: None,
+                    inactivity: signed(0, deltas.inactivity_penalty)?,
+                },
+            })
+        })
+        .collect()
 }
 
 fn signed(reward: Gwei, penalty: Gwei) -> Result<i64> {
@@ -427,6 +505,7 @@ mod spec_tests {
         predicates::{is_active_validator, is_eligible_for_penalties},
     };
     use spec_test_utils::Case;
+    use ssz::Hc;
     use test_generator::test_resources;
     use types::{
         altair::consts::{
@@ -435,6 +514,7 @@ mod spec_tests {
         combined::SignedBeaconBlock,
         nonstandard::Phase,
         phase0::{consts::GENESIS_EPOCH, primitives::Slot},
+        pq::containers::SignedBeaconBlock as PqSignedBeaconBlock,
         preset::{Mainnet, Minimal},
         traits::SignedBeaconBlock as _,
     };
@@ -470,11 +550,37 @@ mod spec_tests {
         run_case::<preset>(&config, case).expect("attestation rewards should match balances");
     }
 
+    #[duplicate_item(
+        glob                                                     function_name;
+        ["consensus-spec-tests/tests/minimal/pq/finality/*/*/*"] [pq_minimal_finality];
+        ["consensus-spec-tests/tests/minimal/pq/random/*/*/*"]   [pq_minimal_random];
+    )]
+    #[test_resources(glob)]
+    // These cases have no orbit. `http_api` tests the rewards of one.
+    fn function_name(case: Case) {
+        let config = pq::spec_tests::config::<Minimal>(case);
+        let state = case.ssz_default::<Hc<PqBeaconState<Minimal>>>("pre").into();
+        let blocks = case
+            .numbered_default::<PqSignedBeaconBlock<Minimal>>("blocks", 0..case.meta().blocks_count)
+            .map(SignedBeaconBlock::Pq);
+
+        check_blocks(&config, state, blocks).expect("attestation rewards should match balances");
+    }
+
     fn run_case<P: Preset>(config: &Config, case: Case) -> Result<()> {
-        let pubkey_cache = PubkeyCache::default();
-        let mut state = case.ssz::<_, BeaconState<P>>(config, "pre");
+        let state = case.ssz::<_, BeaconState<P>>(config, "pre");
         let blocks_count = case.meta().blocks_count;
         let blocks = case.numbered::<_, SignedBeaconBlock<P>>(config, "blocks", 0..blocks_count);
+
+        check_blocks(config, state, blocks)
+    }
+
+    fn check_blocks<P: Preset>(
+        config: &Config,
+        mut state: BeaconState<P>,
+        blocks: impl IntoIterator<Item = SignedBeaconBlock<P>>,
+    ) -> Result<()> {
+        let pubkey_cache = PubkeyCache::default();
 
         for block in blocks {
             let block_slot = block.message().slot();
@@ -595,7 +701,8 @@ mod spec_tests {
     ) -> Result<()> {
         let epoch = get_previous_epoch(pre_state);
         let rewards = attestation_rewards(config, pubkey_cache, &mut pre_state.clone(), epoch)?;
-        if pre_state.post_altair().is_some() {
+
+        if pre_state.post_altair().is_some() && !pre_state.is_post_pq() {
             let from_columns = rewards_from_columns(config, pre_state, post_state, epoch)?;
 
             assert_eq!(rewards.validators().len(), from_columns.validators().len());
