@@ -7,6 +7,8 @@ use anyhow::{Result, anyhow, ensure};
 use arithmetic::{U64Ext as _, UsizeExt as _};
 use bls::PublicKeyBytes;
 use itertools::Itertools as _;
+#[cfg(feature = "metrics")]
+use prometheus_metrics::METRICS;
 #[cfg(not(target_os = "zkvm"))]
 use rayon::iter::ParallelIterator as _;
 use ssz::{H256, Hc, ProgressiveList, SszHash, SszList as _};
@@ -384,12 +386,33 @@ pub fn verify_single_attestation<P: Preset>(
         Some(attestation.data.target.epoch),
     );
 
-    verify_signature(
-        &validator_pubkey(state, attestation.attester_index)?,
-        &compute_signing_root(&attestation.data, domain),
+    let public_key = validator_pubkey(state, attestation.attester_index)?;
+    let message = compute_signing_root(&attestation.data, domain);
+
+    #[cfg(feature = "metrics")]
+    let started_at = std::time::Instant::now();
+
+    let result = verify_signature(
+        &public_key,
+        &message,
         &attestation.signature,
         SignatureKind::Attestation,
-    )
+    );
+
+    #[cfg(feature = "metrics")]
+    if let Some(metrics) = METRICS.get() {
+        metrics
+            .pq_attestation_verification_time
+            .observe(started_at.elapsed().as_secs_f64());
+
+        if result.is_ok() {
+            metrics.pq_attestation_signatures_valid.inc();
+        } else {
+            metrics.pq_attestation_signatures_invalid.inc();
+        }
+    }
+
+    result
 }
 
 /// [`get_attesting_set`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-get_attesting_set)

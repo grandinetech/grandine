@@ -2,6 +2,7 @@ use core::{borrow::Borrow, slice};
 use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Error as AnyhowError, Result};
@@ -18,7 +19,7 @@ use futures::{
 use helper_functions::{misc, pq};
 use itertools::Itertools as _;
 use logging::{info_with_peers, warn_with_peers};
-use prometheus_metrics::Metrics;
+use prometheus_metrics::{METRICS, Metrics};
 use rayon::iter::{IndexedParallelIterator as _, IntoParallelIterator as _, ParallelIterator as _};
 use reqwest::Client;
 use slashing_protection::{Attestation, BlockProposal, SlashingProtector};
@@ -403,13 +404,22 @@ impl Snapshot {
                             return Err(Error::NoPqKey { public_key }.into());
                         };
 
-                        Ok((index, public_key, pq_key.clone_arc(), triple.signing_root))
+                        let metrics = METRICS
+                            .get()
+                            .filter(|_| matches!(triple.message, SigningMessage::Attestation(_)));
+
+                        Ok((
+                            index,
+                            public_key,
+                            pq_key.clone_arc(),
+                            triple.signing_root,
+                            metrics,
+                        ))
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                let leaves = protector.reserve_xmss_leaves(
-                    requests.iter().map(|(_, public_key, _, _)| *public_key),
-                )?;
+                let leaves = protector
+                    .reserve_xmss_leaves(requests.iter().map(|(_, public_key, ..)| *public_key))?;
 
                 Ok::<_, AnyhowError>((requests, leaves))
             })?
@@ -419,12 +429,22 @@ impl Snapshot {
 
         tokio::task::spawn_blocking(move || {
             requests.into_par_iter().zip(leaves).for_each(
-                |((index, public_key, pq_key, signing_root), leaf)| {
+                |((index, public_key, pq_key, signing_root, metrics), leaf)| {
                     let signature = leaf.map_err(AnyhowError::new).and_then(|leaf| {
-                        pq_key
+                        let started_at = Instant::now();
+
+                        let signature = pq_key
                             .xmss()
-                            .sign(&pq::signing_root_message(signing_root), leaf)
-                            .map_err(Into::into)
+                            .sign(&pq::signing_root_message(signing_root), leaf)?;
+
+                        if let Some(metrics) = metrics {
+                            metrics.pq_attestation_signatures.inc();
+                            metrics
+                                .pq_attestation_signing_time
+                                .observe(started_at.elapsed().as_secs_f64());
+                        }
+
+                        Ok(signature)
                     });
 
                     match signature {
