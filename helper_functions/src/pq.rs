@@ -855,23 +855,6 @@ pub fn get_orbit_attestation_signature_count<P: Preset>(
     Ok(count)
 }
 
-/// The PTC of `slot` from the PQ window, whose committees have `PTC_SIZE_PQ` members.
-pub fn get_ptc<P: Preset>(
-    config: &Config,
-    state: &(impl BeaconState<P> + ?Sized),
-    slot: Slot,
-) -> Result<PtcPq<P>> {
-    let index =
-        accessors::ptc_window_index::<P>(config, accessors::get_current_epoch(state), slot)?;
-
-    let ptc_window = state
-        .post_gloas()
-        .and_then(PostGloasBeaconState::ptc_window_pq)
-        .ok_or(Error::AttestingSetsMissing)?;
-
-    ptc_window.get(index).cloned().map_err(Into::into)
-}
-
 #[cfg(test)]
 mod tests {
     use hex_literal::hex;

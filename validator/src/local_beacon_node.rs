@@ -1055,7 +1055,8 @@ pub fn ptc_duties_at_slot<P: Preset>(
     indices: &HashSet<ValidatorIndex>,
 ) -> Result<Vec<ValidatorPTCDutyResponse>> {
     accessors::get_ptc(config, state, slot)?
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|validator_index| indices.contains(validator_index))
         // A validator drawn into several positions has a single duty.
         .unique()

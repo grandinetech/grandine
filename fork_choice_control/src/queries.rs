@@ -30,6 +30,7 @@ use thiserror::Error;
 use tokio::time::{sleep, timeout};
 use tracing::instrument;
 use transition_functions::altair::EpochRewardScalars;
+use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
     BuilderPendingPayments, BuilderPendingWithdrawals, Builders, ProposerLookahead, Ptc,
@@ -478,11 +479,13 @@ where
         }))
     }
 
+    // TODO(PQ): Return PQ committees, which are smaller, also from stored states.
     pub fn ptc_at_slot(&self, slot: Slot, ptc_slot: Slot) -> Result<Option<WithStatus<Ptc<P>>>> {
         self.ensure_slot_reachable(slot)?;
 
         if let Some(state) = self.state_in_memory(slot)? {
-            let ptc = accessors::get_ptc(self.chain_config(), &state.value, ptc_slot)?;
+            let ptc = accessors::get_ptc(self.chain_config(), &*state.value, ptc_slot)?;
+            let ptc = Ptc::<P>::try_from_iter(ptc.iter().copied())?;
 
             return Ok(Some(state.map(|_| ptc)));
         }
@@ -534,7 +537,8 @@ where
             return Ok(None);
         };
 
-        let ptc = accessors::get_ptc(self.chain_config(), &state.value, ptc_slot)?;
+        let ptc = accessors::get_ptc(self.chain_config(), &*state.value, ptc_slot)?;
+        let ptc = Ptc::<P>::try_from_iter(ptc.iter().copied())?;
 
         Ok(Some(state.map(|_| ptc)))
     }

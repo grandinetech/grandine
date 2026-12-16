@@ -499,6 +499,7 @@ struct StateProposerLookaheadResponse<P: Preset>(
     #[serde(with = "serde_utils::string_or_native_sequence")] ProposerLookahead<P>,
 );
 
+// TODO(PQ): Serve PQ committees. SSZ encodes the list inline, so its type must have their size.
 #[derive(Serialize, Ssz)]
 pub struct StatePtcResponse<P: Preset> {
     #[serde(with = "serde_utils::string_or_native")]
@@ -1785,7 +1786,9 @@ pub async fn state_ptc<P: Preset, W: Wait>(
         finalized,
     } = match state {
         Some(state) => {
-            let validators = accessors::get_ptc(chain_config, &state.value, slot)?;
+            let validators = accessors::get_ptc(chain_config, &*state.value, slot)?;
+            let validators =
+                Ptc::<P>::try_from_iter(validators.iter().copied()).map_err(AnyhowError::new)?;
 
             state.map(|_| validators)
         }
