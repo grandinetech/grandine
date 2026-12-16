@@ -1409,23 +1409,27 @@ pub fn ptc_window_index<P: Preset>(config: &Config, state_epoch: Epoch, slot: Sl
         .map_err(Into::into)
 }
 
-pub fn get_ptc<P: Preset>(
+/// The PTC of `slot`, with `PTC_SIZE` members before PQ and `PTC_SIZE_PQ` from PQ on.
+pub fn get_ptc<'state, P: Preset>(
     config: &Config,
-    state: &impl BeaconState<P>,
+    state: &'state (impl BeaconState<P> + ?Sized),
     slot: Slot,
-) -> Result<Ptc<P>> {
+) -> Result<&'state [ValidatorIndex]> {
     let index = ptc_window_index::<P>(config, get_current_epoch(state), slot)?;
 
     let state = state.post_gloas().ok_or(Error::InvalidPhase {
         error: anyhow!("get_ptc with pre-Gloas beacon state"),
     })?;
 
-    // TODO(pq): read the PQ window, whose committees have `PTC_SIZE_PQ` members.
+    if let Some(ptc_window) = state.ptc_window_pq() {
+        return Ok(ptc_window.get(index)?);
+    }
+
     let ptc_window = state.ptc_window().ok_or(Error::InvalidPhase {
-        error: anyhow!("get_ptc with PQ beacon state"),
+        error: anyhow!("get_ptc with beacon state without a PTC window"),
     })?;
 
-    ptc_window.get(index).cloned().map_err(Into::into)
+    Ok(ptc_window.get(index)?)
 }
 
 pub fn get_indexed_payload_attestation<P: Preset>(
@@ -1433,9 +1437,17 @@ pub fn get_indexed_payload_attestation<P: Preset>(
     state: &impl BeaconState<P>,
     payload_attestation: &PayloadAttestation<P>,
 ) -> Result<IndexedPayloadAttestation<P>> {
+    // PQ blocks have no payload attestations, and the PQ PTC has a different size.
+    ensure!(
+        !state.is_post_pq(),
+        Error::InvalidPhase {
+            error: anyhow!("get_indexed_payload_attestation with PQ beacon state"),
+        },
+    );
+
     let ptc = get_ptc(config, state, payload_attestation.data.slot)?;
     let mut attesting_indices =
-        ContiguousList::try_from_iter(ptc.into_iter().zip(0..).filter_map(|(index, i)| {
+        ContiguousList::try_from_iter(ptc.iter().copied().zip(0..).filter_map(|(index, i)| {
             payload_attestation
                 .aggregation_bits
                 .get(i)

@@ -5400,16 +5400,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         };
 
-        let pq_ptc;
-        let ptc;
-
-        let ptc_members: &[ValidatorIndex] = if state.is_post_pq() {
-            pq_ptc = pq::get_ptc(&self.chain_config, state, data.slot)?;
-            &pq_ptc
-        } else {
-            ptc = accessors::get_ptc(&self.chain_config, state, data.slot)?;
-            &ptc
-        };
+        let ptc_members = accessors::get_ptc(&self.chain_config, state, data.slot)?;
 
         attesting_indices
             .into_iter()

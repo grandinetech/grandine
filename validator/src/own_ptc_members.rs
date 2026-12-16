@@ -266,7 +266,8 @@ mod tests {
         let slot = 1;
 
         let members_in_ptc_order = accessors::get_ptc(&config, &state, slot)?
-            .into_iter()
+            .iter()
+            .copied()
             .unique()
             .collect_vec();
 

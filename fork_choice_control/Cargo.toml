@@ -60,6 +60,7 @@ tokio = { workspace = true, features = ['io-util'] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 transition_functions = { workspace = true }
+try_from_iterator = { workspace = true }
 tynm = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
@@ -77,7 +78,6 @@ spec_test_utils = { workspace = true }
 tap = { workspace = true }
 tempfile = { workspace = true }
 test-generator = { workspace = true }
-try_from_iterator = { workspace = true }
 unwrap_none = { workspace = true }
 xmss = { workspace = true }
 
