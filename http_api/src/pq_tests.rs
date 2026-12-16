@@ -1,7 +1,7 @@
 use core::net::SocketAddr;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use anyhow::{Error as AnyhowError, Result, bail};
+use anyhow::{Error as AnyhowError, Result, anyhow, bail};
 use bls::{SignatureBytes, traits::SignatureBytes as _};
 use helper_functions::{accessors, misc, pq, signing::SignForSingleFork as _};
 use hex_literal::hex;
@@ -9,7 +9,7 @@ use http_api_utils::{
     ETH_BLOB_DATA_INCLUDED, ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED,
     ValidatorAttesterDutyResponse,
 };
-use itertools::Itertools as _;
+use itertools::{Itertools as _, izip};
 use mime::{APPLICATION_JSON, APPLICATION_OCTET_STREAM, Mime};
 use pubkey_cache::PubkeyCache;
 use reqwest::{
@@ -20,8 +20,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use signer::{PqKey, PqKeyRanges};
 use ssz::{
-    ContiguousList, H256, Hc, ProgressiveList, Ssz, SszHash as _, SszReadDefault as _,
-    SszWrite as _,
+    ContiguousList, H256, Hc, ProgressiveList, Ssz, SszHash as _, SszList as _,
+    SszReadDefault as _, SszWrite as _,
 };
 use std_ext::ArcExt as _;
 use transition_functions::combined;
@@ -86,7 +86,7 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
             let client = Client::new();
 
             let produce = async |include_payload, accept| {
-                produce_block(&client, address, &randao_reveal, include_payload, accept).await
+                produce_block(&client, address, 1, &randao_reveal, include_payload, accept).await
             };
 
             let json = APPLICATION_JSON.as_ref();
@@ -198,7 +198,7 @@ fn signed_messages_are_published() -> Result<()> {
 
         start_slot(&client, address, 1).await?;
 
-        let response = produce_block(&client, address, &randao_reveal, false, json.as_ref())
+        let response = produce_block(&client, address, 1, &randao_reveal, false, json.as_ref())
             .await?
             .json::<Value>()
             .await?;
@@ -562,6 +562,7 @@ fn slashings_are_pooled_published_and_proposed() -> Result<()> {
         let block = produce_block(
             &client,
             address,
+            1,
             &randao_reveal,
             false,
             APPLICATION_JSON.as_ref(),
@@ -705,6 +706,232 @@ fn committees_are_drawn_from_attesting_sets() -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_lines)]
+#[test]
+fn attestation_rewards_match_balance_changes() -> Result<()> {
+    let vrf_key = vrf_key()?;
+    let keys = secret_keys()?;
+
+    let context = Context::minimal_pq(
+        keys.iter().map(XmssSecretKey::public_key),
+        vrf_key.vrf_root(),
+    );
+
+    let config = Context::minimal_pq_config();
+    let state = context.anchor_state();
+
+    context.run_requests(|address| async move {
+        let client = Client::new();
+
+        let propose = async |slot, leaf_index| -> Result<(H256, usize)> {
+            start_slot(&client, address, slot).await?;
+
+            let randao_reveal = vrf_key
+                .vrf_proof(slot)
+                .expect("the VRF key covers the slot");
+
+            let response = produce_block(
+                &client,
+                address,
+                slot,
+                &randao_reveal,
+                false,
+                APPLICATION_JSON.as_ref(),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+
+            let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
+            let block = Hc::from(block);
+            let message: &dyn traits::BeaconBlock<Minimal> = &block;
+            let signing_root = message.signing_root(&config, &state);
+            let attestation_count = block.body.attestations.len_usize();
+            let block_root = block.hash_tree_root();
+
+            let block = SignedBeaconBlock {
+                signature: sign(&keys, block.proposer_index, leaf_index, signing_root)?,
+                message: block,
+            };
+
+            let status = client
+                .post(format!(
+                    "http://{address}/eth/v2/beacon/blocks?broadcast_validation=consensus",
+                ))
+                .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+                .json(&block)
+                .send()
+                .await?
+                .status();
+
+            assert_eq!(status, StatusCode::OK);
+
+            Ok((block_root, attestation_count))
+        };
+
+        let balances = async |slot: Slot| -> Result<Vec<i64>> {
+            let response = client
+                .get(format!(
+                    "http://{address}/eth/v1/beacon/states/{slot}/validator_balances",
+                ))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+
+            response["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|balance| parse_i64(&balance["balance"]))
+                .collect()
+        };
+
+        let (block_root, _) = propose(1, 2).await?;
+
+        let data = AttestationData {
+            slot: 1,
+            index: 0,
+            beacon_block_root: block_root,
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch: GENESIS_EPOCH,
+                root: accessors::latest_block_root(&*state),
+            },
+        };
+
+        let attesters = accessors::beacon_committee(&state, 1, 0)?
+            .into_iter()
+            .collect_vec();
+
+        let attestations = attesters
+            .iter()
+            .map(|attester_index| {
+                let signing_root = data.signing_root(&config, &state);
+
+                Ok(SingleAttestation {
+                    committee_index: 0,
+                    attester_index: *attester_index,
+                    data,
+                    signature: sign(&keys, *attester_index, 1, signing_root)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        client
+            .post(format!("http://{address}/eth/v2/beacon/pool/attestations"))
+            .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+            .json(&attestations)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let (_, attestation_count) = propose(2, 3).await?;
+
+        assert_eq!(attestation_count, 1);
+
+        // Rewards for epoch 0 are applied at the end of epoch 1.
+        propose(16, 4).await?;
+
+        let response = client
+            .post(format!(
+                "http://{address}/eth/v1/beacon/rewards/attestations/0"
+            ))
+            .json(&json!([]))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+
+        let data = &response["data"];
+        let ideal_rewards = data["ideal_rewards"].as_array().into_iter().flatten();
+
+        // All validators have the same effective balance.
+        let [ideal_reward] = ideal_rewards.collect_vec()[..] else {
+            bail!("there should be 1 ideal reward");
+        };
+
+        let total_rewards = data["total_rewards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|reward| Ok((parse_i64(&reward["validator_index"])?, reward)))
+            .collect::<Result<HashMap<_, _>>>()?;
+
+        assert_eq!(total_rewards.len(), 48);
+
+        let attesting_set = pq::get_attesting_set(&*state, GENESIS_EPOCH)?;
+        let orbit_size = i64::try_from(attesting_set.orbit.len_u64())?;
+        let orbit_candidate_count = i64::try_from(attesting_set.orbit_candidate_count)?;
+
+        assert!(orbit_candidate_count > orbit_size);
+
+        let mut rewarded_in_orbit = HashSet::new();
+
+        for (validator_index, before, after) in
+            izip!(0_u64.., balances(15).await?, balances(16).await?)
+        {
+            let Some(reward) = total_rewards.get(&i64::try_from(validator_index)?) else {
+                assert_eq!(after, before);
+                continue;
+            };
+
+            let in_orbit = (&attesting_set.orbit)
+                .into_iter()
+                .contains(&validator_index);
+            let mut total = parse_i64(&reward["inactivity"])?;
+
+            for component in ["head", "target", "source"] {
+                let actual = parse_i64(&reward[component])?;
+                let ideal = parse_i64(&ideal_reward[component])?;
+
+                total = total.saturating_add(actual);
+
+                if !attesters.contains(&validator_index) {
+                    assert!(actual <= 0);
+                } else if in_orbit {
+                    assert_eq!(
+                        Some(actual),
+                        ideal
+                            .saturating_mul(orbit_candidate_count)
+                            .checked_div(orbit_size),
+                    );
+                } else {
+                    assert_eq!(actual, ideal);
+                }
+            }
+
+            assert_eq!(
+                after.saturating_sub(before),
+                total,
+                "validator {validator_index}",
+            );
+
+            if in_orbit && attesters.contains(&validator_index) {
+                assert!(total > 0);
+                rewarded_in_orbit.insert(validator_index);
+            }
+        }
+
+        assert!(!rewarded_in_orbit.is_empty());
+        assert!(rewarded_in_orbit.len() < attesters.len());
+
+        Ok(())
+    });
+
+    Ok(())
+}
+
+fn parse_i64(value: &Value) -> Result<i64> {
+    value
+        .as_str()
+        .ok_or_else(|| anyhow!("{value} should be a string"))?
+        .parse()
+        .map_err(Into::into)
+}
+
 fn committees(state: &BeaconState<Minimal>, epoch: Epoch) -> Result<Value> {
     let committees = misc::slots_in_epoch::<Minimal>(epoch)?
         .map(|slot| {
@@ -791,6 +1018,7 @@ async fn take_api_messages(client: &Client, address: SocketAddr) -> Result<Value
 async fn produce_block(
     client: &Client,
     address: SocketAddr,
+    slot: Slot,
     randao_reveal: &VrfProof,
     include_payload: bool,
     accept: &str,
@@ -799,7 +1027,7 @@ async fn produce_block(
 
     let response = client
         .post(format!(
-            "http://{address}/eth/v4/validator/blocks/1\
+            "http://{address}/eth/v4/validator/blocks/{slot}\
              ?randao_reveal=0x{randao_reveal}&include_payload={include_payload}",
         ))
         .header(ACCEPT, accept)

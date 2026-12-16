@@ -29,7 +29,7 @@ pub use block_processing::{
     validate_proposer_slashing, verify_block_signature, verify_execution_payload_bid_signature,
 };
 pub use epoch_processing::{
-    epoch_report, process_justification_and_finalization, statistics_and_summaries,
+    epoch_deltas, epoch_report, process_justification_and_finalization, statistics_and_summaries,
 };
 pub use execution_requests::add_validator_to_registry;
 
