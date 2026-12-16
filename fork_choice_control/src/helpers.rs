@@ -1170,6 +1170,18 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    pub fn on_ignorable_singular_attestation_for_payload(
+        &mut self,
+        state: &Arc<BeaconState<P>>,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+    ) {
+        assert!(matches!(
+            self.on_singular_attestation(state, epoch, validator_index, true),
+            Some(P2pMessage::Ignore(_)),
+        ));
+    }
+
     pub fn on_merge_block(&self, block_hash: ExecutionBlockHash, timed_pow_block: TimedPowBlock) {
         self.execution_engine
             .lock()

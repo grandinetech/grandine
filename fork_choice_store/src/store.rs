@@ -3681,8 +3681,18 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             );
 
             if index == 1 && !self.is_payload_verified(beacon_block_root) {
+                // A pre-Gloas block never gets an envelope.
+                // Waiting for one would hold the vote and request the envelope for nothing.
+                // Lodestar and Prysm still vote `index = 1` for it.
+                // See <https://github.com/ethereum/consensus-specs/issues/5800>.
+                if ghost_vote_block.phase() < Phase::Gloas {
+                    return Ok(PartialAttestationAction::Ignore);
+                }
+
                 if is_from_block {
-                    // TODO(gloas): the block should be delayed in this place
+                    // TODO(gloas): the block should be delayed in this place.
+                    //              Pre-Gloas roots are excluded above.
+                    //              Delaying for them would stall the block forever.
 
                     // bail!(Error::AttestationDataInvalidPayloadStatus {
                     //     attestation: attestation.clone_arc()
