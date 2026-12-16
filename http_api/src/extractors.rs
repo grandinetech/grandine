@@ -250,8 +250,10 @@ impl<S: Sync, P: Preset> FromRequest<S, Body> for EthJson<Box<AttesterSlashing<P
                 .extract()
                 .await
                 .map(|Json(slashing)| Self(Box::new(AttesterSlashing::Gloas(slashing)))),
-            // TODO(PQ): Accept PQ attester slashings.
-            Phase::Pq => return Err(Error::EndpointNotImplemented),
+            Phase::Pq => request
+                .extract()
+                .await
+                .map(|Json(slashing)| Self(Box::new(AttesterSlashing::Pq(slashing)))),
         }
         .map_err(Error::InvalidJsonBody)
     }
