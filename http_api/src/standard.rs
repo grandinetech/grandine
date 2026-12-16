@@ -3401,8 +3401,10 @@ pub async fn pool_attester_slashings_v2<P: Preset, W: Wait>(
             .filter_map(AttesterSlashing::post_gloas)
             .map(|slashing| AttesterSlashing::Gloas(slashing))
             .collect(),
-        // TODO(PQ): Pool PQ attester slashings.
-        Phase::Pq => vec![],
+        Phase::Pq => slashings
+            .into_iter()
+            .filter(|slashing| matches!(slashing, AttesterSlashing::Pq(_)))
+            .collect(),
     };
 
     Ok(EthResponse::json(data).version(phase))

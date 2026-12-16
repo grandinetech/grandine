@@ -2,6 +2,7 @@ use core::net::SocketAddr;
 use std::collections::HashSet;
 
 use anyhow::{Error as AnyhowError, Result, bail};
+use bls::{SignatureBytes, traits::SignatureBytes as _};
 use helper_functions::{accessors, misc, pq, signing::SignForSingleFork as _};
 use hex_literal::hex;
 use http_api_utils::{
@@ -18,34 +19,40 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use signer::{PqKey, PqKeyRanges};
-use ssz::{ContiguousList, H256, Hc, Ssz, SszHash as _, SszReadDefault as _, SszWrite as _};
+use ssz::{
+    ContiguousList, H256, Hc, ProgressiveList, Ssz, SszHash as _, SszReadDefault as _,
+    SszWrite as _,
+};
 use std_ext::ArcExt as _;
 use transition_functions::combined;
+use try_from_iterator::TryFromIterator as _;
 use types::{
     combined::BeaconState,
     deneb::primitives::{Blob, KzgProof},
     gloas::{
+        self,
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{ExecutionPayloadBid, PayloadAttestationData, ProposerPreferences},
     },
     nonstandard::Phase,
     phase0::{
         consts::GENESIS_EPOCH,
-        containers::{AttestationData, Checkpoint},
-        primitives::{Epoch, ExecutionAddress, ExecutionBlockHash, Slot},
+        containers::{AttestationData, BeaconBlockHeader, Checkpoint},
+        primitives::{Epoch, ExecutionAddress, ExecutionBlockHash, Slot, ValidatorIndex},
     },
     pq::{
         containers::{
-            BeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationMessage, SignedBeaconBlock,
-            SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-            SingleAttestation,
+            AttesterSlashing, BeaconBlock, ExecutionPayloadEnvelope, IndexedAttestation,
+            PayloadAttestationMessage, ProposerSlashing, SignedBeaconBlock,
+            SignedBeaconBlockHeader, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+            SignedProposerPreferences, SingleAttestation,
         },
         primitives::VrfProof,
     },
     preset::{Minimal, Preset},
     traits::{self, BeaconState as _},
 };
-use xmss::{XmssPublicKey, XmssSecretKey, XmssSignature};
+use xmss::{LeafIndex, XmssPublicKey, XmssSecretKey, XmssSignature};
 
 use crate::context::Context;
 
@@ -149,9 +156,7 @@ fn signed_messages_are_published() -> Result<()> {
     let vrf_key = vrf_key()?;
     let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
 
-    let keys = (0..VALIDATOR_COUNT)
-        .map(|index| XmssSecretKey::pruned(&[index; xmss::SEED_SIZE], 0..=7))
-        .collect::<Result<Vec<_>, _>>()?;
+    let keys = secret_keys()?;
 
     let context = Context::minimal_pq(
         keys.iter().map(XmssSecretKey::public_key),
@@ -164,9 +169,7 @@ fn signed_messages_are_published() -> Result<()> {
     context.run_requests(|address| async move {
         // Every message of a validator is signed at a leaf of its own.
         let sign = |validator_index, leaf_index, signing_root| {
-            keys[usize::try_from(validator_index)?]
-                .sign(&pq::signing_root_message(signing_root), leaf_index)
-                .map_err(AnyhowError::new)
+            sign(&keys, validator_index, leaf_index, signing_root)
         };
 
         let client = Client::new();
@@ -370,19 +373,11 @@ fn signed_messages_are_published() -> Result<()> {
         post(path, json, serde_json::to_vec(&bid)?, false).await?;
         post(path, ssz, bid.to_ssz()?, false).await?;
 
-        let messages = client
-            .post(format!("http://{address}/test/take_messages"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
-
         let block_message = json!({ "PublishBeaconBlock": block });
         let envelope_message = json!({ "PublishExecutionPayloadEnvelope": envelope });
 
         assert_eq!(
-            messages["api_to_p2p"],
+            take_api_messages(&client, address).await?,
             json!([
                 block_message,
                 block_message,
@@ -398,6 +393,187 @@ fn signed_messages_are_published() -> Result<()> {
                 { "PublishProposerPreferences": second_preferences },
             ]),
         );
+
+        Ok(())
+    });
+
+    Ok(())
+}
+
+#[expect(clippy::too_many_lines)]
+#[test]
+fn slashings_are_pooled_published_and_proposed() -> Result<()> {
+    let vrf_key = vrf_key()?;
+    let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
+    let keys = secret_keys()?;
+
+    let context = Context::minimal_pq(
+        keys.iter().map(XmssSecretKey::public_key),
+        vrf_key.vrf_root(),
+    );
+
+    let config = Context::minimal_pq_config();
+    let state = context.anchor_state();
+
+    let indexed_attestation = |validator_index, leaf_index, root| -> Result<_> {
+        let data = AttestationData {
+            beacon_block_root: root,
+            ..AttestationData::default()
+        };
+
+        let signing_root = data.signing_root(&config, &state);
+
+        Ok(IndexedAttestation::<Minimal> {
+            attesting_indices: ProgressiveList::try_from_iter([validator_index])?,
+            data,
+            signature: ProgressiveList::try_from_iter([sign(
+                &keys,
+                validator_index,
+                leaf_index,
+                signing_root,
+            )?])?,
+        })
+    };
+
+    let attester_slashing = AttesterSlashing {
+        attestation_1: indexed_attestation(10, 1, H256::repeat_byte(1))?,
+        attestation_2: indexed_attestation(10, 2, H256::repeat_byte(2))?,
+    };
+
+    // The signatures do not match the messages.
+    let mut invalid_attester_slashing = AttesterSlashing {
+        attestation_1: indexed_attestation(11, 1, H256::repeat_byte(1))?,
+        attestation_2: indexed_attestation(11, 2, H256::repeat_byte(2))?,
+    };
+
+    invalid_attester_slashing
+        .attestation_2
+        .data
+        .beacon_block_root = H256::repeat_byte(3);
+
+    let gloas_attester_slashing = {
+        let AttesterSlashing {
+            attestation_1,
+            attestation_2,
+        } = attester_slashing.clone();
+
+        let [attestation_1, attestation_2] = [attestation_1, attestation_2].map(|attestation| {
+            gloas::containers::IndexedAttestation {
+                attesting_indices: ProgressiveList::try_from_iter([13])
+                    .expect("one index should fit in the list"),
+                data: attestation.data,
+                signature: SignatureBytes::empty(),
+            }
+        });
+
+        gloas::containers::AttesterSlashing::<Minimal> {
+            attestation_1,
+            attestation_2,
+        }
+    };
+
+    let signed_header = |leaf_index, body_root| -> Result<_> {
+        let message = BeaconBlockHeader {
+            proposer_index: 12,
+            body_root,
+            ..BeaconBlockHeader::default()
+        };
+
+        Ok(SignedBeaconBlockHeader {
+            message,
+            signature: sign(&keys, 12, leaf_index, message.signing_root(&config, &state))?,
+        })
+    };
+
+    let proposer_slashing = ProposerSlashing {
+        signed_header_1: signed_header(1, H256::repeat_byte(1))?,
+        signed_header_2: signed_header(2, H256::repeat_byte(2))?,
+    };
+
+    context.run_requests(|address| async move {
+        let client = Client::new();
+
+        let post = async |path, phase: Phase, slashing: Value| {
+            client
+                .post(format!("http://{address}/eth/{path}"))
+                .header(ETH_CONSENSUS_VERSION, phase.as_ref())
+                .json(&slashing)
+                .send()
+                .await
+                .map(|response| response.status())
+        };
+
+        let get = async |path| -> Result<Value> {
+            client
+                .get(format!("http://{address}/eth/{path}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+                .map_err(Into::into)
+        };
+
+        start_slot(&client, address, 1).await?;
+
+        let attester_path = "v2/beacon/pool/attester_slashings";
+        let proposer_path = "v1/beacon/pool/proposer_slashings";
+
+        // Slashings that are already in the pool are not published again.
+        for _ in 0..2 {
+            assert_eq!(
+                post(attester_path, Phase::Pq, json!(attester_slashing)).await?,
+                StatusCode::OK,
+            );
+
+            assert_eq!(
+                post(proposer_path, Phase::Pq, json!(proposer_slashing)).await?,
+                StatusCode::OK,
+            );
+        }
+
+        assert_eq!(
+            post(attester_path, Phase::Pq, json!(invalid_attester_slashing)).await?,
+            StatusCode::BAD_REQUEST,
+        );
+
+        assert_eq!(
+            post(attester_path, Phase::Gloas, json!(gloas_attester_slashing)).await?,
+            StatusCode::BAD_REQUEST,
+        );
+
+        let response = get(attester_path).await?;
+
+        assert_eq!(response["version"], "pq");
+        assert_eq!(response["data"], json!([attester_slashing]));
+        assert_eq!(
+            get(proposer_path).await?["data"],
+            json!([proposer_slashing])
+        );
+
+        assert_eq!(
+            take_api_messages(&client, address).await?,
+            json!([
+                { "PublishAttesterSlashing": attester_slashing },
+                { "PublishProposerSlashing": proposer_slashing },
+            ]),
+        );
+
+        let block = produce_block(
+            &client,
+            address,
+            &randao_reveal,
+            false,
+            APPLICATION_JSON.as_ref(),
+        )
+        .await?
+        .json::<Value>()
+        .await?;
+
+        let body = &block["data"]["body"];
+
+        assert_eq!(body["attester_slashings"], json!([attester_slashing]));
+        assert_eq!(body["proposer_slashings"], json!([proposer_slashing]));
 
         Ok(())
     });
@@ -553,6 +729,23 @@ fn committees(state: &BeaconState<Minimal>, epoch: Epoch) -> Result<Value> {
     Ok(Value::Array(committees.concat()))
 }
 
+fn secret_keys() -> Result<Vec<XmssSecretKey>> {
+    (0..VALIDATOR_COUNT)
+        .map(|index| XmssSecretKey::pruned(&[index; xmss::SEED_SIZE], 0..=7).map_err(Into::into))
+        .collect()
+}
+
+fn sign(
+    keys: &[XmssSecretKey],
+    validator_index: ValidatorIndex,
+    leaf_index: LeafIndex,
+    signing_root: H256,
+) -> Result<XmssSignature> {
+    keys[usize::try_from(validator_index)?]
+        .sign(&pq::signing_root_message(signing_root), leaf_index)
+        .map_err(Into::into)
+}
+
 fn fake_public_keys() -> impl Iterator<Item = XmssPublicKey> {
     (0..VALIDATOR_COUNT).map(|index| XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]))
 }
@@ -580,6 +773,19 @@ fn vrf_key() -> Result<PqKey> {
         },
         None,
     )
+}
+
+/// The messages that the API has published since the last call.
+async fn take_api_messages(client: &Client, address: SocketAddr) -> Result<Value> {
+    let messages = client
+        .post(format!("http://{address}/test/take_messages"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+
+    Ok(messages["api_to_p2p"].clone())
 }
 
 async fn produce_block(
