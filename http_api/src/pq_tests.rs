@@ -154,7 +154,6 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
 #[test]
 fn signed_messages_are_published() -> Result<()> {
     let vrf_key = vrf_key()?;
-    let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
 
     let keys = secret_keys()?;
 
@@ -196,32 +195,13 @@ fn signed_messages_are_published() -> Result<()> {
         let json = APPLICATION_JSON;
         let ssz = APPLICATION_OCTET_STREAM;
 
-        start_slot(&client, address, 1).await?;
-
-        let response = produce_block(&client, address, 1, &randao_reveal, false, json.as_ref())
-            .await?
-            .json::<Value>()
-            .await?;
-
-        let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
-        let block_root = block.hash_tree_root();
-        let proposer_index = block.proposer_index;
+        let block = publish_block(&client, address, &keys, &vrf_key, &state, 1, 1).await?;
+        let block_root = block.message.hash_tree_root();
+        let proposer_index = block.message.proposer_index;
         let envelope = execution_payload_envelope(&client, address, block_root).await?;
 
-        let block = Hc::from(block);
-        let message: &dyn traits::BeaconBlock<Minimal> = &block;
-
-        let block = SignedBeaconBlock {
-            signature: sign(proposer_index, 1, message.signing_root(&config, &state))?,
-            message: block,
-        };
-
-        // Fully validating the block before publishing it makes its failure an error.
-        let path = "/eth/v2/beacon/blocks?broadcast_validation=consensus";
-        let status = post(path, json.clone(), serde_json::to_vec(&block)?, false).await?;
-        assert_eq!(status, StatusCode::OK);
-
         // The block is known by now.
+        let path = "/eth/v2/beacon/blocks";
         let status = post(path, ssz.clone(), block.to_ssz()?, false).await?;
         assert_eq!(status, StatusCode::ACCEPTED);
 
@@ -251,33 +231,9 @@ fn signed_messages_are_published() -> Result<()> {
         let status = post(path, ssz.clone(), contents.to_ssz()?, true).await?;
         assert_eq!(status, StatusCode::ACCEPTED);
 
-        let genesis_root = block.message.parent_root;
+        let attestations = slot_1_attestations(&keys, &state, block_root, 3)?;
 
-        let data = AttestationData {
-            slot: 1,
-            index: 0,
-            beacon_block_root: block_root,
-            source: state.current_justified_checkpoint(),
-            target: Checkpoint {
-                epoch: GENESIS_EPOCH,
-                root: genesis_root,
-            },
-        };
-
-        let attestations = accessors::beacon_committee(&state, 1, 0)?
-            .into_iter()
-            .take(2)
-            .map(|attester_index| {
-                Ok(SingleAttestation {
-                    committee_index: 0,
-                    attester_index,
-                    data,
-                    signature: sign(attester_index, 3, data.signing_root(&config, &state))?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let [first, second] = attestations.as_slice() else {
+        let [first, second, ..] = attestations.as_slice() else {
             bail!("the committee should have at least 2 members");
         };
 
@@ -327,7 +283,7 @@ fn signed_messages_are_published() -> Result<()> {
                     accessors::get_beacon_proposer_index_at_slot(&config, &state, proposal_slot)?;
 
                 let message = ProposerPreferences {
-                    dependent_root: genesis_root,
+                    dependent_root: block.message.parent_root,
                     proposal_slot,
                     validator_index,
                     fee_recipient: ExecutionAddress::repeat_byte(1),
@@ -415,36 +371,10 @@ fn slashings_are_pooled_published_and_proposed() -> Result<()> {
     let config = Context::minimal_pq_config();
     let state = context.anchor_state();
 
-    let indexed_attestation = |validator_index, leaf_index, root| -> Result<_> {
-        let data = AttestationData {
-            beacon_block_root: root,
-            ..AttestationData::default()
-        };
-
-        let signing_root = data.signing_root(&config, &state);
-
-        Ok(IndexedAttestation::<Minimal> {
-            attesting_indices: ProgressiveList::try_from_iter([validator_index])?,
-            data,
-            signature: ProgressiveList::try_from_iter([sign(
-                &keys,
-                validator_index,
-                leaf_index,
-                signing_root,
-            )?])?,
-        })
-    };
-
-    let attester_slashing = AttesterSlashing {
-        attestation_1: indexed_attestation(10, 1, H256::repeat_byte(1))?,
-        attestation_2: indexed_attestation(10, 2, H256::repeat_byte(2))?,
-    };
+    let attester_slashing = double_vote(&keys, &state, 10)?;
 
     // The signatures do not match the messages.
-    let mut invalid_attester_slashing = AttesterSlashing {
-        attestation_1: indexed_attestation(11, 1, H256::repeat_byte(1))?,
-        attestation_2: indexed_attestation(11, 2, H256::repeat_byte(2))?,
-    };
+    let mut invalid_attester_slashing = double_vote(&keys, &state, 11)?;
 
     invalid_attester_slashing
         .attestation_2
@@ -717,57 +647,10 @@ fn attestation_rewards_match_balance_changes() -> Result<()> {
         vrf_key.vrf_root(),
     );
 
-    let config = Context::minimal_pq_config();
     let state = context.anchor_state();
 
     context.run_requests(|address| async move {
         let client = Client::new();
-
-        let propose = async |slot, leaf_index| -> Result<(H256, usize)> {
-            start_slot(&client, address, slot).await?;
-
-            let randao_reveal = vrf_key
-                .vrf_proof(slot)
-                .expect("the VRF key covers the slot");
-
-            let response = produce_block(
-                &client,
-                address,
-                slot,
-                &randao_reveal,
-                false,
-                APPLICATION_JSON.as_ref(),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-
-            let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
-            let block = Hc::from(block);
-            let message: &dyn traits::BeaconBlock<Minimal> = &block;
-            let signing_root = message.signing_root(&config, &state);
-            let attestation_count = block.body.attestations.len_usize();
-            let block_root = block.hash_tree_root();
-
-            let block = SignedBeaconBlock {
-                signature: sign(&keys, block.proposer_index, leaf_index, signing_root)?,
-                message: block,
-            };
-
-            let status = client
-                .post(format!(
-                    "http://{address}/eth/v2/beacon/blocks?broadcast_validation=consensus",
-                ))
-                .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
-                .json(&block)
-                .send()
-                .await?
-                .status();
-
-            assert_eq!(status, StatusCode::OK);
-
-            Ok((block_root, attestation_count))
-        };
 
         let balances = async |slot: Slot| -> Result<Vec<i64>> {
             let response = client
@@ -788,36 +671,18 @@ fn attestation_rewards_match_balance_changes() -> Result<()> {
                 .collect()
         };
 
-        let (block_root, _) = propose(1, 2).await?;
-
-        let data = AttestationData {
-            slot: 1,
-            index: 0,
-            beacon_block_root: block_root,
-            source: state.current_justified_checkpoint(),
-            target: Checkpoint {
-                epoch: GENESIS_EPOCH,
-                root: accessors::latest_block_root(&*state),
-            },
+        let propose = async |slot, leaf_index| {
+            publish_block(&client, address, &keys, &vrf_key, &state, slot, leaf_index).await
         };
 
-        let attesters = accessors::beacon_committee(&state, 1, 0)?
-            .into_iter()
-            .collect_vec();
+        let block_root = propose(1, 2).await?.message.hash_tree_root();
 
-        let attestations = attesters
+        let attestations = slot_1_attestations(&keys, &state, block_root, 1)?;
+
+        let attesters = attestations
             .iter()
-            .map(|attester_index| {
-                let signing_root = data.signing_root(&config, &state);
-
-                Ok(SingleAttestation {
-                    committee_index: 0,
-                    attester_index: *attester_index,
-                    data,
-                    signature: sign(&keys, *attester_index, 1, signing_root)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|attestation| attestation.attester_index)
+            .collect_vec();
 
         client
             .post(format!("http://{address}/eth/v2/beacon/pool/attestations"))
@@ -827,9 +692,9 @@ fn attestation_rewards_match_balance_changes() -> Result<()> {
             .await?
             .error_for_status()?;
 
-        let (_, attestation_count) = propose(2, 3).await?;
+        let block = propose(2, 3).await?;
 
-        assert_eq!(attestation_count, 1);
+        assert_eq!(block.message.body.attestations.len_usize(), 1);
 
         // Rewards for epoch 0 are applied at the end of epoch 1.
         propose(16, 4).await?;
@@ -924,6 +789,78 @@ fn attestation_rewards_match_balance_changes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn statistics_include_proposals_of_validators_slashed_later() -> Result<()> {
+    let vrf_key = vrf_key()?;
+    let keys = secret_keys()?;
+
+    let context = Context::minimal_pq(
+        keys.iter().map(XmssSecretKey::public_key),
+        vrf_key.vrf_root(),
+    );
+
+    let state = context.anchor_state();
+
+    context.run_requests(|address| async move {
+        let client = Client::new();
+
+        let propose = async |slot, leaf_index| {
+            publish_block(&client, address, &keys, &vrf_key, &state, slot, leaf_index).await
+        };
+
+        let block = propose(1, 3).await?;
+        let proposer_index = block.message.proposer_index;
+        let pubkey = accessors::public_key(&*state, proposer_index)?;
+
+        client
+            .post(format!(
+                "http://{address}/eth/v2/beacon/pool/attester_slashings",
+            ))
+            .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+            .json(&double_vote(&keys, &state, proposer_index)?)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let block_with_slashing = propose(2, 4).await?;
+
+        assert_eq!(
+            block_with_slashing
+                .message
+                .body
+                .attester_slashings
+                .len_usize(),
+            1,
+        );
+
+        // Slashed validators cannot propose, but the proposers of epoch 0 were drawn before that.
+        propose(16, 5).await?;
+
+        let statistics = client
+            .get(format!(
+                "http://{address}/validator/statistics?start=1&end=1&pubkeys[]={pubkey:?}",
+            ))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+
+        let report = &statistics["validator_reports"][format!("{pubkey:?}")]["epoch_reports"]["1"]
+            ["PostAltair"];
+
+        assert_eq!(report["summary"]["slashed"], true);
+        assert_eq!(
+            report["previous_epoch_proposals"],
+            json!({ "1": block.message.hash_tree_root() }),
+        );
+
+        Ok(())
+    });
+
+    Ok(())
+}
+
 fn parse_i64(value: &Value) -> Result<i64> {
     value
         .as_str()
@@ -954,6 +891,67 @@ fn committees(state: &BeaconState<Minimal>, epoch: Epoch) -> Result<Value> {
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Value::Array(committees.concat()))
+}
+
+/// Attestations to `beacon_block_root` by the only committee of slot 1.
+fn slot_1_attestations(
+    keys: &[XmssSecretKey],
+    state: &BeaconState<Minimal>,
+    beacon_block_root: H256,
+    leaf_index: LeafIndex,
+) -> Result<Vec<SingleAttestation>> {
+    let data = AttestationData {
+        slot: 1,
+        index: 0,
+        beacon_block_root,
+        source: state.current_justified_checkpoint(),
+        target: Checkpoint {
+            epoch: GENESIS_EPOCH,
+            root: accessors::latest_block_root(state),
+        },
+    };
+
+    let signing_root = data.signing_root(&Context::minimal_pq_config(), state);
+
+    accessors::beacon_committee(state, 1, 0)?
+        .into_iter()
+        .map(|attester_index| {
+            Ok(SingleAttestation {
+                committee_index: 0,
+                attester_index,
+                data,
+                signature: sign(keys, attester_index, leaf_index, signing_root)?,
+            })
+        })
+        .collect()
+}
+
+/// Votes for different blocks in slot 0, signed at leaves 1 and 2.
+fn double_vote(
+    keys: &[XmssSecretKey],
+    state: &BeaconState<Minimal>,
+    validator_index: ValidatorIndex,
+) -> Result<AttesterSlashing<Minimal>> {
+    let indexed_attestation = |leaf_index, beacon_block_root| -> Result<_> {
+        let data = AttestationData {
+            beacon_block_root,
+            ..AttestationData::default()
+        };
+
+        let signing_root = data.signing_root(&Context::minimal_pq_config(), state);
+        let signature = sign(keys, validator_index, leaf_index, signing_root)?;
+
+        Ok(IndexedAttestation {
+            attesting_indices: ProgressiveList::try_from_iter([validator_index])?,
+            data,
+            signature: ProgressiveList::try_from_iter([signature])?,
+        })
+    };
+
+    Ok(AttesterSlashing {
+        attestation_1: indexed_attestation(1, H256::repeat_byte(1))?,
+        attestation_2: indexed_attestation(2, H256::repeat_byte(2))?,
+    })
 }
 
 fn secret_keys() -> Result<Vec<XmssSecretKey>> {
@@ -1050,6 +1048,59 @@ async fn produce_block(
     );
 
     Ok(response)
+}
+
+/// Produces a block in `slot`, signs it and publishes it.
+async fn publish_block(
+    client: &Client,
+    address: SocketAddr,
+    keys: &[XmssSecretKey],
+    vrf_key: &PqKey,
+    state: &BeaconState<Minimal>,
+    slot: Slot,
+    leaf_index: LeafIndex,
+) -> Result<SignedBeaconBlock<Minimal>> {
+    start_slot(client, address, slot).await?;
+
+    let randao_reveal = vrf_key
+        .vrf_proof(slot)
+        .expect("the VRF key covers the slot");
+
+    let response = produce_block(
+        client,
+        address,
+        slot,
+        &randao_reveal,
+        false,
+        APPLICATION_JSON.as_ref(),
+    )
+    .await?
+    .json::<Value>()
+    .await?;
+
+    let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
+    let block = Hc::from(block);
+    let message: &dyn traits::BeaconBlock<Minimal> = &block;
+    let signing_root = message.signing_root(&Context::minimal_pq_config(), state);
+
+    let block = SignedBeaconBlock {
+        signature: sign(keys, block.proposer_index, leaf_index, signing_root)?,
+        message: block,
+    };
+
+    let status = client
+        .post(format!(
+            "http://{address}/eth/v2/beacon/blocks?broadcast_validation=consensus",
+        ))
+        .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+        .json(&block)
+        .send()
+        .await?
+        .status();
+
+    assert_eq!(status, StatusCode::OK);
+
+    Ok(block)
 }
 
 async fn execution_payload_envelope(

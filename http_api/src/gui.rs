@@ -380,6 +380,7 @@ pub async fn get_validator_statistics<P: Preset, W: Wait>(
     let snapshot = controller.snapshot();
 
     let mut state;
+    let mut previous_epoch_proposal_assignments;
     let mut previous_epoch_sync_committee_assignments;
     let mut previous_epoch_sync_aggregates_with_roots;
     let mut previous_epoch_slot_reports;
@@ -391,6 +392,7 @@ pub async fn get_validator_statistics<P: Preset, W: Wait>(
             .map(|checkpoint| checkpoint.state)
             .ok_or(Error::GenesisNotAvailable)?;
 
+        previous_epoch_proposal_assignments = HashMap::new();
         previous_epoch_sync_committee_assignments = HashMap::new();
         previous_epoch_sync_aggregates_with_roots = HashMap::new();
         previous_epoch_slot_reports = SlotReports::new();
@@ -414,6 +416,7 @@ pub async fn get_validator_statistics<P: Preset, W: Wait>(
             combined::process_slots(config, pubkey_cache, state.make_mut(), start_slot)?;
         }
 
+        previous_epoch_proposal_assignments = current_epoch_proposal_assignments(config, &state)?;
         previous_epoch_sync_committee_assignments =
             validator_statistics::current_epoch_sync_committee_assignments(&state);
         previous_epoch_sync_aggregates_with_roots = HashMap::with_capacity(P::SlotsPerEpoch::USIZE);
@@ -459,8 +462,8 @@ pub async fn get_validator_statistics<P: Preset, W: Wait>(
         assert!(misc::is_epoch_start::<P>(state.slot()));
 
         // These must be computed before calling `combined::epoch_report`.
-        let previous_epoch_proposal_assignments =
-            previous_epoch_proposal_assignments(controller.chain_config(), &state)?;
+        let current_epoch_proposal_assignments =
+            current_epoch_proposal_assignments(config, &state)?;
         let previous_epoch_block_roots = previous_epoch_block_roots(&state)?;
         let previous_epoch_attestation_assignments =
             previous_epoch_attestation_assignments(&state)?;
@@ -679,6 +682,7 @@ pub async fn get_validator_statistics<P: Preset, W: Wait>(
             }
         }
 
+        previous_epoch_proposal_assignments = current_epoch_proposal_assignments;
         previous_epoch_sync_committee_assignments = current_epoch_sync_committee_assignments;
         previous_epoch_sync_aggregates_with_roots = current_epoch_sync_aggregates_with_roots;
         previous_epoch_slot_reports = current_epoch_slot_reports;
@@ -690,9 +694,6 @@ pub async fn get_validator_statistics<P: Preset, W: Wait>(
         let current_epoch = query.end;
 
         // These must be computed before calling `combined::epoch_report`.
-        let previous_epoch_proposal_assignments =
-            previous_epoch_proposal_assignments(controller.chain_config(), &state)?;
-
         let previous_epoch_block_roots = previous_epoch_block_roots(&state)?;
         let previous_epoch_attestation_assignments =
             previous_epoch_attestation_assignments(&state)?;
@@ -947,25 +948,14 @@ pub async fn get_validator_registered<P: Preset, W: Wait>(
     Ok(validator_indices)
 }
 
-fn previous_epoch_proposal_assignments(
-    config: &Config,
-    state: &BeaconState<impl Preset>,
-) -> Result<HashMap<ValidatorIndex, SlotVec>> {
-    if accessors::get_current_epoch(state) == GENESIS_EPOCH {
-        return Ok(HashMap::new());
-    }
-
-    proposal_assignments(config, state, accessors::get_previous_epoch(state))
-}
-
-fn proposal_assignments<P: Preset>(
+// Later states cannot be used, as slashings and balance changes alter the proposers they draw.
+fn current_epoch_proposal_assignments<P: Preset>(
     config: &Config,
     state: &BeaconState<P>,
-    epoch: Epoch,
 ) -> Result<HashMap<ValidatorIndex, SlotVec>> {
     let mut proposal_assignments = HashMap::<_, SlotVec>::with_capacity(P::SlotsPerEpoch::USIZE);
 
-    for slot in misc::slots_in_epoch::<P>(epoch)? {
+    for slot in misc::slots_in_epoch::<P>(accessors::get_current_epoch(state))? {
         let proposer_index = accessors::get_beacon_proposer_index_at_slot(config, state, slot)?;
 
         proposal_assignments
@@ -1113,56 +1103,4 @@ fn slot_deltas(
     }
 
     slot_deltas
-}
-
-#[cfg(test)]
-mod tests {
-    use helper_functions::mutators;
-    use pubkey_cache::PubkeyCache;
-    use types::{config::Config, preset::Minimal};
-
-    use super::*;
-
-    #[test]
-    fn previous_epoch_proposal_assignments_works_when_active_validators_change() -> Result<()> {
-        let config = Config::minimal();
-        let pubkey_cache = PubkeyCache::default();
-
-        let (mut state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)?;
-
-        // Change the set of active validators to trigger a bug that was present in
-        // `get_beacon_proposer_index_at_slot`. Building blocks for testing is tedious,
-        // so we hack around it by calling `initiate_validator_exit` directly.
-        let exiting_validator_index = 0;
-
-        mutators::initiate_validator_exit(&config, &mut state, exiting_validator_index)?;
-
-        let exit_epoch = state
-            .validators()
-            .partial_validator(exiting_validator_index)?
-            .exit_epoch;
-        let start_slot = misc::compute_start_slot_at_epoch::<Minimal>(exit_epoch);
-
-        combined::process_slots(&config, &pubkey_cache, state.make_mut(), start_slot - 1)?;
-
-        let proposal_assignments_before_exit = current_epoch_proposal_assignments(&config, &state)?;
-
-        combined::process_slots(&config, &pubkey_cache, state.make_mut(), start_slot)?;
-
-        let proposal_assignments_after_exit = previous_epoch_proposal_assignments(&config, &state)?;
-
-        assert_eq!(
-            proposal_assignments_before_exit,
-            proposal_assignments_after_exit,
-        );
-
-        Ok(())
-    }
-
-    fn current_epoch_proposal_assignments(
-        config: &Config,
-        state: &BeaconState<impl Preset>,
-    ) -> Result<HashMap<ValidatorIndex, SlotVec>> {
-        proposal_assignments(config, state, accessors::get_current_epoch(state))
-    }
 }

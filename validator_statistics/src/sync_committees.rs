@@ -30,7 +30,8 @@ pub struct SyncCommitteePerformance {
 pub fn current_epoch_sync_committee_assignments<P: Preset>(
     state: &BeaconState<P>,
 ) -> HashMap<ValidatorIndex, SyncCommitteeAssignment> {
-    let Some(state) = state.post_altair() else {
+    // PQ states keep the sync committee fields, but no longer fill them.
+    let Some(state) = state.post_altair().filter(|state| !state.is_post_pq()) else {
         return HashMap::new();
     };
 
