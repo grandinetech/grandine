@@ -9,7 +9,6 @@ use typenum::Log2;
 use crate::{
     altair::containers::{SyncAggregate, SyncCommittee},
     bellatrix::primitives::Gas,
-    deneb::primitives::{Blob, KzgProof},
     fulu::primitives::ColumnIndex,
     gloas::consts::{
         CurrentSyncCommitteeGindexGloas, ExecutionBlockHashGindexGloas, FinalizedRootGindexGloas,
@@ -433,14 +432,6 @@ pub struct SignedExecutionPayloadEnvelope<P: Preset> {
 pub struct SignedBlindedExecutionPayloadEnvelope<P: Preset> {
     pub message: BlindedExecutionPayloadEnvelope<P>,
     pub signature: SignatureBytes,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]
-#[serde(bound = "", deny_unknown_fields)]
-pub struct SignedExecutionPayloadEnvelopeContents<P: Preset> {
-    pub signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<P>,
-    pub kzg_proofs: ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
-    pub blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]

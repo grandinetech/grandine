@@ -3024,6 +3024,16 @@ impl<P: Preset> SszSize for SignedExecutionPayloadBid<P> {
     ]);
 }
 
+impl<P: Preset> SszRead<Phase> for SignedExecutionPayloadBid<P> {
+    fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
+        if *phase < Phase::Pq {
+            SszReadDefault::from_ssz_default(bytes).map(Self::Gloas)
+        } else {
+            SszReadDefault::from_ssz_default(bytes).map(Self::Pq)
+        }
+    }
+}
+
 impl<P: Preset> SszWrite for SignedExecutionPayloadBid<P> {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
         match self {

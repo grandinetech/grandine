@@ -20,7 +20,7 @@ use dedicated_executor::{DedicatedExecutor, Job};
 use eth1_api::{ApiController, ClientVersions, Eth1ExecutionEngine, WithClientVersions};
 use execution_engine::{
     ExecutionEngine as _, PayloadAttributes, PayloadAttributesV1, PayloadAttributesV2,
-    PayloadAttributesV3, PayloadAttributesV4, PayloadId,
+    PayloadAttributesV3, PayloadAttributesV4, PayloadId, compute_block_hash,
 };
 use features::Feature;
 use fork_choice_control::{Snapshot, Wait};
@@ -3371,7 +3371,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
         let slot = state.slot();
 
-        let payload = ExecutionPayload::Gloas(GloasExecutionPayload {
+        let mut payload = GloasExecutionPayload {
             parent_hash: self.gloas_payload_parent_hash(state),
             prev_randao: accessors::get_randao_mix(state, accessors::get_current_epoch(state)),
             timestamp: misc::compute_timestamp_at_slot(
@@ -3379,11 +3379,19 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 state,
                 slot,
             )?,
-            block_hash: ExecutionBlockHash::from_low_u64_be(slot),
             slot_number: slot,
             ..GloasExecutionPayload::default()
-        });
+        };
 
+        // Envelopes are refused if the block hash does not match the payload.
+        // Empty requests do not affect it, so their phase does not matter.
+        payload.block_hash = compute_block_hash(
+            &payload,
+            self.head_block_root,
+            EnvelopeExecutionRequests::Gloas(&GloasExecutionRequests::default()),
+        )?;
+
+        let payload = ExecutionPayload::Gloas(payload);
         let payload_root = payload.hash_tree_root();
         let mut response = WithBlobsAndMev::with_default(payload);
 

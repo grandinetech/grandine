@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use bls::PublicKeyBytes;
 use serde::{Deserialize, Serialize};
-use ssz::{BitVector, ByteVector, ContiguousList, Hc, Ssz};
+use ssz::{BitVector, ByteVector, Hc, Ssz};
 use typenum::U80;
 use xmss::{Bytes40, XmssPublicKey, XmssSignature};
 
 use crate::{
-    deneb::primitives::{Blob, KzgProof},
     gloas::{
         containers::{
             ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadHeader, PayloadAttestationData,
@@ -223,14 +222,6 @@ pub struct SignedExecutionPayloadEnvelope<P: Preset> {
 pub struct SignedBlindedExecutionPayloadEnvelope<P: Preset> {
     pub message: BlindedExecutionPayloadEnvelope<P>,
     pub signature: XmssSignature,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]
-#[serde(bound = "", deny_unknown_fields)]
-pub struct SignedExecutionPayloadEnvelopeContents<P: Preset> {
-    pub signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<P>,
-    pub kzg_proofs: ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
-    pub blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]

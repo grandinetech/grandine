@@ -1,21 +1,50 @@
-use anyhow::{Result, bail};
+use core::net::SocketAddr;
+
+use anyhow::{Error as AnyhowError, Result, bail};
+use helper_functions::{accessors, pq, signing::SignForSingleFork as _};
 use hex_literal::hex;
-use http_api_utils::{ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED};
-use mime::{APPLICATION_JSON, APPLICATION_OCTET_STREAM};
-use reqwest::{Client, Response, header::ACCEPT};
+use http_api_utils::{
+    ETH_BLOB_DATA_INCLUDED, ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED,
+};
+use itertools::Itertools as _;
+use mime::{APPLICATION_JSON, APPLICATION_OCTET_STREAM, Mime};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{ACCEPT, CONTENT_TYPE},
+};
+use serde::Serialize;
 use serde_json::{Value, json};
 use signer::{PqKey, PqKeyRanges};
-use ssz::{ContiguousList, Ssz, SszHash as _, SszReadDefault as _, SszWrite as _};
+use ssz::{ContiguousList, H256, Hc, Ssz, SszHash as _, SszReadDefault as _, SszWrite as _};
 use types::{
+    config::Config,
     deneb::primitives::{Blob, KzgProof},
-    gloas::consts::BUILDER_INDEX_SELF_BUILD,
+    gloas::{
+        consts::BUILDER_INDEX_SELF_BUILD,
+        containers::{ExecutionPayloadBid, PayloadAttestationData, ProposerPreferences},
+    },
     nonstandard::Phase,
-    pq::containers::{BeaconBlock, ExecutionPayloadEnvelope},
+    phase0::{
+        consts::GENESIS_EPOCH,
+        containers::{AttestationData, Checkpoint},
+        primitives::{ExecutionAddress, ExecutionBlockHash},
+    },
+    pq::{
+        containers::{
+            BeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationMessage, SignedBeaconBlock,
+            SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+            SingleAttestation,
+        },
+        primitives::VrfProof,
+    },
     preset::{Minimal, Preset},
+    traits::{self, BeaconState as _},
 };
-use xmss::{XmssPublicKey, XmssSignature};
+use xmss::{XmssPublicKey, XmssSecretKey, XmssSignature};
 
 use crate::context::Context;
+
+const VALIDATOR_COUNT: u8 = 64;
 
 #[derive(Ssz)]
 #[ssz(derive_hash = false, derive_write = false)]
@@ -26,44 +55,28 @@ struct BlockContents<P: Preset> {
     blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
 }
 
+#[derive(Serialize, Ssz)]
+#[serde(bound = "")]
+#[ssz(derive_hash = false, derive_read = false)]
+struct SignedExecutionPayloadEnvelopeContents<P: Preset> {
+    signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<P>,
+    kzg_proofs: ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
+    blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
+}
+
 #[test]
 fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
-    let key = PqKey::load(
-        &hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"),
-        XmssPublicKey::from_array(hex!(
-            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
-        )),
-        &PqKeyRanges {
-            xmss_leaves: 0..=15,
-            vrf_slots: 0..=255,
-        },
-        None,
-    )?;
+    let vrf_key = vrf_key()?;
+    let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
 
-    let randao_reveal = key.vrf_proof(1).expect("the VRF key covers slot 1");
-    let randao_reveal_bytes = randao_reveal.to_ssz()?;
+    let public_keys =
+        (0..VALIDATOR_COUNT).map(|index| XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]));
 
-    Context::minimal_pq(key.vrf_root()).run_requests(|address| async move {
+    Context::minimal_pq(public_keys, vrf_key.vrf_root()).run_requests(|address| async move {
         let client = Client::new();
-        let randao_reveal_hex = hex::encode(&randao_reveal_bytes);
 
-        let produce = async |include_payload, accept| -> Result<Response> {
-            let response = client
-                .post(format!(
-                    "http://{address}/eth/v4/validator/blocks/1\
-                     ?randao_reveal=0x{randao_reveal_hex}&include_payload={include_payload}",
-                ))
-                .header(ACCEPT, accept)
-                .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
-                .json(&json!({
-                    "min_bid": "0",
-                    "builder_boost_factor": "100",
-                    "builders": [],
-                }))
-                .send()
-                .await?;
-
-            check(response, include_payload).await
+        let produce = async |include_payload, accept| {
+            produce_block(&client, address, &randao_reveal, include_payload, accept).await
         };
 
         let json = APPLICATION_JSON.as_ref();
@@ -88,20 +101,7 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
         assert_eq!(BeaconBlock::from_ssz_default(bytes)?, block);
 
         // The payload of a block returned without it is served separately.
-        let response = client
-            .get(format!(
-                "http://{address}/eth/v1/validator/execution_payload_envelopes/1/{block_root:?}",
-            ))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
-
-        assert_eq!(response["version"], "pq");
-
-        let envelope =
-            serde_json::from_value::<ExecutionPayloadEnvelope<Minimal>>(response["data"].clone())?;
+        let envelope = execution_payload_envelope(&client, address, block_root).await?;
 
         assert_eq!(envelope.beacon_block_root, block_root);
         assert_eq!(envelope.parent_beacon_block_root, block.parent_root);
@@ -139,15 +139,339 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
     Ok(())
 }
 
-async fn check(response: Response, payload_included: bool) -> Result<Response> {
+#[expect(clippy::too_many_lines)]
+#[test]
+fn signed_messages_are_published() -> Result<()> {
+    let config = Config::minimal().start_and_stay_in(Phase::Pq);
+    let vrf_key = vrf_key()?;
+    let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
+
+    let keys = (0..VALIDATOR_COUNT)
+        .map(|index| XmssSecretKey::pruned(&[index; xmss::SEED_SIZE], 0..=7))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let context = Context::minimal_pq(
+        keys.iter().map(XmssSecretKey::public_key),
+        vrf_key.vrf_root(),
+    );
+
+    let state = context.anchor_state();
+
+    context.run_requests(|address| async move {
+        // Every message of a validator is signed at a leaf of its own.
+        let sign = |validator_index, leaf_index, signing_root| {
+            keys[usize::try_from(validator_index)?]
+                .sign(&pq::signing_root_message(signing_root), leaf_index)
+                .map_err(AnyhowError::new)
+        };
+
+        let client = Client::new();
+
+        let post = async |path, content_type: Mime, body: Vec<u8>, blob_data_included: bool| {
+            let response = client
+                .post(format!("http://{address}{path}"))
+                .header(CONTENT_TYPE, content_type.as_ref())
+                .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+                .header(ETH_BLOB_DATA_INCLUDED, blob_data_included.to_string())
+                .body(body)
+                .send()
+                .await?;
+
+            let status = response.status();
+
+            if !status.is_success() {
+                bail!("{path}: {status}: {}", response.text().await?);
+            }
+
+            Ok(status)
+        };
+
+        let json = APPLICATION_JSON;
+        let ssz = APPLICATION_OCTET_STREAM;
+
+        client
+            .post(format!("http://{address}/test/tick"))
+            .json(&json!({ "slot": "1", "kind": "Propose" }))
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let response = produce_block(&client, address, &randao_reveal, false, json.as_ref())
+            .await?
+            .json::<Value>()
+            .await?;
+
+        let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
+        let block_root = block.hash_tree_root();
+        let proposer_index = block.proposer_index;
+        let envelope = execution_payload_envelope(&client, address, block_root).await?;
+
+        let block = Hc::from(block);
+        let message: &dyn traits::BeaconBlock<Minimal> = &block;
+
+        let block = SignedBeaconBlock {
+            signature: sign(proposer_index, 1, message.signing_root(&config, &state))?,
+            message: block,
+        };
+
+        // Fully validating the block before publishing it makes its failure an error.
+        let path = "/eth/v2/beacon/blocks?broadcast_validation=consensus";
+        let status = post(path, json.clone(), serde_json::to_vec(&block)?, false).await?;
+        assert_eq!(status, StatusCode::OK);
+
+        // The block is known by now.
+        let status = post(path, ssz.clone(), block.to_ssz()?, false).await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let message: &dyn traits::ExecutionPayloadEnvelope<Minimal> = &envelope;
+
+        let envelope = SignedExecutionPayloadEnvelope {
+            signature: sign(proposer_index, 2, message.signing_root(&config, &state))?,
+            message: envelope,
+        };
+
+        let path = "/eth/v1/beacon/execution_payload_envelopes";
+        let status = post(path, json.clone(), serde_json::to_vec(&envelope)?, false).await?;
+        assert_eq!(status, StatusCode::OK);
+
+        let status = post(path, ssz.clone(), envelope.to_ssz()?, false).await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let contents = SignedExecutionPayloadEnvelopeContents {
+            signed_execution_payload_envelope: envelope.clone(),
+            kzg_proofs: ContiguousList::default(),
+            blobs: ContiguousList::default(),
+        };
+
+        let status = post(path, json.clone(), serde_json::to_vec(&contents)?, true).await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let status = post(path, ssz.clone(), contents.to_ssz()?, true).await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let genesis_root = block.message.parent_root;
+
+        let data = AttestationData {
+            slot: 1,
+            index: 0,
+            beacon_block_root: block_root,
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch: GENESIS_EPOCH,
+                root: genesis_root,
+            },
+        };
+
+        let attestations = accessors::beacon_committee(&state, 1, 0)?
+            .into_iter()
+            .take(2)
+            .map(|attester_index| {
+                Ok(SingleAttestation {
+                    committee_index: 0,
+                    attester_index,
+                    data,
+                    signature: sign(attester_index, 3, data.signing_root(&config, &state))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let [first, second] = attestations.as_slice() else {
+            bail!("the committee should have at least 2 members");
+        };
+
+        let path = "/eth/v2/beacon/pool/attestations";
+        post(path, json.clone(), serde_json::to_vec(&[first])?, false).await?;
+        post(path, ssz.clone(), second.to_ssz()?, false).await?;
+
+        let data = PayloadAttestationData {
+            beacon_block_root: block_root,
+            slot: 1,
+            payload_present: true,
+            blob_data_available: true,
+        };
+
+        let payload_attestations = accessors::get_ptc(&config, &state, 1)?
+            .iter()
+            .copied()
+            .unique()
+            .take(2)
+            .map(|validator_index| {
+                Ok(PayloadAttestationMessage {
+                    validator_index,
+                    data,
+                    signature: sign(validator_index, 4, data.signing_root(&config, &state))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let [first_vote, second_vote] = payload_attestations.as_slice() else {
+            bail!("the PTC should have at least 2 members");
+        };
+
+        let path = "/eth/v1/beacon/pool/payload_attestations";
+        post(
+            path,
+            json.clone(),
+            serde_json::to_vec(&[first_vote])?,
+            false,
+        )
+        .await?;
+        post(path, ssz.clone(), second_vote.to_ssz()?, false).await?;
+
+        let proposer_preferences = (2..4)
+            .zip(5..)
+            .map(|(proposal_slot, leaf_index)| {
+                let validator_index =
+                    accessors::get_beacon_proposer_index_at_slot(&config, &state, proposal_slot)?;
+
+                let message = ProposerPreferences {
+                    dependent_root: genesis_root,
+                    proposal_slot,
+                    validator_index,
+                    fee_recipient: ExecutionAddress::repeat_byte(1),
+                    target_gas_limit: 60_000_000,
+                };
+
+                Ok(SignedProposerPreferences {
+                    message,
+                    signature: sign(
+                        validator_index,
+                        leaf_index,
+                        message.signing_root(&config, &state),
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let [first_preferences, second_preferences] = proposer_preferences.as_slice() else {
+            bail!("there should be preferences for 2 slots");
+        };
+
+        let path = "/eth/v1/validator/proposer_preferences";
+        post(
+            path,
+            json.clone(),
+            serde_json::to_vec(&[first_preferences])?,
+            false,
+        )
+        .await?;
+        post(path, ssz.clone(), second_preferences.to_ssz()?, false).await?;
+
+        // No builder is active at genesis, so the most a bid can do is to be read and ignored.
+        let bid = SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid::<Minimal> {
+                slot: 100,
+                block_hash: ExecutionBlockHash::repeat_byte(1),
+                ..ExecutionPayloadBid::default()
+            },
+            signature: XmssSignature::default(),
+        };
+
+        let path = "/eth/v1/beacon/execution_payload_bids";
+        post(path, json, serde_json::to_vec(&bid)?, false).await?;
+        post(path, ssz, bid.to_ssz()?, false).await?;
+
+        let messages = client
+            .post(format!("http://{address}/test/take_messages"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+
+        let block_message = json!({ "PublishBeaconBlock": block });
+        let envelope_message = json!({ "PublishExecutionPayloadEnvelope": envelope });
+
+        assert_eq!(
+            messages["api_to_p2p"],
+            json!([
+                block_message,
+                block_message,
+                envelope_message,
+                envelope_message,
+                envelope_message,
+                envelope_message,
+                { "PublishSingularAttestation": [first, 0] },
+                { "PublishSingularAttestation": [second, 0] },
+                { "PublishPayloadAttestation": first_vote },
+                { "PublishPayloadAttestation": second_vote },
+                { "PublishProposerPreferences": first_preferences },
+                { "PublishProposerPreferences": second_preferences },
+            ]),
+        );
+
+        Ok(())
+    });
+
+    Ok(())
+}
+
+fn vrf_key() -> Result<PqKey> {
+    PqKey::load(
+        &hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"),
+        XmssPublicKey::from_array(hex!(
+            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+        )),
+        &PqKeyRanges {
+            xmss_leaves: 0..=15,
+            vrf_slots: 0..=255,
+        },
+        None,
+    )
+}
+
+async fn produce_block(
+    client: &Client,
+    address: SocketAddr,
+    randao_reveal: &VrfProof,
+    include_payload: bool,
+    accept: &str,
+) -> Result<Response> {
+    let randao_reveal = hex::encode(randao_reveal.to_ssz()?);
+
+    let response = client
+        .post(format!(
+            "http://{address}/eth/v4/validator/blocks/1\
+             ?randao_reveal=0x{randao_reveal}&include_payload={include_payload}",
+        ))
+        .header(ACCEPT, accept)
+        .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+        .json(&json!({
+            "min_bid": "0",
+            "builder_boost_factor": "100",
+            "builders": [],
+        }))
+        .send()
+        .await?;
+
     if !response.status().is_success() {
         bail!("{}: {}", response.status(), response.text().await?);
     }
 
     assert_eq!(
         response.headers()[ETH_EXECUTION_PAYLOAD_INCLUDED],
-        payload_included.to_string(),
+        include_payload.to_string(),
     );
 
     Ok(response)
+}
+
+async fn execution_payload_envelope(
+    client: &Client,
+    address: SocketAddr,
+    block_root: H256,
+) -> Result<ExecutionPayloadEnvelope<Minimal>> {
+    let response = client
+        .get(format!(
+            "http://{address}/eth/v1/validator/execution_payload_envelopes/1/{block_root:?}",
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+
+    assert_eq!(response["version"], "pq");
+
+    serde_json::from_value(response["data"].clone()).map_err(Into::into)
 }

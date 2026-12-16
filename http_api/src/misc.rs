@@ -30,8 +30,9 @@ use types::{
         SignedBlindedBeaconBlock as CapellaSignedBlindedBeaconBlock,
     },
     combined::{
-        Attestation, BeaconBlock, ExecutionPayloadEnvelope, SignedAggregateAndProof,
-        SignedBeaconBlock, SignedBlindedBeaconBlock,
+        Attestation, BeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationMessage,
+        SignedAggregateAndProof, SignedBeaconBlock, SignedBlindedBeaconBlock,
+        SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     deneb::{
         containers::{
@@ -50,9 +51,11 @@ use types::{
         SignedBlindedBeaconBlock as FuluSignedBlindedBeaconBlock,
     },
     gloas::containers::{
-        PayloadAttestationMessage, SignedAggregateAndProof as GloasSignedAggregateAndProof,
-        SignedBeaconBlock as GloasSignedBeaconBlock, SignedExecutionPayloadBid,
-        SignedProposerPreferences,
+        PayloadAttestationMessage as GloasPayloadAttestationMessage,
+        SignedAggregateAndProof as GloasSignedAggregateAndProof,
+        SignedBeaconBlock as GloasSignedBeaconBlock,
+        SignedExecutionPayloadBid as GloasSignedExecutionPayloadBid,
+        SignedProposerPreferences as GloasSignedProposerPreferences,
     },
     nonstandard::{KzgProofs, Phase, WithBlobsAndMev},
     phase0::{
@@ -63,7 +66,13 @@ use types::{
         },
         primitives::Slot,
     },
-    pq::containers::SignedBeaconBlock as PqSignedBeaconBlock,
+    pq::containers::{
+        PayloadAttestationMessage as PqPayloadAttestationMessage,
+        SignedBeaconBlock as PqSignedBeaconBlock,
+        SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
+        SignedProposerPreferences as PqSignedProposerPreferences,
+        SingleAttestation as PqSingleAttestation,
+    },
     preset::{Preset, ProposerLookaheadLength},
 };
 
@@ -311,8 +320,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedAggregateAndProofListFromPha
                 >::deserialize(deserializer)?
                 .map(Into::into)
                 .map(Arc::new),
-                // TODO(PQ): Accept PQ aggregates.
-                Phase::Pq => return Err(D::Error::custom("PQ aggregates are not supported yet")),
+                Phase::Pq => return Err(D::Error::custom("there are no aggregators in PQ")),
             };
 
         Ok(result)
@@ -336,17 +344,21 @@ impl<P: Preset> From<Phase> for SignedProposerPreferencesListFromPhaseDeserializ
 impl<'de, P: Preset> DeserializeSeed<'de>
     for SignedProposerPreferencesListFromPhaseDeserializer<P>
 {
-    type Value = ContiguousList<Arc<SignedProposerPreferences>, ProposerLookaheadLength<P>>;
+    type Value = SignedProposerPreferencesList<P>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        // it's required to make the endpoint forward compatible with future phases,
-        // but the value is not used as of now
-        let _ = self.phase;
+        let list = if self.phase < Phase::Pq {
+            ContiguousList::<GloasSignedProposerPreferences, _>::deserialize(deserializer)?
+                .map(Into::into)
+        } else {
+            ContiguousList::<PqSignedProposerPreferences, _>::deserialize(deserializer)?
+                .map(Into::into)
+        };
 
-        Ok(ContiguousList::deserialize(deserializer)?.map(Arc::new))
+        Ok(SignedProposerPreferencesList(list))
     }
 }
 
@@ -365,29 +377,26 @@ impl<P: Preset> From<Phase> for SingleApiAttestationListPhaseDeserializer<P> {
 }
 
 impl<'de, P: Preset> DeserializeSeed<'de> for SingleApiAttestationListPhaseDeserializer<P> {
-    type Value = ContiguousList<SingleApiAttestation<P>, P::MaxAttestersPerSlot>;
+    type Value = SingleApiAttestationList<P>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let result = match self.phase {
+        let list = match self.phase {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
-                ContiguousList::<Phase0Attestation<P>, P::MaxAttestersPerSlot>::deserialize(
-                    deserializer,
-                )?
-                .map(Into::into)
+                ContiguousList::<Phase0Attestation<P>, _>::deserialize(deserializer)?
+                    .map(Into::into)
             }
-            Phase::Electra | Phase::Fulu | Phase::Gloas => ContiguousList::<
-                SingleAttestation,
-                P::MaxAttestersPerSlot,
-            >::deserialize(deserializer)?
-            .map(Into::into),
-            // TODO(PQ): Accept PQ single attestations.
-            Phase::Pq => return Err(D::Error::custom("PQ attestations are not supported yet")),
+            Phase::Electra | Phase::Fulu | Phase::Gloas => {
+                ContiguousList::<SingleAttestation, _>::deserialize(deserializer)?.map(Into::into)
+            }
+            Phase::Pq => {
+                ContiguousList::<PqSingleAttestation, _>::deserialize(deserializer)?.map(Into::into)
+            }
         };
 
-        Ok(result)
+        Ok(SingleApiAttestationList(list))
     }
 }
 
@@ -412,12 +421,19 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedExecutionPayloadBidPhaseDese
     where
         D: serde::Deserializer<'de>,
     {
-        // TODO(PQ): PQ bids carry XMSS signatures.
-        if self.phase >= Phase::Gloas {
-            SignedExecutionPayloadBid::deserialize(deserializer).map(Arc::new)
-        } else {
-            Err(D::Error::custom("invalid phase"))
-        }
+        let bid = match self.phase {
+            Phase::Phase0
+            | Phase::Altair
+            | Phase::Bellatrix
+            | Phase::Capella
+            | Phase::Deneb
+            | Phase::Electra
+            | Phase::Fulu => return Err(D::Error::custom("invalid phase")),
+            Phase::Gloas => GloasSignedExecutionPayloadBid::deserialize(deserializer)?.into(),
+            Phase::Pq => PqSignedExecutionPayloadBid::deserialize(deserializer)?.into(),
+        };
+
+        Ok(Arc::new(bid))
     }
 }
 
@@ -471,48 +487,75 @@ impl<'de> DeserializeSeed<'de> for BuilderPreferencesEntryListPhaseDeserializer 
     }
 }
 
-#[derive(From)]
-pub enum SingleApiAttestation<P: Preset> {
-    Phase0(Phase0Attestation<P>),
-    Electra(SingleAttestation),
+// The messages in these lists have different sizes in different phases. `ContiguousList` would expect
+// them with offsets in SSZ, so each list is read as a list of the type of its phase.
+pub struct SingleApiAttestationList<P: Preset>(
+    pub ContiguousList<Attestation<P>, P::MaxAttestersPerSlot>,
+);
+
+pub struct PayloadAttestationMessageList<P: Preset>(
+    pub ContiguousList<PayloadAttestationMessage, P::PtcSize>,
+);
+
+pub struct SignedProposerPreferencesList<P: Preset>(
+    pub ContiguousList<SignedProposerPreferences, ProposerLookaheadLength<P>>,
+);
+
+impl<P: Preset> SszSize for SingleApiAttestationList<P> {
+    const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl<P: Preset> SszSize for SingleApiAttestation<P> {
-    // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
-    // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
-        Phase0Attestation::<P>::SIZE,
-        SingleAttestation::SIZE,
-    ]);
+impl<P: Preset> SszSize for PayloadAttestationMessageList<P> {
+    const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl<P: Preset> SszRead<Phase> for SingleApiAttestation<P> {
+impl<P: Preset> SszSize for SignedProposerPreferencesList<P> {
+    const SIZE: Size = Size::Variable { minimum_size: 0 };
+}
+
+impl<P: Preset> SszRead<Phase> for SingleApiAttestationList<P> {
     fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
-        let api_attestation = match phase {
+        let list = match phase {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
-                Self::Phase0(SszReadDefault::from_ssz_default(bytes)?)
+                ContiguousList::<Phase0Attestation<P>, _>::from_ssz_default(bytes)?.map(Into::into)
             }
             Phase::Electra | Phase::Fulu | Phase::Gloas => {
-                Self::Electra(SszReadDefault::from_ssz_default(bytes)?)
+                ContiguousList::<SingleAttestation, _>::from_ssz_default(bytes)?.map(Into::into)
             }
-            // TODO(PQ): Accept PQ single attestations.
             Phase::Pq => {
-                return Err(ReadError::Custom {
-                    message: "PQ attestations are not supported yet",
-                });
+                ContiguousList::<PqSingleAttestation, _>::from_ssz_default(bytes)?.map(Into::into)
             }
         };
 
-        Ok(api_attestation)
+        Ok(Self(list))
     }
 }
 
-impl<P: Preset> From<SingleApiAttestation<P>> for Attestation<P> {
-    fn from(single_api_attestation: SingleApiAttestation<P>) -> Self {
-        match single_api_attestation {
-            SingleApiAttestation::Phase0(attestation) => Self::Phase0(attestation),
-            SingleApiAttestation::Electra(attestation) => Self::Single(attestation),
-        }
+impl<P: Preset> SszRead<Phase> for PayloadAttestationMessageList<P> {
+    fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
+        let list = if *phase < Phase::Pq {
+            ContiguousList::<Arc<GloasPayloadAttestationMessage>, _>::from_ssz_default(bytes)?
+                .map(Into::into)
+        } else {
+            ContiguousList::<Arc<PqPayloadAttestationMessage>, _>::from_ssz_default(bytes)?
+                .map(Into::into)
+        };
+
+        Ok(Self(list))
+    }
+}
+
+impl<P: Preset> SszRead<Phase> for SignedProposerPreferencesList<P> {
+    fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
+        let list = if *phase < Phase::Pq {
+            ContiguousList::<GloasSignedProposerPreferences, _>::from_ssz_default(bytes)?
+                .map(Into::into)
+        } else {
+            ContiguousList::<PqSignedProposerPreferences, _>::from_ssz_default(bytes)?
+                .map(Into::into)
+        };
+
+        Ok(Self(list))
     }
 }
 
@@ -545,13 +588,13 @@ impl<P: Preset> From<Phase> for PayloadAttestationMessageListPhaseDeserializer<P
 }
 
 impl<'de, P: Preset> DeserializeSeed<'de> for PayloadAttestationMessageListPhaseDeserializer<P> {
-    type Value = ContiguousList<Arc<PayloadAttestationMessage>, P::PtcSize>;
+    type Value = PayloadAttestationMessageList<P>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let result = match self.phase {
+        let list = match self.phase {
             Phase::Phase0
             | Phase::Altair
             | Phase::Bellatrix
@@ -560,18 +603,16 @@ impl<'de, P: Preset> DeserializeSeed<'de> for PayloadAttestationMessageListPhase
             | Phase::Electra
             | Phase::Fulu => return Err(D::Error::custom("invalid phase")),
             Phase::Gloas => {
-                ContiguousList::<PayloadAttestationMessage, P::PtcSize>::deserialize(deserializer)?
-                    .map(Arc::new)
+                ContiguousList::<Arc<GloasPayloadAttestationMessage>, _>::deserialize(deserializer)?
+                    .map(Into::into)
             }
-            // TODO(PQ): Accept PQ payload attestation messages.
             Phase::Pq => {
-                return Err(D::Error::custom(
-                    "PQ payload attestations are not supported yet",
-                ));
+                ContiguousList::<Arc<PqPayloadAttestationMessage>, _>::deserialize(deserializer)?
+                    .map(Into::into)
             }
         };
 
-        Ok(result)
+        Ok(PayloadAttestationMessageList(list))
     }
 }
 
@@ -755,6 +796,15 @@ impl<P: Preset> SszRead<Phase> for SignedAPIBlock<P> {
     }
 }
 
+#[derive(Deserialize, Ssz)]
+#[serde(bound = "", deny_unknown_fields)]
+#[ssz(derive_hash = false, derive_write = false)]
+pub struct SignedExecutionPayloadEnvelopeContents<P: Preset> {
+    pub signed_execution_payload_envelope: SignedExecutionPayloadEnvelope<P>,
+    pub kzg_proofs: ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
+    pub blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
+}
+
 #[derive(PartialEq, Eq, Default, Deserialize)]
 #[serde(bound = "", rename_all = "snake_case")]
 pub enum BroadcastValidation {
@@ -802,6 +852,17 @@ mod tests {
                 .deserialize(Value::Array(vec![aggregate_and_proof; 17]))?;
 
         assert_eq!(aggregates.len(), 17);
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_attestations_are_read_from_ssz_without_offsets() -> Result<(), ReadError> {
+        let bytes = [0; 2 * SingleAttestation::SIZE.get()];
+        let SingleApiAttestationList(attestations) =
+            SingleApiAttestationList::<Minimal>::from_ssz(&Phase::Electra, bytes)?;
+
+        assert_eq!(attestations.len(), 2);
 
         Ok(())
     }

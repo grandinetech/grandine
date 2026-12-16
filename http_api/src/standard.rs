@@ -100,10 +100,9 @@ use types::{
     capella::containers::{SignedBlsToExecutionChange, Withdrawal},
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
-        ExecutionPayloadEnvelope, ProposerSlashing, RandaoReveal, SignedBeaconBlock,
-        SignedBlindedBeaconBlock, SignedExecutionPayloadBid as CombinedSignedExecutionPayloadBid,
+        ExecutionPayloadEnvelope, PayloadAttestationMessage, ProposerSlashing, RandaoReveal,
+        SignedBeaconBlock, SignedBlindedBeaconBlock, SignedExecutionPayloadBid,
         SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences as CombinedSignedProposerPreferences,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -116,12 +115,7 @@ use types::{
     },
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
-        containers::{
-            Builder, PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
-            SignedExecutionPayloadBid,
-            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
-            SignedExecutionPayloadEnvelopeContents, SignedProposerPreferences,
-        },
+        containers::{Builder, PayloadAttestation, PayloadAttestationData},
         primitives::BuilderIndex,
     },
     nonstandard::{
@@ -140,7 +134,7 @@ use types::{
             UnixSeconds, ValidatorIndex, Version,
         },
     },
-    preset::{Preset, ProposerLookaheadLength, SyncSubcommitteeSize},
+    preset::{Preset, SyncSubcommitteeSize},
     traits::{
         self, BeaconBlock as _, BeaconState as _, BlockBodyWithBlobKzgCommitments,
         BlockBodyWithPayloadBid, BlockBodyWithSyncAggregate, SignedBeaconBlock as _,
@@ -159,13 +153,13 @@ use crate::{
     full_config::FullConfig,
     misc::{
         APIBlock, BlockContents, BroadcastValidation, BuilderConfigPhaseDeserializer,
-        BuilderPreferencesEntryListPhaseDeserializer,
+        BuilderPreferencesEntryListPhaseDeserializer, PayloadAttestationMessageList,
         PayloadAttestationMessageListPhaseDeserializer, SignedAPIBlock,
         SignedAPIBlockPhaseDeserializer, SignedAggregateAndProofListFromPhaseDeserializer,
         SignedAggregateAndProofs, SignedBlindedBeaconPhaseDeserializer,
-        SignedExecutionPayloadBidPhaseDeserializer,
-        SignedProposerPreferencesListFromPhaseDeserializer, SingleApiAttestation,
-        SingleApiAttestationListPhaseDeserializer, SyncedStatus,
+        SignedExecutionPayloadBidPhaseDeserializer, SignedExecutionPayloadEnvelopeContents,
+        SignedProposerPreferencesList, SignedProposerPreferencesListFromPhaseDeserializer,
+        SingleApiAttestationList, SingleApiAttestationListPhaseDeserializer, SyncedStatus,
     },
     state_id,
     validator_status::{
@@ -2697,10 +2691,6 @@ pub async fn publish_execution_payload_bid<P: Preset, W: Wait>(
         SignedExecutionPayloadBidPhaseDeserializer<P>,
     >,
 ) -> Result<StatusCode, Error> {
-    // TODO(PQ): Accept PQ bids.
-    let signed_payload_bid = Arc::new(CombinedSignedExecutionPayloadBid::from(
-        Arc::unwrap_or_clone(signed_payload_bid),
-    ));
     let (sender, receiver) = futures::channel::oneshot::channel();
 
     controller.on_api_execution_payload_bid(signed_payload_bid.clone_arc(), sender);
@@ -2740,9 +2730,7 @@ pub async fn publish_execution_payload_envelope<P: Preset, W: Wait>(
         blobs,
     } = resolve_execution_payload_envelope_contents(&block_producer, &headers, body).await?;
 
-    let signed_envelope = Arc::new(SignedExecutionPayloadEnvelope::from(
-        signed_execution_payload_envelope,
-    ));
+    let signed_envelope = Arc::new(signed_execution_payload_envelope);
 
     if !blobs.is_empty() {
         let beacon_block_root = signed_envelope.block_root();
@@ -3485,8 +3473,8 @@ pub async fn submit_pool_attestations_v2<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(event_channels): State<Arc<EventChannels<P>>>,
     State(api_to_p2p_tx): State<UnboundedSender<ApiToP2p<P>>>,
-    EthJsonOrSsz(attestations, _): EthJsonOrSsz<
-        ContiguousList<SingleApiAttestation<P>, P::MaxAttestersPerSlot>,
+    EthJsonOrSsz(SingleApiAttestationList(attestations), _): EthJsonOrSsz<
+        SingleApiAttestationList<P>,
         SingleApiAttestationListPhaseDeserializer<P>,
     >,
 ) -> Result<(), Error> {
@@ -3494,9 +3482,7 @@ pub async fn submit_pool_attestations_v2<P: Preset, W: Wait>(
         controller,
         event_channels,
         api_to_p2p_tx,
-        attestations
-            .into_iter()
-            .map(|attestation| Arc::new(attestation.into())),
+        attestations.into_iter().map(Arc::new),
     )
     .await
 }
@@ -3710,8 +3696,8 @@ pub async fn submit_payload_attestation_messages<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(event_channels): State<Arc<EventChannels<P>>>,
     State(api_to_p2p_tx): State<UnboundedSender<ApiToP2p<P>>>,
-    EthJsonOrSsz(payload_attestations, _): EthJsonOrSsz<
-        ContiguousList<Arc<PayloadAttestationMessage>, P::PtcSize>,
+    EthJsonOrSsz(PayloadAttestationMessageList(payload_attestations), _): EthJsonOrSsz<
+        PayloadAttestationMessageList<P>,
         PayloadAttestationMessageListPhaseDeserializer<P>,
     >,
 ) -> Result<(), Error> {
@@ -5728,8 +5714,8 @@ pub async fn validator_register_validator<P: Preset>(
 pub async fn validator_proposer_preferences<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(api_to_p2p_tx): State<UnboundedSender<ApiToP2p<P>>>,
-    EthJsonOrSsz(preferences, _): EthJsonOrSsz<
-        ContiguousList<Arc<SignedProposerPreferences>, ProposerLookaheadLength<P>>,
+    EthJsonOrSsz(SignedProposerPreferencesList(preferences), _): EthJsonOrSsz<
+        SignedProposerPreferencesList<P>,
         SignedProposerPreferencesListFromPhaseDeserializer<P>,
     >,
 ) -> Result<(), Error> {
@@ -5737,10 +5723,7 @@ pub async fn validator_proposer_preferences<P: Preset, W: Wait>(
         .into_iter()
         .enumerate()
         .map(|(index, signed_preferences)| {
-            // TODO(PQ): Accept PQ proposer preferences.
-            let signed_preferences = Arc::new(CombinedSignedProposerPreferences::from(
-                *signed_preferences.as_ref(),
-            ));
+            let signed_preferences = Arc::new(signed_preferences);
             let (sender, receiver) = futures::channel::oneshot::channel();
 
             controller.on_api_proposer_preferences(signed_preferences.clone_arc(), sender);
@@ -6708,7 +6691,7 @@ async fn submit_attestations_to_pool<P: Preset, W: Wait>(
 fn build_payload_attestation_item<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
     index: usize,
-    attestation: Arc<PayloadAttestationMessage>,
+    attestation: PayloadAttestationMessage,
     state: &Arc<BeaconState<P>>,
 ) -> Result<(
     PayloadAttestationItem<P>,
@@ -6719,8 +6702,8 @@ fn build_payload_attestation_item<P: Preset, W: Wait>(
         slot,
         beacon_block_root,
         ..
-    } = attestation.data;
-    let validator_index = attestation.validator_index;
+    } = attestation.data();
+    let validator_index = attestation.validator_index();
 
     ensure!(
         controller
@@ -6753,10 +6736,10 @@ fn build_payload_attestation_item<P: Preset, W: Wait>(
 }
 
 async fn wait_for_payload_attestation_validation(
-    payload_attestation: Arc<PayloadAttestationMessage>,
+    payload_attestation: PayloadAttestationMessage,
     index: usize,
     receiver: OneshotReceiver<Result<ValidationOutcome>>,
-) -> Result<(Arc<PayloadAttestationMessage>, ValidationOutcome), IndexedError> {
+) -> Result<(PayloadAttestationMessage, ValidationOutcome), IndexedError> {
     let run = async {
         let validation_outcome = receiver.await??;
         Ok((payload_attestation, validation_outcome))
@@ -6769,12 +6752,12 @@ async fn submit_payload_attestation_messages_to_pool<P: Preset, W: Wait>(
     controller: ApiController<P, W>,
     event_channels: Arc<EventChannels<P>>,
     api_to_p2p_tx: UnboundedSender<ApiToP2p<P>>,
-    payload_attestations: impl Iterator<Item = Arc<PayloadAttestationMessage>>,
+    payload_attestations: impl Iterator<Item = PayloadAttestationMessage>,
 ) -> Result<(), Error> {
     const MISSING_BLOCKS_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
     let (data, payload_attestations): (Vec<_>, Vec<_>) = payload_attestations
-        .chunk_by(|attestation| attestation.data)
+        .chunk_by(PayloadAttestationMessage::data)
         .into_iter()
         .map(|(data, attestations)| (data, attestations.collect_vec()))
         .unzip();
@@ -6794,19 +6777,18 @@ async fn submit_payload_attestation_messages_to_pool<P: Preset, W: Wait>(
         .flatten()
         .enumerate()
         .map(|(index, payload_attestation)| {
-            build_payload_attestation_item(
-                &controller,
-                index,
-                payload_attestation.clone_arc(),
-                &state,
-            )
-            .map(|(payload_attestation_item, index, receiver)| {
-                (
-                    payload_attestation_item,
-                    wait_for_payload_attestation_validation(payload_attestation, index, receiver),
-                )
-            })
-            .map_err(|error| IndexedError { index, error })
+            build_payload_attestation_item(&controller, index, payload_attestation.clone(), &state)
+                .map(|(payload_attestation_item, index, receiver)| {
+                    (
+                        payload_attestation_item,
+                        wait_for_payload_attestation_validation(
+                            payload_attestation,
+                            index,
+                            receiver,
+                        ),
+                    )
+                })
+                .map_err(|error| IndexedError { index, error })
         })
         .collect::<Vec<_>>()
         .into_iter()
@@ -6831,7 +6813,7 @@ async fn submit_payload_attestation_messages_to_pool<P: Preset, W: Wait>(
     // By this point votes from accepted payload attestations have already been included in fork choice.
     for (payload_attestation, validation_outcome) in successes {
         if validation_outcome == ValidationOutcome::Accept {
-            ApiToP2p::PublishPayloadAttestation(payload_attestation.into()).send(&api_to_p2p_tx);
+            ApiToP2p::PublishPayloadAttestation(payload_attestation).send(&api_to_p2p_tx);
         }
     }
 
@@ -7115,11 +7097,10 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
         return deserialize_json_or_ssz::<SignedExecutionPayloadEnvelopeContents<P>>(headers, body);
     }
 
-    // TODO(PQ): Accept PQ envelopes.
     let signed_execution_payload_envelope =
-        deserialize_json_or_ssz::<GloasSignedExecutionPayloadEnvelope<P>>(headers, body)?;
+        deserialize_json_or_ssz::<SignedExecutionPayloadEnvelope<P>>(headers, body)?;
 
-    let beacon_block_root = signed_execution_payload_envelope.message.beacon_block_root;
+    let beacon_block_root = signed_execution_payload_envelope.block_root();
     let (cached_envelope, blobs, kzg_proofs) = block_producer
         .cached_execution_payload_envelope_contents(beacon_block_root)
         .await
@@ -7129,7 +7110,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
             ))
         })?;
 
-    if signed_execution_payload_envelope.message.hash_tree_root()
+    if signed_execution_payload_envelope.message().hash_tree_root()
         != cached_envelope.message().hash_tree_root()
     {
         return Err(Error::InvalidPayloadEnvelope(anyhow!(
