@@ -4,6 +4,7 @@ use core::{
 };
 use std::sync::Arc;
 
+use anyhow::{Result, ensure};
 use ethereum_types::H64;
 use libp2p_identity::PeerId;
 use serde::{
@@ -1253,6 +1254,65 @@ impl<P: Preset> RawExecutionRequests<P> {
 
         Ok(list)
     }
+
+    /// The inverse of [`Self::to_list`].
+    pub fn from_list<B: AsRef<[u8]>>(
+        list: impl IntoIterator<Item = (RequestType, B)>,
+    ) -> Result<Self> {
+        let mut requests = Self::default();
+        let mut prev_request_type = None;
+
+        for (request_type, bytes) in list {
+            let label = request_type.label();
+
+            ensure!(
+                prev_request_type < Some(request_type),
+                "{label} requests must be unique and in ascending order",
+            );
+
+            ensure!(
+                !bytes.as_ref().is_empty(),
+                "empty {label} requests must be excluded",
+            );
+
+            prev_request_type = Some(request_type);
+
+            match request_type {
+                RequestType::Deposits => {
+                    requests.deposits = SszReadDefault::from_ssz_default(bytes)?
+                }
+                RequestType::Withdrawals => {
+                    requests.withdrawals = SszReadDefault::from_ssz_default(bytes)?
+                }
+                RequestType::Consolidations => {
+                    requests.consolidations = SszReadDefault::from_ssz_default(bytes)?;
+                }
+                RequestType::BuilderDeposits => {
+                    requests.builder_deposits = SszReadDefault::from_ssz_default(bytes)?;
+                }
+                RequestType::BuilderExits => {
+                    requests.builder_exits = SszReadDefault::from_ssz_default(bytes)?
+                }
+                RequestType::ValidatorPqRegistrations => {
+                    requests.validator_pq_registrations = SszReadDefault::from_ssz_default(bytes)?;
+                }
+                RequestType::BuilderPqRegistrations => {
+                    requests.builder_pq_registrations = SszReadDefault::from_ssz_default(bytes)?;
+                }
+                RequestType::ValidatorPreregistrations => {
+                    requests.validator_preregistrations = SszReadDefault::from_ssz_default(bytes)?;
+                }
+                RequestType::BuilderPreregistrations => {
+                    requests.builder_preregistrations = SszReadDefault::from_ssz_default(bytes)?;
+                }
+                RequestType::VoluntaryExits => {
+                    requests.voluntary_exits = SszReadDefault::from_ssz_default(bytes)?;
+                }
+            }
+        }
+
+        Ok(requests)
+    }
 }
 
 impl<P: Preset> Serialize for RawExecutionRequests<P> {
@@ -1958,6 +2018,16 @@ mod tests {
             voluntary_exits: [VoluntaryExitRequest::default()].try_into()?,
         };
 
+        let list = raw_execution_requests.to_list()?;
+
+        assert_eq!(
+            RawExecutionRequests::from_list(list.clone())?,
+            raw_execution_requests,
+        );
+
+        RawExecutionRequests::<Mainnet>::from_list(list.into_iter().rev())
+            .expect_err("requests must be in ascending order of type");
+
         let serialized = serde_json::to_value(raw_execution_requests.clone())?;
 
         let prefixes = serialized
@@ -2420,6 +2490,11 @@ mod tests {
 
         let raw_execution_requests =
             serde_json::from_value::<RawExecutionRequests<Mainnet>>(serialized)?;
+
+        assert_eq!(
+            RawExecutionRequests::from_list(raw_execution_requests.to_list()?)?,
+            raw_execution_requests,
+        );
 
         assert_eq!(
             GloasExecutionRequests::try_from(raw_execution_requests.clone())?,
