@@ -66,6 +66,7 @@ use types::{
         PayloadStatus, Phase, RelativeEpoch, ValidationOutcome, ValidationOutcomeWithReason,
     },
     phase0::{
+        consts::FAR_FUTURE_EPOCH,
         containers::Checkpoint,
         primitives::{ExecutionBlockHash, H256, Slot, ValidatorIndex},
     },
@@ -92,10 +93,11 @@ use crate::{
     storage::Storage,
     tasks::{
         AttestationTask, BlobSidecarTask, BlockAttestationsTask, BlockPayloadAttestationsTask,
-        BlockTask, CheckpointStateTask, DataColumnSidecarTask, ExecutionPayloadEnvelopeTask,
-        PayloadAttestationTask, PersistBlobSidecarsTask, PersistDataColumnSidecarsTask,
-        PersistExecutionPayloadEnvelopesTask, PersistPubkeyCacheTask, PreprocessStateTask,
-        ProposerPreferencesTask, PruneStateCacheTask, RetryDataColumnSidecarTask,
+        BlockTask, CacheDepositSignaturesTask, CheckpointStateTask, DataColumnSidecarTask,
+        ExecutionPayloadEnvelopeTask, PayloadAttestationTask, PersistBlobSidecarsTask,
+        PersistDataColumnSidecarsTask, PersistExecutionPayloadEnvelopesTask,
+        PersistPubkeyCacheTask, PreprocessStateTask, ProposerPreferencesTask, PruneStateCacheTask,
+        RetryDataColumnSidecarTask,
     },
     thread_pool::{Spawn, ThreadPool},
     unbounded_sink::UnboundedSink,
@@ -143,6 +145,7 @@ pub struct Mutator<P: Preset, E, W, TS, PS, LS, NS, SS, VS> {
     metrics: Option<Arc<Metrics>>,
     finished_loading_from_storage: bool,
     has_pending_archive_tasks: bool,
+    pending_state_cache_prune: Option<bool>,
     mutator_tx: Sender<MutatorMessage<P, W>>,
     mutator_rx: Receiver<MutatorMessage<P, W>>,
     attestation_verifier_tx: TS,
@@ -210,6 +213,7 @@ where
             metrics,
             finished_loading_from_storage: false,
             has_pending_archive_tasks: false,
+            pending_state_cache_prune: None,
             mutator_tx,
             mutator_rx,
             attestation_verifier_tx,
@@ -342,6 +346,7 @@ where
                     result,
                     origin,
                     payload_envelope_identifier,
+                    seen_before_deadline,
                     processing_timings,
                     tracing_span,
                 } => self.handle_execution_payload_envelope(
@@ -349,6 +354,7 @@ where
                     result,
                     origin,
                     payload_envelope_identifier,
+                    seen_before_deadline,
                     processing_timings,
                     tracing_span,
                 ),
@@ -572,11 +578,14 @@ where
             return Ok(());
         };
 
-        self.spawn_state_cache_prune_task(
+        // schedule state cache prune task on a new slot, but not at the beginning of the slot
+        if changes.is_slot_updated() {
             // preserve unfinalized fork tips if not finalized or epoch did not change
-            !changes.is_finalized_checkpoint_updated() || !changes.is_epoch_updated(),
-            wait_group.clone(),
-        );
+            self.pending_state_cache_prune =
+                Some(!changes.is_finalized_checkpoint_updated() || !changes.is_epoch_updated());
+        } else if let Some(preserve_unfinalized_fork_tips) = self.pending_state_cache_prune.take() {
+            self.spawn_state_cache_prune_task(preserve_unfinalized_fork_tips, wait_group.clone());
+        }
 
         if changes.is_finalized_checkpoint_updated() {
             self.has_pending_archive_tasks = true;
@@ -652,17 +661,8 @@ where
             }
         }
 
-        if tick.kind == TickKind::AggregateFourth {
-            let store = &self.store;
-
-            if let Some(state) = self.state_cache.existing_state_at_slot(
-                store,
-                store.head().block_root,
-                store.slot().saturating_add(1),
-            ) {
-                self.prepare_execution_payload_for_next_slot(&state);
-            }
-
+        if tick.is_last_tick::<P>(self.store.chain_config()) {
+            self.prepare_execution_payload_for_head(self.store.head().block_root);
             self.track_collection_metrics();
         }
 
@@ -1151,11 +1151,11 @@ where
     }
 
     #[expect(clippy::too_many_lines)]
-    fn handle_aggregate_and_proof(
+    fn accept_aggregate_and_proof(
         &mut self,
         wait_group: &W,
         verify_result: VerifyAggregateAndProofResult<P>,
-    ) -> Result<()> {
+    ) -> Option<ValidAttestation> {
         let VerifyAggregateAndProofResult { result, origin } = verify_result;
 
         match result {
@@ -1184,7 +1184,7 @@ where
 
                 let message = aggregate_and_proof.message();
 
-                self.store_mut().observe_gossip_aggregator(
+                self.store.observe_gossip_aggregator(
                     message.aggregator_index(),
                     message.aggregate().data().target.epoch,
                 );
@@ -1207,19 +1207,7 @@ where
                     is_from_block: false,
                 };
 
-                let old_head = self.store_mut().apply_attestation(valid_attestation)?;
-
-                self.update_store_snapshot();
-
-                if let Some(old_head) = old_head {
-                    self.notify_about_reorganization(
-                        wait_group.clone(),
-                        &old_head,
-                        ReorgSource::AggregateAndProof,
-                    );
-
-                    self.spawn_preprocess_head_state_for_next_slot_task();
-                }
+                return Some(valid_attestation);
             }
             Ok(AggregateAndProofAction::Ignore) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -1351,7 +1339,20 @@ where
             }
         }
 
-        Ok(())
+        None
+    }
+
+    fn handle_aggregate_and_proof(
+        &mut self,
+        wait_group: &W,
+        verify_result: VerifyAggregateAndProofResult<P>,
+    ) -> Result<()> {
+        let accepted = self
+            .accept_aggregate_and_proof(wait_group, verify_result)
+            .into_iter()
+            .collect_vec();
+
+        self.apply_attestations(wait_group, accepted, ReorgSource::AggregateAndProof)
     }
 
     fn handle_aggregate_and_proof_batch(
@@ -1359,19 +1360,23 @@ where
         wait_group: &W,
         results: Vec<VerifyAggregateAndProofResult<P>>,
     ) -> Result<()> {
+        let mut accepted = Vec::with_capacity(results.len());
+
         for result in results {
-            self.handle_aggregate_and_proof(wait_group, result)?;
+            if let Some(valid_attestation) = self.accept_aggregate_and_proof(wait_group, result) {
+                accepted.push(valid_attestation);
+            }
         }
 
-        Ok(())
+        self.apply_attestations(wait_group, accepted, ReorgSource::AggregateAndProof)
     }
 
     #[expect(clippy::too_many_lines)]
-    fn handle_attestation(
+    fn accept_attestation(
         &mut self,
         wait_group: &W,
         result: VerifyAttestationResult<P>,
-    ) -> Result<()> {
+    ) -> Option<ValidAttestation> {
         match result {
             Ok(AttestationAction::Accept {
                 attestation,
@@ -1429,24 +1434,12 @@ where
                     let target_epoch = valid_attestation.data.target.epoch;
 
                     for &validator_index in &valid_attestation.attesting_indices {
-                        self.store_mut()
+                        self.store
                             .observe_gossip_attester(validator_index, target_epoch);
                     }
                 }
 
-                let old_head = self.store_mut().apply_attestation(valid_attestation)?;
-
-                self.update_store_snapshot();
-
-                if let Some(old_head) = old_head {
-                    self.notify_about_reorganization(
-                        wait_group.clone(),
-                        &old_head,
-                        ReorgSource::Attestation,
-                    );
-
-                    self.spawn_preprocess_head_state_for_next_slot_task();
-                }
+                return Some(valid_attestation);
             }
             Ok(AttestationAction::Ignore(attestation)) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -1528,7 +1521,20 @@ where
             }
         }
 
-        Ok(())
+        None
+    }
+
+    fn handle_attestation(
+        &mut self,
+        wait_group: &W,
+        result: VerifyAttestationResult<P>,
+    ) -> Result<()> {
+        let accepted = self
+            .accept_attestation(wait_group, result)
+            .into_iter()
+            .collect_vec();
+
+        self.apply_attestations(wait_group, accepted, ReorgSource::Attestation)
     }
 
     fn handle_attestation_batch(
@@ -1536,11 +1542,15 @@ where
         wait_group: &W,
         results: Vec<VerifyAttestationResult<P>>,
     ) -> Result<()> {
+        let mut accepted = Vec::with_capacity(results.len());
+
         for result in results {
-            self.handle_attestation(wait_group, result)?;
+            if let Some(valid_attestation) = self.accept_attestation(wait_group, result) {
+                accepted.push(valid_attestation);
+            }
         }
 
-        Ok(())
+        self.apply_attestations(wait_group, accepted, ReorgSource::Attestation)
     }
 
     fn handle_block_attestations(
@@ -1604,21 +1614,7 @@ where
             })
             .collect_vec();
 
-        let old_head = self.store_mut().apply_attestation_batch(accepted)?;
-
-        self.update_store_snapshot();
-
-        if let Some(old_head) = old_head {
-            self.notify_about_reorganization(
-                wait_group.clone(),
-                &old_head,
-                ReorgSource::BlockAttestation,
-            );
-
-            self.spawn_preprocess_head_state_for_next_slot_task();
-        }
-
-        Ok(())
+        self.apply_attestations(wait_group, accepted, ReorgSource::BlockAttestation)
     }
 
     fn handle_block_payload_attestations(
@@ -1653,7 +1649,51 @@ where
             })
             .collect_vec();
 
-        let old_head = self.store_mut().apply_payload_attestation_batch(accepted);
+        self.apply_payload_attestations(wait_group, accepted);
+    }
+
+    // Attestations are applied in bulk because every call to `Store::apply_attestation_batch`
+    // propagates balance differences and recomputes the head across the whole unfinalized chain.
+    // That work is proportional to the number of unfinalized blocks, so doing it once per
+    // attestation instead of once per batch is what makes the mutator fall behind when finality
+    // is delayed.
+    fn apply_attestations(
+        &mut self,
+        wait_group: &W,
+        valid_attestations: Vec<ValidAttestation>,
+        reorg_source: ReorgSource,
+    ) -> Result<()> {
+        if valid_attestations.is_empty() {
+            return Ok(());
+        }
+
+        let old_head = self
+            .store_mut()
+            .apply_attestation_batch(valid_attestations)?;
+
+        self.update_store_snapshot();
+
+        if let Some(old_head) = old_head {
+            self.notify_about_reorganization(wait_group.clone(), &old_head, reorg_source);
+
+            self.spawn_preprocess_head_state_for_next_slot_task();
+        }
+
+        Ok(())
+    }
+
+    fn apply_payload_attestations(
+        &mut self,
+        wait_group: &W,
+        valid_payload_attestations: Vec<ValidPayloadAttestation>,
+    ) {
+        if valid_payload_attestations.is_empty() {
+            return;
+        }
+
+        let old_head = self
+            .store_mut()
+            .apply_payload_attestation_batch(valid_payload_attestations);
 
         self.update_store_snapshot();
 
@@ -2121,12 +2161,14 @@ where
     }
 
     #[expect(clippy::too_many_lines)]
+    #[expect(clippy::too_many_arguments)]
     fn handle_execution_payload_envelope(
         &mut self,
         wait_group: W,
         result: Result<ExecutionPayloadEnvelopeAction<P>>,
         origin: ExecutionPayloadEnvelopeOrigin,
         payload_envelope_identifier: PayloadEnvelopeIdentifier,
+        seen_before_deadline: bool,
         processing_timings: ProcessingTimings,
         tracing_span: Span,
     ) {
@@ -2142,17 +2184,13 @@ where
                 let block_hash = envelope.message.payload.block_hash;
                 let should_send_gossip_event = origin.should_send_gossip_event();
                 let should_generate_event = origin.should_generate_event();
-                let is_before_deadline = self.store.slot() == slot
-                    && self
-                        .store
-                        .is_before_due_bps_deadline(self.store.chain_config().payload_due_bps);
 
                 if self.store.is_forward_synced() {
                     debug_with_peers!(
                         "execution payload envelope accepted (\
                             block root: {beacon_block_root:?}, \
                             slot: {slot}, \
-                            is before deadline: {is_before_deadline} \
+                            seen before deadline: {seen_before_deadline} \
                         )",
                     );
                 } else {
@@ -2189,7 +2227,7 @@ where
                     Ok(ValidationOutcome::Accept),
                 );
 
-                self.accept_execution_payload_envelope(&wait_group, envelope, is_before_deadline);
+                self.accept_execution_payload_envelope(&wait_group, envelope, seen_before_deadline);
 
                 if should_generate_event
                     && let Some(chain_link) = self.store.chain_link(beacon_block_root)
@@ -2255,6 +2293,7 @@ where
                     PendingExecutionPayloadEnvelope {
                         execution_payload_envelope,
                         origin,
+                        seen_before_deadline,
                         processing_timings,
                         tracing_span,
                     },
@@ -2280,6 +2319,7 @@ where
                 let pending_envelope = PendingExecutionPayloadEnvelope {
                     execution_payload_envelope,
                     origin,
+                    seen_before_deadline,
                     processing_timings,
                     tracing_span,
                 };
@@ -2321,6 +2361,7 @@ where
                 let pending_payload_envelope = PendingExecutionPayloadEnvelope {
                     execution_payload_envelope,
                     origin,
+                    seen_before_deadline,
                     processing_timings,
                     tracing_span,
                 };
@@ -2566,11 +2607,11 @@ where
         }
     }
 
-    fn handle_payload_attestation(
+    fn accept_payload_attestation(
         &mut self,
         wait_group: &W,
         result: VerifyPayloadAttestationResult<P>,
-    ) {
+    ) -> Option<ValidPayloadAttestation> {
         match result {
             Ok(PayloadAttestationAction::Accept {
                 payload_attestation,
@@ -2622,21 +2663,7 @@ where
                     is_from_block,
                 };
 
-                let old_head = self
-                    .store_mut()
-                    .apply_payload_attestation(valid_payload_attestation);
-
-                self.update_store_snapshot();
-
-                if let Some(old_head) = old_head {
-                    self.notify_about_reorganization(
-                        wait_group.clone(),
-                        &old_head,
-                        ReorgSource::PayloadAttestation,
-                    );
-
-                    self.spawn_preprocess_head_state_for_next_slot_task();
-                }
+                return Some(valid_payload_attestation);
             }
             Ok(PayloadAttestationAction::Ignore(payload_attestation)) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -2686,6 +2713,21 @@ where
                 reply_to_http_api(sender, Err(anyhow!(source)));
             }
         }
+
+        None
+    }
+
+    fn handle_payload_attestation(
+        &mut self,
+        wait_group: &W,
+        result: VerifyPayloadAttestationResult<P>,
+    ) {
+        let accepted = self
+            .accept_payload_attestation(wait_group, result)
+            .into_iter()
+            .collect_vec();
+
+        self.apply_payload_attestations(wait_group, accepted);
     }
 
     fn handle_payload_attestation_batch(
@@ -2693,9 +2735,17 @@ where
         wait_group: &W,
         results: Vec<VerifyPayloadAttestationResult<P>>,
     ) {
+        let mut accepted = Vec::with_capacity(results.len());
+
         for result in results {
-            self.handle_payload_attestation(wait_group, result);
+            if let Some(valid_payload_attestation) =
+                self.accept_payload_attestation(wait_group, result)
+            {
+                accepted.push(valid_payload_attestation);
+            }
         }
+
+        self.apply_payload_attestations(wait_group, accepted);
     }
 
     fn handle_proposer_preferences(
@@ -2706,6 +2756,11 @@ where
     ) {
         match result {
             Ok(ProposerPreferencesAction::Accept(signed_preferences)) => {
+                let phase = self
+                    .store
+                    .chain_config()
+                    .phase_at_slot::<P>(signed_preferences.message.proposal_slot);
+
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_mutator_proposer_preferences(&["accepted"]);
                 }
@@ -2724,10 +2779,8 @@ where
 
                 reply_to_http_api(sender, Ok(ValidationOutcome::Accept));
 
-                self.event_channels.send_proposer_preferences_event(
-                    self.store.head().block.phase(),
-                    signed_preferences.clone_arc(),
-                );
+                self.event_channels
+                    .send_proposer_preferences_event(phase, signed_preferences.clone_arc());
 
                 self.store_mut()
                     .apply_proposer_preferences(signed_preferences);
@@ -3198,7 +3251,23 @@ where
         let block = block.clone_arc();
         let is_post_gloas = chain_link.is_post_gloas();
         let is_valid = chain_link.is_valid();
+        let post_state = chain_link.state.clone();
         let changes = self.store_mut().apply_block(chain_link)?;
+
+        // Verify the deposit signatures now, a block at a time.
+        // The Gloas fork transition would otherwise verify the whole queue at once.
+        if !is_post_gloas
+            && self.store.chain_config().gloas_fork_epoch != FAR_FUTURE_EPOCH
+            && let Some(state) = post_state
+        {
+            self.spawn(CacheDepositSignaturesTask {
+                config: self.store.owned_chain_config(),
+                pubkey_cache: self.pubkey_cache.clone_arc(),
+                state,
+                wait_group: wait_group.clone(),
+                metrics: self.metrics.clone(),
+            });
+        }
         let insertion_time = Instant::now();
 
         let unfinalized_states_in_memory = self.store.store_config().unfinalized_states_in_memory;
@@ -3548,6 +3617,10 @@ where
         self.update_store_snapshot();
 
         self.notify_forkchoice_updated(self.store.head());
+
+        if self.store.head().block_root == beacon_block_root {
+            self.prepare_execution_payload_for_head(beacon_block_root);
+        }
 
         if let Some(delayed) = self.take_delayed_until_envelope(beacon_block_root) {
             self.retry_delayed(delayed, wait_group);
@@ -4467,6 +4540,7 @@ where
         let PendingExecutionPayloadEnvelope {
             execution_payload_envelope,
             origin,
+            seen_before_deadline,
             processing_timings,
             tracing_span,
         } = pending_execution_payload_envelope;
@@ -4478,6 +4552,7 @@ where
             wait_group,
             execution_payload_envelope,
             origin,
+            seen_before_deadline,
             processing_timings,
             metrics: self.metrics.clone(),
             tracing_span,
@@ -4932,6 +5007,18 @@ where
             block: block.clone_arc(),
             metrics: self.metrics.clone(),
         });
+    }
+
+    fn prepare_execution_payload_for_head(&self, head_block_root: H256) {
+        let store = &self.store;
+
+        if let Some(state) = self.state_cache.existing_state_at_slot(
+            store,
+            head_block_root,
+            store.slot().saturating_add(1),
+        ) {
+            self.prepare_execution_payload_for_next_slot(&state);
+        }
     }
 
     fn prepare_execution_payload_for_next_slot(&self, next_slot_state: &BeaconState<P>) {
@@ -5705,6 +5792,7 @@ fn reply_delayed_payload_envelope_validation_result<P: Preset>(
     let PendingExecutionPayloadEnvelope {
         execution_payload_envelope,
         origin,
+        seen_before_deadline,
         processing_timings,
         tracing_span,
     } = pending_envelope;
@@ -5715,6 +5803,7 @@ fn reply_delayed_payload_envelope_validation_result<P: Preset>(
         PendingExecutionPayloadEnvelope {
             execution_payload_envelope,
             origin: ExecutionPayloadEnvelopeOrigin::Api(None),
+            seen_before_deadline,
             processing_timings,
             tracing_span,
         }
@@ -5722,6 +5811,7 @@ fn reply_delayed_payload_envelope_validation_result<P: Preset>(
         PendingExecutionPayloadEnvelope {
             execution_payload_envelope,
             origin,
+            seen_before_deadline,
             processing_timings,
             tracing_span,
         }
