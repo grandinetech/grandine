@@ -55,8 +55,8 @@ use types::{
     altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
     capella::containers::SignedBlsToExecutionChange,
     combined::{
-        Attestation, AttesterSlashing, DataColumnSidecar, ProposerSlashing,
-        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
+        Attestation, AttesterSlashing, DataColumnSidecar, PayloadAttestationMessage,
+        ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
         SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config,
@@ -65,7 +65,6 @@ use types::{
         containers::{DataColumnIdentifier, DataColumnsByRootIdentifier},
         primitives::ColumnIndex,
     },
-    gloas::containers::PayloadAttestationMessage,
     nonstandard::{CustodyMode, Phase, RelativeEpoch, StorageMode, WithStatus},
     phase0::{
         consts::{FAR_FUTURE_EPOCH, GENESIS_EPOCH},
@@ -966,12 +965,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
     fn publish_payload_attestation_message(
         &self,
-        payload_attestation_message: Arc<PayloadAttestationMessage>,
+        payload_attestation_message: PayloadAttestationMessage,
     ) {
         trace_with_peers!(
             "publishing payload attestation message: (validator_index: {}, data: {:?})",
-            payload_attestation_message.validator_index,
-            payload_attestation_message.data
+            payload_attestation_message.validator_index(),
+            payload_attestation_message.data()
         );
 
         self.publish(PubsubMessage::PayloadAttestationMessage(
@@ -2778,21 +2777,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 trace_with_peers!(
                     "received payload attestation message as gossip: \
-                    {payload_attestation_message:?} from {source}",
-                );
-
-                let gossip_id = GossipId { source, message_id };
-
-                self.controller
-                    .on_gossip_payload_attestation(payload_attestation_message, gossip_id);
-            }
-            PubsubMessage::PqPayloadAttestationMessage(payload_attestation_message) => {
-                if let Some(metrics) = self.metrics.as_ref() {
-                    metrics.register_gossip_object(&["payload_attestation_message"]);
-                }
-
-                trace_with_peers!(
-                    "received PQ payload attestation message as gossip: \
                     {payload_attestation_message:?} from {source}",
                 );
 

@@ -4,6 +4,7 @@ use builder_api::{
 };
 use serde::Serialize;
 use ssz::Hc;
+use strum::IntoStaticStr;
 pub use types::nonstandard::ForkInfo;
 use types::{
     altair::containers::{
@@ -13,7 +14,7 @@ use types::{
     capella::containers::BeaconBlock as CapellaBeaconBlock,
     combined::{
         AggregateAndProof, BeaconBlock as CombinedBeaconBlock,
-        BlindedBeaconBlock as CombinedBlindedBeaconBlock,
+        BlindedBeaconBlock as CombinedBlindedBeaconBlock, ExecutionPayloadEnvelope,
     },
     deneb::containers::{
         BeaconBlock as DenebBeaconBlock, BlindedBeaconBlock as DenebBlindedBeaconBlock,
@@ -25,8 +26,7 @@ use types::{
         BeaconBlock as FuluBeaconBlock, BlindedBeaconBlock as FuluBlindedBeaconBlock,
     },
     gloas::containers::{
-        BeaconBlock as GloasBeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationData,
-        ProposerPreferences,
+        BeaconBlock as GloasBeaconBlock, PayloadAttestationData, ProposerPreferences,
     },
     phase0::{
         containers::{
@@ -45,8 +45,9 @@ pub struct SigningTriple<'block, P: Preset> {
     pub public_key: PublicKeyBytes,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, IntoStaticStr, Serialize)]
 #[serde(bound = "", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum SigningMessage<'block, P: Preset> {
     AggregationSlot {
         #[serde(with = "serde_utils::string_or_native")]
@@ -173,10 +174,9 @@ impl<'block, P: Preset> From<&'block CombinedBeaconBlock<P>> for SigningMessage<
             CombinedBeaconBlock::Electra(block) => block.into(),
             CombinedBeaconBlock::Fulu(block) => block.into(),
             CombinedBeaconBlock::Gloas(block) => block.into(),
-            // TODO(PQ): PQ blocks are signed with XMSS, not through this BLS signer.
             CombinedBeaconBlock::Pq(block) => {
                 let block_header = block.to_header();
-                Self::BeaconBlock(SigningBlock::Gloas { block_header })
+                Self::BeaconBlock(SigningBlock::Pq { block_header })
             }
         }
     }
@@ -225,6 +225,7 @@ pub enum SigningBlock<'block, P: Preset> {
     Electra { block_header: BeaconBlockHeader },
     Fulu { block_header: BeaconBlockHeader },
     Gloas { block_header: BeaconBlockHeader },
+    Pq { block_header: BeaconBlockHeader },
 }
 
 impl<P: Preset> SigningBlock<'_, P> {
@@ -237,7 +238,8 @@ impl<P: Preset> SigningBlock<'_, P> {
             | SigningBlock::Deneb { block_header }
             | SigningBlock::Electra { block_header }
             | SigningBlock::Fulu { block_header }
-            | SigningBlock::Gloas { block_header } => block_header.slot,
+            | SigningBlock::Gloas { block_header }
+            | SigningBlock::Pq { block_header } => block_header.slot,
         }
     }
 }

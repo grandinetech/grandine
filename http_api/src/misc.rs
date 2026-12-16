@@ -30,8 +30,8 @@ use types::{
         SignedBlindedBeaconBlock as CapellaSignedBlindedBeaconBlock,
     },
     combined::{
-        Attestation, BeaconBlock, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
+        Attestation, BeaconBlock, ExecutionPayloadEnvelope, SignedAggregateAndProof,
+        SignedBeaconBlock, SignedBlindedBeaconBlock,
     },
     deneb::{
         containers::{
@@ -50,8 +50,7 @@ use types::{
         SignedBlindedBeaconBlock as FuluSignedBlindedBeaconBlock,
     },
     gloas::containers::{
-        ExecutionPayloadEnvelope, PayloadAttestationMessage,
-        SignedAggregateAndProof as GloasSignedAggregateAndProof,
+        PayloadAttestationMessage, SignedAggregateAndProof as GloasSignedAggregateAndProof,
         SignedBeaconBlock as GloasSignedBeaconBlock, SignedExecutionPayloadBid,
         SignedProposerPreferences,
     },

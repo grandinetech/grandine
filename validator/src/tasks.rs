@@ -257,8 +257,7 @@ impl<P: Preset, W: Wait + Sync> PrefetchSyncCommitteeDutiesTask<P, W> {
             ..
         } = own_duties.as_ref();
 
-        // Sync committees only exist from Altair on.
-        if chain_config.phase_at_slot::<P>(current_slot) < Phase::Altair {
+        if !beacon_nodes.head().has_sync_committee() {
             drop(wait_group);
             return;
         }

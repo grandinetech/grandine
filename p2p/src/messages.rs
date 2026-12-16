@@ -20,8 +20,8 @@ use ssz::ContiguousList;
 use types::{
     altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
     combined::{
-        Attestation, AttesterSlashing, DataColumnSidecar, ProposerSlashing,
-        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
+        Attestation, AttesterSlashing, DataColumnSidecar, PayloadAttestationMessage,
+        ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadBid,
         SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     deneb::containers::{BlobIdentifier, BlobSidecar},
@@ -29,7 +29,7 @@ use types::{
         containers::{DataColumnIdentifier, DataColumnsByRootIdentifier},
         primitives::ColumnIndex,
     },
-    gloas::containers::{PayloadAttestationMessage, PayloadEnvelopeIdentifier},
+    gloas::containers::PayloadEnvelopeIdentifier,
     nonstandard::Phase,
     phase0::{
         containers::{Checkpoint, SignedVoluntaryExit},
@@ -118,7 +118,7 @@ pub enum ApiToP2p<P: Preset> {
     PublishProposerSlashing(Box<ProposerSlashing>),
     PublishAttesterSlashing(Box<AttesterSlashing<P>>),
     PublishVoluntaryExit(Box<SignedVoluntaryExit>),
-    PublishPayloadAttestation(Arc<PayloadAttestationMessage>),
+    PublishPayloadAttestation(PayloadAttestationMessage),
     RequestIdentity(#[serde(skip)] Sender<NodeIdentity>),
     RequestPeer(PeerId, #[serde(skip)] Sender<Option<NodePeer>>),
     RequestPeerCount(#[serde(skip)] Sender<NodePeerCount>),
@@ -230,7 +230,7 @@ pub enum ValidatorToP2p<P: Preset> {
     PublishAggregateAndProof(Arc<SignedAggregateAndProof<P>>),
     PublishSyncCommitteeMessage(Box<(SubnetId, SyncCommitteeMessage)>),
     PublishContributionAndProof(Box<SignedContributionAndProof<P>>),
-    PublishPayloadAttestation(Arc<PayloadAttestationMessage>),
+    PublishPayloadAttestation(PayloadAttestationMessage),
     PublishProposerPreferences(Arc<SignedProposerPreferences>),
     UpdateDataColumnSubnets(u64),
 }

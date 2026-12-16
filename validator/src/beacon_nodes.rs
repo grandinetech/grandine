@@ -6,7 +6,6 @@ use std::{
 
 use anyhow::{Error, Result, anyhow, bail, ensure};
 use block_producer::ProposerData;
-use bls::SignatureBytes;
 use builder_api::{
     consts::MaxBuilderEntries,
     gloas::containers::{BuilderEntry, BuilderPreferencesEntry, BuilderUrl},
@@ -25,14 +24,12 @@ use types::{
         primitives::SubcommitteeIndex,
     },
     combined::{
-        Attestation, BeaconState, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
-    },
-    deneb::primitives::{Blob, KzgProof},
-    gloas::containers::{
-        PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
+        Attestation, BeaconState, PayloadAttestationMessage, RandaoReveal, SignedAggregateAndProof,
+        SignedBeaconBlock, SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
         SignedProposerPreferences,
     },
+    deneb::primitives::{Blob, KzgProof},
+    gloas::containers::PayloadAttestationData,
     nonstandard::{KzgProofs, OwnAttestation, PublishedDuty},
     phase0::{
         containers::AttestationData,
@@ -623,7 +620,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
     async fn produce_block(
         &self,
         slot: Slot,
-        randao_reveal: SignatureBytes,
+        randao_reveal: &RandaoReveal,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
         min_bid: Gwei,
@@ -777,7 +774,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
 
     async fn publish_payload_attestations(
         &self,
-        messages: &[Arc<PayloadAttestationMessage>],
+        messages: &[PayloadAttestationMessage],
     ) -> Result<()> {
         self.spawn_publish(
             "publish payload attestations",
@@ -1064,7 +1061,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
     async fn produce_block(
         &self,
         slot: Slot,
-        randao_reveal: SignatureBytes,
+        randao_reveal: &RandaoReveal,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
         min_bid: Gwei,
@@ -1159,7 +1156,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
 
     async fn publish_payload_attestations(
         &self,
-        messages: &[Arc<PayloadAttestationMessage>],
+        messages: &[PayloadAttestationMessage],
     ) -> Result<()> {
         match self {
             Self::Local(node) => node.publish_payload_attestations(messages).await,

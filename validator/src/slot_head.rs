@@ -10,19 +10,22 @@ use helper_functions::{
 };
 use itertools::Itertools as _;
 use logging::warn_with_peers;
-use signer::{Signer, SigningMessage, SigningTriple};
+use signer::{Signer, SigningMessage, SigningTriple, Snapshot};
 use slashing_protection::SlashingProtector;
 use types::{
     altair::{
         containers::{SyncAggregatorSelectionData, SyncCommitteeMessage},
         primitives::SubcommitteeIndex,
     },
-    combined::BeaconState,
+    combined::{
+        BeaconBlock, BeaconState, BlindedBeaconBlock, SignedBeaconBlock, SignedBlindedBeaconBlock,
+    },
     config::Config,
     nonstandard::{ForkInfo, Phase},
     phase0::primitives::{Epoch, H256, Slot, ValidatorIndex},
     preset::Preset,
 };
+use xmss::XmssSignature;
 
 #[derive(Clone)]
 pub struct SlotHead<P: Preset> {
@@ -79,9 +82,10 @@ impl<P: Preset> SlotHead<P> {
         )
     }
 
+    /// Sync committees only exist from Altair until PQ.
     #[must_use]
     pub fn has_sync_committee(&self) -> bool {
-        self.phase() >= Phase::Altair
+        (Phase::Altair..Phase::Pq).contains(&self.phase())
     }
 
     /// <https://github.com/ethereum/consensus-specs/blob/dc14b79a521fb621f0d2b9da9410f6e7ffaa7df5/specs/altair/validator.md#prepare-sync-committee-message>
@@ -170,7 +174,93 @@ impl<P: Preset> SlotHead<P> {
             .collect()
     }
 
+    pub async fn sign_pq_message(
+        &self,
+        signer_snapshot: &Snapshot,
+        triple: &SigningTriple<'_, P>,
+        slashing_protector: &Mutex<SlashingProtector>,
+    ) -> Option<XmssSignature> {
+        let slot = self.slot();
+        let public_key = triple.public_key;
+
+        match signer_snapshot
+            .sign_pq_triple(triple, self.current_epoch(), slashing_protector)
+            .await
+        {
+            Ok(Some(signature)) => Some(signature),
+            Ok(None) => {
+                let kind: &str = (&triple.message).into();
+                warn_with_peers!(
+                    "{kind} was not signed (slot: {slot}, public_key: {public_key:?})",
+                );
+                None
+            }
+            Err(error) => {
+                let kind: &str = (&triple.message).into();
+                warn_with_peers!(
+                    "failed to sign {kind} (slot: {slot}, public_key: {public_key:?}): {error:?}",
+                );
+                None
+            }
+        }
+    }
+
+    /// Signs with the key type of the block's phase.
     pub async fn sign_beacon_block(
+        &self,
+        signer: &Signer,
+        block: BeaconBlock<P>,
+        public_key: PublicKeyBytes,
+        slashing_protector: Arc<Mutex<SlashingProtector>>,
+    ) -> Option<SignedBeaconBlock<P>> {
+        if self.phase() >= Phase::Pq {
+            let triple = SigningTriple {
+                message: (&block).into(),
+                signing_root: block.signing_root_from_fork_info(&self.config, self.fork_info),
+                public_key,
+            };
+
+            let signature = self
+                .sign_pq_message(&signer.load(), &triple, &slashing_protector)
+                .await?;
+
+            return block.with_xmss_signature(signature);
+        }
+
+        let signature = self
+            .sign_block_with_bls(
+                signer,
+                &block,
+                (&block).into(),
+                public_key,
+                slashing_protector,
+            )
+            .await?;
+
+        Some(block.with_signature(signature))
+    }
+
+    pub async fn sign_blinded_beacon_block(
+        &self,
+        signer: &Signer,
+        block: BlindedBeaconBlock<P>,
+        public_key: PublicKeyBytes,
+        slashing_protector: Arc<Mutex<SlashingProtector>>,
+    ) -> Option<SignedBlindedBeaconBlock<P>> {
+        let signature = self
+            .sign_block_with_bls(
+                signer,
+                &block,
+                (&block).into(),
+                public_key,
+                slashing_protector,
+            )
+            .await?;
+
+        Some(block.with_signature(signature))
+    }
+
+    async fn sign_block_with_bls(
         &self,
         signer: &Signer,
         block: &(impl SignForSingleFork<P> + Debug + Send + Sync),

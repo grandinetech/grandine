@@ -100,8 +100,8 @@ use types::{
     capella::containers::{SignedBlsToExecutionChange, Withdrawal},
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
-        ProposerSlashing, RandaoReveal, SignedBeaconBlock, SignedBlindedBeaconBlock,
-        SignedExecutionPayloadBid as CombinedSignedExecutionPayloadBid,
+        ExecutionPayloadEnvelope, ProposerSlashing, RandaoReveal, SignedBeaconBlock,
+        SignedBlindedBeaconBlock, SignedExecutionPayloadBid as CombinedSignedExecutionPayloadBid,
         SignedExecutionPayloadEnvelope,
         SignedProposerPreferences as CombinedSignedProposerPreferences,
     },
@@ -117,8 +117,8 @@ use types::{
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
-            Builder, ExecutionPayloadEnvelope, PayloadAttestation, PayloadAttestationData,
-            PayloadAttestationMessage, SignedExecutionPayloadBid,
+            Builder, PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
+            SignedExecutionPayloadBid,
             SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
             SignedExecutionPayloadEnvelopeContents, SignedProposerPreferences,
         },
@@ -5419,7 +5419,7 @@ pub async fn validator_execution_payload_envelope<P: Preset, W: Wait>(
         return Err(Error::ExecutionPayloadEnvelopeNotFound);
     };
 
-    let envelope_slot = envelope.payload.slot_number;
+    let envelope_slot = envelope.message().slot();
     if envelope_slot != slot {
         return Err(Error::ExecutionPayloadEnvelopeSlotMismatch {
             requested_slot: slot,
@@ -6830,7 +6830,7 @@ async fn submit_payload_attestation_messages_to_pool<P: Preset, W: Wait>(
     // By this point votes from accepted payload attestations have already been included in fork choice.
     for (payload_attestation, validation_outcome) in successes {
         if validation_outcome == ValidationOutcome::Accept {
-            ApiToP2p::PublishPayloadAttestation(payload_attestation).send(&api_to_p2p_tx);
+            ApiToP2p::PublishPayloadAttestation(payload_attestation.into()).send(&api_to_p2p_tx);
         }
     }
 
@@ -7114,7 +7114,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
         return deserialize_json_or_ssz::<SignedExecutionPayloadEnvelopeContents<P>>(headers, body);
     }
 
-    // TODO(feature/pq): accept PQ envelopes once validators sign them.
+    // TODO(PQ): Accept PQ envelopes.
     let signed_execution_payload_envelope =
         deserialize_json_or_ssz::<GloasSignedExecutionPayloadEnvelope<P>>(headers, body)?;
 
@@ -7129,7 +7129,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
         })?;
 
     if signed_execution_payload_envelope.message.hash_tree_root()
-        != cached_envelope.hash_tree_root()
+        != cached_envelope.message().hash_tree_root()
     {
         return Err(Error::InvalidPayloadEnvelope(anyhow!(
             "submitted execution payload envelope does not match the cached envelope",

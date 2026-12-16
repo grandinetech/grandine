@@ -52,8 +52,9 @@ use types::{
         primitives::SubcommitteeIndex,
     },
     combined::{
-        Attestation, BeaconBlock, BlindedBeaconBlock, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
+        Attestation, BeaconBlock, BlindedBeaconBlock, PayloadAttestationMessage, RandaoReveal,
+        SignedAggregateAndProof, SignedBeaconBlock, SignedBlindedBeaconBlock,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -64,8 +65,7 @@ use types::{
     fulu::containers::BeaconBlock as FuluBeaconBlock,
     gloas::containers::{
         Attestation as GloasAttestation, BeaconBlock as GloasBeaconBlock, ExecutionPayloadEnvelope,
-        PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        PayloadAttestationData,
     },
     nonstandard::{ForkInfo, KzgProofs, OwnAttestation, Phase},
     phase0::containers::Attestation as Phase0Attestation,
@@ -1145,7 +1145,7 @@ impl RemoteBeaconNode {
                 kzg_proofs: None,
                 blobs: None,
                 envelope_contents: Some(EnvelopeContents {
-                    envelope: execution_payload_envelope,
+                    envelope: execution_payload_envelope.into(),
                     kzg_proofs,
                     blobs,
                 }),
@@ -1605,13 +1605,18 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
     async fn produce_block(
         &self,
         slot: Slot,
-        randao_reveal: SignatureBytes,
+        randao_reveal: &RandaoReveal,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
         min_bid: Gwei,
         builders: &ContiguousList<BuilderEntry, MaxBuilderEntries>,
     ) -> Result<ProducedBlock<P>> {
         let phase = self.chain_config.phase_at_slot::<P>(slot);
+
+        // TODO(PQ): Propose PQ blocks through remote beacon nodes.
+        let RandaoReveal::Bls(randao_reveal) = *randao_reveal else {
+            bail!("PQ blocks can only be produced by the built-in beacon node");
+        };
 
         if phase >= Phase::Gloas {
             self.produce_block_v4(
@@ -1705,10 +1710,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
         kzg_proofs: &ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
         blobs: &ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
     ) -> Result<()> {
-        let envelope = &signed_envelope.message;
-        let phase = self
-            .chain_config
-            .phase_at_slot::<P>(envelope.payload.slot_number);
+        let phase = self.chain_config.phase_at_slot::<P>(signed_envelope.slot());
 
         let body = SignedEnvelopeContents {
             signed_execution_payload_envelope: signed_envelope.as_ref(),
@@ -1727,7 +1729,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
 
         debug_with_peers!(
             "published execution payload envelope for block {:?} to {}",
-            envelope.beacon_block_root,
+            signed_envelope.block_root(),
             self.url,
         );
 
@@ -1767,13 +1769,13 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
 
     async fn publish_payload_attestations(
         &self,
-        messages: &[Arc<PayloadAttestationMessage>],
+        messages: &[PayloadAttestationMessage],
     ) -> Result<()> {
         let Some(first) = messages.first() else {
             return Ok(());
         };
 
-        let phase = self.chain_config.phase_at_slot::<P>(first.data.slot);
+        let phase = self.chain_config.phase_at_slot::<P>(first.data().slot);
         let url = self.endpoint("/eth/v1/beacon/pool/payload_attestations")?;
 
         let response = self
@@ -1866,7 +1868,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
 
         let phase = self
             .chain_config
-            .phase_at_slot::<P>(first.message.proposal_slot);
+            .phase_at_slot::<P>(first.message().proposal_slot);
         let url = self.endpoint("/eth/v1/validator/proposer_preferences")?;
 
         let response = self
@@ -2082,7 +2084,9 @@ mod tests {
     use builder_api::gloas::containers::{BuilderRequestAuth, SignedBuilderRequestAuth};
     use httpmock::{Method, MockServer};
     use types::gloas::containers::{
-        BeaconBlock as GloasBeaconBlock, SignedBeaconBlock as GloasSignedBeaconBlock,
+        BeaconBlock as GloasBeaconBlock,
+        PayloadAttestationMessage as GloasPayloadAttestationMessage,
+        SignedBeaconBlock as GloasSignedBeaconBlock,
     };
 
     use super::*;
@@ -2201,7 +2205,7 @@ mod tests {
     // The publication body is a bare array of messages, not `Arc`-wrapped ones.
     #[test]
     fn serializes_payload_attestation_message_body() -> Result<()> {
-        let message = Arc::new(PayloadAttestationMessage {
+        let message = PayloadAttestationMessage::from(Arc::new(GloasPayloadAttestationMessage {
             validator_index: 1,
             data: PayloadAttestationData {
                 beacon_block_root: H256::repeat_byte(1),
@@ -2210,7 +2214,7 @@ mod tests {
                 blob_data_available: true,
             },
             signature: SignatureBytes::empty(),
-        });
+        }));
 
         let body = serde_json::to_value([message])?;
 
@@ -3040,7 +3044,7 @@ mod tests {
         let produced = BeaconNodeApi::<Mainnet>::produce_block(
             &node,
             slot,
-            SignatureBytes::default(),
+            &SignatureBytes::default().into(),
             None,
             Uint256::from_u64(100),
             10,

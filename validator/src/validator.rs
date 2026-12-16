@@ -69,8 +69,9 @@ use types::{
         primitives::SubcommitteeIndex,
     },
     combined::{
-        AggregateAndProof, Attestation, AttesterSlashing, BeaconState, ProposerSlashing,
-        SignedAggregateAndProof,
+        AggregateAndProof, Attestation, AttesterSlashing, BeaconState, ExecutionPayloadEnvelope,
+        ProposerSlashing, RandaoReveal, SignedAggregateAndProof, SignedExecutionPayloadEnvelope,
+        SignedProposerPreferences,
     },
     config::Config,
     electra::containers::{
@@ -80,10 +81,10 @@ use types::{
     gloas::{
         consts::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_STATUS_FULL},
         containers::{
-            AggregateAndProof as GloasAggregateAndProof, ExecutionPayloadEnvelope,
-            PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences,
+            AggregateAndProof as GloasAggregateAndProof, PayloadAttestationData,
+            PayloadAttestationMessage, ProposerPreferences,
             SignedAggregateAndProof as GloasSignedAggregateAndProof,
-            SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+            SignedProposerPreferences as GloasSignedProposerPreferences,
         },
     },
     nonstandard::{CustodyMode, OwnAttestation, PayloadStatus, Phase},
@@ -91,11 +92,17 @@ use types::{
         consts::GENESIS_SLOT,
         containers::{
             AggregateAndProof as Phase0AggregateAndProof, Attestation as Phase0Attestation,
-            SignedAggregateAndProof as Phase0SignedAggregateAndProof, SignedVoluntaryExit,
+            AttestationData, SignedAggregateAndProof as Phase0SignedAggregateAndProof,
+            SignedVoluntaryExit,
         },
         primitives::{
             Epoch, ExecutionAddress, ExecutionBlockHash, H256, Slot, Uint256, ValidatorIndex,
         },
+    },
+    pq::containers::{
+        PayloadAttestationMessage as PqPayloadAttestationMessage,
+        SignedProposerPreferences as PqSignedProposerPreferences,
+        SingleAttestation as PqSingleAttestation,
     },
     preset::Preset,
     traits::{BeaconBlock as _, BeaconState as _},
@@ -1383,7 +1390,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .or_else(|| self.next_graffiti());
 
         let Some(randao_reveal) = self
-            .sign_randao_reveal(&signer_snapshot, slot_head, public_key)
+            .sign_randao_reveal(&signer_snapshot, beacon_nodes, proposer_index, public_key)
             .await
         else {
             return Ok(());
@@ -1424,7 +1431,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         } = match beacon_nodes
             .produce_block(
                 slot_head.slot(),
-                randao_reveal,
+                &randao_reveal,
                 graffiti,
                 builder_boost_factor,
                 min_bid,
@@ -1467,11 +1474,12 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
         let published = match validator_blinded_block {
             ValidatorBlindedBlock::BlindedBeaconBlock(blinded_block) => {
-                let Some(signature) = slot_head
-                    .sign_beacon_block(
+                let block_root = blinded_block.hash_tree_root();
+
+                let Some(signed_block) = slot_head
+                    .sign_blinded_beacon_block(
                         &self.signer,
-                        &blinded_block,
-                        (&blinded_block).into(),
+                        blinded_block,
                         public_key,
                         self.slashing_protector.clone_arc(),
                     )
@@ -1481,40 +1489,37 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 };
 
                 info_with_peers!(
-                    "validator {proposer_index} proposing beacon block with root {:?} \
+                    "validator {proposer_index} proposing beacon block with root {block_root:?} \
                      in slot {} using the builder API",
-                    blinded_block.hash_tree_root(),
                     slot_head.slot(),
                 );
 
-                beacon_nodes
-                    .publish_blinded_block(&blinded_block.with_signature(signature))
-                    .await
+                beacon_nodes.publish_blinded_block(&signed_block).await
             }
             ValidatorBlindedBlock::BeaconBlock(block) => {
-                let Some(signature) = slot_head
+                let block_root = block.hash_tree_root();
+                let builder_index = block.payload_bid().map(|bid| bid.builder_index);
+
+                let Some(signed_block) = slot_head
                     .sign_beacon_block(
                         &self.signer,
-                        &block,
-                        (&block).into(),
+                        block,
                         public_key,
                         self.slashing_protector.clone_arc(),
                     )
                     .await
+                    .map(Arc::new)
                 else {
                     return Ok(());
                 };
 
-                let block_root = block.hash_tree_root();
-
-                if let Some(payload_bid) = block.payload_bid()
-                    && payload_bid.builder_index != BUILDER_INDEX_SELF_BUILD
+                if let Some(builder_index) = builder_index
+                    && builder_index != BUILDER_INDEX_SELF_BUILD
                 {
                     info_with_peers!(
                         "validator {proposer_index} proposing beacon block with root {block_root:?} \
-                         in slot {} using builder {}",
+                         in slot {} using builder {builder_index}",
                         slot_head.slot(),
-                        payload_bid.builder_index,
                     );
                 } else {
                     info_with_peers!(
@@ -1523,8 +1528,6 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                         slot_head.slot(),
                     );
                 }
-
-                let signed_block = Arc::new(block.with_signature(signature));
 
                 debug_with_peers!("beacon block: {signed_block:?}");
 
@@ -1566,7 +1569,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             debug_with_peers!(
                 "validator {proposer_index} publishing execution payload envelope for block {:?} \
                  in slot {}",
-                signed_envelope.message.beacon_block_root,
+                signed_envelope.block_root(),
                 slot_head.slot(),
             );
 
@@ -1589,9 +1592,42 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
     async fn sign_randao_reveal(
         &self,
         signer_snapshot: &Snapshot,
-        slot_head: &SlotHead<P>,
+        beacon_nodes: &BeaconNodes<P, W>,
+        proposer_index: ValidatorIndex,
         public_key: PublicKeyBytes,
-    ) -> Option<SignatureBytes> {
+    ) -> Option<RandaoReveal> {
+        let slot_head = beacon_nodes.head();
+
+        if slot_head.phase() >= Phase::Pq {
+            // <https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#randao-reveal>
+            let slot = slot_head.slot();
+
+            let Some(pq_key) = signer_snapshot.pq_key(public_key) else {
+                warn_with_peers!("validator {proposer_index} cannot propose: it has no PQ keys");
+                return None;
+            };
+
+            // The number of VRF slots is part of the root, so a wrong one shows up here.
+            if let Some(BeaconState::Pq(state)) = beacon_nodes.state().map(Arc::as_ref)
+                && state.validators.vrf_root(proposer_index).ok() != Some(pq_key.vrf_root())
+            {
+                error_with_peers!(
+                    "validator {proposer_index} cannot propose in slot {slot}: \
+                     its VRF root differs from the one in the state (check --vrf-slots)",
+                );
+                return None;
+            }
+
+            let Some(proof) = pq_key.vrf_proof(slot) else {
+                error_with_peers!(
+                    "validator {proposer_index} cannot propose: its VRF key does not cover slot {slot}",
+                );
+                return None;
+            };
+
+            return Some(Arc::new(proof).into());
+        }
+
         let epoch = slot_head.current_epoch();
 
         let result = signer_snapshot
@@ -1608,7 +1644,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .await;
 
         match result {
-            Ok(signature) => Some(signature.into()),
+            Ok(signature) => Some(SignatureBytes::from(signature).into()),
             Err(error) => {
                 warn_with_peers!(
                     "failed to sign RANDAO reveal (epoch: {epoch}, public_key: {public_key}): \
@@ -1679,23 +1715,37 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         envelope: ExecutionPayloadEnvelope<P>,
         public_key: PublicKeyBytes,
     ) -> Option<SignedExecutionPayloadEnvelope<P>> {
+        let signing_root = envelope
+            .message()
+            .signing_root_from_fork_info(&self.chain_source.chain_config, slot_head.fork_info);
+
+        if slot_head.phase() >= Phase::Pq {
+            let signature = slot_head
+                .sign_pq_message(
+                    signer_snapshot,
+                    &SigningTriple {
+                        message: SigningMessage::ExecutionPayloadEnvelope(&envelope),
+                        signing_root,
+                        public_key,
+                    },
+                    &self.slashing_protector,
+                )
+                .await?;
+
+            return envelope.with_xmss_signature(signature);
+        }
+
         let result = signer_snapshot
             .sign_without_slashing_protection(
                 SigningMessage::ExecutionPayloadEnvelope(&envelope),
-                envelope.signing_root_from_fork_info(
-                    &self.chain_source.chain_config,
-                    slot_head.fork_info,
-                ),
+                signing_root,
                 Some(slot_head.fork_info),
                 public_key,
             )
             .await;
 
         match result {
-            Ok(signature) => Some(SignedExecutionPayloadEnvelope {
-                message: envelope,
-                signature: signature.into(),
-            }),
+            Ok(signature) => envelope.with_signature(signature.into()),
             Err(error) => {
                 warn_with_peers!(
                     "failed to sign execution payload envelope (slot: {}, public_key: {public_key}): \
@@ -2460,7 +2510,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         };
 
         let own_payload_attestations = self
-            .own_payload_attestations(slot_head, data, &own_members)
+            .own_payload_attestations(beacon_nodes, data, &own_members)
             .await;
 
         if own_payload_attestations.is_empty() {
@@ -2478,7 +2528,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let messages = own_payload_attestations
             .iter()
             .copied()
-            .map(Arc::new)
+            .map(|message| Arc::new(message).into())
             .collect::<Vec<_>>();
 
         if let Err(error) = beacon_nodes.publish_payload_attestations(&messages).await {
@@ -2840,6 +2890,18 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 .unzip()
         });
 
+        if phase >= Phase::Pq {
+            let members = other_data
+                .into_iter()
+                .map(|(data, member)| (data, *member))
+                .collect();
+
+            self.sign_and_publish_pq_attestations(&snapshot, beacon_nodes, triples, members)
+                .await;
+
+            return &[];
+        }
+
         let result = snapshot
             .sign_triples(
                 triples,
@@ -2898,6 +2960,76 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     .collect()
             })
             .as_slice()
+    }
+
+    /// Publishes each attestation as soon as it is signed rather than after the slowest.
+    async fn sign_and_publish_pq_attestations(
+        &self,
+        signer_snapshot: &Snapshot,
+        beacon_nodes: &BeaconNodes<P, W>,
+        triples: Vec<SigningTriple<'_, P>>,
+        members: Vec<(AttestationData, BeaconCommitteeMember)>,
+    ) {
+        let slot_head = beacon_nodes.head();
+
+        let mut signatures = match signer_snapshot
+            .sign_pq_triples(
+                &triples,
+                slot_head.current_epoch(),
+                &self.slashing_protector,
+            )
+            .await
+        {
+            Ok(signatures) => signatures,
+            Err(error) => {
+                warn_with_peers!("failed to sign attestations: {error:?}");
+                return;
+            }
+        };
+
+        // PQ attestations are not kept. The empty list only marks the slot as attested.
+        self.own_singular_attestations.get_or_init(Vec::new);
+
+        // Doppelganger protection may have refused every member.
+        if members.is_empty() {
+            return;
+        }
+
+        info_with_peers!(
+            "validators [{}] attesting in slot {}",
+            members
+                .iter()
+                .map(|(_, member)| member.validator_index)
+                .join(", "),
+            slot_head.slot(),
+        );
+
+        let beacon_nodes = beacon_nodes.clone();
+
+        tokio::spawn(async move {
+            while let Some((index, signature)) = signatures.next().await {
+                let (data, member) = members[index];
+
+                let own_attestation = OwnAttestation {
+                    validator_index: member.validator_index,
+                    attestation: Attestation::PqSingle(PqSingleAttestation {
+                        committee_index: member.committee_index,
+                        attester_index: member.validator_index,
+                        data,
+                        signature,
+                    }),
+                    // Only BLS attestations carry this signature.
+                    signature: Signature::default(),
+                };
+
+                if let Err(error) = beacon_nodes
+                    .publish_singular_attestations(core::slice::from_ref(&own_attestation))
+                    .await
+                {
+                    warn_with_peers!("failed to publish attestation: {error:?}");
+                }
+            }
+        });
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -3026,7 +3158,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
     async fn own_payload_attestations(
         &self,
-        slot_head: &SlotHead<P>,
+        beacon_nodes: &BeaconNodes<P, W>,
         data: PayloadAttestationData,
         own_members: &[PTCMember],
     ) -> &[PayloadAttestationMessage] {
@@ -3034,6 +3166,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             return own_payload_attestations;
         }
 
+        let slot_head = beacon_nodes.head();
         let snapshot = self.signer.load();
 
         let (triples, other_data): (Vec<_>, Vec<_>) = tokio::task::block_in_place(|| {
@@ -3073,6 +3206,24 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 .unzip()
         });
 
+        if slot_head.phase() >= Phase::Pq {
+            let validator_indices = other_data
+                .into_iter()
+                .map(|(_, member)| member.validator_index)
+                .collect();
+
+            self.sign_and_publish_pq_payload_attestations(
+                &snapshot,
+                beacon_nodes,
+                data,
+                triples,
+                validator_indices,
+            )
+            .await;
+
+            return &[];
+        }
+
         let result = snapshot
             .sign_triples_without_slashing_protection(triples, Some(slot_head.fork_info))
             .await;
@@ -3103,6 +3254,61 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     .collect()
             })
             .as_slice()
+    }
+
+    /// Publishes each message as soon as it is signed, like attestations.
+    async fn sign_and_publish_pq_payload_attestations(
+        &self,
+        signer_snapshot: &Snapshot,
+        beacon_nodes: &BeaconNodes<P, W>,
+        data: PayloadAttestationData,
+        triples: Vec<SigningTriple<'_, P>>,
+        validator_indices: Vec<ValidatorIndex>,
+    ) {
+        let slot_head = beacon_nodes.head();
+
+        let mut signatures = match signer_snapshot
+            .sign_pq_triples(
+                &triples,
+                slot_head.current_epoch(),
+                &self.slashing_protector,
+            )
+            .await
+        {
+            Ok(signatures) => signatures,
+            Err(error) => {
+                warn_with_peers!("failed to sign payload attestations: {error:?}");
+                return;
+            }
+        };
+
+        // As for attestations, the empty list only marks the slot as attested.
+        self.own_payload_attestations.get_or_init(Vec::new);
+
+        debug_with_peers!(
+            "validators [{}] attesting to payload in slot {}",
+            validator_indices.iter().join(", "),
+            slot_head.slot(),
+        );
+
+        let beacon_nodes = beacon_nodes.clone();
+
+        tokio::spawn(async move {
+            while let Some((index, signature)) = signatures.next().await {
+                let message = Arc::new(PqPayloadAttestationMessage {
+                    validator_index: validator_indices[index],
+                    data,
+                    signature,
+                });
+
+                if let Err(error) = beacon_nodes
+                    .publish_payload_attestations(&[message.into()])
+                    .await
+                {
+                    warn_with_peers!("failed to publish payload attestation: {error:?}");
+                }
+            }
+        });
     }
 
     async fn own_subcommittee_aggregators<'members>(
@@ -3252,6 +3458,10 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         &mut self,
         beacon_nodes: &BeaconNodes<P, W>,
     ) -> Result<()> {
+        if !beacon_nodes.head().has_sync_committee() {
+            return Ok(());
+        }
+
         // Subscriptions are built from the sync committees a state carries.
         let Some(beacon_state) = beacon_nodes.state() else {
             return Ok(());
@@ -3701,7 +3911,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let preferences = proposals
             .into_iter()
             .filter(|(_, proposal_slot, _, _)| {
-                chain_config.phase_at_slot::<P>(*proposal_slot) >= Phase::Gloas
+                // TODO(PQ): Include PQ proposals once request auths can be signed with XMSS.
+                (Phase::Gloas..Phase::Pq).contains(&chain_config.phase_at_slot::<P>(*proposal_slot))
             })
             .filter(|(_, proposal_slot, validator_index, _)| {
                 !submitted.contains(&(*proposal_slot, *validator_index))
@@ -3862,6 +4073,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         }
 
         let fork_info = slot_head.fork_info;
+        let is_post_pq = slot_head.phase() >= Phase::Pq;
+        let current_epoch = slot_head.current_epoch();
+        let slashing_protector = self.slashing_protector.clone_arc();
         let beacon_nodes = beacon_nodes.clone();
         let published = self.published_proposer_preferences.clone_arc();
 
@@ -3879,31 +4093,59 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 })
                 .collect_vec();
 
-            let signatures = match signer_snapshot
-                .sign_triples_without_slashing_protection(triples, Some(fork_info))
-                .await
-            {
-                Ok(signatures) => signatures,
-                Err(error) => {
-                    warn_with_peers!("failed to sign proposer preferences: {error}");
-                    return;
+            let signed_preferences = if is_post_pq {
+                match signer_snapshot
+                    .sign_pq_triples(&triples, current_epoch, &slashing_protector)
+                    .await
+                {
+                    Ok(signatures) => {
+                        signatures
+                            .map(|(index, signature)| {
+                                let (_, message) = preferences[index];
+                                PqSignedProposerPreferences { message, signature }.into()
+                            })
+                            .collect::<Vec<SignedProposerPreferences>>()
+                            .await
+                    }
+                    Err(error) => {
+                        warn_with_peers!("failed to sign proposer preferences: {error}");
+                        return;
+                    }
+                }
+            } else {
+                match signer_snapshot
+                    .sign_triples_without_slashing_protection(triples, Some(fork_info))
+                    .await
+                {
+                    Ok(signatures) => preferences
+                        .into_iter()
+                        .zip(signatures)
+                        .map(|((_, message), signature)| {
+                            GloasSignedProposerPreferences {
+                                message,
+                                signature: signature.into(),
+                            }
+                            .into()
+                        })
+                        .collect(),
+                    Err(error) => {
+                        warn_with_peers!("failed to sign proposer preferences: {error}");
+                        return;
+                    }
                 }
             };
 
-            let signed_preferences = preferences
+            let signed_preferences = signed_preferences
                 .into_iter()
-                .zip(signatures)
-                .map(|((_, pref), signature)| {
+                .map(Arc::new)
+                .inspect(|signed| {
+                    let pref = signed.message();
+
                     debug_with_peers!(
                         "publishing proposer preferences for (validator: {}, slot: {})",
                         pref.validator_index,
                         pref.proposal_slot
                     );
-
-                    Arc::new(SignedProposerPreferences {
-                        message: pref,
-                        signature: signature.into(),
-                    })
                 })
                 .collect_vec();
 
@@ -3924,7 +4166,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                         proposal_slot,
                         validator_index,
                         ..
-                    } = signed.message;
+                    } = *signed.message();
 
                     (dependent_root, proposal_slot, validator_index)
                 }));

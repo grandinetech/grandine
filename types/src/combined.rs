@@ -105,12 +105,15 @@ use crate::{
         containers::{
             AggregateAndProof as GloasAggregateAndProof, Attestation as GloasAttestation,
             AttesterSlashing as GloasAttesterSlashing, BeaconBlock as GloasBeaconBlock,
-            DataColumnSidecar as GloasDataColumnSidecar, ExecutionPayload as GloasExecutionPayload,
-            ExecutionPayloadBid, ExecutionRequests as GloasExecutionRequests,
+            CombinedPayloadAttestation, DataColumnSidecar as GloasDataColumnSidecar,
+            ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
+            ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
+            ExecutionRequests as GloasExecutionRequests,
             LightClientBootstrap as GloasLightClientBootstrap,
             LightClientFinalityUpdate as GloasLightClientFinalityUpdate,
             LightClientOptimisticUpdate as GloasLightClientOptimisticUpdate,
-            LightClientUpdate as GloasLightClientUpdate, PayloadEnvelopeIdentifier,
+            LightClientUpdate as GloasLightClientUpdate, PayloadAttestationData,
+            PayloadAttestationMessage as GloasPayloadAttestationMessage, PayloadEnvelopeIdentifier,
             ProposerPreferences, SignedAggregateAndProof as GloasSignedAggregateAndProof,
             SignedBeaconBlock as GloasSignedBeaconBlock,
             SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
@@ -141,7 +144,9 @@ use crate::{
         beacon_state::BeaconState as PqBeaconState,
         containers::{
             Attestation as PqAttestation, AttesterSlashing as PqAttesterSlashing,
-            BeaconBlock as PqBeaconBlock, ExecutionRequests as PqExecutionRequests,
+            BeaconBlock as PqBeaconBlock, ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
+            ExecutionRequests as PqExecutionRequests,
+            PayloadAttestationMessage as PqPayloadAttestationMessage,
             ProposerSlashing as PqProposerSlashing, SignedBeaconBlock as PqSignedBeaconBlock,
             SignedBeaconBlockHeader as PqSignedBeaconBlockHeader,
             SignedBlindedExecutionPayloadEnvelope as PqSignedBlindedExecutionPayloadEnvelope,
@@ -2039,6 +2044,67 @@ pub enum SignedExecutionPayloadEnvelope<P: Preset> {
     Pq(PqSignedExecutionPayloadEnvelope<P>),
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, From, Serialize)]
+#[serde(bound = "", untagged)]
+pub enum ExecutionPayloadEnvelope<P: Preset> {
+    Gloas(GloasExecutionPayloadEnvelope<P>),
+    Pq(PqExecutionPayloadEnvelope<P>),
+}
+
+impl<P: Preset> SszSize for ExecutionPayloadEnvelope<P> {
+    const SIZE: Size = Size::for_untagged_union([
+        GloasExecutionPayloadEnvelope::<P>::SIZE,
+        PqExecutionPayloadEnvelope::<P>::SIZE,
+    ]);
+}
+
+impl<P: Preset> SszWrite for ExecutionPayloadEnvelope<P> {
+    fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::Gloas(envelope) => envelope.write_variable(bytes),
+            Self::Pq(envelope) => envelope.write_variable(bytes),
+        }
+    }
+}
+
+impl<P: Preset> ExecutionPayloadEnvelope<P> {
+    #[must_use]
+    pub fn message(&self) -> &dyn ExecutionPayloadEnvelopeTrait<P> {
+        match self {
+            Self::Gloas(envelope) => envelope,
+            Self::Pq(envelope) => envelope,
+        }
+    }
+
+    /// `None` if the envelope is from PQ or later.
+    #[must_use]
+    pub fn with_signature(
+        self,
+        signature: SignatureBytes,
+    ) -> Option<SignedExecutionPayloadEnvelope<P>> {
+        match self {
+            Self::Gloas(message) => {
+                Some(GloasSignedExecutionPayloadEnvelope { message, signature }.into())
+            }
+            Self::Pq(_) => None,
+        }
+    }
+
+    /// `None` unless the envelope is from PQ or later.
+    #[must_use]
+    pub fn with_xmss_signature(
+        self,
+        signature: XmssSignature,
+    ) -> Option<SignedExecutionPayloadEnvelope<P>> {
+        match self {
+            Self::Gloas(_) => None,
+            Self::Pq(message) => {
+                Some(PqSignedExecutionPayloadEnvelope { message, signature }.into())
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, From)]
 pub enum SignedBlindedExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasSignedBlindedExecutionPayloadEnvelope<P>),
@@ -3039,6 +3105,65 @@ impl RandaoReveal {
         match self {
             Self::Bls(signature) => (*signature).is_empty(),
             Self::Vrf(_) => false,
+        }
+    }
+}
+
+/// A message as validators publish it. See `CombinedPayloadAttestation` for what fork choice takes.
+#[derive(Clone, PartialEq, Eq, Debug, From, Serialize)]
+#[serde(untagged)]
+pub enum PayloadAttestationMessage {
+    Gloas(Arc<GloasPayloadAttestationMessage>),
+    Pq(Arc<PqPayloadAttestationMessage>),
+}
+
+impl SszSize for PayloadAttestationMessage {
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
+        GloasPayloadAttestationMessage::SIZE,
+        PqPayloadAttestationMessage::SIZE,
+    ]);
+}
+
+impl SszWrite for PayloadAttestationMessage {
+    fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::Gloas(message) => message.write_variable(bytes),
+            Self::Pq(message) => message.write_variable(bytes),
+        }
+    }
+}
+
+impl PayloadAttestationMessage {
+    #[must_use]
+    pub fn gloas(&self) -> Option<&GloasPayloadAttestationMessage> {
+        match self {
+            Self::Gloas(message) => Some(message),
+            Self::Pq(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn validator_index(&self) -> ValidatorIndex {
+        match self {
+            Self::Gloas(message) => message.validator_index,
+            Self::Pq(message) => message.validator_index,
+        }
+    }
+
+    #[must_use]
+    pub fn data(&self) -> PayloadAttestationData {
+        match self {
+            Self::Gloas(message) => message.data,
+            Self::Pq(message) => message.data,
+        }
+    }
+}
+
+impl<P: Preset> From<PayloadAttestationMessage> for CombinedPayloadAttestation<P> {
+    fn from(message: PayloadAttestationMessage) -> Self {
+        match message {
+            PayloadAttestationMessage::Gloas(message) => message.into(),
+            PayloadAttestationMessage::Pq(message) => message.into(),
         }
     }
 }
