@@ -5132,7 +5132,7 @@ fn ignores_second_pq_attestation_from_validator_in_target_epoch() {
         incremental
             .add_pq_validator(
                 key.public_key(),
-                xmss::Bytes36::default(),
+                xmss::Bytes40::default(),
                 H256::zero(),
                 Minimal::MIN_ACTIVATION_BALANCE,
             )

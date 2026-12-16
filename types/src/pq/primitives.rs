@@ -1,6 +1,6 @@
 use ssz::{ContiguousVector, ProgressiveList};
 use typenum::U33;
-use xmss::{Bytes36, XmssSignature};
+use xmss::{Bytes40, XmssSignature};
 
 use crate::{
     phase0::primitives::ValidatorIndex,
@@ -13,11 +13,11 @@ use crate::{
 };
 
 /// The root of a validator's VRF tree.
-pub type VrfRoot = Bytes36;
+pub type VrfRoot = Bytes40;
 
 /// The secret committed to by a leaf of a validator's VRF tree, followed by the leaf's Merkle
 /// branch (`VRF_TREE_DEPTH + 1` entries).
-pub type VrfProof = ContiguousVector<Bytes36, U33>;
+pub type VrfProof = ContiguousVector<Bytes40, U33>;
 
 /// The XMSS signatures of the participants of an attestation, in the order of their indices.
 pub type XmssSignatures<P> = ProgressiveList<XmssSignature, <P as Preset>::MaxAttestersPerSlot>;

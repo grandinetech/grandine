@@ -24,7 +24,7 @@ use types::{
     altair::{
         consts::{
             TIMELY_HEAD_FLAG_INDEX, TIMELY_SOURCE_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX,
-            WEIGHT_DENOMINATOR,
+            TIMELY_TARGET_WEIGHT, WEIGHT_DENOMINATOR,
         },
         primitives::ParticipationFlags,
     },
@@ -35,7 +35,7 @@ use types::{
     phase0::{consts::FAR_FUTURE_EPOCH, primitives::Gwei},
     pq::{
         beacon_state::{BeaconState, PtcWindowPq},
-        consts::{TIMELY_HEAD_WEIGHT, TIMELY_SOURCE_WEIGHT, TIMELY_TARGET_WEIGHT},
+        consts::{TIMELY_HEAD_WEIGHT_PQ, TIMELY_SOURCE_WEIGHT_PQ},
         containers::AttestingSet,
         validator_list::padded_pubkey,
     },
@@ -53,7 +53,7 @@ use crate::{
 #[cfg(feature = "metrics")]
 use prometheus_metrics::METRICS;
 
-/// [`process_epoch`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_epoch)
+/// [`process_epoch`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_epoch)
 pub fn process_epoch<P: Preset>(config: &Config, state: &mut BeaconState<P>) -> Result<()> {
     #[cfg(feature = "metrics")]
     let _timer = METRICS
@@ -373,7 +373,7 @@ pub fn statistics_and_summaries<P: Preset>(
     Ok((statistics, summaries, participation))
 }
 
-/// [`process_justification_and_finalization`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_justification_and_finalization)
+/// [`process_justification_and_finalization`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_justification_and_finalization)
 pub fn process_justification_and_finalization<P: Preset>(
     state: &mut BeaconState<P>,
     statistics: Statistics,
@@ -390,7 +390,7 @@ pub fn process_justification_and_finalization<P: Preset>(
     )
 }
 
-/// [`get_flag_index_deltas`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-get_flag_index_deltas)
+/// [`get_flag_index_deltas`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-get_flag_index_deltas)
 /// for all flags, with `get_inactivity_penalty_deltas`.
 ///
 /// Orbit flag deltas are scaled per flag, as the spec scales each flag's deltas before they are
@@ -471,10 +471,11 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
 
             if !slashed && participation.get_bit(TIMELY_SOURCE_FLAG_INDEX) {
                 if !in_inactivity_leak {
-                    deltas.add_source_reward(reward(TIMELY_SOURCE_WEIGHT, source_increments)?)?;
+                    deltas
+                        .add_source_reward(reward(TIMELY_SOURCE_WEIGHT_PQ, source_increments)?)?;
                 }
             } else {
-                deltas.add_source_penalty(penalty(TIMELY_SOURCE_WEIGHT)?)?;
+                deltas.add_source_penalty(penalty(TIMELY_SOURCE_WEIGHT_PQ)?)?;
             }
 
             if !slashed && participation.get_bit(TIMELY_TARGET_FLAG_INDEX) {
@@ -490,7 +491,7 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
             }
 
             if !slashed && participation.get_bit(TIMELY_HEAD_FLAG_INDEX) && !in_inactivity_leak {
-                deltas.add_head_reward(reward(TIMELY_HEAD_WEIGHT, head_increments)?)?;
+                deltas.add_head_reward(reward(TIMELY_HEAD_WEIGHT_PQ, head_increments)?)?;
             }
 
             Ok(deltas)
@@ -498,7 +499,7 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
         .collect()
 }
 
-/// [`process_attesting_set_update`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-process_attesting_set_update)
+/// [`process_attesting_set_update`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-process_attesting_set_update)
 pub fn process_attesting_set_update<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -519,7 +520,7 @@ pub fn process_attesting_set_update<P: Preset>(
     Ok(())
 }
 
-/// [`process_ptc_window`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/gloas/beacon-chain.md#new-process_ptc_window)
+/// [`process_ptc_window`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/gloas/beacon-chain.md#new-process_ptc_window)
 /// with the PQ `compute_ptc`. Returns the indices of the epoch it fills in for the cache.
 pub fn process_ptc_window<P: Preset>(
     state: &mut BeaconState<P>,
@@ -542,7 +543,7 @@ pub fn process_ptc_window<P: Preset>(
     Ok((ordered, shuffled))
 }
 
-/// [`process_pending_deposits`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#modified-process_pending_deposits)
+/// [`process_pending_deposits`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_pending_deposits)
 pub(super) fn process_pending_deposits<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,

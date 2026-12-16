@@ -5551,7 +5551,7 @@ mod payload_id_tests {
         for key in &keys {
             incremental.add_pq_validator(
                 key.public_key(),
-                xmss::Bytes36::default(),
+                xmss::Bytes40::default(),
                 H256::zero(),
                 Minimal::MIN_ACTIVATION_BALANCE,
             )?;

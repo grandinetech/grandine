@@ -4947,7 +4947,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=549c90a78fec7eb4a74efc0d5b986fc7f69eac06#549c90a78fec7eb4a74efc0d5b986fc7f69eac06"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 
 [[package]]
 name = "keymanager"
@@ -5047,7 +5047,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=549c90a78fec7eb4a74efc0d5b986fc7f69eac06#549c90a78fec7eb4a74efc0d5b986fc7f69eac06"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "keccak256",
 ]

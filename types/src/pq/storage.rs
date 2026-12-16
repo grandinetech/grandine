@@ -767,8 +767,8 @@ mod tests {
 
     fn validator(byte: u8) -> Validator {
         Validator {
-            pubkey: XmssPublicKey::from_array([byte; 36]),
-            vrf_root: VrfRoot::from_array([byte.wrapping_add(1); 36]),
+            pubkey: XmssPublicKey::from_array([byte; xmss::PUBLIC_KEY_SIZE]),
+            vrf_root: VrfRoot::from_array([byte.wrapping_add(1); xmss::MESSAGE_SIZE]),
             effective_balance: u64::from(byte),
             ..Validator::default()
         }
@@ -862,7 +862,7 @@ mod tests {
                 .validators
                 .iter_pq()
                 .map(|mut validator| {
-                    validator.vrf_root = VrfRoot::from_array([0xff; 36]);
+                    validator.vrf_root = VrfRoot::from_array([0xff; xmss::MESSAGE_SIZE]);
                     validator
                 })
                 .collect(),

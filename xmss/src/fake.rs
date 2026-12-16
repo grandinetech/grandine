@@ -1,7 +1,7 @@
 //! An insecure stand-in for leanXMSS. Anyone can sign for any public key, but a signature only
 //! verifies for the key, leaf index and message it was made for:
 //!
-//! - public key: `sha256("fake-xmss-pk" ‖ seed ‖ first leaf ‖ last leaf)`, then 4 zero bytes
+//! - public key: `sha256("fake-xmss-pk" ‖ seed ‖ first leaf ‖ last leaf)`, zero-padded
 //! - signature: `leaf_index (u32 LE) ‖ sha256(public key ‖ leaf_index (u32 LE) ‖ message)`,
 //!   zero-padded
 

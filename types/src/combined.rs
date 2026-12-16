@@ -3804,7 +3804,7 @@ mod spec_tests {
 mod extra_tests {
     use serde_json::{Result, Value, json};
     use test_case::test_case;
-    use xmss::Bytes36;
+    use xmss::Bytes40;
 
     use crate::preset::Mainnet;
 
@@ -3844,7 +3844,7 @@ mod extra_tests {
             panic!("a reveal longer than a BLS signature is a VRF proof");
         };
 
-        assert_eq!(proof[0], Bytes36::from_array([0x22; 36]));
+        assert_eq!(proof[0], Bytes40::from_array([0x22; xmss::MESSAGE_SIZE]));
 
         assert!(RandaoReveal::Bls(SignatureBytes::empty()).is_empty());
         assert!(!RandaoReveal::Vrf(proof).is_empty());

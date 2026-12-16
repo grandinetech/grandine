@@ -4,7 +4,7 @@
 //! recorded as used before the signature exists, so a crash can skip leaves but not reuse them.
 //! A key without a counter cannot sign: starting it over would reuse its leaves.
 //!
-//! See [`get_next_xmss_leaf_index`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/validator.md#new-get_next_xmss_leaf_index).
+//! See [`get_next_xmss_leaf_index`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-get_next_xmss_leaf_index).
 //
 // TODO(PQ): Detect an old copy of the database. After one is restored, keys sign again at leaves
 //           they used since the copy was made. Until then the operator has to skip ahead with
@@ -432,6 +432,14 @@ mod tests {
         }
     }
 
+    fn attestation() -> Attestation {
+        Attestation {
+            source_epoch: 0,
+            target_epoch: 1,
+            signing_root: Some(H256::repeat_byte(3)),
+        }
+    }
+
     fn reserve(
         protector: &mut SlashingProtector,
         pubkeys: impl IntoIterator<Item = PublicKeyBytes>,
@@ -494,17 +502,7 @@ mod tests {
         let mut source = open(&directory)?;
         source.start_xmss_keys([(active, 1), (idle, 1)])?;
         source.validate_and_store_proposal(proposal(5), active, 0)?;
-        source.validate_and_store_own_attestations(
-            0,
-            [(
-                Attestation {
-                    source_epoch: 0,
-                    target_epoch: 1,
-                    signing_root: Some(H256::repeat_byte(3)),
-                },
-                active,
-            )],
-        )?;
+        source.validate_and_store_own_attestations(0, [(attestation(), active)])?;
         assert_eq!(reserve(&mut source, [active, active])?, [1, 2]);
 
         source.export_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)?;
@@ -557,16 +555,11 @@ mod tests {
         let directory = TempDir::new()?;
         let file_path = directory.path().join("xmss.json");
         let pubkey = pubkey(1);
-        let attestation = Attestation {
-            source_epoch: 0,
-            target_epoch: 1,
-            signing_root: Some(H256::repeat_byte(3)),
-        };
 
         let mut source = in_memory()?;
         source.start_xmss_keys([(pubkey, 1)])?;
         source.validate_and_store_proposal(proposal(5), pubkey, 0)?;
-        source.validate_and_store_own_attestations(0, [(attestation, pubkey)])?;
+        source.validate_and_store_own_attestations(0, [(attestation(), pubkey)])?;
         source.export_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)?;
 
         for table in ["block_proposals", "attestation_proposals"] {

@@ -749,7 +749,7 @@ pub fn get_or_init_total_active_balance<P: Preset>(
         .get()
 }
 
-/// [`get_total_active_stake`](https://github.com/ethereum/consensus-specs/blob/ff59f22885/specs/_features/pq/beacon-chain.md#new-get_total_active_stake)
+/// [`get_total_active_stake`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-get_total_active_stake)
 ///
 /// The stake of all active validators, including those outside the attesting set.
 /// Equal to [`total_active_balance`] before PQ.

@@ -329,8 +329,8 @@ impl Default for Config {
 
             // PQ
             unregistered_validator_withdrawability_delay: 0x4000, // 16_384
-            core_size: 6144,
-            orbit_size: 2048,
+            core_size: 7168,
+            orbit_size: 1024,
 
             // Validator cycle
             churn_limit_quotient: nonzero!(1_u64 << 16),

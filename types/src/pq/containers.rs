@@ -3,8 +3,8 @@ use std::sync::Arc;
 use bls::PublicKeyBytes;
 use serde::{Deserialize, Serialize};
 use ssz::{BitVector, ByteVector, ContiguousList, Hc, Ssz};
-use typenum::U72;
-use xmss::{Bytes36, XmssPublicKey, XmssSignature};
+use typenum::U80;
+use xmss::{Bytes40, XmssPublicKey, XmssSignature};
 
 use crate::{
     deneb::primitives::{Blob, KzgProof},
@@ -121,7 +121,7 @@ pub struct BuilderPreregistrationRequest {
 pub struct BuilderPqRegistrationRequest {
     pub source_address: ExecutionAddress,
     pub builder_pubkey: PublicKeyBytes,
-    pub pq_data: Bytes36,
+    pub pq_data: Bytes40,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]
@@ -277,7 +277,7 @@ pub struct Validator {
 pub struct ValidatorPqRegistrationRequest {
     pub source_address: ExecutionAddress,
     pub validator_pubkey: PublicKeyBytes,
-    pub pq_data: ByteVector<U72>,
+    pub pq_data: ByteVector<U80>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
