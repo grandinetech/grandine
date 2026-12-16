@@ -77,6 +77,10 @@ pub struct Context<P: Preset> {
 }
 
 impl<P: Preset> Context<P> {
+    pub fn anchor_state(&self) -> Arc<BeaconState<P>> {
+        self.anchor_state.clone_arc()
+    }
+
     pub fn run_case(self, case: Case) {
         self.run_requests(|address| case.run(should_update_responses(), address))
     }
@@ -734,16 +738,17 @@ impl Context<Minimal> {
     }
 
     /// A PQ genesis whose validators all have the same VRF key.
-    pub fn minimal_pq(vrf_root: Bytes40) -> Self {
-        const VALIDATOR_COUNT: u8 = 64;
-
+    pub fn minimal_pq(
+        public_keys: impl IntoIterator<Item = XmssPublicKey>,
+        vrf_root: Bytes40,
+    ) -> Self {
         let chain_config = ChainConfig::minimal().start_and_stay_in(Phase::Pq);
         let mut incremental = genesis::Incremental::new(&chain_config);
 
-        for index in 0..VALIDATOR_COUNT {
+        for public_key in public_keys {
             incremental
                 .add_pq_validator(
-                    XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]),
+                    public_key,
                     vrf_root,
                     H256::zero(),
                     Minimal::MIN_ACTIVATION_BALANCE,
