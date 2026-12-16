@@ -30,12 +30,11 @@ use thiserror::Error;
 use tokio::time::{sleep, timeout};
 use tracing::instrument;
 use transition_functions::altair::EpochRewardScalars;
-use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
-    BuilderPendingPayments, BuilderPendingWithdrawals, Builders, ProposerLookahead, Ptc,
-    RandaoMixes,
+    BuilderPendingPayments, BuilderPendingWithdrawals, Builders, ProposerLookahead, RandaoMixes,
     altair::containers::SyncCommittee,
+    cache::PackedIndices,
     combined::{
         BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
         SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
@@ -50,7 +49,7 @@ use types::{
         PayloadStatus, Phase, PubkeyList, RawValidatorList, RelativeEpoch, WithStatus,
     },
     phase0::{
-        consts::GENESIS_SLOT,
+        consts::{DOMAIN_BEACON_ATTESTER, GENESIS_SLOT},
         containers::Checkpoint,
         primitives::{Epoch, ExecutionBlockHash, Gwei, H256, Slot, UnixSeconds, ValidatorIndex},
     },
@@ -479,20 +478,24 @@ where
         }))
     }
 
-    // TODO(PQ): Return PQ committees, which are smaller, also from stored states.
-    pub fn ptc_at_slot(&self, slot: Slot, ptc_slot: Slot) -> Result<Option<WithStatus<Ptc<P>>>> {
+    pub fn ptc_at_slot(
+        &self,
+        slot: Slot,
+        ptc_slot: Slot,
+    ) -> Result<Option<WithStatus<Vec<ValidatorIndex>>>> {
         self.ensure_slot_reachable(slot)?;
 
         if let Some(state) = self.state_in_memory(slot)? {
-            let ptc = accessors::get_ptc(self.chain_config(), &*state.value, ptc_slot)?;
-            let ptc = Ptc::<P>::try_from_iter(ptc.iter().copied())?;
+            let ptc = accessors::get_ptc(self.chain_config(), &*state.value, ptc_slot)?.to_vec();
 
             return Ok(Some(state.map(|_| ptc)));
         }
 
         let requested_epoch = misc::compute_epoch_at_slot::<P>(slot);
 
-        if let Some(stored_slot) = self.slot_before_or_at(slot)?
+        // TODO(PQ): Read PQ committees from storage too, instead of loading the whole state.
+        if self.chain_config().phase_at_slot::<P>(slot) < Phase::Pq
+            && let Some(stored_slot) = self.slot_before_or_at(slot)?
             && misc::compute_epoch_at_slot::<P>(stored_slot.value) == requested_epoch
         {
             let mut index =
@@ -529,7 +532,7 @@ where
                         .clone(),
                 };
 
-                return Ok(Some(stored_slot.map(|_| ptc)));
+                return Ok(Some(stored_slot.map(|_| ptc.into_iter().collect())));
             }
         }
 
@@ -537,8 +540,7 @@ where
             return Ok(None);
         };
 
-        let ptc = accessors::get_ptc(self.chain_config(), &*state.value, ptc_slot)?;
-        let ptc = Ptc::<P>::try_from_iter(ptc.iter().copied())?;
+        let ptc = accessors::get_ptc(self.chain_config(), &*state.value, ptc_slot)?.to_vec();
 
         Ok(Some(state.map(|_| ptc)))
     }
@@ -791,6 +793,54 @@ where
                 )
             })
         }))
+    }
+
+    /// The shuffled active validators of `epoch`, computed from the state at `slot`.
+    pub fn shuffled_active_validator_indices(
+        &self,
+        slot: Slot,
+        epoch: Epoch,
+    ) -> Result<Option<PackedIndices>> {
+        // The active validators of PQ are its attesting sets, not those active in the registry.
+        // TODO(PQ): Read them from stored fields instead of loading the state.
+        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Pq {
+            let Some(WithStatus { value: state, .. }) =
+                self.state_at_slot_checked_blocking(slot)?
+            else {
+                return Ok(None);
+            };
+
+            let relative_epoch = accessors::relative_epoch(&state, epoch)?;
+            let indices = accessors::active_validator_indices_shuffled(&state, relative_epoch)?;
+
+            return Ok(Some(indices.clone()));
+        }
+
+        if let Some((active, seed_mix)) = self.active_validators_and_seed_mix_at_epoch(epoch)? {
+            let seed = accessors::compute_seed_from_mix(seed_mix, epoch, DOMAIN_BEACON_ATTESTER);
+
+            let ordered = accessors::pack_indices(
+                active.iter_ones().map(|index| {
+                    ValidatorIndex::try_from(index).expect("validator indices fit in u64")
+                }),
+                active.len(),
+            );
+
+            return Ok(Some(accessors::shuffle_indices::<P>(&ordered, seed)));
+        }
+
+        let Some(WithStatus { value, .. }) = self.validators_and_randao_mixes_at_slot(slot)? else {
+            return Ok(None);
+        };
+
+        let ((partial_validators, _), randao_mixes) = value;
+
+        accessors::compute_shuffled_active_validator_indices::<P>(
+            &partial_validators,
+            &randao_mixes,
+            epoch,
+        )
+        .map(Some)
     }
 
     pub fn pending_deposits_at_slot(
