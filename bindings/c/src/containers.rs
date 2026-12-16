@@ -11,7 +11,7 @@ use execution_engine::{
     PayloadStatusV1, PayloadValidationStatus, RawExecutionRequests, RequestType, WithdrawalV1,
 };
 use generic_array::ArrayLength;
-use ssz::{ByteVector, ContiguousList, ContiguousVector, ProgressiveList, SszReadDefault};
+use ssz::{ByteVector, ContiguousList, ContiguousVector};
 use try_from_iterator::TryFromIterator;
 use types::{
     bellatrix::primitives::Transaction, deneb::primitives::Blob,
@@ -652,72 +652,22 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
     type Error = anyhow::Error;
 
     fn try_into(self) -> Result<RawExecutionRequests<Mainnet>, Self::Error> {
-        let mut prev_request_type = None;
-        let mut deposit_requests = ProgressiveList::default();
-        let mut withdrawal_requests = ProgressiveList::default();
-        let mut consolidation_requests = ProgressiveList::default();
-        let mut builder_deposit_requests = ProgressiveList::default();
-        let mut builder_exit_requests = ProgressiveList::default();
-        for i in self.0 {
-            let Some((ty, bytes)) = i.split_first() else {
-                anyhow::bail!("Invalid execution requests - request must have type byte");
-            };
+        let list = self
+            .0
+            .iter()
+            .map(|request| {
+                let (request_type, bytes) = request
+                    .split_first()
+                    .context("execution requests must have a type byte")?;
 
-            if bytes.len() == 0 {
-                anyhow::bail!("Invalid execution requests - empty requests must be excluded");
-            }
+                let request_type = RequestType::try_from(*request_type)
+                    .map_err(|byte| anyhow!("unknown execution request type 0x{byte:02x}"))?;
 
-            let Ok(ty) = (*ty).try_into() else {
-                anyhow::bail!(
-                    "Invalid execution requests - unknown request type received 0x{ty:#02x}"
-                );
-            };
+                Ok((request_type, bytes))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
 
-            if let Some(prev_request_type) = prev_request_type {
-                if prev_request_type >= ty {
-                    anyhow::bail!(
-                        "Invalid execution request - requests need to have unique types and be in ascending order"
-                    );
-                }
-            }
-            prev_request_type = Some(ty);
-
-            match ty {
-                RequestType::Deposits => {
-                    deposit_requests = ProgressiveList::from_ssz_default(bytes)?;
-                }
-                RequestType::Withdrawals => {
-                    withdrawal_requests = ProgressiveList::from_ssz_default(bytes)?;
-                }
-                RequestType::Consolidations => {
-                    consolidation_requests = ProgressiveList::from_ssz_default(bytes)?;
-                }
-                RequestType::BuilderDeposits => {
-                    builder_deposit_requests = ProgressiveList::from_ssz_default(bytes)?;
-                }
-                RequestType::BuilderExits => {
-                    builder_exit_requests = ProgressiveList::from_ssz_default(bytes)?;
-                }
-                RequestType::ValidatorPqRegistrations
-                | RequestType::BuilderPqRegistrations
-                | RequestType::ValidatorPreregistrations
-                | RequestType::BuilderPreregistrations
-                | RequestType::VoluntaryExits => {
-                    anyhow::bail!(
-                        "Invalid execution requests - PQ request type 0x{:02x} is not supported",
-                        ty.request_type_byte(),
-                    );
-                }
-            }
-        }
-
-        Ok(RawExecutionRequests::new(
-            deposit_requests,
-            withdrawal_requests,
-            consolidation_requests,
-            builder_deposit_requests,
-            builder_exit_requests,
-        ))
+        RawExecutionRequests::from_list(list).context("invalid execution requests")
     }
 }
 
