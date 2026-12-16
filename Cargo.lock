@@ -4061,6 +4061,7 @@ dependencies = [
  "futures",
  "genesis",
  "helper_functions",
+ "hex",
  "hex-literal",
  "http_api_utils",
  "interop",
@@ -4107,6 +4108,7 @@ dependencies = [
  "unwrap_none",
  "validator",
  "validator_statistics",
+ "xmss",
 ]
 
 [[package]]

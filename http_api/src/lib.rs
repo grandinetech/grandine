@@ -22,6 +22,8 @@ mod validator_status;
 #[cfg(test)]
 mod context;
 #[cfg(test)]
+mod pq_tests;
+#[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
 mod test_endpoints;

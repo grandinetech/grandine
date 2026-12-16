@@ -72,6 +72,7 @@ eth2_cache_utils = { workspace = true }
 execution_engine = { workspace = true }
 factory = { workspace = true }
 fork_choice_store = { workspace = true }
+hex = { workspace = true }
 hex-literal = { workspace = true }
 interop = { workspace = true }
 keymanager = { workspace = true }
@@ -87,6 +88,7 @@ slashing_protection = { workspace = true }
 snapshot_test_utils = { workspace = true }
 test-case = { workspace = true }
 test-generator = { workspace = true }
+xmss = { workspace = true }
 
 [features]
 eth2-cache = []
