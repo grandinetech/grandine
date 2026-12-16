@@ -32,6 +32,7 @@ use types::{
 
 use crate::{
     Web3SignerConfig,
+    pq::PqKey,
     types::{ForkInfo, SigningMessage, SigningTriple},
     web3signer::{FetchedKeys, Web3Signer},
 };
@@ -44,6 +45,8 @@ const MAX_CONCURRENT_WEB3SIGNER_REQUESTS: usize = 32;
 enum Error {
     #[error("Cannot sign due to missing credentials for a public key: {public_key:?}")]
     MissingCredentials { public_key: PublicKeyBytes },
+    #[error("cannot sign with BLS: validator {public_key:?} has PQ keys")]
+    NoBlsKey { public_key: PublicKeyBytes },
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +64,8 @@ pub enum KeyOrigin {
 enum SignMethod {
     SecretKey(Arc<SecretKey>, KeyOrigin),
     Web3Signer(RedactingUrl),
+    /// A PQ validator, which has no BLS key. Its public key is padded, as a PQ state holds it.
+    Pq(Arc<PqKey>),
 }
 
 pub struct Signer {
@@ -92,6 +97,20 @@ impl Signer {
             snapshot,
             keys_changed: Notify::new(),
         }
+    }
+
+    pub fn add_pq_keys(&self, pq_keys: &[(PublicKeyBytes, Arc<PqKey>)]) {
+        self.update(|snapshot| {
+            let mut snapshot = snapshot.as_ref().clone();
+
+            snapshot.sign_methods.extend(
+                pq_keys
+                    .iter()
+                    .map(|(public_key, pq_key)| (*public_key, SignMethod::Pq(pq_key.clone_arc()))),
+            );
+
+            snapshot
+        });
     }
 
     pub fn enable_doppelganger_protection(
@@ -215,11 +234,23 @@ impl Snapshot {
         self.sign_methods.keys()
     }
 
+    pub fn pq_keys(&self) -> impl Iterator<Item = (PublicKeyBytes, &Arc<PqKey>)> {
+        self.sign_methods
+            .iter()
+            .filter_map(|(public_key, sign_method)| match sign_method {
+                SignMethod::Pq(pq_key) => Some((*public_key, pq_key)),
+                SignMethod::SecretKey(_, _) | SignMethod::Web3Signer(_) => None,
+            })
+    }
+
     pub fn keys_with_origin(&self) -> impl Iterator<Item = (PublicKeyBytes, KeyOrigin)> + '_ {
         self.sign_methods
             .iter()
             .map(|(pubkey, sign_method)| match sign_method {
                 SignMethod::SecretKey(_, origin) => (*pubkey, *origin),
+                // Read-only to the API: what it returns for a deleted key has no leaf counter, and
+                // another signer without one would sign at used leaves.
+                SignMethod::Pq(_) => (*pubkey, KeyOrigin::External),
                 SignMethod::Web3Signer(_) => (*pubkey, KeyOrigin::Web3Signer),
             })
     }
@@ -228,7 +259,7 @@ impl Snapshot {
         self.sign_methods
             .iter()
             .filter_map(|(pubkey, sign_method)| match sign_method {
-                SignMethod::SecretKey(_, _) => None,
+                SignMethod::SecretKey(_, _) | SignMethod::Pq(_) => None,
                 SignMethod::Web3Signer(url) => Some((*pubkey, url.clone())),
             })
     }
@@ -295,6 +326,7 @@ impl Snapshot {
                 .sign(url, message, signing_root, fork_info, public_key)
                 .await?
                 .try_into()?,
+            SignMethod::Pq(_) => return Err(Error::NoBlsKey { public_key }.into()),
         };
 
         Ok(signature)
@@ -497,6 +529,7 @@ impl Snapshot {
                 SignMethod::Web3Signer(_) => {
                     sign_remotely.push((index, message, signing_root, public_key))
                 }
+                SignMethod::Pq(_) => return Err(Error::NoBlsKey { public_key }.into()),
             }
         }
 

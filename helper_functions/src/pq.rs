@@ -11,7 +11,7 @@ use itertools::Itertools as _;
 use rayon::iter::ParallelIterator as _;
 use ssz::{H256, Hc, ProgressiveList, SszHash, SszList as _};
 use tap::TryConv as _;
-use tiny_keccak::{Hasher as _, Shake, Xof as _};
+use tiny_keccak::{Hasher as _, Shake};
 use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
@@ -50,21 +50,15 @@ use crate::{
 /// [`shake256`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-shake256)
 #[must_use]
 pub fn shake256(parts: &[&[u8]]) -> Bytes40 {
-    let mut output = [0; MESSAGE_SIZE];
-    shake256_xof(parts).squeeze(&mut output);
-    Bytes40::from_array(output)
-}
-
-/// A SHAKE256 reader over `parts`, for outputs longer than 40 bytes.
-#[must_use]
-pub fn shake256_xof(parts: &[&[u8]]) -> Shake {
     let mut hasher = Shake::v256();
 
     for part in parts {
         hasher.update(part);
     }
 
-    hasher
+    let mut output = [0; MESSAGE_SIZE];
+    hasher.finalize(&mut output);
+    Bytes40::from_array(output)
 }
 
 /// [`compute_signing_root`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-compute_signing_root)

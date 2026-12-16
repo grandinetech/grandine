@@ -10,6 +10,7 @@ use std::{
     net::{TcpListener, UdpSocket},
     path::Path,
     sync::{Arc, RwLock},
+    time::SystemTime,
 };
 
 use allocator as _;
@@ -93,7 +94,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use types::{
     config::Config as ChainConfig,
-    nonstandard::PublishedDuty,
+    nonstandard::{Phase, PublishedDuty},
     phase0::{consts::GENESIS_SLOT, primitives::H256},
     preset::{Preset, PresetName},
     redacting_url::RedactingUrl,
@@ -115,7 +116,7 @@ use crate::{
     initialize_schema,
     misc::{MetricsConfig, StorageConfig},
     predefined_network::PredefinedNetwork,
-    validators::{Validators, normalize_definitions},
+    validators::{PqKeyOptions, Validators, normalize_definitions, start_leaf_counters},
 };
 
 #[cfg(any(feature = "preset-mainnet", test))]
@@ -934,6 +935,7 @@ async fn run_services<P: Preset>(
     config: &GrandineConfig,
     chain: Chain<P, ()>,
     services: NodeServices<P>,
+    started_at: SystemTime,
 ) -> Result<()> {
     let validator_client = config.validator_client_config();
 
@@ -1007,20 +1009,25 @@ async fn run_services<P: Preset>(
 
     slashing_protector.register_validators(validator_keys.iter().copied())?;
 
+    let started_before_genesis =
+        started_at.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() < genesis.genesis_time;
+
+    start_leaf_counters(&signer, &mut slashing_protector, started_before_genesis)?;
+
     let slashing_protector = Arc::new(Mutex::new(slashing_protector));
 
     let keymanager = validator_client
         .map(|validator_client| -> Result<_> {
             if in_memory {
-                Ok(Arc::new(KeyManager::new_in_memory(
+                Ok(KeyManager::new_in_memory(
                     signer.clone_arc(),
                     slashing_protector.clone_arc(),
                     genesis_validators_root,
                     proposer_configs.clone_arc(),
                     validator_config.validator_definitions.clone_arc(),
-                )))
+                ))
             } else {
-                Ok(Arc::new(KeyManager::new_persistent(
+                KeyManager::new_persistent(
                     signer.clone_arc(),
                     slashing_protector.clone_arc(),
                     genesis_validators_root,
@@ -1029,10 +1036,17 @@ async fn run_services<P: Preset>(
                     validator_client.keystore_storage_password_file.as_deref(),
                     proposer_configs.clone_arc(),
                     validator_config.validator_definitions.clone_arc(),
-                )?))
+                )
             }
         })
-        .transpose()?;
+        .transpose()?
+        .map(|keymanager| {
+            Arc::new(if chain_config.genesis_phase() == Phase::Pq {
+                keymanager.require_pq_keystores()
+            } else {
+                keymanager
+            })
+        });
 
     let doppelganger_protection =
         detect_doppelgangers.then(|| Arc::new(DoppelgangerProtection::new()));
@@ -1230,6 +1244,8 @@ struct Context {
     validator_config: Arc<ValidatorConfig>,
     signer: Arc<Signer>,
     tracing_handle: Option<TracingHandle>,
+    // Keys take a while to load, so a node started before genesis may run only after it.
+    started_at: SystemTime,
 }
 
 impl Context {
@@ -1300,6 +1316,9 @@ impl Context {
                 }
                 Err(error) => error_with_peers!("application runtime panicked: {error:?}"),
             }
+
+            // The run that ended may have signed, and leaf counters in memory are gone with it.
+            self.started_at = SystemTime::now();
         }
     }
 
@@ -1352,6 +1371,7 @@ impl Context {
             validator_config,
             signer,
             tracing_handle,
+            started_at,
         } = self;
 
         match &config.mode {
@@ -1369,6 +1389,7 @@ impl Context {
                     beacon_node_config.clone(),
                     command.clone(),
                     tracing_handle,
+                    started_at,
                 )
                 .await
             }
@@ -1387,6 +1408,7 @@ impl Context {
                     publish_to_every_node.clone(),
                     *use_builder,
                     tracing_handle,
+                    started_at,
                 )
                 .await
             }
@@ -1404,6 +1426,7 @@ async fn run_beacon_node<P: Preset>(
     beacon_node: BeaconNodeConfig,
     command: Option<GrandineCommand>,
     tracing_handle: Option<TracingHandle>,
+    started_at: SystemTime,
 ) -> Result<()> {
     let validator_client = config.validator_client_config();
 
@@ -1518,7 +1541,7 @@ async fn run_beacon_node<P: Preset>(
     )
     .await?;
 
-    run_services(shared, config, Chain::Local(chain), services).await
+    run_services(shared, config, Chain::Local(chain), services, started_at).await
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1531,6 +1554,7 @@ async fn run_remote_validator<P: Preset>(
     publish_to_every_node: Vec<PublishedDuty>,
     use_builder: bool,
     tracing_handle: Option<TracingHandle>,
+    started_at: SystemTime,
 ) -> Result<()> {
     const GENESIS_RETRY_DELAY: Duration = Duration::from_secs(2);
 
@@ -1619,7 +1643,14 @@ async fn run_remote_validator<P: Preset>(
         network_globals: None,
     };
 
-    run_services::<P>(shared, config, Chain::Remote(remote_beacon_nodes), services).await
+    run_services::<P>(
+        shared,
+        config,
+        Chain::Remote(remote_beacon_nodes),
+        services,
+        started_at,
+    )
+    .await
 }
 
 fn anchor_genesis<P: Preset>(
@@ -1740,12 +1771,14 @@ fn load_validator_keys(
         keystore_storage_password_file,
         web3signer_config,
         use_validator_key_cache,
+        pq_key_ranges,
         ..
     } = validator_client;
 
     let mut web3signer_config = web3signer_config.clone();
 
     let GrandineConfig {
+        chain_config,
         directories,
         metrics_config,
         ..
@@ -1775,10 +1808,22 @@ fn load_validator_keys(
         info_with_peers!("started loading validator keys");
     }
 
-    let mut validator_keys = normalize_definitions(
+    // TODO(PQ): Load PQ keys before the PQ fork. Nothing that signs with BLS keys expects them yet.
+    let pq_options = (chain_config.genesis_phase() == Phase::Pq).then(|| PqKeyOptions {
+        chain_id: chain_config.deposit_chain_id,
+        ranges: pq_key_ranges.as_ref(),
+        cache_directory: directories
+            .validator_dir
+            .as_ref()
+            .filter(|_| !in_memory)
+            .map(|validator_dir| validator_dir.join("pq_keys")),
+    });
+
+    let (mut validator_keys, pq_validators) = normalize_definitions(
         &validator_definitions.read(),
         directories.validator_dir.as_deref(),
         validator_key_cache.as_mut(),
+        pq_options.as_ref(),
     )
     .context("unable to load validator keys")?;
 
@@ -1794,6 +1839,12 @@ fn load_validator_keys(
                 .map(|(public_key, secret_key)| (public_key, secret_key, KeyOrigin::Internal)),
         );
     }
+
+    // TODO(PQ): Refuse Web3Signer keys too. They load later, and never match a validator.
+    ensure!(
+        pq_options.is_none() || validator_keys.is_empty(),
+        Error::BlsKeysOnPqNetwork,
+    );
 
     // A single Web3Signer client, separate from `client` so its TLS material never reaches
     // other requests. `web3signer_options` hard-errors on conflicting definitions in
@@ -1826,6 +1877,8 @@ fn load_validator_keys(
         metrics_config.metrics.clone(),
     ));
 
+    signer.add_pq_keys(&pq_validators);
+
     if let Some(cache) = validator_key_cache
         && let Err(error) = cache.save()
     {
@@ -1836,9 +1889,11 @@ fn load_validator_keys(
 }
 
 #[derive(Debug, Error)]
-enum Error {
+pub enum Error {
     #[error("{preset_name} preset is not included in this executable")]
     PresetNotIncluded { preset_name: PresetName },
+    #[error("validators of a PQ network need ERC-8519 keystores, but BLS keys are configured")]
+    BlsKeysOnPqNetwork,
     #[error("--execution-endpoint must be specified when validators are present")]
     MissingExecutionEndpointWithValidators,
     #[error(
@@ -1855,6 +1910,7 @@ enum Error {
 }
 
 pub fn run(parsed_args: GrandineArgs) -> Result<()> {
+    let started_at = SystemTime::now();
     let data_dir = parsed_args.data_dir();
 
     let log_handle = binary_utils::initialize_tracing_logger(
@@ -1922,7 +1978,12 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
         .connection_verbose(true)
         .build()?;
 
-    let (validator_definitions, signer) = match config.validator_client_config() {
+    // No command uses the validator keys.
+    let validator_client_config = config
+        .validator_client_config()
+        .filter(|_| config.command().is_none());
+
+    let (validator_definitions, signer) = match validator_client_config {
         Some(validator_client_config) => {
             load_validator_keys(validator_client_config, &config, &client)?
         }
@@ -1955,6 +2016,7 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
         validator_config,
         signer,
         tracing_handle: Some(log_handle),
+        started_at,
     };
 
     match context.config.chain_config.preset_base {

@@ -20,8 +20,6 @@ pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
 // VRF
 pub const VRF_TREE_DEPTH: u64 = 32;
 pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
-pub const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
-pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
 
 // Deposits
 pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];

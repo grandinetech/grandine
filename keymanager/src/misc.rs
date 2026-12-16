@@ -20,6 +20,8 @@ pub enum Error {
     PasswordCountMismatch,
     #[error("key is read-only")]
     ReadOnly,
+    #[error("PQ validators need ERC-8519 keystores, which the keymanager API cannot import yet")]
+    PqKeystoreRequired,
     #[error(
         "password for decrypting keystores is missing, run Grandine with --keystore-storage-password-file to provide it"
     )]
