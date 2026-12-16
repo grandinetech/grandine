@@ -8,7 +8,7 @@ use anyhow::{Error as AnyhowError, Result, anyhow, bail, ensure};
 use block_producer::{
     BlindedBlockPublication, BlockBuildOptions, ProposerData, ValidatorBlindedBlock,
 };
-use bls::{PublicKeyBytes, SignatureBytes};
+use bls::PublicKeyBytes;
 use builder_api::{
     consts::MaxBuilderEntries,
     gloas::containers::{BuilderEntry, BuilderPreferencesEntry, BuilderUrl},
@@ -49,18 +49,13 @@ use types::{
     },
     cache::PackedIndices,
     combined::{
-        Attestation, BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences as CombinedSignedProposerPreferences,
+        Attestation, BeaconState, DataColumnSidecar, PayloadAttestationMessage, RandaoReveal,
+        SignedAggregateAndProof, SignedBeaconBlock, SignedBlindedBeaconBlock,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config,
     deneb::primitives::{Blob, KzgProof},
-    gloas::{
-        consts::BUILDER_INDEX_SELF_BUILD,
-        containers::{
-            PayloadAttestationData, PayloadAttestationMessage, SignedProposerPreferences,
-        },
-    },
+    gloas::{consts::BUILDER_INDEX_SELF_BUILD, containers::PayloadAttestationData},
     nonstandard::{
         KzgProofs, OwnAttestation, PayloadStatus, Phase, RelativeEpoch, WithBlobsAndMev, WithStatus,
     },
@@ -629,19 +624,29 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
 
     async fn publish_payload_attestations(
         &self,
-        messages: &[Arc<PayloadAttestationMessage>],
+        messages: &[PayloadAttestationMessage],
     ) -> Result<()> {
         for message in messages {
             self.context.chain.controller.on_payload_attestation(
                 self.wait_group.clone(),
                 PayloadAttestationItem::unverified(
-                    Arc::new(message.clone_arc().into()),
+                    Arc::new(message.clone().into()),
                     PayloadAttestationOrigin::Own,
                 ),
             );
 
-            ValidatorToP2p::PublishPayloadAttestation(message.clone_arc())
-                .send(&self.context.p2p_tx);
+            ValidatorToP2p::PublishPayloadAttestation(message.clone()).send(&self.context.p2p_tx);
+        }
+
+        // PQ blocks have no payload attestations, so PQ messages are not aggregated.
+        let gloas_messages = messages
+            .iter()
+            .filter_map(PayloadAttestationMessage::gloas)
+            .copied()
+            .collect_vec();
+
+        if gloas_messages.is_empty() {
+            return Ok(());
         }
 
         let beacon_state = &self.beacon_state;
@@ -658,7 +663,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
                 .payload_attestation_agg_pool
                 .aggregate_own_messages(
                     self.wait_group.clone(),
-                    messages.iter().map(|message| **message).collect(),
+                    gloas_messages,
                     beacon_state.clone_arc(),
                 );
         }
@@ -670,7 +675,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
     async fn produce_block(
         &self,
         slot: Slot,
-        randao_reveal: SignatureBytes,
+        randao_reveal: &RandaoReveal,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
         min_bid: Gwei,
@@ -726,7 +731,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
             builder_url,
         )) = block_build_context
             .build_blinded_beacon_block(
-                randao_reveal.into(),
+                randao_reveal.clone(),
                 execution_payload_header_handle,
                 local_execution_payload_handle,
                 builder_api_bids_handle,
@@ -959,10 +964,6 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
         preferences: &[Arc<SignedProposerPreferences>],
     ) -> Result<()> {
         for signed_preferences in preferences {
-            let signed_preferences = Arc::new(CombinedSignedProposerPreferences::from(
-                *signed_preferences.as_ref(),
-            ));
-
             // Pass into own fork-choice store so bids for this slot pass the
             // `accepted_proposer_preferences` gate in validate_execution_payload_bid.
             self.context
@@ -970,7 +971,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
                 .controller
                 .on_own_proposer_preferences(signed_preferences.clone_arc());
 
-            ValidatorToP2p::PublishProposerPreferences(signed_preferences)
+            ValidatorToP2p::PublishProposerPreferences(signed_preferences.clone_arc())
                 .send(&self.context.p2p_tx);
         }
 

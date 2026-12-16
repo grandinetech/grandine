@@ -8553,6 +8553,7 @@ dependencies = [
  "slashing_protection",
  "ssz",
  "std_ext",
+ "strum",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10056,6 +10057,7 @@ dependencies = [
  "fork_choice_store",
  "fs-err",
  "futures",
+ "genesis",
  "helper_functions",
  "hex",
  "hex-literal",
@@ -10097,6 +10099,7 @@ dependencies = [
  "typenum",
  "types",
  "validator_statistics",
+ "xmss",
  "zeroize",
 ]
 

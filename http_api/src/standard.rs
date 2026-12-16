@@ -6858,7 +6858,7 @@ async fn submit_payload_attestation_messages_to_pool<P: Preset, W: Wait>(
     // By this point votes from accepted payload attestations have already been included in fork choice.
     for (payload_attestation, validation_outcome) in successes {
         if validation_outcome == ValidationOutcome::Accept {
-            ApiToP2p::PublishPayloadAttestation(payload_attestation).send(&api_to_p2p_tx);
+            ApiToP2p::PublishPayloadAttestation(payload_attestation.into()).send(&api_to_p2p_tx);
         }
     }
 
@@ -7142,7 +7142,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
         return deserialize_json_or_ssz::<SignedExecutionPayloadEnvelopeContents<P>>(headers, body);
     }
 
-    // TODO(feature/pq): accept PQ envelopes once validators sign them.
+    // TODO(PQ): Accept PQ envelopes.
     let signed_execution_payload_envelope =
         deserialize_json_or_ssz::<SignedExecutionPayloadEnvelope<P>>(headers, body)?;
 

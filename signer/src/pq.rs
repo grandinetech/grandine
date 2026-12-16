@@ -167,9 +167,27 @@ fn hkdf_expand(prk: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
-    use helper_functions::pq::is_valid_vrf_proof;
+    use std::sync::Arc;
+
+    use bls::PublicKeyBytes;
+    use futures::{StreamExt as _, lock::Mutex};
+    use helper_functions::pq::{is_valid_vrf_proof, signing_root_message};
     use hex_literal::hex;
+    use reqwest::Client;
+    use slashing_protection::{DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT, SlashingProtector};
+    use std_ext::ArcExt as _;
     use tempfile::tempdir;
+    use types::{
+        gloas::containers::PayloadAttestationData,
+        phase0::{
+            containers::{AttestationData, Checkpoint},
+            primitives::H256,
+        },
+        pq::validator_list::padded_pubkey,
+        preset::Minimal,
+    };
+
+    use crate::{Signer, SigningMessage, SigningTriple, Web3SignerConfig};
 
     use super::*;
 
@@ -281,5 +299,81 @@ mod tests {
         PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &ranges, None)
             .map(drop)
             .expect_err("the public key depends on the leaves");
+    }
+
+    const fn triple(
+        message: SigningMessage<'static, Minimal>,
+        signing_root: H256,
+        public_key: PublicKeyBytes,
+    ) -> SigningTriple<'static, Minimal> {
+        SigningTriple {
+            message,
+            signing_root,
+            public_key,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_are_signed_at_leaves_of_their_own() -> Result<()> {
+        const NO_COUNTER: PublicKeyBytes = PublicKeyBytes::repeat_byte(1);
+
+        let pq_key = Arc::new(PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, None)?);
+        let public_key = padded_pubkey(PUBLIC_KEY);
+        let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
+        signer.add_pq_keys(&[(public_key, pq_key.clone_arc()), (NO_COUNTER, pq_key)]);
+
+        let mut protector =
+            SlashingProtector::in_memory(DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT)?;
+        protector.start_xmss_keys([(public_key, 1)])?;
+        let protector = Mutex::new(protector);
+
+        let attestation = |beacon_block_root| {
+            SigningMessage::Attestation(AttestationData {
+                beacon_block_root,
+                target: Checkpoint {
+                    epoch: 1,
+                    ..Checkpoint::default()
+                },
+                ..AttestationData::default()
+            })
+        };
+        let vote = || SigningMessage::from(PayloadAttestationData::default());
+        let root = H256::repeat_byte;
+
+        let triples = [
+            triple(vote(), root(0), public_key),
+            triple(attestation(root(1)), root(1), public_key),
+            // A double vote.
+            triple(attestation(root(2)), root(2), public_key),
+            triple(vote(), root(3), NO_COUNTER),
+            triple(vote(), root(4), public_key),
+        ];
+
+        let mut signatures = signer
+            .load()
+            .sign_pq_triples(&triples, 1, &protector)
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+
+        signatures.sort_unstable_by_key(|(index, _)| *index);
+
+        for (index, signature) in &signatures {
+            let message = signing_root_message(root((*index).try_into()?));
+            assert!(xmss::verify(&PUBLIC_KEY, &message, signature));
+        }
+
+        let (indices, mut leaves): (Vec<_>, Vec<_>) = signatures
+            .iter()
+            .map(|(index, signature)| (*index, signature.leaf_index()))
+            .unzip();
+
+        leaves.sort_unstable();
+
+        assert_eq!(indices, [0, 1, 4]);
+        assert_eq!(leaves, [1, 2, 3]);
+        assert_eq!(protector.lock().await.next_xmss_leaf(public_key)?, Some(4));
+
+        Ok(())
     }
 }

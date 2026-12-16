@@ -3,7 +3,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::Result;
 use block_producer::{ProposerData, ValidatorBlindedBlock};
-use bls::SignatureBytes;
 use builder_api::{
     consts::MaxBuilderEntries,
     gloas::containers::{BuilderEntry, BuilderPreferencesEntry, BuilderUrl},
@@ -21,13 +20,12 @@ use types::{
         primitives::SubcommitteeIndex,
     },
     combined::{
-        Attestation, BeaconBlock, ExecutionPayloadEnvelope, SignedAggregateAndProof,
-        SignedBeaconBlock, SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
+        Attestation, BeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationMessage,
+        RandaoReveal, SignedAggregateAndProof, SignedBeaconBlock, SignedBlindedBeaconBlock,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     deneb::primitives::{Blob, KzgProof},
-    gloas::containers::{
-        PayloadAttestationData, PayloadAttestationMessage, SignedProposerPreferences,
-    },
+    gloas::containers::PayloadAttestationData,
     nonstandard::{KzgProofs, OwnAttestation},
     phase0::{
         containers::AttestationData,
@@ -190,7 +188,7 @@ pub trait BeaconNodeApi<P: Preset> {
     fn produce_block(
         &self,
         slot: Slot,
-        randao_reveal: SignatureBytes,
+        randao_reveal: &RandaoReveal,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
         min_bid: Gwei,
@@ -231,7 +229,7 @@ pub trait BeaconNodeApi<P: Preset> {
     /// <https://ethereum.github.io/beacon-APIs/#/Beacon/submitPayloadAttestationMessages>
     fn publish_payload_attestations(
         &self,
-        messages: &[Arc<PayloadAttestationMessage>],
+        messages: &[PayloadAttestationMessage],
     ) -> impl Future<Output = Result<()>> + Send;
 
     /// <https://ethereum.github.io/beacon-APIs/#/Validator/prepareBeaconProposer>

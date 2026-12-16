@@ -6,7 +6,7 @@
 use core::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use bls::{
     AggregateSignature, SignatureBytes,
     traits::{SecretKey as _, Signature as _, SignatureBytes as _},
@@ -421,7 +421,10 @@ pub fn execution_payload_envelope<P: Preset>(
     let secret_key = interop::secret_key(block.message().proposer_index());
     let signature = message.sign(config, state, &secret_key).into();
 
-    Ok(Arc::new(message.with_signature(signature)))
+    message
+        .with_signature(signature)
+        .map(Arc::new)
+        .ok_or_else(|| anyhow!("factory builds Gloas and Heze envelopes only"))
 }
 
 pub fn full_blocks_up_to_epoch<P: Preset>(

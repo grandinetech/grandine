@@ -90,7 +90,7 @@ use types::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
             BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
-            ExecutionPayloadBid, ExecutionPayloadEnvelope,
+            ExecutionPayloadBid, ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
             ExecutionRequests as GloasExecutionRequests, PayloadAttestation, ProposerPreferences,
             SignedExecutionPayloadBid,
         },
@@ -121,6 +121,7 @@ use types::{
         beacon_state::BeaconState as PqBeaconState,
         containers::{
             BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody,
+            ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
             ExecutionRequests as PqExecutionRequests,
             SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
         },
@@ -862,7 +863,6 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             ..
         } = local_payload.result;
 
-        // TODO(PQ): Build PQ envelopes once the validator signs them with XMSS.
         let ExecutionPayload::Gloas(payload) = execution_payload else {
             warn_with_peers!("unexpected non-Gloas payload format in envelope data");
             return None;
@@ -876,7 +876,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
         let envelope: CombinedExecutionPayloadEnvelope<P> = match execution_requests
             .and_then(|requests| requests.at_phase(phase))
         {
-            Some(ExecutionRequests::Gloas(execution_requests)) => ExecutionPayloadEnvelope {
+            Some(ExecutionRequests::Gloas(execution_requests)) => GloasExecutionPayloadEnvelope {
                 payload,
                 execution_requests,
                 builder_index: BUILDER_INDEX_SELF_BUILD,
@@ -885,6 +885,14 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             }
             .into(),
             Some(ExecutionRequests::Heze(execution_requests)) => HezeExecutionPayloadEnvelope {
+                payload,
+                execution_requests,
+                builder_index: BUILDER_INDEX_SELF_BUILD,
+                beacon_block_root,
+                parent_beacon_block_root,
+            }
+            .into(),
+            Some(ExecutionRequests::Pq(execution_requests)) => PqExecutionPayloadEnvelope {
                 payload,
                 execution_requests,
                 builder_index: BUILDER_INDEX_SELF_BUILD,
@@ -3072,7 +3080,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         &self,
         builders: ContiguousList<BuilderEntry, MaxBuilderEntries>,
     ) -> Option<BuilderApiBidsJoinHandle<P>> {
-        // Builder API bids have BLS signatures.
+        // Builder API bids and the request auths for them have BLS signatures.
+        // TODO(PQ): Ask builders for bids once these can be signed with XMSS.
         if builders.is_empty() || self.beacon_state.is_post_pq() {
             return None;
         }
@@ -4364,7 +4373,9 @@ mod gloas_scoring_tests {
             .expect("cached local payload");
         let post = controller.preprocessed_state_at_current_slot_blocking()?;
         let signature = envelope.sign(&config, &post, &keys[0]).into();
-        let signed = envelope.with_signature(signature);
+        let signed = envelope
+            .with_signature(signature)
+            .expect("a Gloas envelope takes a BLS signature");
         controller.on_own_execution_payload_envelope(Arc::new(signed));
         controller.wait_for_tasks();
         assert!(
@@ -5747,6 +5758,22 @@ mod payload_id_tests {
 
         assert_eq!(signed_bid.message.builder_index, BUILDER_INDEX_SELF_BUILD);
         assert_eq!(signed_bid.signature, XmssSignature::empty());
+
+        let block_root = block.hash_tree_root();
+
+        let (envelope, _, _) = fixture
+            .producer
+            .build_local_execution_payload_envelope_contents(block_root, fixture.parent_root)
+            .await
+            .expect("the payload is cached");
+
+        let CombinedExecutionPayloadEnvelope::Pq(envelope) = envelope else {
+            panic!("the envelope should be a PQ envelope");
+        };
+
+        assert_eq!(ExecutionPayload::Gloas(envelope.payload), payload);
+        assert_eq!(envelope.beacon_block_root, block_root);
+        assert_eq!(envelope.parent_beacon_block_root, fixture.parent_root);
 
         Ok(())
     }

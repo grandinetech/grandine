@@ -22,7 +22,7 @@ use typenum::Unsigned as _;
 use types::{
     combined::BeaconState,
     config::Config as ChainConfig,
-    nonstandard::ForkInfo,
+    nonstandard::{ForkInfo, Phase},
     phase0::primitives::{CommitteeIndex, Epoch, Slot, ValidatorIndex},
     preset::Preset,
 };
@@ -339,6 +339,7 @@ impl OwnBeaconCommitteeMembers {
     }
 
     #[instrument(skip_all, level = "debug", fields(dependent_root = ?dependent_root))]
+    #[expect(clippy::too_many_lines)]
     async fn init_from_duties<P: Preset>(
         &self,
         fork_info: ForkInfo,
@@ -387,23 +388,30 @@ impl OwnBeaconCommitteeMembers {
             )
         });
 
-        let triples = duties
-            .iter()
-            .map(|duty| SigningTriple::<P> {
-                message: SigningMessage::AggregationSlot { slot: duty.slot },
-                signing_root: SignForSingleFork::<P>::signing_root_from_fork_info(
-                    &duty.slot,
-                    &self.config,
-                    fork_info,
-                ),
-                public_key: duty.pubkey,
-            })
-            .collect::<Vec<_>>();
+        // PQ has no aggregators, and its keys cannot sign the proofs.
+        let selection_proofs = if self.config.phase_at_epoch(epoch) >= Phase::Pq {
+            vec![None; duties.len()]
+        } else {
+            let triples = duties
+                .iter()
+                .map(|duty| SigningTriple::<P> {
+                    message: SigningMessage::AggregationSlot { slot: duty.slot },
+                    signing_root: SignForSingleFork::<P>::signing_root_from_fork_info(
+                        &duty.slot,
+                        &self.config,
+                        fork_info,
+                    ),
+                    public_key: duty.pubkey,
+                })
+                .collect::<Vec<_>>();
 
-        // A whole epoch of proofs is signed at once.
-        let selection_proofs = signer_snapshot
-            .sign_triples_throttled_without_slashing_protection(triples, Some(fork_info))
-            .await?;
+            // A whole epoch of proofs is signed at once.
+            signer_snapshot
+                .sign_triples_throttled_without_slashing_protection(triples, Some(fork_info))
+                .await?
+                .map(|signature| Some(SignatureBytes::from(signature)))
+                .collect()
+        };
 
         for (duty, selection_proof) in duties.into_iter().zip(selection_proofs) {
             let ValidatorAttesterDutyResponse {
@@ -429,10 +437,13 @@ impl OwnBeaconCommitteeMembers {
                 continue;
             }
 
-            let selection_proof = SignatureBytes::from(selection_proof);
-
-            let is_aggregator =
-                predicates::is_aggregator_from_committee_length(committee_length, selection_proof)?;
+            let is_aggregator = match selection_proof {
+                Some(selection_proof) => predicates::is_aggregator_from_committee_length(
+                    committee_length,
+                    selection_proof,
+                )?,
+                None => false,
+            };
 
             members_by_slot
                 .entry(slot)
@@ -446,7 +457,7 @@ impl OwnBeaconCommitteeMembers {
                     position_in_committee: validator_committee_index,
                     slot,
                     is_aggregator,
-                    selection_proof,
+                    selection_proof: selection_proof.unwrap_or_default(),
                 });
         }
 
@@ -477,13 +488,18 @@ impl OwnBeaconCommitteeMembers {
 #[cfg(test)]
 mod tests {
     use bls::traits::SecretKey as _;
+    use helper_functions::accessors;
+    use hex_literal::hex;
     use pubkey_cache::PubkeyCache;
     use reqwest::Client;
-    use signer::{KeyOrigin, Web3SignerConfig};
-    use types::preset::Minimal;
+    use signer::{KeyOrigin, PqKey, PqKeyRanges, Web3SignerConfig};
+    use types::{
+        phase0::primitives::ExecutionBlockHash, pq::validator_list::padded_pubkey, preset::Minimal,
+    };
+    use xmss::XmssPublicKey;
 
     use super::*;
-    use crate::misc::slots_to_compute_in_advance;
+    use crate::{local_beacon_node::ptc_duties_at_slot, misc::slots_to_compute_in_advance};
 
     fn own_members_with_keys() -> Result<(OwnBeaconCommitteeMembers, Arc<BeaconState<Minimal>>)> {
         let secret_keys = [40, 41, 42].map(|index| Arc::new(interop::secret_key(index)));
@@ -541,6 +557,102 @@ mod tests {
                 .iter()
                 .all(|duty| duty.pubkey == public_key(duty.validator_index))
         );
+
+        Ok(())
+    }
+
+    // PQ keys cannot sign selection proofs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pq_validators_have_duties_without_aggregating() -> Result<()> {
+        const VALIDATOR_COUNT: u8 = 64;
+        const OWN_INDEX: ValidatorIndex = 3;
+
+        let xmss_public_key = XmssPublicKey::from_array(hex!(
+            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+        ));
+        let pq_key = PqKey::load(
+            &hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"),
+            xmss_public_key,
+            &PqKeyRanges {
+                xmss_leaves: 0..=15,
+                vrf_slots: 0..=255,
+            },
+            None,
+        )?;
+        let public_key = padded_pubkey(xmss_public_key);
+
+        let config = Arc::new(ChainConfig::minimal().start_and_stay_in(Phase::Pq));
+        let mut incremental = genesis::Incremental::<Minimal>::new(&config);
+
+        for index in 0..VALIDATOR_COUNT {
+            let validator_public_key = if ValidatorIndex::from(index) == OWN_INDEX {
+                xmss_public_key
+            } else {
+                XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE])
+            };
+
+            incremental.add_pq_validator(
+                validator_public_key,
+                pq_key.vrf_root(),
+                H256::zero(),
+                Minimal::MIN_ACTIVATION_BALANCE,
+            )?;
+        }
+
+        let (state, _) = incremental.finish(
+            &PubkeyCache::default(),
+            ExecutionBlockHash::repeat_byte(1),
+            None,
+        )?;
+
+        let signer = Arc::new(Signer::new(
+            [],
+            Client::new(),
+            Web3SignerConfig::default(),
+            None,
+        ));
+        signer.add_pq_keys(&[(public_key, Arc::new(pq_key))]);
+
+        let own_members = OwnBeaconCommitteeMembers::new(config.clone_arc(), signer);
+        let all_indices = (0..VALIDATOR_COUNT.into()).collect();
+        let mut members = vec![];
+
+        for slot in misc::slots_in_epoch::<Minimal>(0)? {
+            own_members
+                .init_at_slot(&state, H256::zero(), slot, &[OWN_INDEX])
+                .await?;
+
+            members.extend(
+                own_members
+                    .get_at_slot::<Minimal>(slot)
+                    .await
+                    .iter()
+                    .flat_map(|members| members.iter().copied()),
+            );
+
+            let ptc_duties = ptc_duties_at_slot(&config, &state, slot, &all_indices)?;
+
+            assert!(!ptc_duties.is_empty());
+            assert_eq!(
+                ptc_duties
+                    .iter()
+                    .map(|duty| duty.validator_index)
+                    .collect_vec(),
+                accessors::get_ptc(&config, &state, slot)?
+                    .iter()
+                    .copied()
+                    .unique()
+                    .collect_vec(),
+            );
+        }
+
+        let [member] = members[..] else {
+            panic!("the validator should attest once in the epoch, not {members:?}");
+        };
+
+        assert_eq!(member.validator_index, OWN_INDEX);
+        assert_eq!(member.public_key, public_key);
+        assert!(!member.is_aggregator);
 
         Ok(())
     }

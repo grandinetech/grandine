@@ -67,6 +67,7 @@ tynm = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
 validator_statistics = { workspace = true }
+xmss = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
@@ -78,7 +79,7 @@ clock = { workspace = true }
 #eth1 = { workspace = true }
 eth2_cache_utils = { workspace = true }
 factory = { workspace = true }
-#genesis = { workspace = true }
+genesis = { workspace = true }
 hex-literal = { workspace = true }
 httpmock = { workspace = true }
 interop = { workspace = true }

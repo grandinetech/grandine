@@ -4,6 +4,7 @@ use builder_api::{
 };
 use serde::Serialize;
 use ssz::Hc;
+use strum::IntoStaticStr;
 pub use types::nonstandard::ForkInfo;
 use types::{
     altair::containers::{
@@ -26,8 +27,8 @@ use types::{
         BeaconBlock as FuluBeaconBlock, BlindedBeaconBlock as FuluBlindedBeaconBlock,
     },
     gloas::containers::{
-        BeaconBlock as GloasBeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationData,
-        ProposerPreferences,
+        BeaconBlock as GloasBeaconBlock, ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
+        PayloadAttestationData, ProposerPreferences,
     },
     heze::containers::ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
     phase0::{
@@ -36,6 +37,7 @@ use types::{
         },
         primitives::{Epoch, H256, Slot},
     },
+    pq::containers::ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
     preset::Preset,
     traits::BeaconBlock as _,
 };
@@ -47,8 +49,9 @@ pub struct SigningTriple<'block, P: Preset> {
     pub public_key: PublicKeyBytes,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, IntoStaticStr, Serialize)]
 #[serde(bound = "", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum SigningMessage<'block, P: Preset> {
     AggregationSlot {
         #[serde(with = "serde_utils::string_or_native")]
@@ -100,6 +103,9 @@ impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
             CombinedExecutionPayloadEnvelope::Heze(envelope) => {
                 VersionedExecutionPayloadEnvelope::Heze(envelope)
             }
+            CombinedExecutionPayloadEnvelope::Pq(envelope) => {
+                VersionedExecutionPayloadEnvelope::Pq(envelope)
+            }
         };
 
         Self::ExecutionPayloadEnvelope(envelope)
@@ -115,8 +121,9 @@ impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
     rename_all = "UPPERCASE"
 )]
 pub enum VersionedExecutionPayloadEnvelope<'block, P: Preset> {
-    Gloas(&'block ExecutionPayloadEnvelope<P>),
+    Gloas(&'block GloasExecutionPayloadEnvelope<P>),
     Heze(&'block HezeExecutionPayloadEnvelope<P>),
+    Pq(&'block PqExecutionPayloadEnvelope<P>),
 }
 
 impl<P: Preset> From<PayloadAttestationData> for SigningMessage<'_, P> {
@@ -235,10 +242,9 @@ impl<'block, P: Preset> From<&'block CombinedBeaconBlock<P>> for SigningMessage<
                 let block_header = block.to_header();
                 Self::BeaconBlock(SigningBlock::Heze { block_header })
             }
-            // TODO(PQ): PQ blocks are signed with XMSS, not through this BLS signer.
             CombinedBeaconBlock::Pq(block) => {
                 let block_header = block.to_header();
-                Self::BeaconBlock(SigningBlock::Gloas { block_header })
+                Self::BeaconBlock(SigningBlock::Pq { block_header })
             }
         }
     }
@@ -288,6 +294,7 @@ pub enum SigningBlock<'block, P: Preset> {
     Fulu { block_header: BeaconBlockHeader },
     Gloas { block_header: BeaconBlockHeader },
     Heze { block_header: BeaconBlockHeader },
+    Pq { block_header: BeaconBlockHeader },
 }
 
 impl<P: Preset> SigningBlock<'_, P> {
@@ -301,7 +308,8 @@ impl<P: Preset> SigningBlock<'_, P> {
             | SigningBlock::Electra { block_header }
             | SigningBlock::Fulu { block_header }
             | SigningBlock::Gloas { block_header }
-            | SigningBlock::Heze { block_header } => block_header.slot,
+            | SigningBlock::Heze { block_header }
+            | SigningBlock::Pq { block_header } => block_header.slot,
         }
     }
 }
