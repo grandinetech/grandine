@@ -373,35 +373,41 @@ fn load_pq_key(
 
 /// Starts the leaf counters of PQ keys that have none, which keys need to sign.
 ///
-/// Only a key that has signed nothing but its registration, at its first leaf, can start at the
-/// next one. That is certain before genesis only: later the key may have signed with a database
-/// that is gone.
+/// The first leaf of a key signed its registration. A key that signed nothing else can start at
+/// the next one. That is certain before genesis only: later the key may have signed with a
+/// database that is gone.
 pub fn start_leaf_counters(
     signer: &Signer,
     slashing_protector: &mut SlashingProtector,
     started_before_genesis: bool,
 ) -> Result<()> {
-    let snapshot = signer.load();
+    let mut to_start = vec![];
+    let mut to_raise = vec![];
 
-    if started_before_genesis {
-        return slashing_protector.start_xmss_keys(snapshot.pq_keys().map(|(pubkey, pq_key)| {
-            let first_leaf = u64::from(*pq_key.xmss().leaf_indices().start());
-            (pubkey, first_leaf.saturating_add(1))
-        }));
-    }
+    for (pubkey, pq_key) in signer.load().pq_keys() {
+        let public_key = pq_key.xmss().public_key();
+        let first_unused = u64::from(*pq_key.xmss().leaf_indices().start()).saturating_add(1);
 
-    // TODO(PQ): Name the command that sets a counter once there is one.
-    for (pubkey, _) in snapshot.pq_keys() {
-        if slashing_protector.next_xmss_leaf(pubkey)?.is_none() {
-            warn_with_peers!(
-                "validator {pubkey:?} will not sign: the slashing protection database has no \
-                 record of the XMSS leaves it used, and signing at one of them again would \
-                 expose its key",
-            );
+        match slashing_protector.next_xmss_leaf(pubkey)? {
+            // `raise-xmss-leaf` does not know where the leaves of a key start.
+            Some(next_leaf) if next_leaf < first_unused => to_raise.push((pubkey, first_unused)),
+            Some(_) => {}
+            None if slashing_protector.is_xmss_key_exported(pubkey)? => warn_with_peers!(
+                "XMSS key {public_key:?} will not sign: it was moved to another signer with \
+                 `interchange export-xmss`",
+            ),
+            None if started_before_genesis => to_start.push((pubkey, first_unused)),
+            None => warn_with_peers!(
+                "XMSS key {public_key:?} will not sign: the slashing protection database has no \
+                 record of the leaves it used, and signing at one of them again would expose the \
+                 key. Move the record here with `interchange import-xmss`, or set the first unused \
+                 leaf with `interchange raise-xmss-leaf`",
+            ),
         }
     }
 
-    Ok(())
+    slashing_protector.raise_xmss_leaves(to_raise)?;
+    slashing_protector.start_xmss_keys(to_start)
 }
 
 /// A keystore's origin by location: under the validator directory it is `Internal` (API-deletable),
@@ -420,6 +426,7 @@ mod tests {
     use signer::Web3SignerConfig;
     use slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
     use test_case::test_case;
+    use types::phase0::primitives::H256;
 
     use super::*;
 
@@ -526,16 +533,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn leaf_counters_start_before_genesis_only() -> Result<()> {
+    fn load_pq_signer() -> Result<(Signer, SlashingProtector, PublicKeyBytes)> {
         let (_, pq_validators) = load_pq_keystore("", Some(&pq_options(1, Some(&RANGES))))?;
-        let public_key = pq_validators[0].0;
-
         let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
         signer.add_pq_keys(&pq_validators);
 
-        let mut protector =
-            SlashingProtector::in_memory(DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT)?;
+        let protector = SlashingProtector::in_memory(DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT)?;
+
+        Ok((signer, protector, pq_validators[0].0))
+    }
+
+    #[test]
+    fn leaf_counters_start_before_genesis_only() -> Result<()> {
+        let (signer, mut protector, public_key) = load_pq_signer()?;
 
         start_leaf_counters(&signer, &mut protector, false)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, None);
@@ -547,6 +557,22 @@ mod tests {
         protector.raise_xmss_leaves([(public_key, 9)])?;
         start_leaf_counters(&signer, &mut protector, true)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, Some(9));
+
+        let directory = tempfile::tempdir()?;
+        protector.export_xmss_keys(directory.path().join("xmss.json"), H256::zero())?;
+        start_leaf_counters(&signer, &mut protector, true)?;
+        assert_eq!(protector.next_xmss_leaf(public_key)?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_counters_skip_the_leaf_of_the_registration() -> Result<()> {
+        let (signer, mut protector, public_key) = load_pq_signer()?;
+
+        protector.raise_xmss_leaves([(public_key, 0)])?;
+        start_leaf_counters(&signer, &mut protector, false)?;
+        assert_eq!(protector.next_xmss_leaf(public_key)?, Some(1));
 
         Ok(())
     }
