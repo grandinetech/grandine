@@ -96,6 +96,7 @@ use types::{
     config::Config as ChainConfig,
     nonstandard::{Phase, PublishedDuty},
     phase0::{consts::GENESIS_SLOT, primitives::H256},
+    pq::validator_list::padded_pubkey,
     preset::{Preset, PresetName},
     redacting_url::RedactingUrl,
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -2308,6 +2309,23 @@ where
                         interchange.next_leaves.len(),
                         file_path.display(),
                     );
+                }
+                InterchangeCommand::RaiseXmssLeaf { leaf, public_keys } => {
+                    slashing_protector.raise_xmss_leaves(
+                        public_keys
+                            .iter()
+                            .map(|public_key| (padded_pubkey(*public_key), leaf.into())),
+                    )?;
+
+                    for public_key in public_keys {
+                        if let Some(next_leaf) =
+                            slashing_protector.next_xmss_leaf(padded_pubkey(public_key))?
+                        {
+                            info_with_peers!(
+                                "XMSS key {public_key:?} signs next at leaf {next_leaf}",
+                            );
+                        }
+                    }
                 }
             }
         }

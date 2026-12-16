@@ -3958,6 +3958,23 @@ mod tests {
                 InterchangeCommand::ExportXmss { file_path }
             )),
         );
+
+        let public_key = format!("0x{}", "ab".repeat(xmss::PUBLIC_KEY_SIZE));
+
+        assert_eq!(
+            config_from_args(["interchange", "raise-xmss-leaf", "5000", &public_key]).command(),
+            Some(&GrandineCommand::Interchange(
+                InterchangeCommand::RaiseXmssLeaf {
+                    leaf: 5000,
+                    public_keys: vec![[0xab; xmss::PUBLIC_KEY_SIZE].into()],
+                }
+            )),
+        );
+
+        try_config_from_args(["interchange", "raise-xmss-leaf", "0", &public_key])
+            .expect_err("leaf 0 signed the registration of the key");
+        try_config_from_args(["interchange", "raise-xmss-leaf", "5000"])
+            .expect_err("a leaf is for a key");
     }
 
     #[test]

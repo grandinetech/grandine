@@ -8,7 +8,7 @@
 //
 // TODO(PQ): Detect an old copy of the database. After one is restored, keys sign again at leaves
 //           they used since the copy was made. Until then the operator has to skip ahead with
-//           `SlashingProtector::raise_xmss_leaves`. With full keys, never signing below one leaf
+//           `grandine interchange raise-xmss-leaf`. With full keys, never signing below one leaf
 //           per slot since genesis would prevent it, but that uses up pruned keys within days.
 
 use std::{
@@ -52,12 +52,12 @@ enum Error {
     #[error("no XMSS leaf counters to export")]
     NothingToExport,
     #[error(
-        "the file is older than the last export of an XMSS key \
-         (pubkey: {pubkey:?}, leaf in file: {in_file}, exported leaf: {exported})"
+        "an XMSS key was exported with later leaves \
+         (pubkey: {pubkey:?}, leaf: {leaf}, exported leaf: {exported})"
     )]
     OlderThanExport {
         pubkey: PublicKeyBytes,
-        in_file: u64,
+        leaf: u64,
         exported: u64,
     },
     #[error("not an XMSS public key: {pubkey:?}")]
@@ -117,36 +117,9 @@ impl SlashingProtector {
         &mut self,
         first_leaves: impl IntoIterator<Item = (PublicKeyBytes, u64)>,
     ) -> Result<()> {
-        self.store_xmss_leaves(
-            "INSERT INTO xmss_leaves (validator_id, next_leaf) VALUES (?1, ?2)
-            ON CONFLICT (validator_id) DO NOTHING",
-            first_leaves,
-        )
-    }
-
-    /// Makes each key sign at the given leaf or later, whether it has a counter or not.
-    ///
-    /// The caller must know that the keys have signed nothing from that leaf on.
-    pub fn raise_xmss_leaves(
-        &mut self,
-        next_leaves: impl IntoIterator<Item = (PublicKeyBytes, u64)>,
-    ) -> Result<()> {
-        self.store_xmss_leaves(
-            "INSERT INTO xmss_leaves (validator_id, next_leaf) VALUES (?1, ?2)
-            ON CONFLICT (validator_id)
-            DO UPDATE SET next_leaf = MAX(next_leaf, excluded.next_leaf), exported = FALSE",
-            next_leaves,
-        )
-    }
-
-    fn store_xmss_leaves(
-        &mut self,
-        statement: &str,
-        leaves: impl IntoIterator<Item = (PublicKeyBytes, u64)>,
-    ) -> Result<()> {
         let transaction = self.transaction()?;
 
-        for (pubkey, leaf) in leaves {
+        for (pubkey, first_leaf) in first_leaves {
             ensure!(
                 !is_legacy_pubkey(&pubkey),
                 Error::NotXmssPublicKey { pubkey }
@@ -155,8 +128,38 @@ impl SlashingProtector {
             let validator_id = Self::find_or_store_validator(&transaction, pubkey)?;
 
             transaction
-                .prepare_cached(statement)?
-                .execute((validator_id, leaf))?;
+                .prepare_cached(
+                    "INSERT INTO xmss_leaves (validator_id, next_leaf) VALUES (?1, ?2)
+                    ON CONFLICT (validator_id) DO NOTHING",
+                )?
+                .execute((validator_id, first_leaf))?;
+        }
+
+        transaction.commit().map_err(Into::into)
+    }
+
+    /// Makes each key sign at the given leaf or later, whether it has a counter or not.
+    ///
+    /// The caller must know that the keys have signed nothing from that leaf on. Keys that were
+    /// exported become usable again, but not at leaves before the export.
+    pub fn raise_xmss_leaves(
+        &mut self,
+        next_leaves: impl IntoIterator<Item = (PublicKeyBytes, u64)>,
+    ) -> Result<()> {
+        let transaction = self.transaction()?;
+
+        for (pubkey, next_leaf) in next_leaves {
+            Self::ensure_can_raise(&transaction, pubkey, next_leaf)?;
+
+            let validator_id = Self::find_or_store_validator(&transaction, pubkey)?;
+
+            transaction
+                .prepare_cached(
+                    "INSERT INTO xmss_leaves (validator_id, next_leaf) VALUES (?1, ?2)
+                    ON CONFLICT (validator_id)
+                    DO UPDATE SET next_leaf = MAX(next_leaf, excluded.next_leaf), exported = FALSE",
+                )?
+                .execute((validator_id, next_leaf))?;
         }
 
         transaction.commit().map_err(Into::into)
@@ -164,6 +167,10 @@ impl SlashingProtector {
 
     pub fn next_xmss_leaf(&mut self, pubkey: PublicKeyBytes) -> Result<Option<u64>> {
         Self::find_next_xmss_leaf(&self.transaction()?, pubkey)
+    }
+
+    pub fn is_xmss_key_exported(&mut self, pubkey: PublicKeyBytes) -> Result<bool> {
+        Self::find_exported_xmss_leaf(&self.transaction()?, pubkey).map(|leaf| leaf.is_some())
     }
 
     /// Moves all XMSS keys to a file for another signer. They cannot sign here anymore.
@@ -265,23 +272,9 @@ impl SlashingProtector {
 
         let transaction = self.transaction()?;
 
-        for (&pubkey, &in_file) in &next_leaves {
-            ensure!(
-                !is_legacy_pubkey(&pubkey),
-                Error::NotXmssPublicKey { pubkey }
-            );
-
-            // The signer that the key was exported to may have used the leaves after `exported`.
-            if let Some(exported) = Self::find_exported_xmss_leaf(&transaction, pubkey)? {
-                ensure!(
-                    in_file >= exported,
-                    Error::OlderThanExport {
-                        pubkey,
-                        in_file,
-                        exported,
-                    },
-                );
-            }
+        // Checked again when the counters are raised, but a refused file should change nothing.
+        for (&pubkey, &leaf) in &next_leaves {
+            Self::ensure_can_raise(&transaction, pubkey, leaf)?;
         }
 
         drop(transaction);
@@ -304,6 +297,31 @@ impl SlashingProtector {
         self.raise_xmss_leaves(next_leaves)?;
 
         Ok(report)
+    }
+
+    fn ensure_can_raise(
+        transaction: &Transaction,
+        pubkey: PublicKeyBytes,
+        leaf: u64,
+    ) -> Result<()> {
+        ensure!(
+            !is_legacy_pubkey(&pubkey),
+            Error::NotXmssPublicKey { pubkey }
+        );
+
+        // The signer that the key was exported to may have used the leaves after `exported`.
+        if let Some(exported) = Self::find_exported_xmss_leaf(transaction, pubkey)? {
+            ensure!(
+                leaf >= exported,
+                Error::OlderThanExport {
+                    pubkey,
+                    leaf,
+                    exported,
+                },
+            );
+        }
+
+        Ok(())
     }
 
     /// Whether every record is in the database. [`ImportReport`] cannot tell, as it counts the
@@ -592,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn files_older_than_the_last_export_are_refused() -> Result<()> {
+    fn leaves_before_the_last_export_are_refused() -> Result<()> {
         let directory = TempDir::new()?;
         let older_path = directory.path().join("older.json");
         let newer_path = directory.path().join("newer.json");
@@ -608,6 +626,9 @@ mod tests {
         protector
             .import_xmss_keys(&older_path, GENESIS_VALIDATORS_ROOT)
             .expect_err("leaves 5 and 6 were used after the first export");
+        protector
+            .raise_xmss_leaves([(pubkey, 6)])
+            .expect_err("leaf 6 was used before the export");
         assert_eq!(protector.next_xmss_leaf(pubkey)?, None);
 
         protector.import_xmss_keys(&newer_path, GENESIS_VALIDATORS_ROOT)?;

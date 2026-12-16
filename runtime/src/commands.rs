@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use strum::EnumString;
 use types::phase0::primitives::Slot;
+use xmss::{LeafIndex, XmssPublicKey};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, EnumString)]
 #[strum(serialize_all = "snake_case")]
@@ -88,4 +89,17 @@ pub enum InterchangeCommand {
     /// The keys cannot sign here anymore.
     /// (example: grandine interchange export-xmss file.json)
     ExportXmss { file_path: PathBuf },
+    /// Make XMSS keys sign at the given leaf or later, also keys that have no leaf counter here.
+    /// The keys must not have signed at that leaf or a later one, anywhere: signing at a leaf
+    /// again exposes the key. Counters that are further ahead stay as they are.
+    /// Keys moved away with `export-xmss` can sign here again, so no other signer may have them.
+    /// (example: grandine interchange raise-xmss-leaf 5000 0x8f3a…)
+    RaiseXmssLeaf {
+        /// First leaf that the keys have not used. The first leaf of a key signed its registration
+        #[clap(value_parser = clap::value_parser!(LeafIndex).range(1..))]
+        leaf: LeafIndex,
+        /// XMSS public keys, as their keystores have them
+        #[clap(required = true)]
+        public_keys: Vec<XmssPublicKey>,
+    },
 }
