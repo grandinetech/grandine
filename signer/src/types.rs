@@ -55,12 +55,12 @@ pub enum SigningMessage<'block, P: Preset> {
     AggregateAndProof(Box<AggregateAndProof<P>>),
     Attestation(AttestationData),
     BeaconBlock(SigningBlock<'block, P>),
-    ExecutionPayloadEnvelope(&'block ExecutionPayloadEnvelope<P>),
+    ExecutionPayloadEnvelope(VersionedExecutionPayloadEnvelope<'block, P>),
     RandaoReveal {
         #[serde(with = "serde_utils::string_or_native")]
         epoch: Epoch,
     },
-    PayloadAttestation(PayloadAttestationData),
+    PayloadAttestationMessage(VersionedPayloadAttestationData),
     SyncCommitteeMessage {
         beacon_block_root: H256,
         #[serde(with = "serde_utils::string_or_native")]
@@ -70,7 +70,7 @@ pub enum SigningMessage<'block, P: Preset> {
     ContributionAndProof(ContributionAndProof<P>),
     ValidatorRegistration(ValidatorRegistrationV1),
     VoluntaryExit(VoluntaryExit),
-    ProposerPreferences(ProposerPreferences),
+    ProposerPreferences(VersionedProposerPreferences),
     BuilderRequestAuth(VersionedBuilderRequestAuth),
 }
 
@@ -85,6 +85,50 @@ impl<P: Preset> From<BuilderRequestAuth> for SigningMessage<'_, P> {
 #[serde(tag = "version", content = "data", rename_all = "UPPERCASE")]
 pub enum VersionedBuilderRequestAuth {
     Gloas(BuilderRequestAuth),
+}
+
+impl<'block, P: Preset> From<&'block ExecutionPayloadEnvelope<P>> for SigningMessage<'block, P> {
+    fn from(envelope: &'block ExecutionPayloadEnvelope<P>) -> Self {
+        Self::ExecutionPayloadEnvelope(VersionedExecutionPayloadEnvelope::Gloas(envelope))
+    }
+}
+
+/// `ExecutionPayloadEnvelope` tagged with its fork, as the remote signing API expects.
+#[derive(Debug, Serialize)]
+#[serde(
+    bound = "",
+    tag = "version",
+    content = "data",
+    rename_all = "UPPERCASE"
+)]
+pub enum VersionedExecutionPayloadEnvelope<'block, P: Preset> {
+    Gloas(&'block ExecutionPayloadEnvelope<P>),
+}
+
+impl<P: Preset> From<PayloadAttestationData> for SigningMessage<'_, P> {
+    fn from(data: PayloadAttestationData) -> Self {
+        Self::PayloadAttestationMessage(VersionedPayloadAttestationData::Gloas(data))
+    }
+}
+
+/// `PayloadAttestationData` tagged with its fork, as the remote signing API expects.
+#[derive(Debug, Serialize)]
+#[serde(tag = "version", content = "data", rename_all = "UPPERCASE")]
+pub enum VersionedPayloadAttestationData {
+    Gloas(PayloadAttestationData),
+}
+
+impl<P: Preset> From<ProposerPreferences> for SigningMessage<'_, P> {
+    fn from(preferences: ProposerPreferences) -> Self {
+        Self::ProposerPreferences(VersionedProposerPreferences::Gloas(preferences))
+    }
+}
+
+/// `ProposerPreferences` tagged with its fork, as the remote signing API expects.
+#[derive(Debug, Serialize)]
+#[serde(tag = "version", content = "data", rename_all = "UPPERCASE")]
+pub enum VersionedProposerPreferences {
+    Gloas(ProposerPreferences),
 }
 
 impl<'block, P: Preset> From<&'block Hc<Phase0BeaconBlock<P>>> for SigningMessage<'block, P> {

@@ -85,7 +85,7 @@ use types::{
             SignedExecutionPayloadEnvelope, SignedProposerPreferences,
         },
     },
-    nonstandard::{CustodyMode, OwnAttestation, PayloadStatus, Phase},
+    nonstandard::{CustodyMode, ForkInfo, OwnAttestation, PayloadStatus, Phase},
     phase0::{
         consts::GENESIS_SLOT,
         containers::{
@@ -136,6 +136,9 @@ const MAX_VALIDATORS_PER_REGISTRATION: usize = 500;
 
 /// The head at a slot and the state the built-in beacon node holds for it.
 type LocalHead<P> = (SlotHead<P>, Arc<BeaconState<P>>);
+
+/// Proposer preferences for one proposal epoch and the fork info to sign them with.
+type ProposerPreferencesBatch = (Epoch, ForkInfo, Vec<(PublicKeyBytes, ProposerPreferences)>);
 
 #[derive(Debug, Error)]
 enum HeadFarBehind {
@@ -1680,7 +1683,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
     ) -> Option<SignedExecutionPayloadEnvelope<P>> {
         let result = signer_snapshot
             .sign_without_slashing_protection(
-                SigningMessage::ExecutionPayloadEnvelope(&envelope),
+                SigningMessage::from(&envelope),
                 envelope.signing_root_from_fork_info(
                     &self.chain_source.chain_config,
                     slot_head.fork_info,
@@ -3056,7 +3059,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     }
 
                     let triple = SigningTriple {
-                        message: SigningMessage::<P>::PayloadAttestation(data),
+                        message: SigningMessage::<P>::from(data),
                         signing_root: SignForSingleFork::<P>::signing_root_from_fork_info(
                             &data,
                             &self.chain_source.chain_config,
@@ -3858,51 +3861,64 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             return;
         }
 
-        let fork_info = slot_head.fork_info;
+        let genesis_validators_root = slot_head.fork_info.genesis_validators_root;
         let beacon_nodes = beacon_nodes.clone();
         let published = self.published_proposer_preferences.clone_arc();
 
         tokio::spawn(async move {
-            let triples = preferences
-                .iter()
-                .map(|(pubkey, pref)| SigningTriple::<P> {
-                    message: SigningMessage::ProposerPreferences(*pref),
-                    signing_root: SignForSingleFork::<P>::signing_root_from_fork_info(
-                        pref,
-                        &chain_config,
-                        fork_info,
-                    ),
-                    public_key: *pubkey,
-                })
-                .collect_vec();
+            let mut signed_preferences = vec![];
 
-            let signatures = match signer_snapshot
-                .sign_triples_without_slashing_protection(triples, Some(fork_info))
-                .await
-            {
-                Ok(signatures) => signatures,
-                Err(error) => {
-                    warn_with_peers!("failed to sign proposer preferences: {error}");
-                    return;
-                }
-            };
-
-            let signed_preferences = preferences
-                .into_iter()
-                .zip(signatures)
-                .map(|((_, pref), signature)| {
-                    debug_with_peers!(
-                        "publishing proposer preferences for (validator: {}, slot: {})",
-                        pref.validator_index,
-                        pref.proposal_slot
-                    );
-
-                    Arc::new(SignedProposerPreferences {
-                        message: pref,
-                        signature: signature.into(),
+            for (proposal_epoch, fork_info, preferences) in proposer_preferences_by_fork_info::<P>(
+                &chain_config,
+                genesis_validators_root,
+                preferences,
+            ) {
+                let triples = preferences
+                    .iter()
+                    .map(|(pubkey, pref)| SigningTriple::<P> {
+                        message: SigningMessage::from(*pref),
+                        signing_root: SignForSingleFork::<P>::signing_root_from_fork_info(
+                            pref,
+                            &chain_config,
+                            fork_info,
+                        ),
+                        public_key: *pubkey,
                     })
-                })
-                .collect_vec();
+                    .collect_vec();
+
+                let signatures = match signer_snapshot
+                    .sign_triples_without_slashing_protection(triples, Some(fork_info))
+                    .await
+                {
+                    Ok(signatures) => signatures,
+                    Err(error) => {
+                        warn_with_peers!(
+                            "failed to sign proposer preferences for epoch {proposal_epoch}: \
+                             {error}",
+                        );
+                        continue;
+                    }
+                };
+
+                signed_preferences.extend(preferences.into_iter().zip(signatures).map(
+                    |((_, pref), signature)| {
+                        debug_with_peers!(
+                            "publishing proposer preferences for (validator: {}, slot: {})",
+                            pref.validator_index,
+                            pref.proposal_slot
+                        );
+
+                        Arc::new(SignedProposerPreferences {
+                            message: pref,
+                            signature: signature.into(),
+                        })
+                    },
+                ));
+            }
+
+            if signed_preferences.is_empty() {
+                return;
+            }
 
             if let Err(error) = beacon_nodes
                 .publish_proposer_preferences(&signed_preferences)
@@ -4348,6 +4364,30 @@ fn group_into_btreemap<K: Ord, V>(pairs: impl IntoIterator<Item = (K, V)>) -> BT
     groups
 }
 
+// Proposer preferences are signed with the fork of their proposal epoch.
+// Web3Signer takes the domain from the fork info it gets,
+// so each proposal epoch is sent with its own fork, even before that fork activates.
+fn proposer_preferences_by_fork_info<P: Preset>(
+    chain_config: &Config,
+    genesis_validators_root: H256,
+    preferences: Vec<(PublicKeyBytes, ProposerPreferences)>,
+) -> Vec<ProposerPreferencesBatch> {
+    let by_epoch = group_into_btreemap(preferences.into_iter().map(|(pubkey, pref)| {
+        let proposal_epoch = misc::compute_epoch_at_slot::<P>(pref.proposal_slot);
+        (proposal_epoch, (pubkey, pref))
+    }));
+
+    by_epoch
+        .into_iter()
+        .map(|(proposal_epoch, preferences)| {
+            let fork_info =
+                ForkInfo::at_epoch(chain_config, proposal_epoch, genesis_validators_root);
+
+            (proposal_epoch, fork_info, preferences)
+        })
+        .collect()
+}
+
 fn builder_request_auth_triple<P: Preset>(
     chain_config: &Config,
     public_key: PublicKeyBytes,
@@ -4357,5 +4397,66 @@ fn builder_request_auth_triple<P: Preset>(
         message: SigningMessage::from(auth.clone()),
         signing_root: auth.signing_root(chain_config),
         public_key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use types::{phase0::containers::Fork, preset::Minimal};
+
+    use super::*;
+
+    #[test]
+    fn proposer_preferences_are_signed_with_the_fork_of_their_proposal_epoch() {
+        // Gloas activates in epoch 1, so preferences for its first slots are signed in epoch 0,
+        // while the head is still in Fulu.
+        let config = Config::minimal().upgrade_once(Phase::Gloas, 1);
+        let genesis_validators_root = H256::repeat_byte(1);
+
+        let preferences = |proposal_slot| {
+            let pref = ProposerPreferences {
+                proposal_slot,
+                ..ProposerPreferences::default()
+            };
+
+            (PublicKeyBytes::default(), pref)
+        };
+
+        let groups = proposer_preferences_by_fork_info::<Minimal>(
+            &config,
+            genesis_validators_root,
+            vec![preferences(17), preferences(8), preferences(9)],
+        );
+
+        let gloas_fork = Fork {
+            previous_version: config.fulu_fork_version,
+            current_version: config.gloas_fork_version,
+            epoch: 1,
+        };
+
+        let actual = groups
+            .iter()
+            .map(|(proposal_epoch, fork_info, preferences)| {
+                let slots = preferences
+                    .iter()
+                    .map(|(_, pref)| pref.proposal_slot)
+                    .collect_vec();
+
+                (
+                    *proposal_epoch,
+                    fork_info.fork,
+                    fork_info.genesis_validators_root,
+                    slots,
+                )
+            })
+            .collect_vec();
+
+        assert_eq!(
+            actual,
+            [
+                (1, gloas_fork, genesis_validators_root, vec![8, 9]),
+                (2, gloas_fork, genesis_validators_root, vec![17]),
+            ],
+        );
     }
 }

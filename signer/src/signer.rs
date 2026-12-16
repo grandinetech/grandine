@@ -382,7 +382,7 @@ impl Snapshot {
                 | SigningMessage::VoluntaryExit(_)
                 | SigningMessage::ProposerPreferences(_)
                 | SigningMessage::BuilderRequestAuth(_)
-                | SigningMessage::PayloadAttestation(_) => {
+                | SigningMessage::PayloadAttestationMessage(_) => {
                     signable_messages.push(SigningTriple {
                         message,
                         signing_root,

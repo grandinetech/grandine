@@ -31,7 +31,7 @@ impl<'block, P: Preset> SigningRequest<'block, P> {
             SigningMessage::BeaconBlock { .. } => MessageType::BlockV2,
             SigningMessage::ExecutionPayloadEnvelope(_) => MessageType::ExecutionPayloadEnvelope,
             SigningMessage::RandaoReveal { .. } => MessageType::RandaoReveal,
-            SigningMessage::PayloadAttestation(_) => MessageType::PayloadAttestation,
+            SigningMessage::PayloadAttestationMessage(_) => MessageType::PayloadAttestationMessage,
             SigningMessage::SyncCommitteeMessage { .. } => MessageType::SyncCommitteeMessage,
             SigningMessage::SyncAggregatorSelectionData(_) => {
                 MessageType::SyncCommitteeSelectionProof
@@ -54,10 +54,6 @@ impl<'block, P: Preset> SigningRequest<'block, P> {
     }
 }
 
-// TODO(gloas): Currently, Web3signer only plans to support payload attestation message signing,
-// See this PR for details: https://github.com/Consensys/web3signer/pull/1159, but we expect them
-// to add support for builder message signing in the future. When that happens, we can remove this.
-// TODO
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(test, derive(Clone, Copy, Deserialize))]
@@ -68,7 +64,7 @@ enum MessageType {
     BlockV2,
     ExecutionPayloadEnvelope,
     RandaoReveal,
-    PayloadAttestation,
+    PayloadAttestationMessage,
     SyncCommitteeMessage,
     SyncCommitteeSelectionProof,
     SyncCommitteeContributionAndProof,
@@ -87,7 +83,13 @@ pub struct SigningResponse {
 mod tests {
     use builder_api::gloas::containers::BuilderRequestAuth;
     use serde_json::json;
-    use types::preset::Mainnet;
+    use types::{
+        gloas::containers::{
+            ExecutionPayloadEnvelope, PayloadAttestationData, ProposerPreferences,
+        },
+        phase0::primitives::ExecutionAddress,
+        preset::Mainnet,
+    };
 
     use super::*;
 
@@ -103,7 +105,7 @@ mod tests {
                 "BLOCK_V2",
                 "EXECUTION_PAYLOAD_ENVELOPE",
                 "RANDAO_REVEAL",
-                "PAYLOAD_ATTESTATION",
+                "PAYLOAD_ATTESTATION_MESSAGE",
                 "SYNC_COMMITTEE_MESSAGE",
                 "SYNC_COMMITTEE_SELECTION_PROOF",
                 "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF",
@@ -142,6 +144,86 @@ mod tests {
                     "data": {
                         "data": "0x6275696c6465722e6578616d706c652e6f7267",
                         "slot": "32",
+                    },
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn execution_payload_envelope_request_matches_the_remote_signing_api() {
+        let envelope = ExecutionPayloadEnvelope::<Mainnet> {
+            builder_index: 7,
+            ..ExecutionPayloadEnvelope::default()
+        };
+
+        let request = SigningRequest::new(SigningMessage::from(&envelope), H256::zero(), None);
+        let request = serde_json::to_value(request).expect("request should serialize");
+
+        assert_eq!(request["type"], "EXECUTION_PAYLOAD_ENVELOPE");
+        assert_eq!(request["execution_payload_envelope"]["version"], "GLOAS");
+        assert_eq!(
+            request["execution_payload_envelope"]["data"],
+            serde_json::to_value(&envelope).expect("envelope should serialize"),
+        );
+    }
+
+    #[test]
+    fn payload_attestation_message_request_matches_the_remote_signing_api() {
+        let data = PayloadAttestationData {
+            beacon_block_root: H256::repeat_byte(1),
+            slot: 8,
+            payload_present: true,
+            blob_data_available: false,
+        };
+
+        let request =
+            SigningRequest::<Mainnet>::new(SigningMessage::from(data), H256::zero(), None);
+
+        assert_eq!(
+            serde_json::to_value(request).expect("request should serialize"),
+            json!({
+                "type": "PAYLOAD_ATTESTATION_MESSAGE",
+                "signingRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "payload_attestation_message": {
+                    "version": "GLOAS",
+                    "data": {
+                        "beacon_block_root": "0x0101010101010101010101010101010101010101010101010101010101010101",
+                        "slot": "8",
+                        "payload_present": true,
+                        "blob_data_available": false,
+                    },
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn proposer_preferences_request_matches_the_remote_signing_api() {
+        let preferences = ProposerPreferences {
+            dependent_root: H256::repeat_byte(2),
+            proposal_slot: 49,
+            validator_index: 10,
+            fee_recipient: ExecutionAddress::repeat_byte(3),
+            target_gas_limit: 60_000_000,
+        };
+
+        let request =
+            SigningRequest::<Mainnet>::new(SigningMessage::from(preferences), H256::zero(), None);
+
+        assert_eq!(
+            serde_json::to_value(request).expect("request should serialize"),
+            json!({
+                "type": "PROPOSER_PREFERENCES",
+                "signingRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "proposer_preferences": {
+                    "version": "GLOAS",
+                    "data": {
+                        "dependent_root": "0x0202020202020202020202020202020202020202020202020202020202020202",
+                        "proposal_slot": "49",
+                        "validator_index": "10",
+                        "fee_recipient": "0x0303030303030303030303030303030303030303",
+                        "target_gas_limit": "60000000",
                     },
                 },
             }),

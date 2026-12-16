@@ -5,17 +5,28 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use bls::{PublicKeyBytes, SignatureBytes};
 use derive_more::Debug;
 use logging::warn_with_peers;
 use prometheus_metrics::Metrics;
-use reqwest::{Certificate, Client, ClientBuilder, Identity};
+use reqwest::{Certificate, Client, ClientBuilder, Identity, Response, StatusCode};
+use thiserror::Error;
 use types::{phase0::primitives::H256, preset::Preset, redacting_url::RedactingUrl};
 
 use crate::{ForkInfo, SigningMessage};
 
 use super::types::{SigningRequest, SigningResponse};
+
+#[derive(Debug, Error)]
+enum Error {
+    #[error("request to Web3Signer at {url} failed with status {status}: {body}")]
+    Response {
+        url: RedactingUrl,
+        status: StatusCode,
+        body: String,
+    },
+}
 
 pub type FetchedKeys = HashMap<RedactingUrl, Option<HashSet<PublicKeyBytes>>>;
 
@@ -193,9 +204,12 @@ impl Web3Signer {
 
         let response = self
             .client
-            .post(url.into_url())
+            .post(url.clone().into_url())
             .json(&request)
             .send()
+            .await?;
+
+        let response = check_status(url, response)
             .await?
             .json::<SigningResponse>()
             .await?;
@@ -209,14 +223,28 @@ impl Web3Signer {
     ) -> Result<HashSet<PublicKeyBytes>> {
         let url = api_url.join("/api/v1/eth2/publicKeys")?;
 
-        self.client
-            .get(url.into_url())
-            .send()
+        let response = self.client.get(url.clone().into_url()).send().await?;
+
+        check_status(url, response)
             .await?
             .json()
             .await
             .map_err(Into::into)
     }
+}
+
+// Keep the body: Web3Signer names the reason for some rejections there,
+// such as slashing protection or an unknown key.
+async fn check_status(url: RedactingUrl, response: Response) -> Result<Response> {
+    let status = response.status();
+
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let body = response.text().await.unwrap_or_default();
+
+    bail!(Error::Response { url, status, body })
 }
 
 #[cfg(test)]
@@ -454,6 +482,52 @@ mod tests {
             .await?;
 
         assert_eq!(response, SAMPLE_SIGNATURE);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sign_reports_rejected_request() -> Result<()> {
+        let server = MockServer::start();
+
+        server.mock(|when, then| {
+            when.method(Method::POST)
+                .path(format!("/api/v1/eth2/sign/{SAMPLE_PUBKEY:?}"));
+            then.status(400)
+                .body(json!({ "code": 400, "message": "Bad Request" }).to_string());
+        });
+
+        let url = server.url("/").parse::<RedactingUrl>()?;
+        let config = Web3signerConfig {
+            allow_to_reload_keys: false,
+            public_keys: HashSet::new(),
+            urls: HashMap::from([(
+                url.clone(),
+                UrlPolicy {
+                    load_all: true,
+                    required: HashSet::new(),
+                },
+            )]),
+        };
+
+        let web3signer = Web3Signer::new(Client::new(), config, None);
+        let beacon_state = BeaconState::<Minimal>::default();
+        let altair_block = Hc::new(AltairBeaconBlock::default());
+        let message = SigningMessage::from(&altair_block);
+        let signing_root = altair_block.signing_root(&Config::minimal(), &beacon_state);
+        let fork_info = ForkInfo::from_state(&beacon_state);
+
+        let error = web3signer
+            .sign(&url, message, signing_root, Some(fork_info), SAMPLE_PUBKEY)
+            .await
+            .expect_err("a rejected request should fail");
+
+        assert!(
+            error.to_string().contains(
+                r#"failed with status 400 Bad Request: {"code":400,"message":"Bad Request"}"#
+            ),
+            "unexpected error: {error}",
+        );
 
         Ok(())
     }
