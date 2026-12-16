@@ -737,12 +737,22 @@ impl Context<Minimal> {
         }
     }
 
+    pub fn minimal_pq_config() -> ChainConfig {
+        ChainConfig {
+            // Small enough to leave some validators out of the attesting sets.
+            core_size: 32,
+            orbit_size: 16,
+            ..ChainConfig::minimal().start_and_stay_in(Phase::Pq)
+        }
+    }
+
     /// A PQ genesis whose validators all have the same VRF key.
     pub fn minimal_pq(
         public_keys: impl IntoIterator<Item = XmssPublicKey>,
         vrf_root: Bytes40,
     ) -> Self {
-        let chain_config = ChainConfig::minimal().start_and_stay_in(Phase::Pq);
+        let chain_config = Self::minimal_pq_config();
+
         let mut incremental = genesis::Incremental::new(&chain_config);
 
         for public_key in public_keys {

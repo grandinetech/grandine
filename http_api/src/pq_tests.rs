@@ -1,13 +1,16 @@
 use core::net::SocketAddr;
+use std::collections::HashSet;
 
 use anyhow::{Error as AnyhowError, Result, bail};
-use helper_functions::{accessors, pq, signing::SignForSingleFork as _};
+use helper_functions::{accessors, misc, pq, signing::SignForSingleFork as _};
 use hex_literal::hex;
 use http_api_utils::{
     ETH_BLOB_DATA_INCLUDED, ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED,
+    ValidatorAttesterDutyResponse,
 };
 use itertools::Itertools as _;
 use mime::{APPLICATION_JSON, APPLICATION_OCTET_STREAM, Mime};
+use pubkey_cache::PubkeyCache;
 use reqwest::{
     Client, Response, StatusCode,
     header::{ACCEPT, CONTENT_TYPE},
@@ -16,8 +19,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use signer::{PqKey, PqKeyRanges};
 use ssz::{ContiguousList, H256, Hc, Ssz, SszHash as _, SszReadDefault as _, SszWrite as _};
+use std_ext::ArcExt as _;
+use transition_functions::combined;
 use types::{
-    config::Config,
+    combined::BeaconState,
     deneb::primitives::{Blob, KzgProof},
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
@@ -27,7 +32,7 @@ use types::{
     phase0::{
         consts::GENESIS_EPOCH,
         containers::{AttestationData, Checkpoint},
-        primitives::{ExecutionAddress, ExecutionBlockHash},
+        primitives::{Epoch, ExecutionAddress, ExecutionBlockHash, Slot},
     },
     pq::{
         containers::{
@@ -69,72 +74,71 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
     let vrf_key = vrf_key()?;
     let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
 
-    let public_keys =
-        (0..VALIDATOR_COUNT).map(|index| XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]));
+    Context::minimal_pq(fake_public_keys(), vrf_key.vrf_root()).run_requests(
+        |address| async move {
+            let client = Client::new();
 
-    Context::minimal_pq(public_keys, vrf_key.vrf_root()).run_requests(|address| async move {
-        let client = Client::new();
+            let produce = async |include_payload, accept| {
+                produce_block(&client, address, &randao_reveal, include_payload, accept).await
+            };
 
-        let produce = async |include_payload, accept| {
-            produce_block(&client, address, &randao_reveal, include_payload, accept).await
-        };
+            let json = APPLICATION_JSON.as_ref();
+            let ssz = APPLICATION_OCTET_STREAM.as_ref();
 
-        let json = APPLICATION_JSON.as_ref();
-        let ssz = APPLICATION_OCTET_STREAM.as_ref();
+            let response = produce(false, json).await?.json::<Value>().await?;
 
-        let response = produce(false, json).await?.json::<Value>().await?;
+            assert_eq!(response["version"], "pq");
+            assert_eq!(response["execution_payload_included"], false);
 
-        assert_eq!(response["version"], "pq");
-        assert_eq!(response["execution_payload_included"], false);
+            let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
+            let block_root = block.hash_tree_root();
+            let signed_bid = &block.body.signed_execution_payload_bid;
 
-        let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
-        let block_root = block.hash_tree_root();
-        let signed_bid = &block.body.signed_execution_payload_bid;
+            assert_eq!(block.slot, 1);
+            assert_eq!(*block.body.randao_reveal, randao_reveal);
+            assert_eq!(signed_bid.message.builder_index, BUILDER_INDEX_SELF_BUILD);
+            assert_eq!(signed_bid.signature, XmssSignature::empty());
 
-        assert_eq!(block.slot, 1);
-        assert_eq!(*block.body.randao_reveal, randao_reveal);
-        assert_eq!(signed_bid.message.builder_index, BUILDER_INDEX_SELF_BUILD);
-        assert_eq!(signed_bid.signature, XmssSignature::empty());
+            let bytes = produce(false, ssz).await?.bytes().await?;
 
-        let bytes = produce(false, ssz).await?.bytes().await?;
+            assert_eq!(BeaconBlock::from_ssz_default(bytes)?, block);
 
-        assert_eq!(BeaconBlock::from_ssz_default(bytes)?, block);
+            // The payload of a block returned without it is served separately.
+            let envelope = execution_payload_envelope(&client, address, block_root).await?;
 
-        // The payload of a block returned without it is served separately.
-        let envelope = execution_payload_envelope(&client, address, block_root).await?;
+            assert_eq!(envelope.beacon_block_root, block_root);
+            assert_eq!(envelope.parent_beacon_block_root, block.parent_root);
+            assert_eq!(envelope.payload.block_hash, signed_bid.message.block_hash);
+            assert_eq!(
+                envelope.execution_requests.hash_tree_root(),
+                signed_bid.message.execution_requests_root,
+            );
 
-        assert_eq!(envelope.beacon_block_root, block_root);
-        assert_eq!(envelope.parent_beacon_block_root, block.parent_root);
-        assert_eq!(envelope.payload.block_hash, signed_bid.message.block_hash);
-        assert_eq!(
-            envelope.execution_requests.hash_tree_root(),
-            signed_bid.message.execution_requests_root,
-        );
+            let response = produce(true, json).await?.json::<Value>().await?;
 
-        let response = produce(true, json).await?.json::<Value>().await?;
+            assert_eq!(response["version"], "pq");
+            assert_eq!(response["execution_payload_included"], true);
+            assert_eq!(
+                response["data"],
+                json!({
+                    "block": block,
+                    "execution_payload_envelope": envelope,
+                    "kzg_proofs": [],
+                    "blobs": [],
+                }),
+            );
 
-        assert_eq!(response["version"], "pq");
-        assert_eq!(response["execution_payload_included"], true);
-        assert_eq!(
-            response["data"],
-            json!({
-                "block": block,
-                "execution_payload_envelope": envelope,
-                "kzg_proofs": [],
-                "blobs": [],
-            }),
-        );
+            let bytes = produce(true, ssz).await?.bytes().await?;
+            let contents = BlockContents::<Minimal>::from_ssz_default(bytes)?;
 
-        let bytes = produce(true, ssz).await?.bytes().await?;
-        let contents = BlockContents::<Minimal>::from_ssz_default(bytes)?;
+            assert_eq!(contents.block, block);
+            assert_eq!(contents.execution_payload_envelope, envelope);
+            assert!(contents.kzg_proofs.is_empty());
+            assert!(contents.blobs.is_empty());
 
-        assert_eq!(contents.block, block);
-        assert_eq!(contents.execution_payload_envelope, envelope);
-        assert!(contents.kzg_proofs.is_empty());
-        assert!(contents.blobs.is_empty());
-
-        Ok(())
-    });
+            Ok(())
+        },
+    );
 
     Ok(())
 }
@@ -142,7 +146,6 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
 #[expect(clippy::too_many_lines)]
 #[test]
 fn signed_messages_are_published() -> Result<()> {
-    let config = Config::minimal().start_and_stay_in(Phase::Pq);
     let vrf_key = vrf_key()?;
     let randao_reveal = vrf_key.vrf_proof(1).expect("the VRF key covers slot 1");
 
@@ -155,6 +158,7 @@ fn signed_messages_are_published() -> Result<()> {
         vrf_key.vrf_root(),
     );
 
+    let config = Context::minimal_pq_config();
     let state = context.anchor_state();
 
     context.run_requests(|address| async move {
@@ -189,12 +193,7 @@ fn signed_messages_are_published() -> Result<()> {
         let json = APPLICATION_JSON;
         let ssz = APPLICATION_OCTET_STREAM;
 
-        client
-            .post(format!("http://{address}/test/tick"))
-            .json(&json!({ "slot": "1", "kind": "Propose" }))
-            .send()
-            .await?
-            .error_for_status()?;
+        start_slot(&client, address, 1).await?;
 
         let response = produce_block(&client, address, &randao_reveal, false, json.as_ref())
             .await?
@@ -402,6 +401,169 @@ fn signed_messages_are_published() -> Result<()> {
 
         Ok(())
     });
+
+    Ok(())
+}
+
+#[test]
+fn committees_are_drawn_from_attesting_sets() -> Result<()> {
+    let context = Context::minimal_pq(fake_public_keys(), vrf_key()?.vrf_root());
+    let config = Context::minimal_pq_config();
+    let pubkey_cache = PubkeyCache::default();
+    let genesis_state = context.anchor_state();
+
+    let state_at_slot = |slot| -> Result<_> {
+        let mut state = genesis_state.clone_arc();
+        combined::process_slots(&config, &pubkey_cache, state.make_mut(), slot)?;
+        Ok(state)
+    };
+
+    // No blocks are imported, so the head stays at genesis.
+    let epoch_1_state = state_at_slot(8)?;
+    let epoch_4_state = state_at_slot(32)?;
+
+    context.run_requests(|address| async move {
+        let client = Client::new();
+
+        let get = async |path: String, accept: Mime| {
+            client
+                .get(format!("http://{address}/eth/v1/beacon/states/{path}"))
+                .header(ACCEPT, accept.as_ref())
+                .send()
+                .await?
+                .error_for_status()
+                .map_err(AnyhowError::new)
+        };
+
+        start_slot(&client, address, 32).await?;
+
+        for (state_id, epoch, state) in [
+            ("genesis", 0, &genesis_state),
+            ("head", 1, &genesis_state),
+            ("0", 1, &genesis_state),
+            ("8", 0, &epoch_1_state),
+            ("8", 2, &epoch_1_state),
+            // The head is too old for the next epoch.
+            ("head", 5, &epoch_4_state),
+        ] {
+            let response = get(
+                format!("{state_id}/committees?epoch={epoch}"),
+                APPLICATION_JSON,
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+
+            assert_eq!(response["data"], committees(state, epoch)?);
+
+            let attesting_set = pq::get_attesting_set(state, epoch)?;
+            let attester_count = pq::attesting_set_indices(attesting_set).count();
+
+            assert_eq!(attester_count, 48);
+
+            let duties = client
+                .post(format!(
+                    "http://{address}/eth/v1/validator/duties/attester/{epoch}",
+                ))
+                .json(
+                    &(0..VALIDATOR_COUNT)
+                        .map(|index| index.to_string())
+                        .collect_vec(),
+                )
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+
+            let attesters = serde_json::from_value::<Vec<ValidatorAttesterDutyResponse>>(
+                duties["data"].clone(),
+            )?
+            .into_iter()
+            .map(|duty| duty.validator_index)
+            .collect::<HashSet<_>>();
+
+            assert_eq!(
+                attesters,
+                pq::attesting_set_indices(attesting_set).collect::<HashSet<_>>(),
+            );
+        }
+
+        for (state_id, slot, state) in [
+            ("genesis", 0, &genesis_state),
+            ("head", 15, &genesis_state),
+            ("8", 7, &epoch_1_state),
+            ("8", 20, &epoch_1_state),
+        ] {
+            let path = format!("{state_id}/ptc?slot={slot}");
+            let ptc = accessors::get_ptc(&config, &**state, slot)?;
+
+            assert_eq!(ptc.len(), 8);
+
+            let response = get(path.clone(), APPLICATION_JSON)
+                .await?
+                .json::<Value>()
+                .await?;
+
+            assert_eq!(
+                response["data"],
+                json!({
+                    "slot": slot.to_string(),
+                    "validators": ptc.iter().map(ToString::to_string).collect_vec(),
+                }),
+            );
+
+            let bytes = get(path, APPLICATION_OCTET_STREAM).await?.bytes().await?;
+
+            let expected_bytes = core::iter::once(&slot)
+                .chain(ptc)
+                .flat_map(|value| value.to_le_bytes())
+                .collect_vec();
+
+            assert_eq!(bytes, expected_bytes);
+        }
+
+        Ok(())
+    });
+
+    Ok(())
+}
+
+fn committees(state: &BeaconState<Minimal>, epoch: Epoch) -> Result<Value> {
+    let committees = misc::slots_in_epoch::<Minimal>(epoch)?
+        .map(|slot| {
+            let committees = accessors::beacon_committees(state, slot)?
+                .enumerate()
+                .map(|(index, committee)| {
+                    json!({
+                        "index": index.to_string(),
+                        "slot": slot.to_string(),
+                        "validators": committee
+                            .into_iter()
+                            .map(|index| index.to_string())
+                            .collect_vec(),
+                    })
+                })
+                .collect_vec();
+
+            Ok(committees)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(Value::Array(committees.concat()))
+}
+
+fn fake_public_keys() -> impl Iterator<Item = XmssPublicKey> {
+    (0..VALIDATOR_COUNT).map(|index| XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]))
+}
+
+async fn start_slot(client: &Client, address: SocketAddr, slot: Slot) -> Result<()> {
+    client
+        .post(format!("http://{address}/test/tick"))
+        .json(&json!({ "slot": slot.to_string(), "kind": "Propose" }))
+        .send()
+        .await?
+        .error_for_status()?;
 
     Ok(())
 }
