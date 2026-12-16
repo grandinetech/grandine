@@ -90,7 +90,8 @@ use types::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
             BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
-            ExecutionPayloadBid, ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
+            ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
+            ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
             ExecutionRequests as GloasExecutionRequests, PayloadAttestation, ProposerPreferences,
             SignedExecutionPayloadBid,
         },
@@ -3400,6 +3401,13 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             // It will almost always be invalid in a real network, but so would a default payload.
             // Construct the payload with a fictitious `ExecutionBlockHash` derived from the slot.
             // Computing the real `ExecutionBlockHash` would make maintaining tests much harder.
+            if self.beacon_state.is_post_gloas() {
+                return match self.fake_post_gloas_execution_payload().await {
+                    Ok(payload) => Some(payload),
+                    Err(error) => panic!("failed to produce fake payload: {error:?}"),
+                };
+            }
+
             if self.beacon_state.phase() >= Phase::Capella {
                 let execution_payload = factory::execution_payload(
                     &self.producer_context.chain_config,
@@ -3432,6 +3440,51 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             })
             .ok()
             .flatten()
+    }
+
+    /// Cached like a payload from the execution engine, as the bid and the envelope are built from
+    /// the cache.
+    async fn fake_post_gloas_execution_payload(
+        &self,
+    ) -> Result<WithClientVersions<WithBlobsAndMev<ExecutionPayload<P>, P>>> {
+        let state = self
+            .beacon_state
+            .post_gloas()
+            .ok_or_else(|| anyhow!("beacon state is pre-Gloas"))?;
+
+        let slot = state.slot();
+
+        let payload = ExecutionPayload::Gloas(GloasExecutionPayload {
+            parent_hash: self.gloas_payload_parent_hash(state),
+            prev_randao: accessors::get_randao_mix(state, accessors::get_current_epoch(state)),
+            timestamp: misc::compute_timestamp_at_slot(
+                &self.producer_context.chain_config,
+                state,
+                slot,
+            )?,
+            block_hash: ExecutionBlockHash::from_low_u64_be(slot),
+            slot_number: slot,
+            ..GloasExecutionPayload::default()
+        });
+
+        let payload_root = payload.hash_tree_root();
+        let mut response = WithBlobsAndMev::with_default(payload);
+
+        response.execution_requests = Some(if self.beacon_state.is_post_pq() {
+            ExecutionRequests::Pq(PqExecutionRequests::default())
+        } else {
+            ExecutionRequests::Gloas(GloasExecutionRequests::default())
+        });
+
+        let response = WithClientVersions::none(response);
+
+        self.producer_context
+            .payload_cache
+            .lock()
+            .await
+            .cache_set(payload_root, response.clone());
+
+        Ok(response)
     }
 
     /// The `payload_cache` key for the payload built against this context's head, used to locate the

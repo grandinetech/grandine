@@ -1,4 +1,7 @@
-use core::{future::Future, net::Ipv4Addr};
+use core::{
+    future::Future,
+    net::{Ipv4Addr, SocketAddr},
+};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -43,7 +46,7 @@ use types::{
     combined::{BeaconState, SignedBeaconBlock},
     config::Config as ChainConfig,
     nonstandard::{FinalizedCheckpoint, Phase, StorageMode},
-    phase0::primitives::{ExecutionAddress, H256, NodeId},
+    phase0::primitives::{ExecutionAddress, ExecutionBlockHash, H256, NodeId},
     preset::{Mainnet, Minimal, Preset},
     traits::BeaconState as _,
 };
@@ -51,6 +54,7 @@ use validator::{
     Chain, ChainSource, LocalChain, LocalValidatorChannels, OwnValidatorIndices, Validator,
     ValidatorChannels, ValidatorConfig,
 };
+use xmss::{Bytes40, XmssPublicKey};
 
 use crate::{
     http_api_config::HttpApiConfig,
@@ -74,11 +78,22 @@ pub struct Context<P: Preset> {
 
 impl<P: Preset> Context<P> {
     pub fn run_case(self, case: Case) {
-        block_on(self.try_run_case(case)).unwrap_or_else(|error| panic!("{error:?}"))
+        self.run_requests(|address| case.run(should_update_responses(), address))
+    }
+
+    /// Serves the API while `submit_requests` runs with its address.
+    pub fn run_requests<F: Future<Output = Result<()>>>(
+        self,
+        submit_requests: impl FnOnce(SocketAddr) -> F,
+    ) {
+        block_on(self.try_run_requests(submit_requests)).unwrap_or_else(|error| panic!("{error:?}"))
     }
 
     #[expect(clippy::too_many_lines)]
-    async fn try_run_case(self, case: Case<'_>) -> Result<()> {
+    async fn try_run_requests<F: Future<Output = Result<()>>>(
+        self,
+        submit_requests: impl FnOnce(SocketAddr) -> F,
+    ) -> Result<()> {
         Feature::ServeCostlyEndpoints.enable();
         Feature::ServeLeakyEndpoints.enable();
 
@@ -443,7 +458,7 @@ impl<P: Preset> Context<P> {
         );
 
         let join_mutator = async { tokio::task::spawn_blocking(|| mutator_handle.join()).await? };
-        let submit_requests = case.run(should_update_responses(), actual_address);
+        let submit_requests = submit_requests(actual_address);
 
         SyncToApi::SyncStatus(true).send(&sync_to_api_tx);
 
@@ -715,6 +730,51 @@ impl Context<Minimal> {
             deposit_tree: Some(deposit_tree),
             extra_blocks,
             validator_keys,
+        }
+    }
+
+    /// A PQ genesis whose validators all have the same VRF key.
+    pub fn minimal_pq(vrf_root: Bytes40) -> Self {
+        const VALIDATOR_COUNT: u8 = 64;
+
+        let chain_config = ChainConfig::minimal().start_and_stay_in(Phase::Pq);
+        let mut incremental = genesis::Incremental::new(&chain_config);
+
+        for index in 0..VALIDATOR_COUNT {
+            incremental
+                .add_pq_validator(
+                    XmssPublicKey::from_array([index; xmss::PUBLIC_KEY_SIZE]),
+                    vrf_root,
+                    H256::zero(),
+                    Minimal::MIN_ACTIVATION_BALANCE,
+                )
+                .expect("the validator should be valid");
+        }
+
+        let (genesis_state, deposit_tree) = incremental
+            .finish(
+                &PubkeyCache::default(),
+                ExecutionBlockHash::repeat_byte(1),
+                None,
+            )
+            .expect("the genesis state should be valid");
+
+        let anchor_checkpoint_provider =
+            AnchorCheckpointProvider::custom_from_genesis(Arc::new(genesis_state));
+
+        let FinalizedCheckpoint {
+            block: anchor_block,
+            state: anchor_state,
+        } = anchor_checkpoint_provider.checkpoint().value;
+
+        Self {
+            chain_config,
+            anchor_checkpoint_provider,
+            anchor_block,
+            anchor_state,
+            deposit_tree: Some(deposit_tree),
+            extra_blocks: vec![],
+            validator_keys: vec![],
         }
     }
 
