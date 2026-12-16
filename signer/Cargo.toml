@@ -16,20 +16,26 @@ doppelganger_protection = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
 helper_functions = { workspace = true }
+hmac = { workspace = true }
 itertools = { workspace = true }
+lean_vrf = { workspace = true }
 logging = { workspace = true }
 prometheus_metrics = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_utils = { workspace = true }
+sha2 = { workspace = true }
 slashing_protection = { workspace = true }
 ssz = { workspace = true }
 std_ext = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+try_from_iterator = { workspace = true }
 types = { workspace = true }
+xmss = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 helper_functions = { workspace = true }
@@ -37,4 +43,5 @@ hex-literal = { workspace = true }
 httpmock = { workspace = true }
 serde-aux = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }

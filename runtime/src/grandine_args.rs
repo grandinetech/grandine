@@ -61,7 +61,7 @@ use prometheus_metrics::{METRICS, Metrics};
 use reqwest::header::HeaderValue;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use signer::{Web3SignerConfig, Web3SignerUrlPolicy};
+use signer::{KeyRange, PqKeyRanges, Web3SignerConfig, Web3SignerUrlPolicy};
 use slasher::SlasherConfig;
 use slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
 use ssz::Uint256;
@@ -1383,7 +1383,8 @@ struct ValidatorOptions {
     #[clap(long)]
     report_validator_performance: bool,
 
-    /// Path to a directory containing EIP-2335 keystore files
+    /// Path to a directory containing keystore files: EIP-2335 keystores, or ERC-8519 ones on a PQ
+    /// network
     #[clap(
         help_heading = "Validator keys",
         long,
@@ -1433,6 +1434,25 @@ struct ValidatorOptions {
     #[clap(help_heading = "Validator keys", long)]
     use_validator_key_cache: bool,
 
+    /// XMSS leaves that the keys in ERC-8519 keystores cover: `<first>:<last>` or `full`. The
+    /// keystores do not record it, and the same seed makes another key over other leaves
+    #[clap(
+        help_heading = "Validator keys",
+        long,
+        requires("vrf_slots"),
+        value_parser = parse_key_range
+    )]
+    xmss_leaves: Option<KeyRange>,
+
+    /// Slots that the VRF trees of PQ validators cover: `<first>:<last>` or `full`
+    #[clap(
+        help_heading = "Validator keys",
+        long,
+        requires("xmss_leaves"),
+        value_parser = parse_key_range
+    )]
+    vrf_slots: Option<KeyRange>,
+
     /// Number of epochs to keep slashing protection data for
     #[clap(long, default_value_t = DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT)]
     slashing_protection_history_limit: u64,
@@ -1458,6 +1478,8 @@ impl ValidatorOptions {
             web3signer_api_urls,
             web3signer_urls,
             use_validator_key_cache,
+            xmss_leaves,
+            vrf_slots,
             slashing_protection_history_limit,
             validator_api_options,
         } = self;
@@ -1523,6 +1545,12 @@ impl ValidatorOptions {
             web3signer_config,
             detect_doppelgangers,
             use_validator_key_cache,
+            pq_key_ranges: xmss_leaves
+                .zip(vrf_slots)
+                .map(|(xmss_leaves, vrf_slots)| PqKeyRanges {
+                    xmss_leaves,
+                    vrf_slots,
+                }),
             slashing_protection_history_limit,
             validator_api_config,
             report_validator_performance,
@@ -1568,6 +1596,22 @@ struct RemoteValidatorOptions {
     /// ignored. Relevant only until Gloas, where builders bid over gossip and need no registration
     #[clap(long)]
     use_builder: bool,
+}
+
+fn parse_key_range(string: &str) -> Result<KeyRange> {
+    if string == "full" {
+        return Ok(0..=u32::MAX);
+    }
+
+    let (first, last) = string
+        .split_once(':')
+        .ok_or_else(|| anyhow!("expected <first>:<last> or full"))?;
+
+    let range = first.parse()?..=last.parse()?;
+
+    ensure!(!range.is_empty(), "the range is empty");
+
+    Ok(range)
 }
 
 fn published_duty_parser() -> impl TypedValueParser<Value = PublishedDuty> {
@@ -2843,6 +2887,28 @@ mod tests {
     #[test]
     fn validator_client_requires_beacon_node_urls() {
         try_config_from_args(["vc"]).expect_err("the validator client has no built-in node");
+    }
+
+    #[test]
+    fn pq_key_ranges_are_parsed_together() {
+        let config = config_from_args(["--xmss-leaves", "0:65535", "--vrf-slots", "full"]);
+
+        assert_eq!(
+            config
+                .validator_client_config()
+                .and_then(|validator_client| validator_client.pq_key_ranges.clone()),
+            Some(PqKeyRanges {
+                xmss_leaves: 0..=0xFFFF,
+                vrf_slots: 0..=u32::MAX,
+            }),
+        );
+
+        try_config_from_args(["--xmss-leaves", "0:65535"])
+            .expect_err("both keys of a validator have a range");
+        try_config_from_args(["--xmss-leaves", "1:0", "--vrf-slots", "full"])
+            .expect_err("a key needs leaves");
+        try_config_from_args(["--xmss-leaves", "0", "--vrf-slots", "full"])
+            .expect_err("a range has two ends");
     }
 
     // `bn` takes node options only; anything for a validator is refused.

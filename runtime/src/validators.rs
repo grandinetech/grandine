@@ -4,17 +4,25 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Error, Result, ensure};
+use anyhow::{Context as _, Error, Result, ensure};
 use bls::{PublicKeyBytes, SecretKey, traits::SecretKey as _};
 use eip_2335::Keystore;
+use erc_8519::{Erc8517Path, PqKeystore};
+use itertools::{Either, Itertools as _};
 use keymanager::{SigningMethod, ValidatorDefinition, ValidatorDefinitions};
 use logging::{info_with_peers, warn_with_peers};
 use rayon::iter::{IntoParallelIterator as _, IntoParallelRefIterator as _, ParallelIterator as _};
-use signer::KeyOrigin;
+use serde::Deserialize;
+use signer::{KeyOrigin, PqKey, PqKeyRanges, Signer};
+use slashing_protection::SlashingProtector;
 use std_ext::ArcExt;
 use tap::{Pipe as _, TryConv as _};
+use types::{phase0::primitives::ChainId, pq::validator_list::padded_pubkey};
 use validator_key_cache::ValidatorKeyCache;
+use xmss::XmssPublicKey;
 use zeroize::Zeroizing;
+
+use crate::runtime::Error as RuntimeError;
 
 #[derive(Clone, Default)]
 #[cfg_attr(test, derive(PartialEq, Eq, Debug))]
@@ -30,32 +38,25 @@ enum KeystoreExtension {
 
 impl Validators {
     fn keymap_from_paths(&self) -> Result<HashMap<PathBuf, PathBuf>> {
-        let keystore_dir = self.keystore_dir.as_path();
         let keystore_password_file = self.keystore_password_file.as_path();
         let individual_passwords = keystore_password_file.is_dir();
-        let keystore_glob = "*";
 
-        let old_working_directory = std::env::current_dir()?;
-
-        std::env::set_current_dir(keystore_dir)?;
-
-        let keystores = glob::glob(keystore_glob)
-            .expect("glob pattern should be valid")
-            .flatten()
-            .filter_map(|path| {
+        let keystores = fs_err::read_dir(&self.keystore_dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|keystore_file| {
                 // None is a supported extension
-                let supported_extension = match path.extension() {
+                let supported_extension = match keystore_file.extension() {
                     None => Some(KeystoreExtension::None),
                     Some(extension) => (extension == "json").then_some(KeystoreExtension::Json),
                 };
 
                 if let Some(extension) = supported_extension {
-                    let keystore_file = keystore_dir.join(path.as_path());
-
                     let password_file = if individual_passwords {
-                        let file_stem = path
+                        let file_stem = keystore_file
                             .file_stem()
-                            .expect("glob patterns above only match paths that have file names");
+                            .expect("directory entries have file names");
 
                         let password_file = keystore_password_file.join(file_stem);
 
@@ -73,8 +74,6 @@ impl Validators {
                 }
             })
             .collect();
-
-        std::env::set_current_dir(old_working_directory)?;
 
         Ok(keystores)
     }
@@ -132,11 +131,40 @@ impl Validators {
     }
 }
 
-/// Read and parse a keystore file, without decrypting it.
-fn parse_keystore(keystore_path: &Path) -> Result<Keystore> {
-    let keystore_bytes = Zeroizing::new(fs_err::read(keystore_path)?);
+enum AnyKeystore {
+    Bls(Keystore),
+    Pq(PqKeystore),
+}
 
-    serde_json::from_slice::<Keystore>(keystore_bytes.as_slice()).map_err(|error| {
+impl AnyKeystore {
+    /// The public key that states hold: a padded one for an ERC-8519 keystore.
+    fn pubkey(&self) -> Option<PublicKeyBytes> {
+        match self {
+            Self::Bls(keystore) => keystore.pubkey(),
+            Self::Pq(keystore) => Some(padded_pubkey(keystore.pubkey().into())),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct KeystoreVersion {
+    version: u64,
+}
+
+/// Read and parse a keystore file by its version, without decrypting it.
+fn parse_keystore(keystore_path: &Path) -> Result<AnyKeystore> {
+    let keystore_bytes = Zeroizing::new(fs_err::read(keystore_path)?);
+    let bytes = keystore_bytes.as_slice();
+
+    let keystore = serde_json::from_slice(bytes).and_then(|KeystoreVersion { version }| {
+        if version == erc_8519::VERSION {
+            serde_json::from_slice(bytes).map(AnyKeystore::Pq)
+        } else {
+            serde_json::from_slice(bytes).map(AnyKeystore::Bls)
+        }
+    });
+
+    keystore.map_err(|error| {
         Error::new(error).context(format!(
             "Failed to load a keystore from file {}",
             keystore_path.display(),
@@ -144,18 +172,30 @@ fn parse_keystore(keystore_path: &Path) -> Result<Keystore> {
     })
 }
 
+pub type BlsValidator = (PublicKeyBytes, Arc<SecretKey>, KeyOrigin);
+pub type PqValidator = (PublicKeyBytes, Arc<PqKey>);
+
+/// What loading the keys of ERC-8519 keystores takes.
+pub struct PqKeyOptions<'config> {
+    pub chain_id: ChainId,
+    pub ranges: Option<&'config PqKeyRanges>,
+    pub cache_directory: Option<PathBuf>,
+}
+
 /// Decrypt the keystores of all enabled validator definitions into signing keys.
 ///
 /// Sources keystores and passwords from `validators.yml`; settings-only entries are skipped.
+/// `pq_options` is `None` on networks that refuse ERC-8519 keystores.
 pub fn normalize_definitions(
     definitions: &ValidatorDefinitions,
     validator_directory: Option<&Path>,
-    mut validator_key_cache: Option<&mut ValidatorKeyCache>,
-) -> Result<Vec<(PublicKeyBytes, Arc<SecretKey>, KeyOrigin)>> {
+    validator_key_cache: Option<&mut ValidatorKeyCache>,
+    pq_options: Option<&PqKeyOptions>,
+) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
     let key_definitions = definitions.enabled_keystores().collect::<Vec<_>>();
 
     // Collect keystores and passwords first; keys are loaded from the cache or decrypted below.
-    let keystores_with_passwords = key_definitions
+    let (bls_keystores, pq_keystores): (Vec<_>, Vec<_>) = key_definitions
         .par_iter()
         .map(|definition| {
             let keystore_path = definition
@@ -169,9 +209,49 @@ pub fn normalize_definitions(
             let normalized_password = eip_2335::normalize_password(password.as_str().as_bytes())?;
             let keystore = parse_keystore(keystore_path)?;
 
-            Ok((keystore, normalized_password))
+            Ok((*definition, keystore, normalized_password))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .partition_map(|(definition, keystore, password)| match keystore {
+            AnyKeystore::Bls(keystore) => Either::Left((definition, (keystore, password))),
+            AnyKeystore::Pq(keystore) => Either::Right((definition, keystore, password)),
+        });
+
+    // Building PQ keys can take minutes, so refuse before that.
+    ensure!(
+        pq_options.is_none() || bls_keystores.is_empty(),
+        RuntimeError::BlsKeysOnPqNetwork,
+    );
+
+    let bls_validators = load_bls_keys(bls_keystores, validator_directory, validator_key_cache)?;
+
+    let pq_validators = pq_keystores
+        .into_par_iter()
+        .map(|(definition, keystore, normalized_password)| {
+            let keystore_path = definition
+                .keystore_file()
+                .expect("enabled_keystores yields only file-backed entries");
+
+            let pq_key = load_pq_key(definition, &keystore, &normalized_password, pq_options)
+                .with_context(|| {
+                    format!("failed to load PQ keystore {}", keystore_path.display())
+                })?;
+
+            Ok((definition.pubkey, Arc::new(pq_key)))
         })
         .collect::<Result<Vec<_>>>()?;
+
+    Ok((bls_validators, pq_validators))
+}
+
+fn load_bls_keys(
+    keystores: Vec<(&ValidatorDefinition, (Keystore, Zeroizing<String>))>,
+    validator_directory: Option<&Path>,
+    mut validator_key_cache: Option<&mut ValidatorKeyCache>,
+) -> Result<Vec<BlsValidator>> {
+    let (key_definitions, keystores_with_passwords): (Vec<_>, Vec<_>) =
+        keystores.into_iter().unzip();
 
     // Collect all passwords for decrypting the cache.
     let passwords = keystores_with_passwords
@@ -253,6 +333,77 @@ pub fn normalize_definitions(
         .collect()
 }
 
+fn load_pq_key(
+    definition: &ValidatorDefinition,
+    keystore: &PqKeystore,
+    normalized_password: &str,
+    pq_options: Option<&PqKeyOptions>,
+) -> Result<PqKey> {
+    let PqKeyOptions {
+        chain_id,
+        ranges,
+        cache_directory,
+    } = pq_options.context("only networks with PQ at genesis use ERC-8519 keystores")?;
+
+    let ranges = ranges.context("--xmss-leaves and --vrf-slots are required")?;
+    let public_key = XmssPublicKey::from_array(keystore.pubkey());
+
+    ensure!(
+        padded_pubkey(public_key) == definition.pubkey,
+        "it contains key {public_key:?} but validators.yml declares pubkey {:?}",
+        definition.pubkey,
+    );
+
+    if let Some(path) = keystore.path() {
+        ensure!(
+            u64::from(path.chain_id) == *chain_id && path.role == Erc8517Path::VALIDATOR_ROLE,
+            "its path {path} is not of a validator on chain {chain_id}",
+        );
+    }
+
+    let account_seed = keystore.decrypt(normalized_password)?;
+
+    PqKey::load(
+        &account_seed,
+        public_key,
+        ranges,
+        cache_directory.as_deref(),
+    )
+}
+
+/// Starts the leaf counters of PQ keys that have none, which keys need to sign.
+///
+/// Only a key that has signed nothing but its registration, at its first leaf, can start at the
+/// next one. That is certain before genesis only: later the key may have signed with a database
+/// that is gone.
+pub fn start_leaf_counters(
+    signer: &Signer,
+    slashing_protector: &mut SlashingProtector,
+    started_before_genesis: bool,
+) -> Result<()> {
+    let snapshot = signer.load();
+
+    if started_before_genesis {
+        return slashing_protector.start_xmss_keys(snapshot.pq_keys().map(|(pubkey, pq_key)| {
+            let first_leaf = u64::from(*pq_key.xmss().leaf_indices().start());
+            (pubkey, first_leaf.saturating_add(1))
+        }));
+    }
+
+    // TODO(PQ): Name the command that sets a counter once there is one.
+    for (pubkey, _) in snapshot.pq_keys() {
+        if slashing_protector.next_xmss_leaf(pubkey)?.is_none() {
+            warn_with_peers!(
+                "validator {pubkey:?} will not sign: the slashing protection database has no \
+                 record of the XMSS leaves it used, and signing at one of them again would \
+                 expose its key",
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// A keystore's origin by location: under the validator directory it is `Internal` (API-deletable),
 /// elsewhere it is an operator's `--keystore-dir` keystore, `External` (read-only). Stable across restarts.
 fn keystore_origin(validator_directory: Option<&Path>, keystore_path: &Path) -> KeyOrigin {
@@ -264,7 +415,151 @@ fn keystore_origin(validator_directory: Option<&Path>, keystore_path: &Path) -> 
 
 #[cfg(test)]
 mod tests {
+    use reqwest::Client;
+    use serde_json::{Value, json};
+    use signer::Web3SignerConfig;
+    use slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
+    use test_case::test_case;
+
     use super::*;
+
+    // Account 0 of test case 0 of ERC-8517, as `eth2-val-tools` makes it over these leaves.
+    const XMSS_PUBLIC_KEY: &str =
+        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
+    const RANGES: PqKeyRanges = PqKeyRanges {
+        xmss_leaves: 0..=15,
+        vrf_slots: 0..=255,
+    };
+
+    const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑\n";
+
+    // The PBKDF2 keystore of ERC-8519 for that account, with the checksum of `eth2-val-tools`.
+    fn pq_keystore(path: &str) -> Value {
+        json!({
+            "crypto": {
+                "kdf": {
+                    "function": "pbkdf2",
+                    "params": {
+                        "dklen": 64,
+                        "c": 1 << 18,
+                        "prf": "hmac-sha256",
+                        "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3",
+                    },
+                    "message": "",
+                },
+                "checksum": {
+                    "function": "sha256",
+                    "params": {},
+                    "message": "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168",
+                },
+                "cipher": {
+                    "function": "aes-256-ctr",
+                    "params": {"iv": "264daa3f303d7259501c93d997d84fe6"},
+                    "message": "8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8",
+                },
+            },
+            "description": format!("0x{XMSS_PUBLIC_KEY}"),
+            "scheme": "leanxmss",
+            "pubkey": XMSS_PUBLIC_KEY,
+            "path": path,
+            "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
+            "version": 5,
+        })
+    }
+
+    // Discovers and loads a keystore laid out as `eth2-val-tools` does for Teku.
+    fn load_pq_keystore(
+        path: &str,
+        pq_options: Option<&PqKeyOptions>,
+    ) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
+        let directory = tempfile::tempdir()?;
+        let keystore_dir = directory.path().join("teku-keys");
+        let keystore_password_file = directory.path().join("teku-secrets");
+
+        fs_err::create_dir(&keystore_dir)?;
+        fs_err::create_dir(&keystore_password_file)?;
+        fs_err::write(
+            keystore_dir.join(format!("0x{XMSS_PUBLIC_KEY}.json")),
+            serde_json::to_vec(&pq_keystore(path))?,
+        )?;
+        fs_err::write(
+            keystore_password_file.join(format!("0x{XMSS_PUBLIC_KEY}.txt")),
+            PASSWORD,
+        )?;
+
+        let mut definitions = ValidatorDefinitions::default();
+
+        Validators {
+            keystore_dir,
+            keystore_password_file,
+        }
+        .discover(&mut definitions)?;
+
+        normalize_definitions(&definitions, None, None, pq_options)
+    }
+
+    const fn pq_options(chain_id: ChainId, ranges: Option<&PqKeyRanges>) -> PqKeyOptions<'_> {
+        PqKeyOptions {
+            chain_id,
+            ranges,
+            cache_directory: None,
+        }
+    }
+
+    #[test_case("m/5326/3600/1/0/0"; "validator path")]
+    #[test_case(""; "unknown path")]
+    fn pq_keystore_is_loaded(path: &str) -> Result<()> {
+        let (bls_validators, pq_validators) =
+            load_pq_keystore(path, Some(&pq_options(1, Some(&RANGES))))?;
+
+        assert!(bls_validators.is_empty());
+
+        let [(public_key, pq_key)] = pq_validators.as_slice() else {
+            panic!("one PQ validator should be loaded");
+        };
+
+        let xmss_public_key = XMSS_PUBLIC_KEY.parse()?;
+
+        assert_eq!(*public_key, padded_pubkey(xmss_public_key));
+        assert_eq!(pq_key.xmss().public_key(), xmss_public_key);
+
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_counters_start_before_genesis_only() -> Result<()> {
+        let (_, pq_validators) = load_pq_keystore("", Some(&pq_options(1, Some(&RANGES))))?;
+        let public_key = pq_validators[0].0;
+
+        let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
+        signer.add_pq_keys(&pq_validators);
+
+        let mut protector =
+            SlashingProtector::in_memory(DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT)?;
+
+        start_leaf_counters(&signer, &mut protector, false)?;
+        assert_eq!(protector.next_xmss_leaf(public_key)?, None);
+
+        // Leaf 0 signed the registration.
+        start_leaf_counters(&signer, &mut protector, true)?;
+        assert_eq!(protector.next_xmss_leaf(public_key)?, Some(1));
+
+        protector.raise_xmss_leaves([(public_key, 9)])?;
+        start_leaf_counters(&signer, &mut protector, true)?;
+        assert_eq!(protector.next_xmss_leaf(public_key)?, Some(9));
+
+        Ok(())
+    }
+
+    #[test_case("m/5326/3600/1/0/0", Some(&pq_options(2, Some(&RANGES))); "other chain")]
+    #[test_case("m/5326/3600/1/1/0", Some(&pq_options(1, Some(&RANGES))); "builder role")]
+    #[test_case("m/5326/3600/1/0/0", Some(&pq_options(1, None)); "unknown ranges")]
+    #[test_case("m/5326/3600/1/0/0", None; "network without PQ at genesis")]
+    fn pq_keystore_is_refused(path: &str, pq_options: Option<&PqKeyOptions>) {
+        load_pq_keystore(path, pq_options)
+            .map(drop)
+            .expect_err("the keystore should be refused");
+    }
 
     /// A keystore under the validator directory is `Internal`; one outside it is `External`.
     #[test]

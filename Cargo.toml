@@ -24,6 +24,7 @@ members = [
     'doppelganger_protection',
     'eip_2335',
     'eip_7594',
+    'erc_8519',
     'eth1',
     'eth1_api',
     'eth2_cache_utils',
@@ -367,8 +368,10 @@ itertools = '0.14'
 jwt-simple = { version = '0.15', default-features = false, features = ['pure-rust'] }
 keccak-hasher = '0.15'
 kzg = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
-# leanVM `bindings-v0.24.0-beta.1`. Its leanXMSS is the one py-lean-pq 0.24.0b1 wraps, which the PQ spec pins.
-lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = 'bf2fbc09607809b6f000755e0a2d435c1005b074' }
+# leanVM `bindings-v0.24.0`, which the devnet names. Its keys and signatures are those of `0.24.0-beta.1`,
+# which the PQ spec pins through py-lean-pq 0.24.0b1. Both crates must stay at one revision.
+lean_vrf = { git = 'https://github.com/leanEthereum/leanVM', rev = '8b49ee6b722003675d0eaeeb6ff005c05075c0e9' }
+lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = '8b49ee6b722003675d0eaeeb6ff005c05075c0e9' }
 libmdbx = { git = 'https://github.com/paradigmxyz/reth.git', package = 'reth-libmdbx', rev = 'd6324d63e27ef6b7c49cdc9b1977c1b808234c7b' }
 libp2p = { git = 'https://github.com/libp2p/rust-libp2p.git', default-features = false, features = ['metrics', 'dns', 'identify', 'macros', 'noise', 'plaintext', 'secp256k1', 'serde', 'tcp', 'tokio', 'yamux', 'quic', 'upnp', 'gossipsub'] }
 libp2p-identity = { version = '0.3', features = ['peerid'] }
@@ -501,6 +504,7 @@ directories = { path = 'directories' }
 doppelganger_protection = { path = 'doppelganger_protection' }
 eip_2335 = { path = 'eip_2335' }
 eip_7594 = { path = 'eip_7594' }
+erc_8519 = { path = 'erc_8519' }
 eth1 = { path = 'eth1' }
 eth1_api = { path = 'eth1_api' }
 eth2_cache_utils = { path = 'eth2_cache_utils' }
@@ -581,6 +585,9 @@ serde-hex = '<0.0.0'
 
 # leanXMSS is unusably slow unoptimized: key generation takes minutes instead of about a second.
 [profile.dev.package.lean_xmss]
+opt-level = 3
+
+[profile.dev.package.lean_vrf]
 opt-level = 3
 
 [profile.dev.package.keccak256]
