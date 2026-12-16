@@ -13,13 +13,11 @@ use execution_engine::{
     EngineGetPayloadV6Response, ExecutionPayloadBodyV1, ExecutionPayloadBodyV2, ExecutionPayloadV1,
     ExecutionPayloadV2, ExecutionPayloadV3, ExecutionPayloadV4, ForkChoiceStateV1,
     PayloadAttributesV1, PayloadAttributesV2, PayloadAttributesV3, PayloadAttributesV4,
-    PayloadStatusV1,
+    PayloadStatusV1, RawExecutionRequests,
 };
 use runtime::{grandine_args::GrandineArgs, run, shutdown};
 use tracing::error;
 use types::{
-    electra::containers::ExecutionRequests as ElectraExecutionRequests,
-    gloas::containers::ExecutionRequests as GloasExecutionRequests,
     phase0::primitives::{ExecutionBlockHash, ExecutionBlockNumber},
     preset::Mainnet,
 };
@@ -179,7 +177,7 @@ impl eth1_api::EmbedAdapter for CEmbedAdapter {
         payload: ExecutionPayloadV3<types::preset::Mainnet>,
         versioned_hashes: Vec<web3::types::H256>,
         parent_beacon_block_root: web3::types::H256,
-        execution_requests: ElectraExecutionRequests<types::preset::Mainnet>,
+        execution_requests: RawExecutionRequests<types::preset::Mainnet>,
     ) -> Result<PayloadStatusV1> {
         let payload = payload.into();
         let versioned_hashes = versioned_hashes
@@ -206,7 +204,7 @@ impl eth1_api::EmbedAdapter for CEmbedAdapter {
         payload: ExecutionPayloadV4<types::preset::Mainnet>,
         versioned_hashes: Vec<web3::types::H256>,
         parent_beacon_block_root: web3::types::H256,
-        execution_requests: GloasExecutionRequests<types::preset::Mainnet>,
+        execution_requests: RawExecutionRequests<types::preset::Mainnet>,
     ) -> Result<PayloadStatusV1> {
         let payload = payload.into();
         let versioned_hashes = versioned_hashes
