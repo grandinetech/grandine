@@ -14,8 +14,9 @@ Passing `head`, a slot, or a block root to `--checkpoint-sync-block-id` is exper
 
 For an explicit non-finalized selection, Grandine keeps the trusted startup anchor separate from
 the protocol-finalized checkpoint contained in the downloaded state. It also downloads and
-validates the protocol-finalized block and state so `finalized` Beacon API lookups, P2P status, and
-forward-sync boundaries use on-chain finality rather than the trusted anchor.
+validates the protocol-finalized block and state so `finalized` Beacon API lookups and P2P status
+use on-chain finality rather than the trusted anchor. Forward sync starts from the trusted anchor
+and never requests block ranges from before it.
 
 The existing `finalized` checkpoint-sync path is unchanged: when
 `--checkpoint-sync-block-id` is omitted, the downloaded anchor remains Grandine's initial finalized

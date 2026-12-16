@@ -1116,8 +1116,7 @@ impl<P: Preset> BlockSyncService<P> {
 
         let snapshot = self.controller.snapshot();
         let head_slot = snapshot.head_slot();
-        let local_finalized_slot =
-            misc::compute_start_slot_at_epoch::<P>(snapshot.finalized_epoch());
+        let local_finalized_slot = snapshot.local_finalized_slot();
         let sampling_columns = self.controller.sampling_columns();
 
         self.set_forward_synced(snapshot.is_forward_synced()).await;

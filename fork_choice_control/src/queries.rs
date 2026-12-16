@@ -1343,6 +1343,15 @@ impl<P: Preset> Snapshot<'_, P> {
         self.store_snapshot.protocol_finalized_root()
     }
 
+    /// Returns the slot below which blocks cannot be imported by forward sync.
+    ///
+    /// This is later than [`Self::finalized_slot`] after starting from a non-finalized anchor,
+    /// because states before the anchor are not available.
+    #[must_use]
+    pub fn local_finalized_slot(&self) -> Slot {
+        self.store_snapshot.finalized_slot()
+    }
+
     #[must_use]
     pub fn head_slot(&self) -> Slot {
         self.store_snapshot.head().slot()

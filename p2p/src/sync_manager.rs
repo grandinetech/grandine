@@ -639,9 +639,11 @@ impl<P: Preset> SyncManager<P> {
                     local_finalized_slot.saturating_add(1)
                 } else if self.sequential_redownloads > SEQUENTIAL_REDOWNLOADS_TILL_RESET / 2 {
                     // If head slot has not changed more than `SEQUENTIAL_REDOWNLOADS_TILL_RESET / 2` times,
-                    // re-download everything from local head slot minus backtrack distance
+                    // re-download everything from local head slot minus backtrack distance,
+                    // but never from before the local finalized slot
                     local_head_slot
                         .saturating_sub(P::SlotsPerEpoch::U64)
+                        .max(local_finalized_slot)
                         .saturating_add(1)
                 } else {
                     local_head_slot.saturating_add(1)
@@ -2050,6 +2052,51 @@ mod tests {
         let sync_range_to = sync_range_from + slots_per_request - 1;
 
         assert_eq!(sync_manager.last_sync_range, sync_range_from..sync_range_to);
+    }
+
+    #[tokio::test]
+    async fn test_build_forward_sync_batches_never_requests_slots_before_startup_anchor() {
+        let config = Arc::new(Config::mainnet());
+        let current_slot = 20_001;
+        // Right after startup the anchor is both the local head and the local finalized block.
+        let anchor_slot = 3200;
+        let sampling_columns = HashSet::new();
+
+        let peer_status = StatusMessage::V1(StatusMessageV1 {
+            fork_digest: H32::default(),
+            finalized_root: H256::default(),
+            finalized_epoch: 248,
+            head_root: H256::default(),
+            head_slot: 20_000,
+        });
+
+        let mut sync_manager = build_sync_manager::<Mainnet>(config.clone_arc());
+
+        sync_manager.add_peer(PeerId::random(), peer_status);
+
+        // Go through every redownload stage while the local head does not progress.
+        for attempt in 0..=2 * SEQUENTIAL_REDOWNLOADS_TILL_RESET {
+            let batches = sync_manager
+                .build_forward_sync_batches(
+                    &config,
+                    current_slot,
+                    anchor_slot,
+                    anchor_slot,
+                    false,
+                    &sampling_columns,
+                )
+                .await;
+
+            assert!(!batches.is_empty());
+
+            for batch in batches {
+                assert!(
+                    batch.start_slot > anchor_slot,
+                    "attempt {attempt} requested slot {} but the anchor is at slot {anchor_slot}",
+                    batch.start_slot,
+                );
+            }
+        }
     }
 
     // Helper function to create a test SyncManager with custom custodial peers

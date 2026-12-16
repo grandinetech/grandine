@@ -95,12 +95,28 @@ fn non_finalized_startup_reports_protocol_finality_separately_from_anchor() {
     );
     assert!(!controller.head().finalized);
 
+    // Forward sync must not go below the anchor even though protocol finality is older.
+    let snapshot = controller.snapshot();
+
+    assert_eq!(
+        snapshot.local_finalized_slot(),
+        start_of_epoch(anchor_epoch)
+    );
+    assert_eq!(
+        snapshot.finalized_slot(),
+        start_of_epoch(protocol_finalized_checkpoint.epoch),
+    );
+
     let (finalized_controller, _finalized_mutator_handle) =
         TestController::quiet(Arc::new(Config::minimal()), anchor_block, anchor_state);
 
     assert_eq!(finalized_controller.finalized_epoch(), anchor_epoch);
     assert_eq!(finalized_controller.finalized_root(), anchor_root);
     assert!(finalized_controller.head().finalized);
+    assert_eq!(
+        finalized_controller.snapshot().local_finalized_slot(),
+        finalized_controller.snapshot().finalized_slot(),
+    );
 }
 
 #[test]
