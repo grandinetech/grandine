@@ -52,9 +52,10 @@ use types::{
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
-            BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
-            ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
-            ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
+            Attestation as GloasAttestation, BeaconBlock as GloasBeaconBlock,
+            BeaconBlockBody as GloasBeaconBlockBody, ExecutionPayload as GloasExecutionPayload,
+            ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
+            SignedExecutionPayloadBid,
         },
         primitives::BlobKzgCommitments as GloasBlobKzgCommitments,
     },
@@ -1031,8 +1032,6 @@ fn full_block_attestations<P: Preset>(
                 .expect("there should be at least one committee in epoch");
 
             let active_validators_in_slot = end.saturating_sub(start).try_into()?;
-            let aggregation_bits = BitList::new(true, active_validators_in_slot);
-
             let data = AttestationData {
                 slot,
                 index: 0,
@@ -1057,12 +1056,21 @@ fn full_block_attestations<P: Preset>(
                 .unwrap_or_default()
                 .into();
 
-            attestations.push(Attestation::from(ElectraAttestation {
-                aggregation_bits,
-                data,
-                signature,
-                committee_bits,
-            }));
+            attestations.push(if advanced_state.phase() < Phase::Gloas {
+                Attestation::from(ElectraAttestation {
+                    aggregation_bits: BitList::new(true, active_validators_in_slot),
+                    data,
+                    signature,
+                    committee_bits,
+                })
+            } else {
+                Attestation::from(GloasAttestation {
+                    aggregation_bits: BitList::new(true, active_validators_in_slot).into(),
+                    data,
+                    signature,
+                    committee_bits,
+                })
+            });
         }
     }
 

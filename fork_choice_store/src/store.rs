@@ -6510,14 +6510,18 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.block_timeliness
             .retain(|block_root, _| self.unfinalized_locations.contains_key(block_root));
         let last_finalized_root = self.last_finalized().block_root;
-        self.payloads.retain(|block_root| {
-            *block_root == last_finalized_root
-                || self.unfinalized_locations.contains_key(block_root)
-        });
-        self.timely_payloads.retain(|block_root| {
-            *block_root == last_finalized_root
-                || self.unfinalized_locations.contains_key(block_root)
-        });
+        let unfinalized_locations = &self.unfinalized_locations;
+        let is_retained = |block_root: &H256| {
+            *block_root == last_finalized_root || unfinalized_locations.contains_key(block_root)
+        };
+        self.payloads.retain(is_retained);
+        self.timely_payloads.retain(is_retained);
+        self.payload_vote
+            .retain(|block_root, _| is_retained(block_root));
+        self.payload_timeliness_vote
+            .retain(|block_root, _| is_retained(block_root));
+        self.payload_data_availability_vote
+            .retain(|block_root, _| is_retained(block_root));
         self.accepted_blob_sidecars
             .retain(|(slot, _, _), _| finalized_slot <= *slot);
         self.accepted_data_column_sidecars
