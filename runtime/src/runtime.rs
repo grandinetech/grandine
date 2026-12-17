@@ -10,7 +10,8 @@ use std::{
     net::{TcpListener, UdpSocket},
     path::Path,
     sync::{Arc, RwLock},
-    time::SystemTime,
+    thread::Builder as ThreadBuilder,
+    time::{Instant, SystemTime},
 };
 
 use allocator as _;
@@ -57,6 +58,7 @@ use keymanager::{
     DefinitionsStorage, KeyManager, LegacyMigration, ProposerConfigs, ValidatorDefinitions,
     ValidatorDefinitionsWithStorage,
 };
+use kzg_utils::KzgBackend;
 use liveness_tracker::LivenessTracker;
 use logging::{
     PEER_LOG_METRICS, debug_with_peers, error_with_peers, info_with_peers, warn_with_peers,
@@ -249,6 +251,8 @@ async fn build_local_node<P: Preset>(
 
     Feature::DebugAttestationPacker.enable();
     Feature::LogBlockProcessingTime.enable();
+
+    preload_kzg_trusted_setup(store_config.kzg_backend);
 
     let SharedConfig {
         chain_config,
@@ -1130,6 +1134,23 @@ async fn run_services<P: Preset>(
     clock_target.stop();
 
     Ok(())
+}
+
+// Loading takes seconds. Left to the first blob, it stalls the tasks that verify data columns.
+fn preload_kzg_trusted_setup(backend: KzgBackend) {
+    let result = ThreadBuilder::new()
+        .name("kzg-trusted-setup".to_owned())
+        .spawn(move || {
+            let started_at = Instant::now();
+
+            kzg_utils::preload_trusted_setup(backend);
+
+            debug_with_peers!("loaded KZG trusted setup in {:?}", started_at.elapsed());
+        });
+
+    if let Err(error) = result {
+        warn_with_peers!("failed to spawn KZG trusted setup thread: {error:?}");
+    }
 }
 
 async fn run_clock<P: Preset>(
