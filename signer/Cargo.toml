@@ -20,6 +20,7 @@ hmac = { workspace = true }
 itertools = { workspace = true }
 lean_vrf = { workspace = true }
 logging = { workspace = true }
+parking_lot = { workspace = true }
 prometheus_metrics = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
