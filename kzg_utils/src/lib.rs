@@ -16,3 +16,4 @@ compile_error! {
 }
 
 pub use bls::{DEFAULT_KZG_BACKEND, KzgBackend, KzgBackendParseError};
+pub use trusted_setup::preload_trusted_setup;

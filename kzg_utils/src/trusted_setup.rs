@@ -3,6 +3,34 @@ use std::sync::OnceLock;
 use anyhow::{Result, anyhow};
 use kzg::eip_4844::{load_trusted_setup_rust, load_trusted_setup_string};
 
+use crate::bls::KzgBackend;
+
+/// Loads the trusted setup of `backend`, which otherwise happens on first use and takes seconds.
+pub fn preload_trusted_setup(backend: KzgBackend) {
+    match backend {
+        #[cfg(feature = "arkworks")]
+        KzgBackend::Arkworks => {
+            arkworks_settings();
+        }
+        #[cfg(feature = "blst")]
+        KzgBackend::Blst => {
+            blst_settings();
+        }
+        #[cfg(feature = "constantine")]
+        KzgBackend::Constantine => {
+            constantine_settings();
+        }
+        #[cfg(feature = "mcl")]
+        KzgBackend::Mcl => {
+            mcl_settings();
+        }
+        #[cfg(feature = "zkcrypto")]
+        KzgBackend::Zkcrypto => {
+            zkcrypto_settings();
+        }
+    }
+}
+
 fn load_trusted_setup() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     static CONTENTS: &str = include_str!("trusted_setup.txt");
 
