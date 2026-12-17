@@ -13,7 +13,7 @@ use keymanager::{SigningMethod, ValidatorDefinition, ValidatorDefinitions};
 use logging::{info_with_peers, warn_with_peers};
 use rayon::iter::{IntoParallelIterator as _, IntoParallelRefIterator as _, ParallelIterator as _};
 use serde::Deserialize;
-use signer::{KeyOrigin, PqKey, PqKeyRanges, Signer};
+use signer::{KeyOrigin, PqKey, PqKeyRanges, PublishedKeyCaches, Signer};
 use slashing_protection::SlashingProtector;
 use std_ext::ArcExt;
 use tap::{Pipe as _, TryConv as _};
@@ -180,6 +180,7 @@ pub struct PqKeyOptions<'config> {
     pub chain_id: ChainId,
     pub ranges: Option<&'config PqKeyRanges>,
     pub cache_directory: Option<PathBuf>,
+    pub published_caches: Option<PublishedKeyCaches>,
 }
 
 /// Decrypt the keystores of all enabled validator definitions into signing keys.
@@ -343,6 +344,7 @@ fn load_pq_key(
         chain_id,
         ranges,
         cache_directory,
+        published_caches,
     } = pq_options.context("only networks with PQ at genesis use ERC-8519 keystores")?;
 
     let ranges = ranges.context("--xmss-leaves and --vrf-slots are required")?;
@@ -354,7 +356,9 @@ fn load_pq_key(
         definition.pubkey,
     );
 
-    if let Some(path) = keystore.path() {
+    let path = keystore.path();
+
+    if let Some(path) = path {
         ensure!(
             u64::from(path.chain_id) == *chain_id && path.role == Erc8517Path::VALIDATOR_ROLE,
             "its path {path} is not of a validator on chain {chain_id}",
@@ -368,6 +372,7 @@ fn load_pq_key(
         public_key,
         ranges,
         cache_directory.as_deref(),
+        published_caches.as_ref().zip(path.map(|path| path.account)),
     )
 }
 
@@ -510,6 +515,7 @@ mod tests {
             chain_id,
             ranges,
             cache_directory: None,
+            published_caches: None,
         }
     }
 
