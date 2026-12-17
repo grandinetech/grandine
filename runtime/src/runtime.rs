@@ -78,7 +78,8 @@ use pubkey_cache::PubkeyCache;
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use scc::HashMap as SccHashMap;
 use signer::{
-    KeyOrigin, Signer, Web3SignerClientOptions, Web3SignerConfig, build_web3signer_client,
+    KeyOrigin, PublishedKeyCaches, Signer, Web3SignerClientOptions, Web3SignerConfig,
+    build_web3signer_client,
 };
 use slasher::{Databases, Slasher};
 use slashing_protection::{
@@ -1773,6 +1774,7 @@ fn load_validator_keys(
         web3signer_config,
         use_validator_key_cache,
         pq_key_ranges,
+        pq_key_cache_sources,
         ..
     } = validator_client;
 
@@ -1809,6 +1811,8 @@ fn load_validator_keys(
         info_with_peers!("started loading validator keys");
     }
 
+    let published_caches = PublishedKeyCaches::new(pq_key_cache_sources, client)?;
+
     // TODO(PQ): Load PQ keys before the PQ fork. Nothing that signs with BLS keys expects them yet.
     let pq_options = (chain_config.genesis_phase() == Phase::Pq).then(|| PqKeyOptions {
         chain_id: chain_config.deposit_chain_id,
@@ -1818,6 +1822,7 @@ fn load_validator_keys(
             .as_ref()
             .filter(|_| !in_memory)
             .map(|validator_dir| validator_dir.join("pq_keys")),
+        published_caches,
     });
 
     let (mut validator_keys, pq_validators) = normalize_definitions(

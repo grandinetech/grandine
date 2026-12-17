@@ -1617,7 +1617,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             {
                 error_with_peers!(
                     "validator {proposer_index} cannot propose in slot {slot}: \
-                     its VRF root differs from the one in the state (check --vrf-slots)",
+                     its VRF root differs from the one in the state (check --vrf-slots, and if \
+                     --vrf-state-url was wrong, delete the key's .vrf file in pq_keys)",
                 );
                 return None;
             }

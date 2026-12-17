@@ -14,7 +14,7 @@ use keymanager::{
     ValidatorDefinitionsWithStorage,
 };
 use p2p::NetworkConfig;
-use signer::{PqKeyRanges, Web3SignerConfig};
+use signer::{KeyCacheSources, PqKeyRanges, Web3SignerConfig};
 use slasher::SlasherConfig;
 use ssz::Uint256;
 use tracing::info;
@@ -129,6 +129,7 @@ pub struct ValidatorClientConfig {
     pub detect_doppelgangers: bool,
     pub use_validator_key_cache: bool,
     pub pq_key_ranges: Option<PqKeyRanges>,
+    pub pq_key_cache_sources: KeyCacheSources,
     pub slashing_protection_history_limit: u64,
     pub validator_api_config: Option<ValidatorApiConfig>,
     pub report_validator_performance: bool,

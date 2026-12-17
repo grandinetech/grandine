@@ -16,6 +16,12 @@ use types::{phase0::primitives::Slot, pq::primitives::VrfProof};
 use xmss::{Bytes40, MESSAGE_SIZE, XmssPublicKey, XmssSecretKey};
 use zeroize::Zeroizing;
 
+use crate::published::{KeyCacheSource, KeyCacheSources, PublishedKeyCaches};
+
+// leanVM caches the nodes of this level of an XMSS tree.
+const XMSS_CACHED_LEVEL: u32 = 10;
+const XMSS_NODE_SIZE: usize = 20;
+
 const XMSS_SEED_INFO: &[u8] = b"leanXMSS key";
 const VRF_SEED_INFO: &[u8] = b"VRF key";
 
@@ -28,13 +34,48 @@ pub struct PqKeyRanges {
     pub vrf_slots: KeyRange,
 }
 
+impl PqKeyRanges {
+    // The size of `XmssSecretKey::cache_to_bytes`.
+    fn xmss_record_size(&self) -> usize {
+        let nodes = nodes_at_level(&self.xmss_leaves, XMSS_CACHED_LEVEL);
+
+        nodes
+            .saturating_mul(XMSS_NODE_SIZE)
+            .saturating_add(size_of::<[u32; 2]>())
+    }
+
+    // The size of what `read_vrf_cache` reads. leanVM picks the cached level by the number of slots.
+    fn vrf_record_size(&self) -> usize {
+        let slots = u64::from(self.vrf_slots.end().saturating_sub(*self.vrf_slots.start()))
+            .saturating_add(1);
+
+        let level = slots.next_power_of_two().ilog2().div_ceil(2);
+
+        nodes_at_level(&self.vrf_slots, level)
+            .saturating_add(1)
+            .saturating_mul(MESSAGE_SIZE)
+            .saturating_add(size_of::<[u32; 2]>())
+    }
+}
+
+fn nodes_at_level(range: &KeyRange, level: u32) -> usize {
+    let first = range.start() >> level;
+    let last = range.end() >> level;
+
+    last.saturating_sub(first)
+        .saturating_add(1)
+        .try_into()
+        .expect("usize is at least 32 bits")
+}
+
 pub struct PqKey {
     xmss: XmssSecretKey,
     vrf: VrfKey,
 }
 
 impl PqKey {
-    /// Makes the keys of `account_seed`, or loads what `cache_directory` has of them.
+    /// Makes the keys of `account_seed`, or loads what `cache_directory` has of them, or else
+    /// `published`, which comes with the ERC-8517 account of the seed.
     ///
     /// Fails if the XMSS public key is not `public_key`. Without a cache this takes seconds for
     /// keys over a few thousand epochs and days for full ones. Do not call on an async executor
@@ -44,14 +85,28 @@ impl PqKey {
         public_key: XmssPublicKey,
         ranges: &PqKeyRanges,
         cache_directory: Option<&Path>,
+        published: Option<(&PublishedKeyCaches, u32)>,
     ) -> Result<Self> {
         let xmss_seed = hkdf_expand(account_seed, XMSS_SEED_INFO);
         let vrf_seed = hkdf_expand(account_seed, VRF_SEED_INFO);
+
+        let fetch = |source: fn(&KeyCacheSources) -> Option<&KeyCacheSource>, size| {
+            let (caches, account) = published?;
+            let source = source(&caches.sources)?;
+
+            caches
+                .record(source, account, size)
+                .inspect_err(|error| {
+                    warn_with_peers!("no record of account {account} in {source}: {error:?}");
+                })
+                .ok()
+        };
 
         let xmss = load_or_build(
             "XMSS key",
             public_key,
             cache_directory.map(|directory| directory.join(format!("{public_key}.xmss"))),
+            || fetch(|sources| sources.xmss.as_ref(), ranges.xmss_record_size()),
             |bytes| XmssSecretKey::from_cache_bytes(&xmss_seed, public_key, bytes),
             || {
                 let xmss = XmssSecretKey::pruned(&xmss_seed, ranges.xmss_leaves.clone())?;
@@ -73,6 +128,7 @@ impl PqKey {
             "VRF tree",
             public_key,
             cache_directory.map(|directory| directory.join(format!("{public_key}.vrf"))),
+            || fetch(|sources| sources.vrf.as_ref(), ranges.vrf_record_size()),
             |bytes| read_vrf_cache(&vrf_seed, &ranges.vrf_slots, bytes),
             || {
                 VrfKey::pruned(*vrf_seed, ranges.vrf_slots.clone())
@@ -108,7 +164,8 @@ fn load_or_build<T>(
     name: &str,
     public_key: XmssPublicKey,
     cache_path: Option<PathBuf>,
-    from_cache: impl FnOnce(&[u8]) -> Option<T>,
+    fetch: impl FnOnce() -> Option<Vec<u8>>,
+    from_cache: impl Fn(&[u8]) -> Option<T>,
     build: impl FnOnce() -> Result<T>,
     to_cache: impl FnOnce(&T) -> Vec<u8>,
 ) -> Result<T> {
@@ -123,9 +180,23 @@ fn load_or_build<T>(
         );
     }
 
-    info_with_peers!("building the {name} of validator {public_key:?}");
+    let published = fetch().and_then(|bytes| {
+        let key = from_cache(&bytes);
 
-    let key = build()?;
+        if key.is_none() {
+            warn_with_peers!("the published {name} is not the one of validator {public_key:?}");
+        }
+
+        key
+    });
+
+    let key = match published {
+        Some(key) => key,
+        None => {
+            info_with_peers!("building the {name} of validator {public_key:?}");
+            build()?
+        }
+    };
 
     if let Some(path) = cache_path
         && let Err(error) = write_cache(&path, &to_cache(&key))
@@ -232,7 +303,7 @@ mod tests {
 
     #[test]
     fn reveals_are_valid_for_their_slot_only() -> Result<()> {
-        let pq_key = PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, None)?;
+        let pq_key = PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, None, None)?;
 
         for slot in [0, 100, 255] {
             let proof = pq_key.vrf_proof(slot).expect("the key covers the slot");
@@ -249,7 +320,15 @@ mod tests {
     #[test]
     fn keys_load_from_their_cache() -> Result<()> {
         let directory = tempdir()?;
-        let load = |ranges| PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, ranges, Some(directory.path()));
+        let load = |ranges| {
+            PqKey::load(
+                &ACCOUNT_SEED,
+                PUBLIC_KEY,
+                ranges,
+                Some(directory.path()),
+                None,
+            )
+        };
 
         let built = load(&RANGES)?;
         let cache_path = directory.path().join(format!("{PUBLIC_KEY}.xmss"));
@@ -279,12 +358,76 @@ mod tests {
     }
 
     #[test]
+    fn keys_load_from_published_caches() -> Result<()> {
+        let directory = tempdir()?;
+        let saved = directory.path().join("saved");
+
+        let built = PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, Some(&saved), None)?;
+
+        let publish = |extension: &str, size| -> Result<_> {
+            let record = fs::read(saved.join(format!("{PUBLIC_KEY}.{extension}")))?;
+            assert_eq!(record.len(), size);
+
+            let path = directory.path().join(extension);
+            fs::write(&path, [vec![0; size], record].concat())?;
+
+            Ok(Some(KeyCacheSource::File(path)))
+        };
+
+        let caches = PublishedKeyCaches::new(
+            &KeyCacheSources {
+                xmss: publish("xmss", RANGES.xmss_record_size())?,
+                vrf: publish("vrf", RANGES.vrf_record_size())?,
+            },
+            &Client::new(),
+        )?
+        .expect("there are sources");
+
+        // Building over these leaves would fail. Their records have the same size.
+        let other_leaves = PqKeyRanges {
+            xmss_leaves: 0..=31,
+            ..RANGES
+        };
+
+        let load = |account| {
+            PqKey::load(
+                &ACCOUNT_SEED,
+                PUBLIC_KEY,
+                &other_leaves,
+                None,
+                Some((&caches, account)),
+            )
+        };
+
+        assert_eq!(load(1)?.vrf_root(), built.vrf_root());
+
+        load(0)
+            .map(drop)
+            .expect_err("the record of another account is not used");
+        load(2).map(drop).expect_err("there are two records only");
+
+        Ok(())
+    }
+
+    // The sizes of the devnet's files divided by their 2^16 accounts.
+    #[test]
+    fn record_sizes_match_published_files() {
+        let ranges = PqKeyRanges {
+            xmss_leaves: 0..=0xF_FFFF,
+            vrf_slots: 0..=0xF_FFFF,
+        };
+
+        assert_eq!(ranges.xmss_record_size(), 1_342_701_568 >> 16);
+        assert_eq!(ranges.vrf_record_size(), 2_687_500_288 >> 16);
+    }
+
+    #[test]
     fn keys_load_when_their_cache_cannot_be_saved() -> Result<()> {
         let directory = tempdir()?;
         let file_path = directory.path().join("file");
 
         fs::write(&file_path, [])?;
-        PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, Some(&file_path))?;
+        PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, Some(&file_path), None)?;
 
         Ok(())
     }
@@ -296,7 +439,7 @@ mod tests {
             ..RANGES
         };
 
-        PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &ranges, None)
+        PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &ranges, None, None)
             .map(drop)
             .expect_err("the public key depends on the leaves");
     }
@@ -317,7 +460,7 @@ mod tests {
     async fn messages_are_signed_at_leaves_of_their_own() -> Result<()> {
         const NO_COUNTER: PublicKeyBytes = PublicKeyBytes::repeat_byte(1);
 
-        let pq_key = Arc::new(PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, None)?);
+        let pq_key = Arc::new(PqKey::load(&ACCOUNT_SEED, PUBLIC_KEY, &RANGES, None, None)?);
         let public_key = padded_pubkey(PUBLIC_KEY);
         let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
         signer.add_pq_keys(&[(public_key, pq_key.clone_arc()), (NO_COUNTER, pq_key)]);

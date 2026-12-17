@@ -62,7 +62,9 @@ use prometheus_metrics::{METRICS, Metrics};
 use reqwest::header::HeaderValue;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use signer::{KeyRange, PqKeyRanges, Web3SignerConfig, Web3SignerUrlPolicy};
+use signer::{
+    KeyCacheSource, KeyCacheSources, KeyRange, PqKeyRanges, Web3SignerConfig, Web3SignerUrlPolicy,
+};
 use slasher::SlasherConfig;
 use slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
 use ssz::Uint256;
@@ -1513,6 +1515,16 @@ struct ValidatorOptions {
     )]
     vrf_slots: Option<KeyRange>,
 
+    /// URL or path of a file with the XMSS trees of PQ validators by ERC-8517 account, which saves
+    /// building them. Keys without a matching record are built
+    #[clap(help_heading = "Validator keys", long, value_name = "URL_OR_PATH")]
+    xmss_cache_url: Option<KeyCacheSource>,
+
+    /// URL or path of a file with the VRF trees of PQ validators by ERC-8517 account, which saves
+    /// building them. Keys without a matching record are built
+    #[clap(help_heading = "Validator keys", long, value_name = "URL_OR_PATH")]
+    vrf_state_url: Option<KeyCacheSource>,
+
     /// Number of epochs to keep slashing protection data for
     #[clap(long, default_value_t = DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT)]
     slashing_protection_history_limit: u64,
@@ -1540,6 +1552,8 @@ impl ValidatorOptions {
             use_validator_key_cache,
             xmss_leaves,
             vrf_slots,
+            xmss_cache_url,
+            vrf_state_url,
             slashing_protection_history_limit,
             validator_api_options,
         } = self;
@@ -1611,6 +1625,10 @@ impl ValidatorOptions {
                     xmss_leaves,
                     vrf_slots,
                 }),
+            pq_key_cache_sources: KeyCacheSources {
+                xmss: xmss_cache_url,
+                vrf: vrf_state_url,
+            },
             slashing_protection_history_limit,
             validator_api_config,
             report_validator_performance,
@@ -2974,6 +2992,27 @@ mod tests {
             .expect_err("a key needs leaves");
         try_config_from_args(["--xmss-leaves", "0", "--vrf-slots", "full"])
             .expect_err("a range has two ends");
+    }
+
+    #[test]
+    fn published_key_caches_are_urls_or_paths() {
+        let config = config_from_args([
+            "--xmss-cache-url",
+            "https://example.com/keys.xmss",
+            "--vrf-state-url",
+            "/tmp/keys.vrf",
+        ]);
+
+        let sources = &config
+            .validator_client_config()
+            .expect("the default mode has a validator client")
+            .pq_key_cache_sources;
+
+        assert!(matches!(sources.xmss, Some(KeyCacheSource::Http(_)),));
+        assert!(matches!(sources.vrf, Some(KeyCacheSource::File(_)),));
+
+        try_config_from_args(["--xmss-cache-url", "ftp://example.com/keys.xmss"])
+            .expect_err("only files and HTTP are supported");
     }
 
     // `bn` takes node options only; anything for a validator is refused.

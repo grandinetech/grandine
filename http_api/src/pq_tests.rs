@@ -997,6 +997,7 @@ fn vrf_key() -> Result<PqKey> {
             vrf_slots: 0..=255,
         },
         None,
+        None,
     )
 }
 

@@ -8557,6 +8557,7 @@ dependencies = [
  "std_ext",
  "strum",
  "tempfile",
+ "test-case",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

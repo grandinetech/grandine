@@ -1,5 +1,6 @@
 pub use crate::{
     pq::{KeyRange, PqKey, PqKeyRanges},
+    published::{KeyCacheSource, KeyCacheSources, PublishedKeyCaches},
     signer::{KeyOrigin, Signer, Snapshot},
     types::{ForkInfo, SigningMessage, SigningTriple},
     web3signer::{
@@ -9,6 +10,7 @@ pub use crate::{
 };
 
 mod pq;
+mod published;
 mod signer;
 mod types;
 mod web3signer {

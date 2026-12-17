@@ -578,6 +578,7 @@ mod tests {
                 vrf_slots: 0..=255,
             },
             None,
+            None,
         )?;
         let public_key = padded_pubkey(xmss_public_key);
 
