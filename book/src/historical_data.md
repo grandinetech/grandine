@@ -64,11 +64,10 @@ restart.
 
 > **Note:** Back-sync is planned only when the node loads its anchor from a checkpoint sync server.
 > Adding `--back-sync` to a node that restarts from an existing database has no effect. To enable it
-> later, restart once with `--back-sync --checkpoint-sync-url URL --force-checkpoint-sync`. The node
-> then loads a new checkpoint and back-syncs from it to the start of the block request window, or to
-> genesis in archive mode. If the node already ran with `--back-sync`, it stops instead at the last
-> finalized checkpoint it saw, filling only the gap. Remove `--force-checkpoint-sync` afterwards,
-> or the node will checkpoint sync again on every restart.
+> later, resync once with `--back-sync --checkpoint-sync-url URL --force-reset-beacon-db`. The node
+> then deletes the whole beacon database, loads a new checkpoint and back-syncs from it to the start
+> of the block request window, or to genesis in archive mode. Remove `--force-reset-beacon-db` after
+> this start, or the next start deletes the database again.
 
 ### Why back-sync is slow
 
@@ -184,4 +183,5 @@ See [Command line reference](./cli_options.md) for the full list.
   `--prune-storage`.
 - `--checkpoint-sync-url` (default: none): checkpoint to start from. See
   [Checkpoint sync](./checkpoint_sync.md).
-- `--force-checkpoint-sync` (default: off): load a new checkpoint even if a database exists.
+- `--force-reset-beacon-db` (default: off): delete the whole beacon database at startup. Remove it
+  after one start, or the next start deletes the database again.

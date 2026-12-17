@@ -96,7 +96,6 @@ pub struct BeaconNodeConfig {
     pub deposit_contract_starting_block: Option<ExecutionBlockNumber>,
     pub checkpoint_sync_url: Option<RedactingUrl>,
     pub genesis_state_download_url: Option<RedactingUrl>,
-    pub force_checkpoint_sync: bool,
     pub back_sync_enabled: bool,
     pub era_sync_url: Option<RedactingUrl>,
     pub era_dir: Option<PathBuf>,

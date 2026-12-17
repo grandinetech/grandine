@@ -202,7 +202,6 @@ async fn build_local_node<P: Preset>(
         beacon_node:
             BeaconNodeConfig {
                 checkpoint_sync_url,
-                force_checkpoint_sync,
                 back_sync_enabled,
                 era_sync_url,
                 era_dir,
@@ -252,20 +251,11 @@ async fn build_local_node<P: Preset>(
         ))
     });
 
-    let state_load_strategy = if force_checkpoint_sync {
-        StateLoadStrategy::Remote {
-            checkpoint_sync_url: checkpoint_sync_url.expect(
-                "the requires attribute for force_checkpoint_sync \
-                 ensures checkpoint_sync_url is present",
-            ),
-        }
-    } else {
-        StateLoadStrategy::Auto {
-            state_slot,
-            checkpoint_sync_url,
-            era_syncer: era_syncer.clone(),
-            anchor_checkpoint_provider: anchor_checkpoint_provider.clone(),
-        }
+    let state_load_strategy = StateLoadStrategy::Auto {
+        state_slot,
+        checkpoint_sync_url,
+        era_syncer: era_syncer.clone(),
+        anchor_checkpoint_provider: anchor_checkpoint_provider.clone(),
     };
 
     Feature::DebugAttestationPacker.enable();

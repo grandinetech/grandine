@@ -41,8 +41,8 @@ with `--prune-storage`, and `--supernode` cannot be used with `--semi-supernode`
 ### `error: the following required arguments were not provided`
 
 An option needs a companion. For example, `--keystore-dir` needs `--keystore-password-file` or
-`--keystore-password-dir`, `--force-checkpoint-sync` needs `--checkpoint-sync-url`, `--disable-ipv4`
-needs `--listen-address-ipv6`, and `grandine vc` needs `--beacon-node-urls`.
+`--keystore-password-dir`, `--disable-ipv4` needs `--listen-address-ipv6`, and `grandine vc` needs
+`--beacon-node-urls`.
 
 ### `PORT_NAME port (PORT) is unavailable; make sure no other instance of the application is running or specify a different port with OPTION`
 
@@ -74,11 +74,13 @@ mainnet preset. Build a minimal-preset binary with `make minimal`. See
 
 ## Beacon node
 
-### `skipping checkpoint sync: existing database found; pass --force-checkpoint-sync to force checkpoint sync`
+### `skipping checkpoint sync: existing database found; to resync, delete the database or pass --force-reset-beacon-db`
 
 `--checkpoint-sync-url` is only used when the database is empty. On later restarts Grandine continues
-from its own database, and this warning is normal. To start over from a new checkpoint, add
-`--force-checkpoint-sync` for one run.
+from its own database, and this warning is normal. To start over from a new checkpoint, start once
+with `--force-reset-beacon-db`. It deletes the whole beacon database, and the node checkpoint syncs
+from `--checkpoint-sync-url`. Remove the flag after this start, or the next start deletes the
+database again.
 
 ### `checkpoint sync failed`
 
@@ -91,8 +93,8 @@ same message, for example:
   usable as anchor`: the remote node does not serve the needed state. Use another provider.
 - A connection or timeout error: check the URL, and raise `--request-timeout` if the provider is slow.
 
-> **Warning:** Without `--force-checkpoint-sync`, a failed checkpoint sync is only a warning, and
-> Grandine falls back to syncing from genesis, which takes much longer. If you see this message on a
+> **Warning:** A failed checkpoint sync is only a warning, and Grandine falls back to syncing from
+> genesis, which takes much longer. If you see this message on a
 > fresh node, stop Grandine, fix the URL, and start it again.
 
 ### `too many empty slots after state: SLOT + MAX_EMPTY_SLOTS < SLOT`
@@ -357,7 +359,8 @@ See [Logging](./logging.md).
 
 ## Command line options
 
-- `--force-checkpoint-sync` (default disabled): checkpoint sync even when a database exists.
+- `--force-reset-beacon-db` (default disabled): delete the whole beacon database at startup. Remove it
+  after one start, or the next start deletes the database again.
 - `--request-timeout` (default `30000` ms): timeout for outgoing requests, including checkpoint sync.
 - `--max-empty-slots` (default `32`): how many empty slots Grandine processes through for a block or attestation.
 - `--database-size` (default `1 TiB`): beacon database size limit.

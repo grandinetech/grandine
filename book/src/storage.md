@@ -227,8 +227,10 @@ since then.
 ### Resetting the database
 
 To start over, either delete the `beacon` directory while Grandine is stopped, or start once with
-`--force-reset-beacon-db`. That option deletes `beacon_fork_choice`, `eth1_cache`, `pubkey_cache`
-and `sync`, but not the validator data. Combine it with `--checkpoint-sync-url`. See
+`--force-reset-beacon-db`. That option deletes the whole beacon database (`beacon_fork_choice`,
+`eth1_cache`, `pubkey_cache` and `sync`), but not the validator data. Combine it with
+`--checkpoint-sync-url`, and remove it after this start, or the next start deletes the database
+again. See
 [Checkpoint sync](./checkpoint_sync.md#re-sync-from-a-new-checkpoint).
 
 ## Upgrades and schema versions
@@ -259,5 +261,6 @@ See [Command line reference](./cli_options.md) for the full list.
   keeps.
 - `--state-cache-lock-timeout` (default: `1500`): state cache lock timeout in milliseconds.
 - `--state-slot` (default: latest stored state): start from the stored state at or before this slot.
-- `--force-reset-beacon-db` (default: off): delete the beacon databases at startup.
+- `--force-reset-beacon-db` (default: off): delete the whole beacon database at startup. Remove it
+  after one start, or the next start deletes the database again.
 - `--in-memory` (default: off): keep everything in memory.
