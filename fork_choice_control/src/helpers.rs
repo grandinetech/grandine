@@ -1651,6 +1651,20 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    #[must_use]
+    pub fn payload_vote_tables_containing(&self, block_root: H256) -> usize {
+        let store = self.controller().store_snapshot();
+
+        [
+            store.payload_vote(block_root),
+            store.payload_timeliness_vote(block_root),
+            store.payload_data_availability_vote(block_root),
+        ]
+        .into_iter()
+        .flatten()
+        .count()
+    }
+
     pub fn assert_payload_timeliness_vote(
         &self,
         block_root: H256,
