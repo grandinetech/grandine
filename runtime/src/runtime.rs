@@ -1233,7 +1233,7 @@ struct Context {
 }
 
 impl Context {
-    fn run_with_restart<P: Preset>(self) -> Result<()> {
+    fn run_with_restart<P: Preset>(mut self) -> Result<()> {
         let mut db_size_modifier = 1;
 
         loop {
@@ -1252,8 +1252,6 @@ impl Context {
 
                     if db_size_modifier > 1 {
                         node.storage_config.print_db_sizes();
-                        // don't reset database on restart
-                        node.storage_config.reset_databases = false;
                     }
                 }
 
@@ -1261,6 +1259,10 @@ impl Context {
                 block_on(run)
             }))
             .map_err(panics::payload_into_error);
+
+            if let Some(node) = self.config.beacon_node_config_mut() {
+                node.storage_config.reset_databases = false;
+            }
 
             if Feature::InhibitApplicationRestart.is_enabled() {
                 break result?;
