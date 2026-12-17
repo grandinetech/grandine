@@ -1142,9 +1142,12 @@ fn handles_attestations_for_previously_known_blocks() {
 // This is a deviation from the Fork Choice specification.
 // Other implementations appear to do something similar.
 // See <https://medium.com/offchainlabs/post-mortem-report-ethereum-mainnet-finality-05-11-2023-95e271dfd8b2>.
+//
+// The limit is twice `max_empty_slots`, the same as for other states needed to validate attestations.
+// Block 1 is 71 slots behind the start of epoch 9.
 #[test]
 fn ignores_attestations_that_vote_for_old_blocks() {
-    let attestation_epoch = 5;
+    let attestation_epoch = 9;
     let head_slot = misc::compute_start_slot_at_epoch::<Minimal>(attestation_epoch + 1);
 
     let mut context = Context::minimal();
@@ -1166,6 +1169,42 @@ fn ignores_attestations_that_vote_for_old_blocks() {
     context.assert_forward_synced(true);
 
     context.on_ignorable_singular_attestation(&state_1, attestation_epoch, 0);
+}
+
+// The target state is the state of the target block advanced to the start of the target epoch.
+// Block 1 is in epoch 0, so the target state for epoch 2 is 2 epochs ahead of the state of block 1.
+// See <https://github.com/ethereum/consensus-specs/blob/v1.6.1/specs/phase0/fork-choice.md#store_target_checkpoint_state>.
+#[test]
+fn accepts_attestations_with_target_block_2_epochs_before_target_epoch() {
+    let attestation_epoch = 2;
+
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_slot(start_of_epoch(attestation_epoch + 1));
+
+    context.on_acceptable_block(&block_1);
+
+    context.on_acceptable_singular_attestation(&state_1, attestation_epoch, 0);
+}
+
+// Same as `accepts_attestations_with_target_block_2_epochs_before_target_epoch`, for aggregates.
+#[test]
+fn accepts_aggregates_with_target_block_2_epochs_before_target_epoch() {
+    let attestation_epoch = 2;
+
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_slot(start_of_epoch(attestation_epoch + 1));
+
+    context.on_acceptable_block(&block_1);
+
+    context.on_acceptable_aggregate_and_proof(&state_1, attestation_epoch, 0);
 }
 
 // 0
