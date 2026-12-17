@@ -92,7 +92,7 @@ Grandine uses `--checkpoint-sync-url` only when its database is empty. On every 
 resumes from its own database and logs:
 
 ```text
-skipping checkpoint sync: existing database found; pass --force-checkpoint-sync to force checkpoint sync
+skipping checkpoint sync: existing database found; to resync, delete the database or pass --force-reset-beacon-db
 ```
 
 This is the normal behavior, so you can leave `--checkpoint-sync-url` in your service
@@ -158,22 +158,18 @@ normal way to provide the genesis state. See
 ## Re-sync from a new checkpoint
 
 To start over from a fresh checkpoint, for example after a long downtime or a corrupted database,
-choose one of these:
+delete the beacon databases and checkpoint sync again. Choose one of these:
 
-- **Force a new checkpoint.** Keep the database and load a new anchor from the endpoint:
+- **Reset the beacon database.** `--force-reset-beacon-db` deletes the whole beacon database
+  (`beacon_fork_choice`, `eth1_cache`, `pubkey_cache` and `sync`) at startup. Combined with
+  `--checkpoint-sync-url`, the node then checkpoint syncs into an empty database:
 
   ```bash
-  grandine --network mainnet --checkpoint-sync-url https://CHECKPOINT-HOST --force-checkpoint-sync ...
+  grandine --network mainnet --checkpoint-sync-url https://CHECKPOINT-HOST --force-reset-beacon-db ...
   ```
 
-  `--force-checkpoint-sync` requires `--checkpoint-sync-url`. Unlike a normal start, Grandine does
-  not fall back to its database when the download fails: it logs the error and retries. Remove the
-  flag again after the node has started, otherwise every restart downloads a new checkpoint.
-
-- **Reset the beacon databases.** `--force-reset-beacon-db` deletes the `beacon_fork_choice`,
-  `eth1_cache`, `pubkey_cache` and `sync` databases at startup. Combined with
-  `--checkpoint-sync-url`, the node then checkpoint syncs into an empty database. This does not
-  touch the validator directory or slashing protection data. Remove the flag after use.
+  This does not touch the validator directory or slashing protection data. Remove the flag after
+  this start, or the next start deletes the database again.
 
 - **Delete the beacon directory by hand** while Grandine is stopped. See
   [Storage and database](./storage.md#data-directory-layout).
@@ -200,9 +196,8 @@ See [Command line reference](./cli_options.md) for the full list.
 
 - `--checkpoint-sync-url` (default: none): Beacon Node API URL to load a recent finalized checkpoint
   from when the database is empty.
-- `--force-checkpoint-sync` (default: off): checkpoint sync even if a database exists. Requires
-  `--checkpoint-sync-url`.
-- `--force-reset-beacon-db` (default: off): delete the beacon node databases at startup.
+- `--force-reset-beacon-db` (default: off): delete the whole beacon database at startup. Remove it
+  after one start, or the next start deletes the database again.
 - `--genesis-state-file` (default: none): load the genesis state from an SSZ file.
 - `--genesis-state-download-url` (default: the network's GitHub repository): where to download the
   genesis state of Sepolia, Holesky or Hoodi.

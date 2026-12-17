@@ -169,9 +169,10 @@ version wrote. Plan for it:
      --force-reset-beacon-db
    ```
 
-   `--force-reset-beacon-db` deletes the `eth1_cache`, `beacon_fork_choice`, `pubkey_cache` and `sync`
-   databases on startup. It does not touch the validator directory or the slashing protection
-   database. Remove the option after this start, or Grandine resets the database on every start.
+   `--force-reset-beacon-db` deletes the whole beacon database (`eth1_cache`, `beacon_fork_choice`,
+   `pubkey_cache` and `sync`) on startup. It does not touch the validator directory or the slashing
+   protection database. Remove the option after this start, or the next start deletes the database
+   again.
 
 4. **If the slashing protection database cannot be opened** by the older version, move it aside and
    import the export from step 1 before you start validating. The slashing protection database has
@@ -189,7 +190,7 @@ version wrote. Plan for it:
 ## Command line options
 
 - `--version`: print the version and exit.
-- `--force-reset-beacon-db`: default disabled. Delete the local beacon databases on startup for a fresh sync.
+- `--force-reset-beacon-db`: default disabled. Delete the whole beacon database on startup for a fresh sync. Remove it after one start, or the next start deletes the database again.
 - `--checkpoint-sync-url`: no default. Beacon Node API URL to load a recent finalized checkpoint from.
 - `--data-dir`: default `$HOME/.grandine`. Parent directory for data; the network name is appended.
 
