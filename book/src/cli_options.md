@@ -118,7 +118,6 @@ Options of the beacon node. They are refused by `grandine vc`.
 | `--jwt-id <JWT_ID>` | none | Optional consensus client identifier to send in the JWT `id` claim. | grandine, bn |
 | `--jwt-version <JWT_VERSION>` | none | Optional consensus client type and version to send in the JWT `clv` claim. | grandine, bn |
 | `--checkpoint-sync-url <CHECKPOINT_SYNC_URL>` | none | Beacon API URL to load a recent finalized checkpoint from. Ignored if a local database already exists. See [Checkpoint sync](./checkpoint_sync.md). | grandine, bn |
-| `--force-checkpoint-sync` | disabled | Checkpoint sync even if a local database exists. Requires `--checkpoint-sync-url`. | grandine, bn |
 | `--state-slot <STATE_SLOT>` | latest stored state | Start from the closest stored state at or before this slot. | grandine, bn |
 | `--back-sync` | disabled | Sync historical data. With `--archive-storage`, back-syncs to genesis and reconstructs historical states. Without it, back-syncs blocks to the `MIN_EPOCHS_FOR_BLOCK_REQUESTS` window. Conflicts with `--prune-storage`. See [Back-sync and archive nodes](./historical_data.md). | grandine, bn |
 | `--sync-without-reconstruction` | disabled | Disable data column reconstruction while syncing the chain. | grandine, bn |
@@ -152,7 +151,7 @@ Database and directory options of the beacon node. See [Storage and database](./
 | `--max-epochs-to-retain-states-in-cache <MAX_EPOCHS_TO_RETAIN_STATES_IN_CACHE>` | `8` | Maximum number of epochs to keep beacon states in the state cache. | grandine, bn |
 | `--state-cache-lock-timeout <STATE_CACHE_LOCK_TIMEOUT>` | `1500` | State cache lock timeout in milliseconds. | grandine, bn |
 | `--data-availability-window <DATA_AVAILABILITY_WINDOW>` | from chain config | Number of epochs to keep blob and data column sidecars available for peer requests. Overrides `MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS` and `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`. Intended for testing. Conflicts with `--archive-storage` and `--prune-storage`. | grandine, bn |
-| `--force-reset-beacon-db` | disabled | Delete the local `eth1`, `beacon_fork_choice`, `sync` and `pubkey_cache` databases on startup for a fresh sync. Destructive. | grandine, bn |
+| `--force-reset-beacon-db` | disabled | Delete the whole beacon database (`eth1_cache`, `beacon_fork_choice`, `sync` and `pubkey_cache`) on startup for a fresh sync. Destructive: remove it after one start, or the next start deletes the database again. | grandine, bn |
 
 ## HTTP API
 
@@ -331,6 +330,7 @@ These still work but log a deprecation warning. Use the replacement.
 | `--back_sync` | `--back-sync` | grandine, bn |
 | `--builder-api-url <URL>` | `--builder-url <URL>` (used only if `--builder-url` is not given) | grandine, bn |
 | `--eth1-rpc-urls <URLS>...` | `--execution-endpoint <URL>` (used only if `--execution-endpoint` is not given; only the first URL is used) | grandine, bn |
+| `--force-checkpoint-sync` | Ignored. To resync, start once with `--force-reset-beacon-db` and `--checkpoint-sync-url` | grandine, bn |
 | `--web3signer-api-urls <URLS>...` | `--web3signer-urls <URLS>...` (used only if `--web3signer-urls` is not given) | grandine, vc |
 
 ## Aliases

@@ -242,9 +242,9 @@ pub struct BeaconNodeOptions {
     #[clap(help_heading = "Block production", long)]
     disable_proposer_reorgs: bool,
 
-    /// Force checkpoint sync. Requires --checkpoint-sync-url
-    /// [default: disabled]
-    #[clap(long, requires = "checkpoint_sync_url")]
+    /// [DEPRECATED] Ignored. To resync, start once with --force-reset-beacon-db
+    /// and --checkpoint-sync-url.
+    #[clap(long)]
     force_checkpoint_sync: bool,
 
     /// State slot
@@ -294,8 +294,9 @@ pub struct BeaconNodeOptions {
     #[clap(long, requires = "era_source")]
     era_import_concurrency: Option<NonZeroUsize>,
 
-    /// Forcefully deletes the existing local beacon node databases on startup, allowing a fresh sync.
-    /// WARNING: This is destructive and will remove local eth1, beacon_fork_choice, sync, pubkey_cache databases.
+    /// Delete the whole beacon database (eth1_cache, beacon_fork_choice, sync, pubkey_cache)
+    /// on startup. Pass --checkpoint-sync-url to checkpoint sync into the empty database.
+    /// Remove the flag after one start, or the next start deletes the database again.
     /// [default: disabled]
     #[clap(help_heading = "Storage", long)]
     force_reset_beacon_db: bool,
@@ -701,6 +702,13 @@ impl BeaconNodeOptions {
             Error::ZstdCompressionLevelOutOfRange { range },
         );
 
+        if force_checkpoint_sync {
+            warn_with_peers!(
+                "--force-checkpoint-sync is deprecated and ignored; to resync, \
+                 start once with --force-reset-beacon-db and --checkpoint-sync-url"
+            );
+        }
+
         if archival_epoch_interval.is_some() {
             warn_with_peers!(
                 "--archival-epoch-interval is deprecated and ignored; \
@@ -745,7 +753,6 @@ impl BeaconNodeOptions {
             deposit_contract_starting_block,
             checkpoint_sync_url,
             genesis_state_download_url,
-            force_checkpoint_sync,
             back_sync_enabled,
             era_sync_url,
             era_dir,
@@ -2592,6 +2599,11 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_force_checkpoint_sync_is_accepted_and_ignored() {
+        config_from_args(["--force-checkpoint-sync"]);
+    }
+
+    #[test]
     fn deprecated_archival_epoch_interval_is_accepted_and_ignored() {
         config_from_args(["--archival-epoch-interval", "64"]);
     }
@@ -4030,27 +4042,26 @@ mod tests {
 
     #[test]
     fn args_file_enforces_required_options() {
-        try_config_from_args_file("force-checkpoint-sync: true\n")
+        try_config_from_args_file("disable-ipv4: true\n")
             .expect_err("missing required option in --args-file should be rejected");
     }
 
     #[test]
     fn requires_is_satisfied_across_cli_and_args_file() {
-        // `--force-checkpoint-sync` requires `--checkpoint-sync-url`; the
+        // `--disable-ipv4` requires `--listen-address-ipv6`; the
         // requirement is enforced only on the merged tokens, so the command line
         // may set the flag while the args file supplies its dependency.
-        let config = try_config_from_args_and_file(
-            ["--force-checkpoint-sync"],
-            "checkpoint-sync-url: https://checkpoint.example\n",
-        )
-        .expect("a requirement split across the command line and args file should be satisfied");
+        let config =
+            try_config_from_args_and_file(["--disable-ipv4"], "listen-address-ipv6: ::1\n").expect(
+                "a requirement split across the command line and args file should be satisfied",
+            );
         let node = beacon_node(&config);
+        let listen_addrs = node.network_config.listen_addrs();
 
-        assert!(node.force_checkpoint_sync);
-
+        assert_eq!(listen_addrs.v4().map(|addr| addr.addr), None);
         assert_eq!(
-            node.checkpoint_sync_url.as_ref().map(ToString::to_string),
-            Some("https://checkpoint.example/".to_owned()),
+            listen_addrs.v6().map(|addr| addr.addr),
+            Some(Ipv6Addr::LOCALHOST),
         );
     }
 
@@ -4086,7 +4097,6 @@ mod tests {
             "
             network: sepolia
             checkpoint-sync-url: https://checkpoint.sepolia.example
-            force-checkpoint-sync: true
             execution-endpoint: http://localhost:8551
             back-sync: true
             graffiti:
@@ -4110,7 +4120,6 @@ mod tests {
             Some("https://checkpoint.sepolia.example/".to_owned()),
         );
 
-        assert!(node.force_checkpoint_sync);
         assert!(node.back_sync_enabled);
 
         assert_eq!(
