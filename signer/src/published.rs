@@ -11,19 +11,30 @@ use core::{
     time::Duration,
 };
 use std::{
+    collections::HashMap,
     io::{Read as _, Seek as _, SeekFrom},
     path::PathBuf,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context as _, Error, Result, anyhow, bail, ensure};
 use fs_err::File;
+use parking_lot::Mutex;
 use reqwest::{Client, StatusCode, header};
+use std_ext::ArcExt as _;
 use tokio::runtime::{Builder, Runtime};
 use types::redacting_url::RedactingUrl;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+// A request spends most of its time waiting for the server, and nodes tend to have consecutive
+// accounts.
+const ACCOUNTS_PER_REQUEST: u32 = 32;
+
+// The error is a string because every account of the request reports it.
+type Block = Arc<OnceLock<Result<Vec<u8>, String>>>;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum KeyCacheSource {
@@ -74,6 +85,7 @@ pub struct PublishedKeyCaches {
     pub(crate) sources: KeyCacheSources,
     client: Client,
     runtime: Runtime,
+    blocks: Mutex<HashMap<(RedactingUrl, u64), Block>>,
 }
 
 impl PublishedKeyCaches {
@@ -93,6 +105,7 @@ impl PublishedKeyCaches {
             sources: sources.clone(),
             client: client.clone(),
             runtime,
+            blocks: Mutex::default(),
         }))
     }
 
@@ -120,50 +133,68 @@ impl PublishedKeyCaches {
                 Ok(bytes)
             }
             KeyCacheSource::Http(url) => {
-                let end = start.saturating_add(length).saturating_sub(1);
+                let offset = u64::from(account % ACCOUNTS_PER_REQUEST).saturating_mul(length);
+                let block_start = start.saturating_sub(offset);
+                let block_length = u64::from(ACCOUNTS_PER_REQUEST).saturating_mul(length);
 
-                let request = async || {
-                    let response = self
-                        .client
-                        .get(url.clone().into_url())
-                        .timeout(REQUEST_TIMEOUT)
-                        .header(header::RANGE, format!("bytes={start}-{end}"))
-                        .header(header::ACCEPT_ENCODING, "identity")
-                        .send()
-                        .await?;
+                let block = self
+                    .blocks
+                    .lock()
+                    .entry((url.clone(), block_start))
+                    .or_default()
+                    .clone_arc();
 
-                    let status = response.status();
-
-                    // A server that ignores the range would send the whole file.
-                    ensure!(
-                        status == StatusCode::PARTIAL_CONTENT,
-                        "the range request returned {status}",
-                    );
-
-                    let bytes = response.bytes().await?;
-
-                    ensure!(
-                        bytes.len() == size,
-                        "the record has {} bytes instead of {size}",
-                        bytes.len(),
-                    );
-
-                    Ok(bytes.to_vec())
-                };
-
-                self.runtime.block_on(async {
-                    for _ in 1..REQUEST_ATTEMPTS {
-                        if let Ok(bytes) = request().await {
-                            return Ok(bytes);
-                        }
-
-                        tokio::time::sleep(RETRY_DELAY).await;
-                    }
-
-                    request().await
-                })
+                block
+                    .get_or_init(|| {
+                        self.download(url, block_start, block_length)
+                            .map_err(|error| format!("{error:?}"))
+                    })
+                    .as_ref()
+                    .map_err(|error| anyhow!("{error}"))?
+                    .get(offset.try_into()?..)
+                    .and_then(|bytes| bytes.get(..size))
+                    .map(<[u8]>::to_vec)
+                    .context("the file has no such record")
             }
         }
+    }
+
+    // The file may end before the range does.
+    fn download(&self, url: &RedactingUrl, start: u64, length: u64) -> Result<Vec<u8>> {
+        let end = start.saturating_add(length).saturating_sub(1);
+
+        let request = async || {
+            let response = self
+                .client
+                .get(url.clone().into_url())
+                .timeout(REQUEST_TIMEOUT)
+                .header(header::RANGE, format!("bytes={start}-{end}"))
+                .header(header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await?;
+
+            let status = response.status();
+
+            // A server that ignores the range would send the whole file.
+            ensure!(
+                status == StatusCode::PARTIAL_CONTENT,
+                "the range request returned {status}",
+            );
+
+            Ok(response.bytes().await?.to_vec())
+        };
+
+        self.runtime.block_on(async {
+            for _ in 1..REQUEST_ATTEMPTS {
+                if let Ok(bytes) = request().await {
+                    return Ok(bytes);
+                }
+
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+
+            request().await
+        })
     }
 }
 
@@ -198,20 +229,21 @@ mod tests {
     }
 
     #[test]
-    fn http_records_are_requested_by_range() -> Result<()> {
+    fn http_records_are_requested_in_blocks() -> Result<()> {
         let server = MockServer::start();
 
-        server.mock(|when, then| {
+        // The file ends after account 33.
+        let last_block = server.mock(|when, then| {
             when.method(Method::GET)
                 .path("/keys")
-                .header("range", "bytes=6-8");
-            then.status(206).body([1, 2, 3]);
+                .header("range", "bytes=96-191");
+            then.status(206).body([1, 2, 3, 4, 5, 6]);
         });
         let whole_file = server.mock(|when, then| {
             when.method(Method::GET)
                 .path("/keys")
-                .header("range", "bytes=0-2");
-            then.status(200).body([0; 9]);
+                .header("range", "bytes=0-95");
+            then.status(200).body([0; 102]);
         });
 
         let source = server.url("/keys").parse::<KeyCacheSource>()?;
@@ -224,16 +256,20 @@ mod tests {
         )?
         .expect("there is a source");
 
-        assert_eq!(caches.record(&source, 2, 3)?, [1, 2, 3]);
+        assert_eq!(caches.record(&source, 33, 3)?, [4, 5, 6]);
+        assert_eq!(caches.record(&source, 32, 3)?, [1, 2, 3]);
 
         caches
-            .record(&source, 0, 3)
-            .expect_err("a response with the whole file is refused");
+            .record(&source, 34, 3)
+            .expect_err("a record past the end of the file is refused");
+        last_block.assert_calls(1);
+
+        for account in 0..2 {
+            caches
+                .record(&source, account, 3)
+                .expect_err("a response with the whole file is refused");
+        }
         whole_file.assert_calls(REQUEST_ATTEMPTS);
-
-        caches
-            .record(&source, 1, 3)
-            .expect_err("a missing record is refused");
 
         Ok(())
     }
