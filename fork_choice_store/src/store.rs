@@ -2422,6 +2422,23 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         })
     }
 
+    /// Whether a block at `slot` can pass gossip validation.
+    ///
+    /// Blocks outside the range are ignored.
+    /// Only the slot is needed, so the network task can check it before queueing a block.
+    #[must_use]
+    pub fn is_gossip_block_slot_in_range(&self, slot: Slot) -> bool {
+        // Blocks too far in the future are ignored rather than delayed.
+        let max_slot = self
+            .slot()
+            .saturating_add(self.chain_config.max_gossip_future_slots());
+
+        // > Check that block is later than the finalized epoch slot
+        //
+        // This is redundant but may be faster than loading the parent block.
+        slot <= max_slot && !self.is_slot_finalized(slot)
+    }
+
     #[instrument(level = "debug", skip_all)]
     fn validate_gossip_rules(
         &self,
@@ -2434,25 +2451,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return Ok(Either::Right(BlockAction::Ignore(true)));
         }
 
+        if !self.is_gossip_block_slot_in_range(block.item.message().slot()) {
+            return Ok(Either::Right(BlockAction::Ignore(false)));
+        }
+
         // > Blocks cannot be in the future.
         // > If they are, their consideration must be delayed until the are in the past.
-        if block.item.message().slot()
-            > self
-                .slot()
-                .saturating_add(self.chain_config.max_gossip_future_slots())
-        {
-            return Ok(Either::Right(BlockAction::Ignore(false)));
-        }
-
         if self.slot() < block.item.message().slot() {
             return Ok(Either::Right(BlockAction::DelayUntilSlot(block)));
-        }
-
-        // > Check that block is later than the finalized epoch slot
-        //
-        // This is redundant but may be faster than loading the parent block.
-        if block.item.message().slot() <= self.finalized_slot() {
-            return Ok(Either::Right(BlockAction::Ignore(false)));
         }
 
         if !block.base_signature_status.is_verified() {

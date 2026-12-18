@@ -1277,6 +1277,10 @@ where
                         ));
                     } else {
                         debug_with_peers!("block delayed until parent: {block_root:?}");
+
+                        if let Some(gossip_id) = gossip_id {
+                            self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                        }
                     }
                 }
             }
@@ -1306,7 +1310,13 @@ where
 
                     self.send_to_p2p(P2pMessage::PayloadEnvelopeNeeded(parent_root, peer_id));
 
+                    let gossip_id = pending_block.origin.gossip_id_ref().cloned();
+
                     self.delay_block_until_payload_envelope(parent_root, pending_block);
+
+                    if let Some(gossip_id) = gossip_id {
+                        self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                    }
                 }
             }
             Ok(BlockAction::DelayUntilSlot(block)) => {
