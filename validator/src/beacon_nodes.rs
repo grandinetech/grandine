@@ -43,6 +43,7 @@ use types::{
 
 use crate::{
     beacon_node_api::{AttesterDuties, BeaconNodeApi, ProducedBlock, ProposerDuties, PtcDuties},
+    chain_events::HeadStatus,
     local_beacon_node::LocalBeaconNode,
     misc,
     remote_beacon_node::RemoteBeaconNode,
@@ -161,9 +162,10 @@ impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
 }
 
 impl RemoteNodes {
-    // Whether any node reports `dependent_root` as the dependent root of `epoch`.
+    // Whether any usable node reports `dependent_root` as the dependent root of `epoch`.
     // Duties may come from a failover node, so another node's root must not make them look stale.
-    // Roots from head events go first, sparing the requests nodes without one need.
+    // A node that is down keeps the roots of its last head event, so only synced nodes with a
+    // recent head count. Roots from head events go first, sparing requests.
     async fn is_current_dependent_root<P: Preset>(
         &self,
         epoch: Epoch,
@@ -173,7 +175,16 @@ impl RemoteNodes {
         let mut any_reported = false;
         let mut without_head_event = vec![];
 
-        for node in &self.nodes {
+        let usable_nodes = self.nodes.iter().filter(|node| {
+            node.health().is_synced()
+                && matches!(
+                    node.chain_head()
+                        .status(self.current_slot, self.max_empty_slots),
+                    HeadStatus::Usable(_),
+                )
+        });
+
+        for node in usable_nodes {
             match node.chain_head().dependent_root_for(epoch) {
                 Some(reported) if reported == dependent_root => return Ok(true),
                 Some(_) => any_reported = true,
@@ -1519,6 +1530,8 @@ mod tests {
     async fn a_dependent_root_reported_by_any_node_is_current() -> Result<()> {
         use crate::chain_events::DependentRoots;
 
+        let slot = 3 * 32;
+
         let node = |url: &str, root| -> Result<_> {
             let node = Arc::new(RemoteBeaconNode::new(
                 Arc::new(ChainConfig::mainnet()),
@@ -1527,6 +1540,8 @@ mod tests {
                 32,
             ));
 
+            node.set_health(Health::Ready);
+            node.chain_head().update(slot, H256::repeat_byte(9));
             node.chain_head().record_dependent_roots(DependentRoots {
                 epoch: 3,
                 current: root,
@@ -1545,7 +1560,7 @@ mod tests {
             false,
         );
 
-        let nodes = RemoteNodes::new(&remotes, 0, 32);
+        let nodes = RemoteNodes::new(&remotes, slot, 32);
 
         for root in [H256::repeat_byte(1), H256::repeat_byte(2)] {
             assert!(
@@ -1558,6 +1573,52 @@ mod tests {
         assert!(
             !nodes
                 .is_current_dependent_root::<Mainnet>(3, 0, H256::repeat_byte(3))
+                .await?
+        );
+
+        Ok(())
+    }
+
+    // A node that went down keeps the roots of its last head event. They must not count.
+    #[tokio::test]
+    async fn a_dependent_root_reported_by_a_node_that_is_down_is_not_current() -> Result<()> {
+        use crate::chain_events::DependentRoots;
+
+        let slot = 3 * 32;
+
+        let node = |url: &str, root, health| -> Result<_> {
+            let node = Arc::new(RemoteBeaconNode::new(
+                Arc::new(ChainConfig::mainnet()),
+                Client::new(),
+                url.parse()?,
+                32,
+            ));
+
+            node.set_health(health);
+            node.chain_head().update(slot, H256::repeat_byte(9));
+            node.chain_head().record_dependent_roots(DependentRoots {
+                epoch: 3,
+                current: root,
+                next: root,
+            });
+
+            Ok(node)
+        };
+
+        let remotes = RemoteBeaconNodes::new(
+            vec![
+                node("http://up", H256::repeat_byte(2), Health::Ready)?,
+                node("http://down", H256::repeat_byte(1), Health::Unreachable)?,
+            ],
+            vec![],
+            false,
+        );
+
+        let nodes = RemoteNodes::new(&remotes, slot, 32);
+
+        assert!(
+            !nodes
+                .is_current_dependent_root::<Mainnet>(3, 0, H256::repeat_byte(1))
                 .await?
         );
 

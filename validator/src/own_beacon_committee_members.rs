@@ -250,8 +250,9 @@ impl OwnBeaconCommitteeMembers {
                 .attester_duties_at_slots(slots.clone(), validator_indices)
                 .await?;
 
-            // A fetch that ran long can land after a reorg moved the root; the nodes' current one
-            // decides, so that a slower task from an earlier slot cannot replace newer duties.
+            // A fetch that ran long can land after a reorg moved the root. Duties under a root no
+            // usable node reports anymore are discarded, so that a slower task from an earlier
+            // slot cannot replace newer duties.
             let epoch = misc::compute_epoch_at_slot::<P>(slots.start);
 
             if let Some(validator_index) = validator_indices.first().copied()
