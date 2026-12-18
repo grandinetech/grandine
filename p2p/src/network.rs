@@ -2859,8 +2859,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 }
             };
 
+        // Before finalization, clients send either a zero finalized root or the genesis block root.
+        let finalized_roots_known =
+            !local.finalized_root().is_zero() && !remote.finalized_root().is_zero();
+
         if let Some(root) = local_finalized_root_at_remote_finalized_epoch {
-            if root != remote.finalized_root() {
+            if finalized_roots_known && root != remote.finalized_root() {
                 debug_with_peers!(
                     "peer {peer_id} has different block finalized at epoch {} ({root:?} != {:?})",
                     remote.finalized_epoch(),
@@ -2879,10 +2883,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     return;
                 }
             }
-        } else if matches!(sync_status, SyncStatus::Behind { .. })
-            && local.finalized_root() != H256::zero()
-            && remote.finalized_root() != H256::zero()
-        {
+        } else if finalized_roots_known && matches!(sync_status, SyncStatus::Behind { .. }) {
             debug_with_peers!(
                 "disconnecting peer {peer_id} due to missing historical data \
                  required to validate finalized root {:?} at epoch {}",
