@@ -28,7 +28,7 @@ use types::{
 };
 
 use crate::{
-    beacon_node_api::{AttesterDuties, BeaconNodeApi as _},
+    beacon_node_api::AttesterDuties,
     beacon_nodes::BeaconNodes,
     local_beacon_node::attester_duties_at_slot,
     misc::{RequestedIndices, slots_by_epoch},
@@ -255,7 +255,9 @@ impl OwnBeaconCommitteeMembers {
             let epoch = misc::compute_epoch_at_slot::<P>(slots.start);
 
             if let Some(validator_index) = validator_indices.first().copied()
-                && beacon_nodes.dependent_root(epoch, validator_index).await? != dependent_root
+                && !beacon_nodes
+                    .is_current_dependent_root(epoch, validator_index, dependent_root)
+                    .await?
             {
                 debug_with_peers!(
                     "discarding attester duties for epoch {epoch} under {dependent_root:?}, \
@@ -317,17 +319,25 @@ impl OwnBeaconCommitteeMembers {
         self.mark_stale_for_other_keys(validator_indices).await;
 
         // The request that fetches the duties reports the dependent root anyway.
-        if self.cached_dependent_root(epoch).await.is_none() {
+        let Some(cached_dependent_root) = self.cached_dependent_root(epoch).await else {
             return Ok(Some(slots));
-        }
+        };
 
         let Some(validator_index) = validator_indices.first().copied() else {
             return Ok(None);
         };
 
-        let dependent_root = beacon_nodes.dependent_root(epoch, validator_index).await?;
+        // Duties under a root no node reports anymore are all computed again.
+        if !beacon_nodes
+            .is_current_dependent_root(epoch, validator_index, cached_dependent_root)
+            .await?
+        {
+            return Ok(Some(slots));
+        }
 
-        Ok(self.slots_to_compute::<P>(dependent_root, slots).await)
+        Ok(self
+            .slots_to_compute::<P>(cached_dependent_root, slots)
+            .await)
     }
 
     pub async fn prune<P: Preset>(&self, up_to_slot: Slot) {

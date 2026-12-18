@@ -73,6 +73,31 @@ pub struct RemoteNodes {
 }
 
 impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
+    /// Whether `dependent_root` is a current dependent root of `epoch`.
+    ///
+    /// With remote nodes it is if any of them reports it, so that one node cannot make duties
+    /// another node served look stale.
+    pub async fn is_current_dependent_root(
+        &self,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+        dependent_root: H256,
+    ) -> Result<bool> {
+        match self {
+            Self::Local(node) => {
+                Ok(
+                    BeaconNodeApi::<P>::dependent_root(node, epoch, validator_index).await?
+                        == dependent_root,
+                )
+            }
+            Self::Remote { nodes: remotes, .. } => {
+                remotes
+                    .is_current_dependent_root::<P>(epoch, validator_index, dependent_root)
+                    .await
+            }
+        }
+    }
+
     #[must_use]
     pub const fn has_local_node(&self) -> bool {
         matches!(self, Self::Local(_))
@@ -136,6 +161,47 @@ impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
 }
 
 impl RemoteNodes {
+    // Whether any node reports `dependent_root` as the dependent root of `epoch`.
+    // Duties may come from a failover node, so another node's root must not make them look stale.
+    // Roots from head events go first, sparing the requests nodes without one need.
+    async fn is_current_dependent_root<P: Preset>(
+        &self,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+        dependent_root: H256,
+    ) -> Result<bool> {
+        let mut any_reported = false;
+        let mut without_head_event = vec![];
+
+        for node in &self.nodes {
+            match node.chain_head().dependent_root_for(epoch) {
+                Some(reported) if reported == dependent_root => return Ok(true),
+                Some(_) => any_reported = true,
+                None => without_head_event.push(node),
+            }
+        }
+
+        for node in without_head_event {
+            match BeaconNodeApi::<P>::dependent_root(node.as_ref(), epoch, validator_index).await {
+                Ok(reported) if reported == dependent_root => return Ok(true),
+                Ok(_) => any_reported = true,
+                Err(error) => {
+                    debug_with_peers!(
+                        "{node} beacon node failed to produce the dependent root of epoch \
+                         {epoch}: {error:?}",
+                    );
+                }
+            }
+        }
+
+        ensure!(
+            any_reported,
+            "no beacon node was able to produce the dependent root of epoch {epoch}",
+        );
+
+        Ok(false)
+    }
+
     pub fn new(remotes: &RemoteBeaconNodes, current_slot: Slot, max_empty_slots: u64) -> Self {
         Self {
             nodes: remotes.serving().map(ArcExt::clone_arc).collect(),
@@ -1444,6 +1510,56 @@ mod tests {
         .await?;
 
         assert_eq!(produced.block.slot_and_proposer(), (slot, proposer_index));
+
+        Ok(())
+    }
+
+    // Duties may come from a failover node. Another node's head event must not make them stale.
+    #[tokio::test]
+    async fn a_dependent_root_reported_by_any_node_is_current() -> Result<()> {
+        use crate::chain_events::DependentRoots;
+
+        let node = |url: &str, root| -> Result<_> {
+            let node = Arc::new(RemoteBeaconNode::new(
+                Arc::new(ChainConfig::mainnet()),
+                Client::new(),
+                url.parse()?,
+                32,
+            ));
+
+            node.chain_head().record_dependent_roots(DependentRoots {
+                epoch: 3,
+                current: root,
+                next: root,
+            });
+
+            Ok(node)
+        };
+
+        let remotes = RemoteBeaconNodes::new(
+            vec![
+                node("http://primary", H256::repeat_byte(1))?,
+                node("http://failover", H256::repeat_byte(2))?,
+            ],
+            vec![],
+            false,
+        );
+
+        let nodes = RemoteNodes::new(&remotes, 0, 32);
+
+        for root in [H256::repeat_byte(1), H256::repeat_byte(2)] {
+            assert!(
+                nodes
+                    .is_current_dependent_root::<Mainnet>(3, 0, root)
+                    .await?
+            );
+        }
+
+        assert!(
+            !nodes
+                .is_current_dependent_root::<Mainnet>(3, 0, H256::repeat_byte(3))
+                .await?
+        );
 
         Ok(())
     }
