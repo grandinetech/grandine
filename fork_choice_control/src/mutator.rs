@@ -4829,7 +4829,8 @@ where
             })
             .sorted_by_key(|(_, _, pending)| pending.block.item.message().slot());
 
-        // Hashing a block is expensive, so only the candidates up to the evicted one are hashed.
+        // Block roots are cached after gossip validation, so hashing here is cheap.
+        // Only verified blocks protect their parent: anyone can park an unverified one.
         let (parent_root, index, block_root) = candidates
             .map(|(parent_root, index, pending)| {
                 (
@@ -4841,9 +4842,7 @@ where
             .find(|(_, _, block_root)| {
                 self.delayed_until_block
                     .get(block_root)
-                    .is_none_or(|delayed| {
-                        delayed.blocks.is_empty() && delayed.unverified_blocks.is_empty()
-                    })
+                    .is_none_or(|delayed| delayed.blocks.is_empty())
             })?;
 
         let delayed = self.delayed_until_block.get_mut(&parent_root)?;
