@@ -4550,8 +4550,8 @@ fn gloas_block_root_does_not_break_tie_between_anchor_payload_nodes() {
     context.assert_head(child_slot, full_root);
 }
 
-// Same as above, but a vote for the anchor's empty node makes it win.
-// Its child is then the head.
+// Like `gloas_child_of_empty_anchor_node_is_not_head_when_full_node_wins`, but a vote for the
+// anchor's empty node makes it win. Its child is then the head.
 #[test]
 fn gloas_child_of_empty_anchor_node_is_head_when_empty_node_wins() {
     let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));

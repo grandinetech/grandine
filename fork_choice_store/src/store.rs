@@ -7144,8 +7144,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // `update_segment_head` does not filter the first block of a segment.
         // Branches are filtered above. Root segments are filtered here, once all are known.
         // Otherwise a child of the finalized block's losing payload node can be the head.
-        let losing_presence =
-            self.losing_finalized_payload_presence(&root_candidates, proposer_boost);
+        let losing_presence = self.losing_finalized_payload_presence(
+            &root_candidates,
+            proposer_boost,
+            &branch_children,
+        );
 
         let best = root_candidates
             .into_iter()
@@ -7174,6 +7177,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         candidates: &[(Score, SegmentId, PayloadPresence)],
         proposer_boost: Gwei,
+        branch_children: &BranchChildren,
     ) -> Option<PayloadPresence> {
         if self.phase() < Phase::Gloas {
             return None;
@@ -7208,12 +7212,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .iter()
             .any(|(_, _, presence)| *presence == winning);
 
-        let winning_has_child = self.unfinalized.values().any(|segment| {
-            let first_block = segment.first_block();
-
-            first_block.chain_link.parent_root() == finalized.block_root
-                && first_block.parent_payload_presence() == winning
-        });
+        let winning_has_child = branch_children.contains(&(finalized.block_root, winning));
 
         let winning_is_viable = if winning_has_child {
             winning_has_viable_child
