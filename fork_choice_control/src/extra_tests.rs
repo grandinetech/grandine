@@ -4495,6 +4495,61 @@ fn gloas_child_of_empty_anchor_node_is_not_head_when_full_node_wins() {
     context.assert_head(start_of_epoch(1), anchor_root);
 }
 
+// With a child on each payload node of the anchor and no votes, the full node wins the tie.
+// A higher block root on the empty side must not override that.
+#[test]
+fn gloas_block_root_does_not_break_tie_between_anchor_payload_nodes() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)
+        .expect("minimal configuration modified to start in Gloas is valid");
+
+    let (anchor_block, anchor_state) = factory::empty_block(
+        &config,
+        &pubkey_cache,
+        genesis_state,
+        start_of_epoch(1),
+        H256::default(),
+    )
+    .expect("block should be constructed successfully");
+
+    let mut context = Context::new(
+        config,
+        pubkey_cache,
+        anchor_block.clone_arc(),
+        anchor_state.clone_arc(),
+        true,
+        None,
+    );
+
+    let envelope = context.execution_payload_envelope(&anchor_block, &anchor_state);
+    let child_slot = start_of_epoch(1) + 1;
+
+    let (full_child, _) =
+        context.empty_block_extending_parent_payload(&anchor_state, child_slot, H256::default());
+
+    let full_root = full_child.message().hash_tree_root();
+
+    let empty_child = (0..=u8::MAX)
+        .map(|byte| {
+            context
+                .empty_block(&anchor_state, child_slot, H256::repeat_byte(byte))
+                .0
+        })
+        .find(|block| block.message().hash_tree_root() > full_root)
+        .expect("some graffiti gives the empty child a higher root");
+
+    context.on_valid_execution_payload(&envelope, BlsSetting::Required, true);
+
+    // Both children arrive late, so neither gets proposer boost.
+    context.on_slot(child_slot + 1);
+    context.on_acceptable_block(&full_child);
+    context.on_acceptable_requested_block(&empty_child);
+
+    context.assert_head(child_slot, full_root);
+}
+
 // Same as above, but a vote for the anchor's empty node makes it win.
 // Its child is then the head.
 #[test]

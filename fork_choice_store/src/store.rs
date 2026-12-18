@@ -1600,17 +1600,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         last_usable_block.is_some_and(|block| self.is_block_viable(block))
     }
 
+    // > The voting source should be at the same height as the store's justified checkpoint or
+    // > not more than two epochs ago
+    fn is_voting_source_viable(&self, voting_source: Checkpoint) -> bool {
+        self.justified_epoch() == GENESIS_EPOCH
+            || voting_source.epoch == self.justified_checkpoint.epoch
+            || voting_source.epoch.saturating_add(2) >= self.current_epoch()
+    }
+
     // If the anchor is a non-genesis block, no blocks will be viable for at least 2/3 of an epoch.
     // The anchor feature is underdeveloped and poorly specified, so this might not be intended.
     fn is_block_viable(&self, unfinalized_block: &UnfinalizedBlock<P>) -> bool {
         let block_root = unfinalized_block.block_root();
         let voting_source = self.voting_source(&unfinalized_block.chain_link);
-
-        // > The voting source should be at the same height as the store's justified checkpoint or
-        // > not more than two epochs ago
-        let correct_justified = self.justified_epoch() == GENESIS_EPOCH
-            || voting_source.epoch == self.justified_checkpoint.epoch
-            || voting_source.epoch.saturating_add(2) >= self.current_epoch();
+        let correct_justified = self.is_voting_source_viable(voting_source);
 
         // `correct_finalized` should always be true because our implementation prunes orphans as
         // soon as possible. We check it anyway to be safe.
@@ -7028,7 +7031,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
     fn update_head_segment_id(&mut self) {
         let mut branch_points = BinaryHeap::<BranchPoint>::new();
-        let mut best = None;
+        let mut root_candidates = vec![];
 
         let proposer_boost = if self.phase() < Phase::Gloas
             || (self.phase() >= Phase::Gloas && self.should_apply_proposer_boost())
@@ -7125,38 +7128,30 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     continue;
                 }
 
-                let best_root_segment_score = best.map(|(score, _)| score);
                 let finalized_parent = (self.phase() >= Phase::Gloas).then(|| BlockBalances {
                     block_root: self.last_finalized().block_root,
                     slot: self.last_finalized().slot(),
                     attesting_balances: self.last_finalized_attesting_balances(),
                 });
 
-                // `update_segment_head` does not filter the first block of a segment.
-                // Branches are filtered above. Root segments must be filtered here.
-                // Otherwise a child of the finalized block's losing payload node can be the head.
-                //
-                // `get_head` starts at the justified block. Only when that is the finalized block
-                // does it choose between the finalized block's payload nodes.
-                if let Some(finalized_parent) = finalized_parent
-                    && self.justified_checkpoint().root == finalized_parent.block_root
-                    && self.ignore_child(
-                        segment.first_block(),
-                        finalized_parent,
-                        proposer_boost,
-                        &branch_children,
-                    )
-                {
-                    continue;
-                }
-
                 let score = self.score(segment.first_block(), finalized_parent, proposer_boost);
+                let presence = segment.first_block().parent_payload_presence();
 
-                if best_root_segment_score < Some(score) {
-                    best = Some((score, best_descendant));
-                }
+                root_candidates.push((score, best_descendant, presence));
             }
         }
+
+        // `update_segment_head` does not filter the first block of a segment.
+        // Branches are filtered above. Root segments are filtered here, once all are known.
+        // Otherwise a child of the finalized block's losing payload node can be the head.
+        let losing_presence =
+            self.losing_finalized_payload_presence(&root_candidates, proposer_boost);
+
+        let best = root_candidates
+            .into_iter()
+            .filter(|(_, _, presence)| Some(*presence) != losing_presence)
+            .max_by_key(|(score, _, _)| *score)
+            .map(|(score, best_descendant, _)| (score, best_descendant));
 
         assert!(branch_points.is_empty());
 
@@ -7165,6 +7160,68 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // That would arguably be a deviation from `consensus-specs`.
         // <https://github.com/ethereum/hive/pull/637#issuecomment-1219219657> claims otherwise.
         self.head_segment_id = best.map(|(_, segment_id)| segment_id);
+    }
+
+    // The payload node of the finalized block that `get_head` does not pick, if it compares them.
+    // `candidates` are the root segments with a viable subtree and the node each builds on.
+    //
+    // `get_head` starts at the justified block. Only when that is the finalized block does it
+    // choose between the finalized block's payload nodes. Rejected payloads and previous-slot
+    // decisions are handled by `is_segment_viable`, so only weights are compared here.
+    // As in `filter_node_tree`, a node can win only if it can lead to the head: some child is
+    // viable, or it has no children and the finalized block itself is viable.
+    fn losing_finalized_payload_presence(
+        &self,
+        candidates: &[(Score, SegmentId, PayloadPresence)],
+        proposer_boost: Gwei,
+    ) -> Option<PayloadPresence> {
+        if self.phase() < Phase::Gloas {
+            return None;
+        }
+
+        let finalized = self.last_finalized();
+
+        if self.justified_checkpoint.root != finalized.block_root
+            || self.is_previous_slot_payload_decision(finalized.slot(), PayloadPresence::Empty)
+            || !self.is_payload_verified(finalized.block_root)
+            || self.is_payload_invalid(finalized.block_root)
+        {
+            return None;
+        }
+
+        let finalized_parent = BlockBalances {
+            block_root: finalized.block_root,
+            slot: finalized.slot(),
+            attesting_balances: self.last_finalized_attesting_balances(),
+        };
+
+        let (empty, full) = self.payload_weights(finalized_parent, proposer_boost);
+
+        // Ties go to the full node, as in `get_payload_status_tiebreaker`.
+        let (winning, losing) = if empty > full {
+            (PayloadPresence::Empty, PayloadPresence::Full)
+        } else {
+            (PayloadPresence::Full, PayloadPresence::Empty)
+        };
+
+        let winning_has_viable_child = candidates
+            .iter()
+            .any(|(_, _, presence)| *presence == winning);
+
+        let winning_has_child = self.unfinalized.values().any(|segment| {
+            let first_block = segment.first_block();
+
+            first_block.chain_link.parent_root() == finalized.block_root
+                && first_block.parent_payload_presence() == winning
+        });
+
+        let winning_is_viable = if winning_has_child {
+            winning_has_viable_child
+        } else {
+            self.is_voting_source_viable(self.voting_source(finalized))
+        };
+
+        winning_is_viable.then_some(losing)
     }
 
     pub(crate) fn active_balances(state: &BeaconState<P>) -> Arc<[Gwei]> {
