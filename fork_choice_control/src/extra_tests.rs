@@ -5110,6 +5110,23 @@ fn rejects_single_attestation_from_validator_outside_committee() {
     ));
 }
 
+// Blocks from a future slot wait in their own capped queue.
+// Holding gossip limit places until their slot would let them crowd out current blocks.
+#[test]
+fn gossip_block_from_future_slot_stops_counting_against_gossip_limit() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_block_delayed_until_slot(&block_1);
+
+    // The block is retried at its slot and accepted then.
+    context.on_slot(1);
+    context.drain_p2p_messages();
+    context.assert_head(1, block_1.message().hash_tree_root());
+}
+
 // A vote in slot 1 for the block of slot 2 passes every gossip rule.
 // Fork choice must not count it, but the peer that relayed it did nothing wrong.
 #[test]

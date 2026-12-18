@@ -2516,10 +2516,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     metrics.register_gossip_object(&["beacon_block"]);
                 }
 
-                if let Some(network_to_slasher_tx) = &self.channels.network_to_slasher_tx {
-                    P2pToSlasher::Block(beacon_block.clone_arc()).send(network_to_slasher_tx);
-                }
-
                 let gossip_id = GossipId { source, message_id };
                 let block_slot = beacon_block.message().slot();
 
@@ -2550,6 +2546,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                     self.report_outcome(gossip_id, MessageAcceptance::Ignore);
                     return;
+                }
+
+                // The slasher queue is unbounded too, so it only gets blocks that passed the limit.
+                if let Some(network_to_slasher_tx) = &self.channels.network_to_slasher_tx {
+                    P2pToSlasher::Block(beacon_block.clone_arc()).send(network_to_slasher_tx);
                 }
 
                 P2pToSync::GossipBlock(beacon_block, source, gossip_id)

@@ -681,6 +681,13 @@ impl<P: Preset> Context<P> {
         self.assert_gossip_block_delayed();
     }
 
+    pub fn on_block_delayed_until_slot(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::GossipBlockDelayed(_)),
+        ));
+    }
+
     // Parked gossip blocks must stop counting against the p2p gossip block limit.
     fn assert_gossip_block_delayed(&mut self) {
         assert!(matches!(
@@ -775,6 +782,8 @@ impl<P: Preset> Context<P> {
                                 MutatorIgnoreReason::BlockIgnored { .. }
                             )
                             | P2pMessage::Reject(_, _)
+                            // Blocks from a future slot are parked until their slot.
+                            | P2pMessage::GossipBlockDelayed(_)
                     ) | None,
                 ));
             }

@@ -1420,6 +1420,13 @@ where
                     } else {
                         debug_with_peers!("block delayed until slot: {block_root:?}");
                         trace_with_peers!("block delayed until slot");
+
+                        // `delayed_until_slot` has its own cap.
+                        // Holding a gossip limit place until the slot would let future blocks
+                        // crowd out blocks of the current slot.
+                        if let Some(gossip_id) = gossip_id {
+                            self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                        }
                     }
                 }
             }
