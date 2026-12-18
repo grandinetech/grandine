@@ -1347,11 +1347,13 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 debug_with_peers!("peer {peer_id} connected incoming");
                 self.update_peer_count();
                 self.status_deadline.on_connected(peer_id, Instant::now());
+                // The dialer must send `Status`. Asking too completes the handshake sooner,
+                // and an honest peer is not dropped if its own `Status` is lost.
+                self.init_status_peer_request(peer_id);
             }
             NetworkEvent::PeerConnectedOutgoing(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected outgoing");
                 self.update_peer_count();
-                self.status_deadline.on_connected(peer_id, Instant::now());
                 self.init_status_peer_request(peer_id);
             }
             NetworkEvent::PeerDisconnected(peer_id) => {
@@ -1407,7 +1409,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     }
 
     fn handle_request(
-        &self,
+        &mut self,
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         request_type: RequestType<P>,
@@ -1520,7 +1522,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     }
 
     fn handle_status_request(
-        &self,
+        &mut self,
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         remote: StatusMessage,
@@ -2266,7 +2268,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     fn handle_response(
-        &self,
+        &mut self,
         peer_id: PeerId,
         app_request_id: AppRequestId,
         response: Response<P>,
@@ -2823,29 +2825,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
     }
 
-    // Peers that do not complete the `Status` handshake in time cannot be used for sync.
+    // Inbound peers that do not complete the `Status` handshake in time cannot be used for sync.
     // Without this they could hold every inbound connection slot.
+    // They are disconnected without a ban: an honest peer may have lost its `Status`.
     fn disconnect_peers_without_status(&mut self) {
-        let expired = {
-            let peers = self.network_globals.peers.read();
-
-            self.status_deadline
-                .take_expired(Instant::now(), |peer_id| {
-                    peers
-                        .peer_info(peer_id)
-                        .is_none_or(|info| !matches!(info.sync_status(), SyncStatus::Unknown))
-                })
-        };
-
-        for peer_id in expired {
+        for peer_id in self.status_deadline.take_expired(Instant::now()) {
             debug_with_peers!("disconnecting peer {peer_id}: no Status within the deadline");
 
-            ServiceInboundMessage::GoodbyePeer(
-                peer_id,
-                GoodbyeReason::UnableToVerifyNetwork,
-                ReportSource::SyncService,
-            )
-            .send(&self.network_to_service_tx);
+            ServiceInboundMessage::DisconnectPeer(peer_id, GoodbyeReason::UnableToVerifyNetwork)
+                .send(&self.network_to_service_tx);
         }
     }
 
@@ -2883,7 +2871,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         })
     }
 
-    fn check_status(&self, local: &StatusMessage, remote: StatusMessage, peer_id: PeerId) {
+    fn check_status(&mut self, local: &StatusMessage, remote: StatusMessage, peer_id: PeerId) {
         if local.fork_digest() != remote.fork_digest() {
             debug_with_peers!(
                 "local fork digest doesn't match remote fork digest \
@@ -2991,6 +2979,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
             .peers
             .write()
             .update_sync_status(&peer_id, sync_status);
+
+        self.status_deadline.on_status(&peer_id);
 
         // BlockSyncService will initiate requesting blocks by range when it has info about peers
         P2pToSync::AddPeer(peer_id, remote).send(&self.channels.p2p_to_sync_tx);
@@ -3429,6 +3419,9 @@ fn run_network_service<P: Preset>(
                         }
                         ServiceInboundMessage::GoodbyePeer(peer_id, goodbye_reason, report_source) => {
                             service.goodbye_peer(&peer_id, goodbye_reason, report_source);
+                        }
+                        ServiceInboundMessage::DisconnectPeer(peer_id, goodbye_reason) => {
+                            service.peer_manager_mut().disconnect_peer(peer_id, goodbye_reason);
                         }
                         ServiceInboundMessage::Publish(message) => {
                             service.publish(message);

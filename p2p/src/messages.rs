@@ -277,6 +277,8 @@ impl<P: Preset> P2pToSlasher<P> {
 pub enum ServiceInboundMessage<P: Preset> {
     DiscoverSubnetPeers(Vec<SubnetDiscovery>),
     GoodbyePeer(PeerId, GoodbyeReason, ReportSource),
+    /// Disconnects without a penalty, unlike `GoodbyePeer`.
+    DisconnectPeer(PeerId, GoodbyeReason),
     Publish(PubsubMessage<P>),
     PublishWithDigest(PubsubMessage<P>, ForkDigest),
     ReportPeer(PeerId, PeerAction, ReportSource, &'static str),

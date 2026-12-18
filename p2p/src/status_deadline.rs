@@ -10,7 +10,7 @@ use eth2_libp2p::PeerId;
 /// Enough of them fill the inbound connection limit and keep honest peers out.
 pub const STATUS_DEADLINE: Duration = Duration::from_secs(30);
 
-/// When each connected peer connected, until it is known to have completed `Status`.
+/// When each inbound peer connected, until it completes `Status` on that connection.
 #[derive(Default)]
 pub struct StatusDeadline {
     connected_at: HashMap<PeerId, Instant>,
@@ -21,24 +21,20 @@ impl StatusDeadline {
         self.connected_at.entry(peer_id).or_insert(now);
     }
 
+    /// A `Status` from the peer was handled on its current connection.
+    pub fn on_status(&mut self, peer_id: &PeerId) {
+        self.connected_at.remove(peer_id);
+    }
+
     pub fn on_disconnected(&mut self, peer_id: &PeerId) {
         self.connected_at.remove(peer_id);
     }
 
     /// Peers that passed `STATUS_DEADLINE` without a `Status`. They are no longer tracked.
-    /// Peers that completed `Status` are no longer tracked either.
-    pub fn take_expired(
-        &mut self,
-        now: Instant,
-        has_status: impl Fn(&PeerId) -> bool,
-    ) -> Vec<PeerId> {
+    pub fn take_expired(&mut self, now: Instant) -> Vec<PeerId> {
         let mut expired = vec![];
 
         self.connected_at.retain(|peer_id, connected_at| {
-            if has_status(peer_id) {
-                return false;
-            }
-
             if now.saturating_duration_since(*connected_at) < STATUS_DEADLINE {
                 return true;
             }
@@ -64,24 +60,15 @@ mod tests {
 
         deadline.on_connected(peer_id, start);
 
-        assert_eq!(deadline.take_expired(start, |_| false), []);
+        assert_eq!(deadline.take_expired(start), []);
         assert_eq!(
-            deadline.take_expired(
-                start + STATUS_DEADLINE.saturating_sub(Duration::from_secs(1)),
-                |_| false
-            ),
+            deadline.take_expired(start + STATUS_DEADLINE.saturating_sub(Duration::from_secs(1))),
             [],
         );
-        assert_eq!(
-            deadline.take_expired(start + STATUS_DEADLINE, |_| false),
-            [peer_id],
-        );
+        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE), [peer_id]);
 
         // An expired peer is reported once.
-        assert_eq!(
-            deadline.take_expired(start + STATUS_DEADLINE * 2, |_| false),
-            [],
-        );
+        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE * 2), []);
     }
 
     #[test]
@@ -91,12 +78,23 @@ mod tests {
         let start = Instant::now();
 
         deadline.on_connected(peer_id, start);
+        deadline.on_status(&peer_id);
 
-        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE, |_| true), [],);
-        assert_eq!(
-            deadline.take_expired(start + STATUS_DEADLINE * 2, |_| false),
-            [],
-        );
+        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE), []);
+    }
+
+    #[test]
+    fn reconnected_peer_needs_status_again() {
+        let mut deadline = StatusDeadline::default();
+        let peer_id = PeerId::random();
+        let start = Instant::now();
+
+        deadline.on_connected(peer_id, start);
+        deadline.on_status(&peer_id);
+        deadline.on_disconnected(&peer_id);
+        deadline.on_connected(peer_id, start);
+
+        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE), [peer_id]);
     }
 
     #[test]
@@ -108,10 +106,7 @@ mod tests {
         deadline.on_connected(peer_id, start);
         deadline.on_disconnected(&peer_id);
 
-        assert_eq!(
-            deadline.take_expired(start + STATUS_DEADLINE, |_| false),
-            [],
-        );
+        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE), []);
     }
 
     #[test]
@@ -123,9 +118,6 @@ mod tests {
         deadline.on_connected(peer_id, start);
         deadline.on_connected(peer_id, start + Duration::from_secs(20));
 
-        assert_eq!(
-            deadline.take_expired(start + STATUS_DEADLINE, |_| false),
-            [peer_id],
-        );
+        assert_eq!(deadline.take_expired(start + STATUS_DEADLINE), [peer_id]);
     }
 }
