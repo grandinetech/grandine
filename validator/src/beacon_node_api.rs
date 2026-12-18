@@ -193,7 +193,7 @@ pub trait BeaconNodeApi<P: Preset> {
     /// cannot be signed, so with several nodes the next one is asked instead.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors the parameters of the produceBlock endpoints"
+        reason = "the produceBlock parameters plus the proposer the block is checked against"
     )]
     fn produce_block(
         &self,

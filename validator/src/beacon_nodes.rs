@@ -1359,15 +1359,21 @@ mod tests {
     use axum::{Json, Router};
     use reqwest::Client;
     use serde_json::json;
+    use test_case::test_case;
     use tokio::{net::TcpListener, time::sleep};
     use types::{config::Config as ChainConfig, preset::Mainnet};
 
     use super::*;
     use crate::health::Health;
 
-    // A block for another slot cannot be signed, so the next node is asked for one.
+    // A block for another slot or proposer cannot be signed, so the next node is asked for one.
+    #[test_case(1, 0; "another slot")]
+    #[test_case(0, 1; "another proposer")]
     #[tokio::test]
-    async fn a_block_for_another_slot_makes_the_next_node_produce() -> Result<()> {
+    async fn a_mismatched_block_makes_the_next_node_produce(
+        slot_offset: Slot,
+        proposer_offset: ValidatorIndex,
+    ) -> Result<()> {
         use http_api_utils::{ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED};
         use httpmock::{Method, MockServer};
         use mime::APPLICATION_OCTET_STREAM;
@@ -1379,12 +1385,12 @@ mod tests {
         let slot = helper_functions::misc::compute_start_slot_at_epoch::<Mainnet>(
             chain_config.gloas_fork_epoch,
         );
-        let proposer_index = 5;
+        let proposer_index: ValidatorIndex = 5;
 
-        let mock_block = |server: &MockServer, block_slot| {
+        let mock_block = |server: &MockServer, block_slot, block_proposer_index| {
             let block = GloasBeaconBlock::<Mainnet> {
                 slot: block_slot,
-                proposer_index,
+                proposer_index: block_proposer_index,
                 ..GloasBeaconBlock::default()
             };
 
@@ -1403,8 +1409,12 @@ mod tests {
         let wrong = MockServer::start_async().await;
         let right = MockServer::start_async().await;
 
-        mock_block(&wrong, slot + 1);
-        mock_block(&right, slot);
+        mock_block(
+            &wrong,
+            slot.saturating_add(slot_offset),
+            proposer_index.saturating_add(proposer_offset),
+        );
+        mock_block(&right, slot, proposer_index);
 
         let node = |url: String| -> Result<_> {
             Ok(Arc::new(RemoteBeaconNode::new(
