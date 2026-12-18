@@ -1484,9 +1484,8 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message().unwrap_none();
     }
 
-    // Adds `validator_indices` to `Store.equivocating_indices` like a validated attester slashing.
-    // Fork choice only accepts slashings of validators not slashed in the justified state.
-    // This makes equivocators of validators slashed in it without advancing justification.
+    // Adds `validator_indices` to `Store.equivocating_indices` without building and validating an
+    // attester slashing.
     pub fn on_equivocating_validators(&self, validator_indices: Vec<ValidatorIndex>) {
         MutatorMessage::AttesterSlashing {
             wait_group: self.controller().owned_wait_group(),
