@@ -50,8 +50,12 @@ use prometheus_metrics::Metrics;
 use ssz::ContiguousList;
 use std_ext::ArcExt as _;
 use tokio_stream::wrappers::IntervalStream;
+use typenum::Unsigned as _;
 use types::{
-    altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
+    altair::{
+        consts::SyncCommitteeSubnetCount,
+        containers::{SignedContributionAndProof, SyncCommitteeMessage},
+    },
     capella::containers::SignedBlsToExecutionChange,
     combined::{
         Attestation, AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof,
@@ -69,7 +73,7 @@ use types::{
     },
     nonstandard::{CustodyMode, Phase, RelativeEpoch, StorageMode, WithStatus},
     phase0::{
-        consts::{FAR_FUTURE_EPOCH, GENESIS_EPOCH},
+        consts::{AttestationSubnetCount, FAR_FUTURE_EPOCH, GENESIS_EPOCH},
         containers::{ProposerSlashing, SignedVoluntaryExit},
         primitives::{Epoch, ForkDigest, H256, NodeId, Slot, SubnetId},
     },
@@ -772,6 +776,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
             self.next_fork_topics_digest = Some(next_fork_digest);
         }
 
+        self.discover_peers_in_all_subnets(phase_by_slot);
+
         if Some(phase_by_slot) > Phase::first() && misc::is_epoch_start::<P>(slot) {
             // Unsubscribe from the topics of previous fork digests.
             if self
@@ -788,6 +794,28 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 .send(&self.network_to_service_tx);
             }
         }
+    }
+
+    /// Looks for peers in every attestation and sync committee subnet that has fewer than
+    /// `target_subnet_peers`, whether or not attached validators need the subnet.
+    /// No `min_ttl` is given, so the peers found are not kept beyond what pruning allows.
+    fn discover_peers_in_all_subnets(&self, phase: Phase) {
+        let attestation_subnets = (0..AttestationSubnetCount::U64).map(Subnet::Attestation);
+
+        let sync_committee_subnets = (0..SyncCommitteeSubnetCount::U64)
+            .filter(|_| phase >= Phase::Altair)
+            .map(Subnet::SyncCommittee);
+
+        let subnet_discoveries = attestation_subnets
+            .chain(sync_committee_subnets)
+            .map(|subnet| SubnetDiscovery {
+                subnet,
+                min_ttl: None,
+            })
+            .collect();
+
+        ServiceInboundMessage::DiscoverSubnetPeers(subnet_discoveries)
+            .send(&self.network_to_service_tx);
     }
 
     /// Returns the fork digests whose topics should be subscribed to at `epoch`:
