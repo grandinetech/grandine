@@ -35,7 +35,6 @@ use types::{
         primitives::{CommitteeIndex, Epoch, Gwei, H256, Slot, Uint256, ValidatorIndex},
     },
     preset::Preset,
-    traits::BeaconBlock as _,
 };
 
 /// Duties of an epoch with the root they depend on, which a reorg can change.
@@ -59,16 +58,6 @@ pub struct ProducedBlock<P: Preset> {
 }
 
 impl<P: Preset> ProducedBlock<P> {
-    #[must_use]
-    pub fn slot_and_proposer(&self) -> (Slot, ValidatorIndex) {
-        match &self.block {
-            ValidatorBlindedBlock::BlindedBeaconBlock(block) => {
-                (block.slot(), block.proposer_index())
-            }
-            ValidatorBlindedBlock::BeaconBlock(block) => (block.slot(), block.proposer_index()),
-        }
-    }
-
     #[must_use]
     pub const fn without_blobs(block: ValidatorBlindedBlock<P>) -> Self {
         Self {

@@ -646,13 +646,17 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
                 )
                 .await?;
 
-                let (block_slot, block_proposer_index) = produced.slot_and_proposer();
+                let (block_slot, block_proposer_index) = produced.block.slot_and_proposer();
 
-                ensure!(
-                    (block_slot, block_proposer_index) == (slot, proposer_index),
-                    "block for slot {block_slot} and proposer {block_proposer_index} \
-                     where slot {slot} and proposer {proposer_index} were requested",
-                );
+                if (block_slot, block_proposer_index) != (slot, proposer_index) {
+                    warn_with_peers!(
+                        "{node} beacon node produced a block for slot {block_slot} and proposer \
+                         {block_proposer_index} where slot {slot} and proposer {proposer_index} \
+                         were requested",
+                    );
+
+                    bail!("block for another slot or proposer");
+                }
 
                 Ok(produced)
             })
@@ -1429,7 +1433,7 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(produced.slot_and_proposer(), (slot, proposer_index));
+        assert_eq!(produced.block.slot_and_proposer(), (slot, proposer_index));
 
         Ok(())
     }

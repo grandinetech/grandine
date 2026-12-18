@@ -1450,12 +1450,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             slot_head.slot()
         );
 
-        let (block_slot, block_proposer_index) = match &validator_blinded_block {
-            ValidatorBlindedBlock::BlindedBeaconBlock(block) => {
-                (block.slot(), block.proposer_index())
-            }
-            ValidatorBlindedBlock::BeaconBlock(block) => (block.slot(), block.proposer_index()),
-        };
+        let (block_slot, block_proposer_index) = validator_blinded_block.slot_and_proposer();
 
         // The head may have changed since the duty was looked up.
         if (block_slot, block_proposer_index) != (slot_head.slot(), proposer_index) {
