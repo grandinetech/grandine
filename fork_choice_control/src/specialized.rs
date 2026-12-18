@@ -271,6 +271,48 @@ impl<P: Preset> TestController<P> {
         )
     }
 
+    // Starts on `storage`, replaying `unfinalized_blocks` from it as a restarted node does.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn with_storage(
+        chain_config: Arc<ChainConfig>,
+        pubkey_cache: Arc<PubkeyCache>,
+        anchor_block: Arc<SignedBeaconBlock<P>>,
+        anchor_state: Arc<BeaconState<P>>,
+        tick: Tick,
+        execution_engine: TestExecutionEngine<P>,
+        p2p_tx: impl UnboundedSink<P2pMessage<P>>,
+        validator_tx: impl UnboundedSink<ValidatorMessage<P, WaitGroup>>,
+        store_config: StoreConfig,
+        event_channels: Arc<EventChannels<P>>,
+        storage: Arc<Storage<P>>,
+        unfinalized_blocks: Vec<Arc<SignedBeaconBlock<P>>>,
+    ) -> (Arc<Self>, MutatorHandle<P, WaitGroup>) {
+        Self::new(
+            chain_config,
+            pubkey_cache,
+            store_config,
+            anchor_block,
+            anchor_state,
+            tick,
+            event_channels,
+            execution_engine,
+            None,
+            futures::sink::drain(),
+            p2p_tx,
+            futures::sink::drain(),
+            futures::sink::drain(),
+            futures::sink::drain(),
+            validator_tx,
+            storage,
+            unfinalized_blocks.into_iter().map(Ok),
+            true,
+            [].into(),
+            Arc::new(SccHashMap::new()),
+            None,
+        )
+        .expect("Controller::new should not fail in tests")
+    }
+
     pub(crate) fn on_test_attestation(
         &self,
         attestation: Arc<Attestation<P>>,

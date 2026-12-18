@@ -24,7 +24,6 @@ use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
 use ssz::{BitVector, ContiguousList, ProgressiveList};
-#[cfg(feature = "eth2-cache")]
 use std_ext::ArcExt as _;
 use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
@@ -3220,9 +3219,9 @@ fn gloas_invalid_payload_spares_block_and_children_on_empty_node() {
     context.on_slot(block_2.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
 
     context.assert_head(2, block_2.message().hash_tree_root());
 
@@ -3240,7 +3239,7 @@ fn gloas_invalid_payload_spares_block_and_children_on_empty_node() {
 
     // A replacement envelope for 1 is not deduplicated against the rejected one.
     // It stays persisted while its own payload is being verified.
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.assert_execution_payload_envelope_present(&block_1, true);
     context.assert_execution_payload_envelope_persisted(&block_1, true);
@@ -3276,9 +3275,9 @@ fn gloas_invalid_payload_kills_children_on_full_node_and_their_descendants() {
     context.on_slot(block_3.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
     context.on_acceptable_block(&block_3);
 
     context.assert_head(3, block_3.message().hash_tree_root());
@@ -3297,7 +3296,7 @@ fn gloas_invalid_payload_kills_children_on_full_node_and_their_descendants() {
     context.assert_execution_payload_envelope_present(&block_2, false);
 
     // An envelope arriving for dead 2 does not revive it.
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
     context.assert_payload_status(&block_2, Some(PayloadStatus::Invalid));
     context.assert_execution_payload_envelope_present(&block_2, false);
     context.assert_execution_payload_envelope_persisted(&block_2, false);
@@ -3327,7 +3326,7 @@ fn gloas_forkchoice_updated_invalid_verdict_invalidates_the_block_carrying_the_h
     context.on_slot(block_3.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
     context.on_acceptable_block(&block_3);
 
@@ -3371,7 +3370,7 @@ fn gloas_forkchoice_updated_after_invalid_head_payload_sends_payload_under_empty
     context.on_slot(block_1.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     assert_eq!(
         context.take_forkchoice_updated_heads(),
@@ -3418,7 +3417,7 @@ fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload() 
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.take_forkchoice_updated_heads();
 
@@ -3455,7 +3454,7 @@ fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload_pa
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.take_forkchoice_updated_heads();
 
@@ -3491,7 +3490,7 @@ fn gloas_rejects_attestation_for_invalid_payload() {
     context.on_slot(block_1.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_notified_invalid_payload(&block_1, None);
     context.assert_payload_envelope_invalidated(&block_1);
 
@@ -3516,7 +3515,7 @@ fn gloas_accepts_attestation_for_valid_payload() {
     context.on_slot(block_1.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_slot(16);
     context.on_acceptable_singular_attestation_for_payload(&state_1, 1, 0);
@@ -3546,7 +3545,7 @@ fn gloas_invalid_payload_switches_head_to_sibling_on_empty_node() {
     context.on_slot(block_3.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
     context.on_acceptable_block(&block_3);
 
@@ -3584,7 +3583,7 @@ fn gloas_new_descendants_of_invalid_payload_inherit_the_right_status() {
     context.on_slot(block_4.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_notified_invalid_payload(&block_1, None);
     context.assert_payload_envelope_invalidated(&block_1);
@@ -3626,7 +3625,7 @@ fn gloas_replacement_envelope_releases_descendants_of_invalid_payload() {
     context.on_slot(block_4.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_notified_invalid_payload(&block_1, None);
     context.assert_payload_envelope_invalidated(&block_1);
@@ -3642,7 +3641,7 @@ fn gloas_replacement_envelope_releases_descendants_of_invalid_payload() {
     context.assert_payload_status(&block_4, None);
     context.assert_head(3, block_3.message().hash_tree_root());
 
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.assert_payload_envelope_needed(&block_2);
     context.assert_delayed_block_accepted();
     context.assert_payload_envelope_needed(&block_4);
@@ -3683,7 +3682,7 @@ fn gloas_blocks_without_payload_become_valid_when_chain_they_build_on_is_validat
 
     context.on_acceptable_block(&block_1);
     context.on_acceptable_block(&block_8);
-    context.on_valid_execution_payload(&envelope_8, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_8, BlsSetting::Required, true);
     context.on_acceptable_block(&block_9);
 
     context.assert_payload_status(&block_1, Some(PayloadStatus::Optimistic));
@@ -3721,7 +3720,7 @@ fn gloas_block_on_empty_node_of_unvalidated_payload_becomes_valid_with_payload_b
 
     context.on_acceptable_block(&block_1);
     context.on_acceptable_block(&block_8);
-    context.on_valid_execution_payload(&envelope_8, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_8, BlsSetting::Required, true);
     context.on_acceptable_block(&block_9);
 
     context.on_notified_valid_payload(&block_1);
@@ -3753,7 +3752,7 @@ fn gloas_block_on_full_node_of_unvalidated_payload_stays_optimistic() {
 
     context.on_acceptable_block(&block_1);
     context.on_acceptable_block(&block_8);
-    context.on_valid_execution_payload(&envelope_8, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_8, BlsSetting::Required, true);
     context.on_acceptable_block(&block_9);
 
     context.on_notified_valid_payload(&block_1);
@@ -3797,7 +3796,7 @@ fn gloas_delivered_payload_is_optimistic_until_validated() {
 
     context.assert_payload_status(&block_1, Some(PayloadStatus::Valid));
 
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
     context.on_acceptable_block(&block_3);
 
@@ -3814,6 +3813,73 @@ fn gloas_delivered_payload_is_optimistic_until_validated() {
     context.assert_payload_status(&block_1, Some(PayloadStatus::Valid));
     context.assert_payload_status(&block_2, Some(PayloadStatus::Valid));
     context.assert_payload_status(&block_3, Some(PayloadStatus::Valid));
+}
+
+// ```text
+// 0 -e- 1 -f- 2
+// ```
+//
+// Both envelopes are persisted, 1's as timely. After a restart, replay restores both payloads and
+// their timeliness. 2 builds on 1's payload, so it is only accepted if 1's envelope was replayed.
+// Verdicts are not persisted, so 1 and 2 are optimistic after the restart, even 1, which was
+// validated before it. 2 was never validated and must not come back valid.
+// A verdict on 2 validates both.
+#[test]
+fn gloas_persisted_envelopes_are_replayed_at_restart() {
+    assert_persisted_envelopes_are_replayed_at_restart(false);
+}
+
+// Same as above, but on a node that does not store payloads, so its envelopes are stored blinded.
+// Replay gets blinded envelopes, so no payload is sent to the execution engine.
+#[test]
+fn gloas_persisted_blinded_envelopes_are_replayed_at_restart() {
+    assert_persisted_envelopes_are_replayed_at_restart(true);
+}
+
+fn assert_persisted_envelopes_are_replayed_at_restart(blinded: bool) {
+    let mut context = if blinded {
+        Context::gloas_minimal_without_stored_payloads()
+    } else {
+        Context::gloas_minimal()
+    };
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, state_2) =
+        context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+    let envelope_2 = context.execution_payload_envelope(&block_2, &state_2);
+
+    context.on_slot(block_2.message().slot());
+
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required, true);
+    context.on_notified_valid_payload(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, false);
+
+    context.assert_payload_status(&block_1, Some(PayloadStatus::Valid));
+    context.assert_payload_status(&block_2, Some(PayloadStatus::Optimistic));
+    context.assert_payload_present_timely(&block_1, true);
+    context.assert_payload_present_timely(&block_2, false);
+    context.assert_execution_payload_envelope_persisted(&block_1, true);
+    context.assert_execution_payload_envelope_persisted(&block_2, true);
+
+    context = context.restarted(vec![block_1.clone_arc(), block_2.clone_arc()]);
+
+    context.assert_head(2, block_2.message().hash_tree_root());
+    context.assert_payload_verified(&block_1, true);
+    context.assert_payload_verified(&block_2, true);
+    context.assert_payload_present_timely(&block_1, true);
+    context.assert_payload_present_timely(&block_2, false);
+    context.assert_payload_status(&block_1, Some(PayloadStatus::Optimistic));
+    context.assert_payload_status(&block_2, Some(PayloadStatus::Optimistic));
+
+    context.on_notified_valid_payload(&block_2);
+
+    context.assert_payload_status(&block_1, Some(PayloadStatus::Valid));
+    context.assert_payload_status(&block_2, Some(PayloadStatus::Valid));
 }
 
 // ```text
@@ -3844,11 +3910,11 @@ fn gloas_invalid_payload_with_older_latest_valid_hash_invalidates_payloads_in_be
     context.on_slot(block_4.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
     context.on_acceptable_block(&block_3);
-    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required, true);
     context.on_acceptable_block(&block_4);
 
     context.on_notified_valid_payload(&block_1);
@@ -3899,13 +3965,13 @@ fn gloas_invalid_payload_with_older_latest_valid_hash_skips_payloads_left_out() 
     context.on_slot(block_5.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
     context.on_acceptable_block(&block_3);
-    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required, true);
     context.on_acceptable_block(&block_4);
-    context.on_valid_execution_payload(&envelope_4, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_4, BlsSetting::Required, true);
     context.on_acceptable_block(&block_5);
 
     context.on_notified_valid_payload(&block_1);
@@ -3946,7 +4012,7 @@ fn gloas_proposal_extending_unvalidated_payload_is_not_signable_until_validated(
     context.on_slot(block_2f.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.assert_extended_payload_status(&block_2f, Some(PayloadStatus::Optimistic));
     context.assert_extended_payload_status(&block_2e, Some(PayloadStatus::Valid));
@@ -3986,9 +4052,9 @@ fn gloas_proposal_extending_rejected_payload_is_not_signable() {
     context.on_slot(block_3f.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
 
     context.on_notified_valid_payload(&block_1);
     context.on_notified_invalid_payload(&block_2, Some(&block_1));
@@ -4113,7 +4179,7 @@ async fn gloas_invalid_envelopes_do_not_replace_envelope_delayed_until_data() {
     context.on_rejected_execution_payload(&unsigned_envelope, BlsSetting::Required);
     context.on_rejected_execution_payload(&forged_envelope, BlsSetting::Required);
 
-    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
 
     context.on_rejected_execution_payload(&unsigned_envelope, BlsSetting::Required);
@@ -4163,7 +4229,7 @@ async fn gloas_envelope_is_delayed_until_data_columns_are_reconstructed() {
 
     assert!(!context.is_sidecars_construction_started(block_1_root));
 
-    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
 
     assert!(context.is_sidecars_construction_started(block_1_root));
@@ -4250,7 +4316,7 @@ async fn gloas_reconstruction_starts_when_enough_columns_arrive_for_delayed_enve
     context.on_acceptable_block(&block_1);
     context.assert_forward_synced(true);
 
-    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     accept_columns_of_zero_blob(&mut context, &block_1, 0..column_count / 2 - 1).await;
 
@@ -4295,7 +4361,7 @@ async fn gloas_envelope_delayed_until_data_takes_origin_of_duplicate_that_sends_
     context.on_acceptable_block(&block_1);
     context.assert_head_v2_events(&[(block_1_root, PayloadPresence::Empty, false)]);
 
-    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_acceptable_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_own_execution_payload(&envelope_1);
     context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
     context.assert_head_v2_events(&[]);
@@ -4335,13 +4401,44 @@ fn gloas_envelope_delayed_until_block_is_verified_when_retried() {
 
     context.on_slot(block_1.message().slot());
 
-    context.on_execution_payload_delayed_until_block(&unsigned_envelope, BlsSetting::Required);
+    context.on_execution_payload_delayed_until_block(
+        &unsigned_envelope,
+        BlsSetting::Required,
+        false,
+    );
     context.on_acceptable_block(&block_1);
     context.assert_delayed_execution_payload_rejected(&unsigned_envelope);
     context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
 
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
+}
+
+// ```text
+// 0 -e- 1
+// ```
+//
+// 1's envelope arrives before the deadline but before 1, so it is delayed until 1 arrives.
+// It keeps the timeliness it arrived with, so it is accepted and stored as timely once 1 arrives.
+#[test]
+fn gloas_envelope_delayed_until_block_keeps_its_timeliness() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    context.on_slot(block_1.message().slot());
+
+    context.on_execution_payload_delayed_until_block(&envelope_1, BlsSetting::Required, true);
+    context.on_acceptable_block(&block_1);
+    context.assert_delayed_execution_payload_accepted();
+
+    context.assert_payload_verified(&block_1, true);
+    context.assert_payload_present_timely(&block_1, true);
+    context.assert_execution_payload_envelope_persisted(&block_1, true);
+    context.assert_execution_payload_envelope_persisted_timely(&block_1, true);
 }
 
 fn zero_blob_kzg_commitment() -> KzgCommitment {
@@ -4467,13 +4564,13 @@ fn gloas_invalid_payload_with_older_latest_valid_hash_invalidates_all_payloads_i
     context.on_slot(block_4.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.on_acceptable_block(&block_2);
-    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_2, BlsSetting::Required, true);
     context.on_acceptable_block(&block_3);
-    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required, true);
     context.on_acceptable_block(&block_4);
-    context.on_valid_execution_payload(&envelope_4, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_4, BlsSetting::Required, true);
 
     context.on_notified_valid_payload(&block_1);
     context.on_notified_invalid_payload(&block_4, Some(&block_1));
@@ -4624,7 +4721,7 @@ fn gloas_gossip_envelope_with_invalid_block_hash_is_rejected() {
     context.on_gossip_execution_payload_with_invalid_block_hash(&envelope_1);
     context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
 
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
     context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
 }
 
@@ -4654,7 +4751,7 @@ fn gloas_api_envelope_seen_before_is_publishable_only_if_identical() {
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     assert_eq!(
         context
@@ -4750,7 +4847,7 @@ fn gloas_head_on_empty_node_of_unvalidated_payload_is_not_optimistic() {
     context.on_slot(block_1.message().slot());
 
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.assert_head_payload_status(PAYLOAD_STATUS_FULL);
     context.assert_head_optimistic(true);
@@ -4793,7 +4890,7 @@ fn gloas_reorg_to_empty_node_of_unvalidated_payload_is_sent_at_once() {
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_slot(block_2.message().slot());
     context.on_acceptable_block(&block_2);
@@ -4845,11 +4942,11 @@ fn gloas_reorg_to_full_node_of_unvalidated_payload_is_held_until_validated() {
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_slot(block_3.message().slot());
     context.on_acceptable_block(&block_3);
-    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_3, BlsSetting::Required, true);
 
     context.on_slot(block_2.message().slot());
     context.on_acceptable_block(&block_2);
@@ -4902,7 +4999,7 @@ fn gloas_held_reorg_is_sent_when_the_head_turns_empty() {
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_slot(block_2.message().slot());
     context.on_acceptable_block(&block_2);
@@ -4954,7 +5051,7 @@ fn gloas_block_events_are_optimistic_if_the_payload_they_rest_on_is() {
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.assert_block_events(&[(root_1, false)]);
 
@@ -5354,7 +5451,7 @@ fn gloas_proposal_reorgs_late_weak_head_onto_parent_node() {
 
     context.on_slot(1);
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_tick(Tick {
         slot: 2,
@@ -5435,7 +5532,7 @@ fn gloas_proposal_keeps_late_head_if_parent_is_not_strong() {
 
     context.on_slot(1);
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_tick(Tick {
         slot: 2,
@@ -5480,7 +5577,7 @@ fn gloas_proposal_prepares_payload_on_parent_from_cached_state() {
 
     context.on_slot(1);
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_tick(Tick {
         slot: 2,
@@ -5583,7 +5680,7 @@ fn gloas_proposal_reorg_preserves_empty_parent_node() {
 
     context.on_slot(1);
     context.on_acceptable_block(&block_1);
-    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
 
     context.on_tick(Tick {
         slot: 2,
