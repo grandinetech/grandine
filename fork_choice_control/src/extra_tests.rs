@@ -6141,6 +6141,38 @@ fn justification_preserves_score_of_block_voted_for_in_its_own_slot() {
     assert_eq!(context.stored_attestation_score(voted_root), Some(balance));
 }
 
+#[test]
+fn payload_votes_are_pruned_after_finalization() {
+    let mut context = Context::gloas_minimal();
+
+    let (genesis_block, genesis_state) = context.genesis();
+    let genesis_root = genesis_block.message().hash_tree_root();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 5);
+    let (first_block, later_blocks) = blocks.split_first().expect("there are many blocks");
+    let block_root = first_block.message().hash_tree_root();
+    let slot = first_block.message().slot();
+
+    context.on_slot(slot);
+    context.on_acceptable_block(first_block);
+
+    let message = context.payload_attestation_message(&genesis_state, block_root, slot);
+
+    assert!(matches!(
+        context.on_payload_attestation_message(message),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    context.assert_payload_votes_stored(block_root, true);
+
+    for block in later_blocks {
+        context.on_slot(block.message().slot());
+        context.on_acceptable_block(block);
+    }
+
+    assert_ne!(context.finalized_root(), genesis_root);
+    context.assert_payload_votes_stored(block_root, false);
+}
+
 // > [IGNORE] This is the first valid payload attestation from this validator index
 // A second message from the same PTC member must not replace the first vote.
 #[test]
