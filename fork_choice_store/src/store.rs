@@ -90,8 +90,8 @@ use types::{
     },
     preset::Preset,
     traits::{
-        self, BeaconBlock as _, BeaconState as _, PostGloasBeaconState, SignedBeaconBlock as _,
-        SszValidatorList,
+        self, BeaconBlock as _, BeaconState as _, IndexedAttestation as _, PostGloasBeaconState,
+        SignedBeaconBlock as _, SszValidatorList,
     },
 };
 use unwrap_none::UnwrapNone as _;
@@ -3842,67 +3842,82 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
     }
 
+    /// Returns the validators to record as equivocators.
+    ///
+    /// Roughly corresponds to [`on_attester_slashing`] from the Fork Choice specification.
+    /// Unlike block processing, every validator in both attestations counts, already slashed or not.
+    /// `is_head_weak` adds the balances of equivocators slashed but still in committees.
+    ///
+    /// [`on_attester_slashing`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/phase0/fork-choice.md#on_attester_slashing
     pub fn validate_attester_slashing(
         &self,
         attester_slashing: &AttesterSlashing<P>,
         origin: AttesterSlashingOrigin,
     ) -> Result<Vec<ValidatorIndex>> {
+        let verify = origin.verify_signatures();
+
         match attester_slashing {
+            AttesterSlashing::Phase0(attester_slashing) if verify => {
+                self.equivocating_indices_of(attester_slashing, SingleVerifier)
+            }
             AttesterSlashing::Phase0(attester_slashing) => {
-                if origin.verify_signatures() {
-                    unphased::validate_attester_slashing(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                    )
-                } else {
-                    unphased::validate_attester_slashing_with_verifier(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                        NullVerifier,
-                    )
-                }
+                self.equivocating_indices_of(attester_slashing, NullVerifier)
+            }
+            AttesterSlashing::Electra(attester_slashing) if verify => {
+                self.equivocating_indices_of(attester_slashing, SingleVerifier)
             }
             AttesterSlashing::Electra(attester_slashing) => {
-                if origin.verify_signatures() {
-                    unphased::validate_attester_slashing(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                    )
-                } else {
-                    unphased::validate_attester_slashing_with_verifier(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                        NullVerifier,
-                    )
-                }
+                self.equivocating_indices_of(attester_slashing, NullVerifier)
+            }
+            AttesterSlashing::Gloas(attester_slashing) if verify => {
+                self.equivocating_indices_of(attester_slashing, SingleVerifier)
             }
             AttesterSlashing::Gloas(attester_slashing) => {
-                if origin.verify_signatures() {
-                    unphased::validate_attester_slashing(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                    )
-                } else {
-                    unphased::validate_attester_slashing_with_verifier(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                        NullVerifier,
-                    )
-                }
+                self.equivocating_indices_of(attester_slashing, NullVerifier)
             }
         }
+    }
+
+    fn equivocating_indices_of(
+        &self,
+        attester_slashing: &impl traits::AttesterSlashing<P>,
+        mut verifier: impl Verifier,
+    ) -> Result<Vec<ValidatorIndex>> {
+        let attestation_1 = attester_slashing.attestation_1();
+        let attestation_2 = attester_slashing.attestation_2();
+
+        let data_1 = attestation_1.data();
+        let data_2 = attestation_2.data();
+
+        // > assert is_slashable_attestation_data(attestation_1.data, attestation_2.data)
+        ensure!(
+            predicates::is_slashable_attestation_data(data_1, data_2),
+            unphased::Error::<P>::AttestationDataNotSlashable { data_1, data_2 },
+        );
+
+        // > state = store.block_states[store.justified_checkpoint.root]
+        // > assert is_valid_indexed_attestation(state, attestation_1)
+        // > assert is_valid_indexed_attestation(state, attestation_2)
+        let state = self.justified_state();
+
+        predicates::validate_received_indexed_attestation(
+            &self.chain_config,
+            &self.pubkey_cache,
+            state,
+            attestation_1,
+            &mut verifier,
+        )?;
+
+        predicates::validate_received_indexed_attestation(
+            &self.chain_config,
+            &self.pubkey_cache,
+            state,
+            attestation_2,
+            verifier,
+        )?;
+
+        // > indices = set(attestation_1.attesting_indices).intersection(attestation_2.attesting_indices)
+        Ok(accessors::slashable_indices(attester_slashing).collect())
     }
 
     // TODO(feature/deneb): Format quotes and log message like everything else.

@@ -29,7 +29,7 @@ use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock},
+    combined::{Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedBeaconBlock},
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -43,7 +43,8 @@ use types::{
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::{
-            DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
+            AttesterSlashing as GloasAttesterSlashing, DataColumnSidecar as GloasDataColumnSidecar,
+            IndexedAttestation as GloasIndexedAttestation, PayloadAttestationData,
             PayloadAttestationMessage, PayloadEnvelopeIdentifier, ProposerPreferences,
             SignedProposerPreferences,
         },
@@ -55,7 +56,7 @@ use types::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
             IndexedAttestation,
         },
-        primitives::{H256, Slot, SubnetId},
+        primitives::{H256, Slot, SubnetId, ValidatorIndex},
     },
     preset::{Minimal, Preset},
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -6281,6 +6282,41 @@ fn gloas_proposal_keeps_late_weak_head_if_reorgs_are_disabled() {
 // That lifts 2 to 64 ETH, above the threshold of 20% of 62 * 32 ETH / 8, which is 49.6 ETH.
 #[test]
 fn gloas_proposal_counts_equivocators_slashed_in_justified_state_for_head() {
+    gloas_proposal_counts_equivocators_slashed_in_justified_state(|context, equivocators| {
+        context.on_equivocating_validators(equivocators);
+    });
+}
+
+// Same, but the equivocators are recorded through an attester slashing.
+// `on_attester_slashing` records every validator in both attestations, slashed or not.
+#[test]
+fn gloas_attester_slashing_records_equivocators_slashed_in_justified_state() {
+    gloas_proposal_counts_equivocators_slashed_in_justified_state(|context, equivocators| {
+        let indexed_attestation = |beacon_block_root| GloasIndexedAttestation::<Minimal> {
+            attesting_indices: ProgressiveList::try_from(equivocators.clone())
+                .expect("progressive lists have no practical limit"),
+            data: AttestationData {
+                beacon_block_root,
+                ..AttestationData::default()
+            },
+            ..GloasIndexedAttestation::default()
+        };
+
+        let attester_slashing = GloasAttesterSlashing {
+            attestation_1: indexed_attestation(H256::repeat_byte(1)),
+            attestation_2: indexed_attestation(H256::repeat_byte(2)),
+        };
+
+        context.on_test_attester_slashing(
+            AttesterSlashing::Gloas(attester_slashing),
+            BlsSetting::Ignored,
+        );
+    });
+}
+
+fn gloas_proposal_counts_equivocators_slashed_in_justified_state(
+    record_equivocators: impl FnOnce(&mut Context<Minimal>, Vec<ValidatorIndex>),
+) {
     let slot_2_attesters;
     let proposers;
 
@@ -6348,7 +6384,7 @@ fn gloas_proposal_counts_equivocators_slashed_in_justified_state_for_head() {
     context.assert_head(2, root_2);
     context.assert_proposer_head(root_1);
 
-    context.on_equivocating_validators(equivocators);
+    record_equivocators(&mut context, equivocators);
 
     context.assert_head(2, root_2);
     context.assert_proposer_head(root_2);
