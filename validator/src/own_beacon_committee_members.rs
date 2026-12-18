@@ -251,8 +251,8 @@ impl OwnBeaconCommitteeMembers {
                 .await?;
 
             // A fetch that ran long can land after a reorg moved the root. Duties under a root no
-            // usable node reports anymore are discarded, so that a slower task from an earlier
-            // slot cannot replace newer duties.
+            // node reports anymore are discarded, so that a slower task from an earlier slot cannot
+            // replace newer duties. A node still reporting the old root keeps them.
             let epoch = misc::compute_epoch_at_slot::<P>(slots.start);
 
             if let Some(validator_index) = validator_indices.first().copied()
@@ -329,6 +329,7 @@ impl OwnBeaconCommitteeMembers {
         };
 
         // Duties under a root no node reports anymore are all computed again.
+        // See `BeaconNodes::is_current_dependent_root` for which reports count.
         if !beacon_nodes
             .is_current_dependent_root(epoch, validator_index, cached_dependent_root)
             .await?

@@ -76,8 +76,9 @@ pub struct RemoteNodes {
 impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
     /// Whether `dependent_root` is a current dependent root of `epoch`.
     ///
-    /// With remote nodes it is if any of them reports it, so that one node cannot make duties
-    /// another node served look stale.
+    /// With remote nodes it is if any of them reports it: in a head event while synced with a
+    /// current head, or when asked. One node cannot make duties another node served look stale.
+    /// A node that keeps reporting an old root keeps duties under it current.
     pub async fn is_current_dependent_root(
         &self,
         epoch: Epoch,
@@ -162,37 +163,41 @@ impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
 }
 
 impl RemoteNodes {
-    // Whether any usable node reports `dependent_root` as the dependent root of `epoch`.
+    // Whether any node reports `dependent_root` as the dependent root of `epoch`.
     // Duties may come from a failover node, so another node's root must not make them look stale.
-    // A node that is down keeps the roots of its last head event, so only synced nodes with a
-    // recent head count. Roots from head events go first, sparing requests.
+    //
+    // Roots from head events go first, sparing requests. A node that is down keeps the roots of
+    // its last head event, so they count only from synced nodes with a current head. The other
+    // nodes are asked, usable ones first: an answer is live, whatever the node's health.
     async fn is_current_dependent_root<P: Preset>(
         &self,
         epoch: Epoch,
         validator_index: ValidatorIndex,
         dependent_root: H256,
     ) -> Result<bool> {
-        let mut any_reported = false;
-        let mut without_head_event = vec![];
-
-        let usable_nodes = self.nodes.iter().filter(|node| {
+        let (usable, unusable): (Vec<_>, Vec<_>) = self.nodes.iter().partition(|node| {
             node.health().is_synced()
                 && matches!(
                     node.chain_head()
                         .status(self.current_slot, self.max_empty_slots),
-                    HeadStatus::Usable(_),
+                    HeadStatus::Usable(_) | HeadStatus::Future { .. },
                 )
         });
 
-        for node in usable_nodes {
+        let mut any_reported = false;
+        let mut to_ask = vec![];
+
+        for node in usable {
             match node.chain_head().dependent_root_for(epoch) {
                 Some(reported) if reported == dependent_root => return Ok(true),
                 Some(_) => any_reported = true,
-                None => without_head_event.push(node),
+                None => to_ask.push(node),
             }
         }
 
-        for node in without_head_event {
+        to_ask.extend(unusable);
+
+        for node in to_ask {
             match BeaconNodeApi::<P>::dependent_root(node.as_ref(), epoch, validator_index).await {
                 Ok(reported) if reported == dependent_root => return Ok(true),
                 Ok(_) => any_reported = true,
