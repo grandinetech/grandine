@@ -1345,9 +1345,7 @@ where
 
                             // Sync forgets the evicted root.
                             // Do that first, in case it is the root requested below.
-                            if let Some(evicted) = evicted {
-                                let evicted_root = evicted.block.item.message().hash_tree_root();
-
+                            if let Some((evicted, evicted_root)) = evicted {
                                 debug_with_peers!(
                                     "block delayed until parent evicted: {evicted_root:?}"
                                 );
@@ -4804,15 +4802,15 @@ where
     }
 
     // Removes the verified gossip block with the lowest slot below `slot` parked until its parent,
-    // only from `proposer_index` if given.
+    // only from `proposer_index` if given. Returns it with its root.
     // Low slots go first: their parents are the least likely to arrive.
     // Blocks that other parked blocks wait for are kept, so importing them still cascades.
     fn evict_delayed_gossip_block_until_block(
         &mut self,
         slot: Slot,
         proposer_index: Option<ValidatorIndex>,
-    ) -> Option<PendingBlock<P>> {
-        let (parent_root, index, _) = self
+    ) -> Option<(PendingBlock<P>, H256)> {
+        let candidates = self
             .delayed_until_block
             .iter()
             .flat_map(|(parent_root, delayed)| {
@@ -4828,14 +4826,25 @@ where
                 matches!(pending.origin, BlockOrigin::Gossip(_))
                     && message.slot() < slot
                     && proposer_index.is_none_or(|index| message.proposer_index() == index)
-                    && !self
-                        .delayed_until_block
-                        .contains_key(&message.hash_tree_root())
             })
+            .sorted_by_key(|(_, _, pending)| pending.block.item.message().slot());
+
+        // Hashing a block is expensive, so only the candidates up to the evicted one are hashed.
+        let (parent_root, index, block_root) = candidates
             .map(|(parent_root, index, pending)| {
-                (parent_root, index, pending.block.item.message().slot())
+                (
+                    parent_root,
+                    index,
+                    pending.block.item.message().hash_tree_root(),
+                )
             })
-            .min_by_key(|(_, _, evicted_slot)| *evicted_slot)?;
+            .find(|(_, _, block_root)| {
+                self.delayed_until_block
+                    .get(block_root)
+                    .is_none_or(|delayed| {
+                        delayed.blocks.is_empty() && delayed.unverified_blocks.is_empty()
+                    })
+            })?;
 
         let delayed = self.delayed_until_block.get_mut(&parent_root)?;
         let evicted = delayed.blocks.swap_remove(index);
@@ -4844,14 +4853,14 @@ where
             self.delayed_until_block.remove(&parent_root);
         }
 
-        Some(evicted)
+        Some((evicted, block_root))
     }
 
-    // Returns a block evicted to make room, if any.
+    // Returns a block evicted to make room and its root, if any.
     fn try_delay_block_until_parent(
         &mut self,
         pending_block: PendingBlock<P>,
-    ) -> Result<Option<PendingBlock<P>>> {
+    ) -> Result<Option<(PendingBlock<P>, H256)>> {
         // Blocks produced by the application itself should never be delayed.
         assert!(!matches!(pending_block.origin, BlockOrigin::Own));
 

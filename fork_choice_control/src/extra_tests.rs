@@ -5183,6 +5183,59 @@ fn verified_gossip_block_with_parked_children_is_not_evicted() {
     context.on_block_with_unknown_parent_evicting(newest, middle);
 }
 
+// Only waiting blocks protect a parked block from eviction.
+// Anyone can delay an attestation until any root.
+#[test]
+fn verified_gossip_block_with_delayed_attestation_is_evicted() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 200;
+
+    let blocks = (2..last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()))
+        .into_group_map_by(|(block, _)| block.message().proposer_index())
+        .into_values()
+        .find(|blocks| blocks.len() > MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
+        .expect("some validator proposes more than twice in these slots");
+
+    let [(oldest, oldest_state), (middle, _), (newest, _), ..] = blocks.as_slice() else {
+        unreachable!("the group has at least 3 blocks");
+    };
+
+    context.on_slot(last_slot);
+    context.on_block_with_unknown_parent(oldest);
+    context.on_block_with_unknown_parent(middle);
+
+    // The attestation votes for the oldest block, which is unknown, so it waits for it.
+    let (attestation, subnet_id) = factory::singular_attestation(
+        &config,
+        &pubkey_cache,
+        oldest_state.clone_arc(),
+        epoch_at_slot(last_slot) - 1,
+        0,
+        false,
+    )
+    .expect("attestation should be constructed successfully");
+
+    let oldest_root = oldest.message().hash_tree_root();
+
+    assert_eq!(attestation.data().beacon_block_root, oldest_root);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == oldest_root,
+    ));
+
+    context.on_block_with_unknown_parent_evicting(newest, oldest);
+}
+
 // Many validators together cannot park more than the total either.
 // A full queue makes room by evicting its lowest slot, so stale blocks cannot hold it.
 // A block older than everything parked is ignored instead.
