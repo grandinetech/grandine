@@ -197,8 +197,9 @@ pub struct Store<P: Preset, S: Storage<P>> {
     finalized_indices: HashMap<H256, usize>,
     unfinalized_locations: HashMap<H256, Location>,
     // `Store.head_segment_id` holds the ID of the segment in `Store.unfinalized` whose last block
-    // is the head. A `None` in `Store.head_segment_id` indicates that there are no viable forks in
-    // `Store.unfinalized`.
+    // is the head. A `None` in `Store.head_segment_id` indicates that no segment in
+    // `Store.unfinalized` can be the head: none is viable, or post-Gloas every root segment builds
+    // on the losing payload node of the finalized block.
     head_segment_id: Option<SegmentId>,
     // `Store.justified_active_balances` is a cache used to speed up validator balance lookups.
     // Repeatedly looking them up in `BeaconState.validators` is costly because `PersistentList` is
@@ -7134,7 +7135,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 // `update_segment_head` does not filter the first block of a segment.
                 // Branches are filtered above. Root segments must be filtered here.
                 // Otherwise a child of the finalized block's losing payload node can be the head.
+                //
+                // `get_head` starts at the justified block. Only when that is the finalized block
+                // does it choose between the finalized block's payload nodes.
                 if let Some(finalized_parent) = finalized_parent
+                    && self.justified_checkpoint().root == finalized_parent.block_root
                     && self.ignore_child(
                         segment.first_block(),
                         finalized_parent,
