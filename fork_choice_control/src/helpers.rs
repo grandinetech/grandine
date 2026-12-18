@@ -728,20 +728,36 @@ impl<P: Preset> Context<P> {
     }
 
     // The queue of blocks waiting for their parent is full, so the block is ignored.
+    // Its parent is not requested.
     pub fn on_block_with_unknown_parent_over_limit(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
-        let parent_root = block.message().parent_root();
+        let block_root = block.message().hash_tree_root();
 
         assert!(matches!(
             self.on_block(block),
-            Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == parent_root,
+            Some(P2pMessage::IgnoreWithReason(
+                _,
+                MutatorIgnoreReason::BlockQueueFull { block_root: ignored_root },
+            )) if ignored_root == block_root,
         ));
+    }
+
+    // The queue of blocks waiting for their parent is full.
+    // The block takes the place of `evicted`, which has a lower slot.
+    pub fn on_block_with_unknown_parent_evicting(
+        &mut self,
+        block: &Arc<SignedBeaconBlock<P>>,
+        evicted: &SignedBeaconBlock<P>,
+    ) {
+        self.on_block_with_unknown_parent(block);
+
+        let evicted_root = evicted.message().hash_tree_root();
 
         assert!(matches!(
             self.next_p2p_message(),
             Some(P2pMessage::IgnoreWithReason(
                 _,
-                MutatorIgnoreReason::BlockQueueFull { .. },
-            )),
+                MutatorIgnoreReason::BlockQueueFull { block_root },
+            )) if block_root == evicted_root,
         ));
     }
 

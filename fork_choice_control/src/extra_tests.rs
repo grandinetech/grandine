@@ -5144,6 +5144,8 @@ fn verified_gossip_blocks_delayed_until_parent_are_capped_per_proposer() {
 }
 
 // Many validators together cannot park more than the total either.
+// A full queue makes room by evicting its lowest slot, so stale blocks cannot hold it.
+// A block older than everything parked is ignored instead.
 #[test]
 fn verified_gossip_blocks_delayed_until_parent_are_capped_in_total() {
     let mut context = Context::minimal();
@@ -5164,20 +5166,23 @@ fn verified_gossip_blocks_delayed_until_parent_are_capped_in_total() {
                 .into_iter()
                 .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
         })
-        .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 1)
+        .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 2)
+        .sorted_by_key(|block| block.message().slot())
         .collect_vec();
 
-    assert_eq!(blocks.len(), MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 1);
+    assert_eq!(blocks.len(), MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 2);
 
-    let (accepted, over_limit) = blocks.split_at(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK);
+    let (oldest, rest) = blocks.split_first().expect("blocks are not empty");
+    let (newest, parked) = rest.split_last().expect("blocks are not empty");
 
     context.on_slot(last_slot);
 
-    for block in accepted {
+    for block in parked {
         context.on_block_with_unknown_parent(block);
     }
 
-    context.on_block_with_unknown_parent_over_limit(&over_limit[0]);
+    context.on_block_with_unknown_parent_over_limit(oldest);
+    context.on_block_with_unknown_parent_evicting(newest, &parked[0]);
 }
 
 // Blocks from a future slot wait in their own capped queue.

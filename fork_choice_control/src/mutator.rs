@@ -115,7 +115,9 @@ pub const MAX_DELAYED_BLOCKS_UNTIL_BLOCK: usize = 64;
 // Gossip blocks with a verified signature parked until their parent.
 // Any validator can sign blocks with made-up parents for its own index, and only finalization
 // prunes them. Honest proposers rarely have more than one block waiting.
-// Requested blocks are not limited: they come from our own requests.
+//
+// Requested blocks are not limited. Range sync parks them when batches arrive out of order, and a
+// cap could stall it. A peer answering parent lookups can still make us park blocks it signed.
 pub const MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK: usize = 64;
 pub const MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER: usize = 2;
 // Failed archives keep their blocks in memory, so a persistent failure must not keep them forever.
@@ -1324,12 +1326,11 @@ where
 
                     let peer_id = pending_block.origin.peer_id();
 
-                    self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
-
                     // Spec test runners queue early blocks and redeliver them later.
                     // Parking them here too would import them in a different order.
                     // The order decides which block attestations count as from-block.
                     if matches!(pending_block.origin, BlockOrigin::Test(_)) {
+                        self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
                         debug_with_peers!("test block with unknown parent dropped: {block_root:?}");
                         return Ok(());
                     }
@@ -1338,20 +1339,42 @@ where
 
                     let gossip_id = pending_block.origin.gossip_id_ref().cloned();
 
-                    if let Err(error) = self.try_delay_block_until_parent(pending_block) {
-                        debug_with_peers!(
-                            "unable to delay block until parent: {block_root:?} {error:?}"
-                        );
+                    match self.try_delay_block_until_parent(pending_block) {
+                        Ok(evicted) => {
+                            debug_with_peers!("block delayed until parent: {block_root:?}");
 
-                        self.send_to_p2p(P2pMessage::IgnoreWithReason(
-                            gossip_id,
-                            MutatorIgnoreReason::BlockQueueFull { block_root },
-                        ));
-                    } else {
-                        debug_with_peers!("block delayed until parent: {block_root:?}");
+                            // Request the parent only for parked blocks.
+                            // A peer could otherwise make us look up any number of made-up roots.
+                            self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
 
-                        if let Some(gossip_id) = gossip_id {
-                            self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                            if let Some(gossip_id) = gossip_id {
+                                self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                            }
+
+                            if let Some(evicted) = evicted {
+                                let evicted_root = evicted.block.item.message().hash_tree_root();
+
+                                debug_with_peers!(
+                                    "block delayed until parent evicted: {evicted_root:?}"
+                                );
+
+                                self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                                    evicted.origin.gossip_id(),
+                                    MutatorIgnoreReason::BlockQueueFull {
+                                        block_root: evicted_root,
+                                    },
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            debug_with_peers!(
+                                "unable to delay block until parent: {block_root:?} {error:?}"
+                            );
+
+                            self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                                gossip_id,
+                                MutatorIgnoreReason::BlockQueueFull { block_root },
+                            ));
                         }
                     }
                 }
@@ -4778,21 +4801,64 @@ where
             })
     }
 
-    fn try_delay_block_until_parent(&mut self, pending_block: PendingBlock<P>) -> Result<()> {
+    // Removes the verified gossip block with the lowest slot below `slot` parked until its parent.
+    // Low slots go first: their parents are the least likely to arrive.
+    fn evict_delayed_gossip_block_until_block(&mut self, slot: Slot) -> Option<PendingBlock<P>> {
+        let (parent_root, index, _) = self
+            .delayed_until_block
+            .iter()
+            .flat_map(|(parent_root, delayed)| {
+                delayed
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, pending)| (*parent_root, index, pending))
+            })
+            .filter(|(_, _, pending)| matches!(pending.origin, BlockOrigin::Gossip(_)))
+            .map(|(parent_root, index, pending)| {
+                (parent_root, index, pending.block.item.message().slot())
+            })
+            .filter(|(_, _, evicted_slot)| *evicted_slot < slot)
+            .min_by_key(|(_, _, evicted_slot)| *evicted_slot)?;
+
+        let delayed = self.delayed_until_block.get_mut(&parent_root)?;
+        let evicted = delayed.blocks.swap_remove(index);
+
+        if delayed.is_empty() {
+            self.delayed_until_block.remove(&parent_root);
+        }
+
+        Some(evicted)
+    }
+
+    // Returns a block evicted to make room, if any.
+    fn try_delay_block_until_parent(
+        &mut self,
+        pending_block: PendingBlock<P>,
+    ) -> Result<Option<PendingBlock<P>>> {
         // Blocks produced by the application itself should never be delayed.
         assert!(!matches!(pending_block.origin, BlockOrigin::Own));
 
         let parent_root = pending_block.block.item.message().parent_root();
+        let mut evicted = None;
 
         if pending_block.block.base_signature_status.is_verified() {
             if matches!(pending_block.origin, BlockOrigin::Gossip(_)) {
                 let proposer_index = pending_block.block.item.message().proposer_index();
                 let (total, from_proposer) = self.delayed_gossip_blocks_until_block(proposer_index);
 
-                if total >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK
-                    || from_proposer >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER
-                {
+                if from_proposer >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER {
                     return Err(Error::<P>::DelayedUntilParentQueueFull.into());
+                }
+
+                // Without eviction, stale blocks would hold the queue until finalization.
+                if total >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK {
+                    let slot = pending_block.block.item.message().slot();
+
+                    evicted = Some(
+                        self.evict_delayed_gossip_block_until_block(slot)
+                            .ok_or(Error::<P>::DelayedUntilParentQueueFull)?,
+                    );
                 }
             }
 
@@ -4813,7 +4879,7 @@ where
             return Err(Error::<P>::DelayedUntilParentQueueFull.into());
         }
 
-        Ok(())
+        Ok(evicted)
     }
 
     fn delay_block_until_payload_envelope(
