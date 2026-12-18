@@ -3899,8 +3899,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // > assert is_valid_indexed_attestation(state, attestation_1)
         // > assert is_valid_indexed_attestation(state, attestation_2)
         //
-        // Grandine validates against the justified checkpoint state, as it did before, rather than
-        // the justified block's state. They differ only by epoch processing up to the checkpoint.
+        // Grandine validates against the justified checkpoint state rather than the justified
+        // block's state. They differ only by epoch processing, which can add validators.
+        // Those are inactive and have no votes, so recording them changes nothing.
         let state = self.justified_state();
 
         predicates::validate_received_indexed_attestation(
