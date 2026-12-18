@@ -132,6 +132,10 @@ impl RemoteBeaconNodes {
         &self,
         public_keys: &[PublicKeyBytes],
     ) -> Result<HashMap<PublicKeyBytes, ValidatorIndex>> {
+        if public_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
         let mut missing = public_keys.to_vec();
         let mut resolved = HashMap::new();
         let mut any_answered = false;

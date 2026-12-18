@@ -1304,7 +1304,7 @@ fn publish_error(operation: &str, failures: &[(Arc<RemoteBeaconNode>, Error)]) -
     anyhow!("no remote beacon node was able to {operation} ({reasons})")
 }
 
-pub async fn first_success<N: Display, T, F: Future<Output = Result<T>>>(
+async fn first_success<N: Display, T, F: Future<Output = Result<T>>>(
     operation: &str,
     attempts: impl IntoIterator<Item = (N, F)>,
 ) -> Result<(N, T)> {
