@@ -31,8 +31,8 @@ pub enum LimitReached {
 /// Which places a block takes.
 ///
 /// Junk blocks can name any proposer, so they could take every place before the real block
-/// arrives. Blocks of the current slot from the proposer the head state expects get places of
-/// their own.
+/// arrives. The block the head state expects for the current slot gets places of its own.
+/// See `gossip_block_pool` in `network.rs`.
 ///
 /// Junk naming that proposer still takes places in that pool until fork choice rejects it.
 /// Each such block fails the signature check, which penalizes the peer.

@@ -54,7 +54,7 @@ use types::{
     altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
     capella::containers::SignedBlsToExecutionChange,
     combined::{
-        Attestation, AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof,
+        Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedAggregateAndProof,
         SignedBeaconBlock,
     },
     config::Config,
@@ -2531,11 +2531,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 }
 
                 // The block counts against the limit until its result is reported.
-                let pool = if self.is_expected_proposer(&beacon_block) {
-                    Pool::ExpectedProposer
-                } else {
-                    Pool::Other
-                };
+                let pool = gossip_block_pool(
+                    &self.controller.head_state().value,
+                    self.controller.slot(),
+                    &beacon_block,
+                );
 
                 if let Err(limit_reached) =
                     self.gossip_block_limit
@@ -3164,34 +3164,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
     }
 
-    // Whether the head state's proposer lookahead names the block's proposer for its slot.
-    // Slots outside the lookahead and pre-Fulu states give `false`.
-    //
-    // Blocks from future slots give `false` too.
-    // Fork choice delays them before checking the signature, so junk naming the next proposer
-    // would hold places without a penalty.
-    fn is_expected_proposer(&self, block: &SignedBeaconBlock<P>) -> bool {
-        if block.message().slot() > self.controller.slot() {
-            return false;
-        }
-
-        let state = self.controller.head_state().value;
-
-        let Some(post_fulu) = state.post_fulu() else {
-            return false;
-        };
-
-        let start_slot =
-            misc::compute_start_slot_at_epoch::<P>(accessors::get_current_epoch(&state));
-
-        block
-            .message()
-            .slot()
-            .checked_sub(start_slot)
-            .and_then(|offset| post_fulu.proposer_lookahead().get(offset).ok())
-            .is_some_and(|proposer_index| *proposer_index == block.message().proposer_index())
-    }
-
     fn report_outcome(&mut self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
         self.gossip_block_limit.remove(&gossip_id.message_id);
 
@@ -3505,19 +3477,68 @@ fn run_network_service<P: Preset>(
     });
 }
 
+/// The gossip limit places a block takes.
+///
+/// Expected-proposer places are only for a block of the current slot whose proposer is the one the
+/// head state's lookahead names, while no block of that slot is the head yet.
+/// Other junk could hold them without a penalty:
+/// - Fork choice delays future blocks before checking their signature.
+/// - Copies of a known block with another signature are ignored as duplicates.
+fn gossip_block_pool<P: Preset>(
+    head_state: &BeaconState<P>,
+    current_slot: Slot,
+    block: &SignedBeaconBlock<P>,
+) -> Pool {
+    let block_slot = block.message().slot();
+
+    if block_slot != current_slot || head_state.slot() >= block_slot {
+        return Pool::Other;
+    }
+
+    let Some(post_fulu) = head_state.post_fulu() else {
+        return Pool::Other;
+    };
+
+    let start_slot =
+        misc::compute_start_slot_at_epoch::<P>(accessors::get_current_epoch(head_state));
+
+    let expected = block_slot
+        .checked_sub(start_slot)
+        .and_then(|offset| post_fulu.proposer_lookahead().get(offset).ok())
+        .is_some_and(|proposer_index| *proposer_index == block.message().proposer_index());
+
+    if expected {
+        Pool::ExpectedProposer
+    } else {
+        Pool::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, sync::Arc};
 
+    use bls::SignatureBytes;
     use eth2_libp2p::types::ForkContext;
     use helper_functions::misc;
     use ssz::ContiguousList;
     use test_case::test_case;
     use try_from_iterator::TryFromIterator as _;
     use types::{
+        combined::{BeaconState, SignedBeaconBlock},
         config::{BlobScheduleEntry, Config},
+        electra::{
+            beacon_state::BeaconState as ElectraBeaconState,
+            containers::{
+                BeaconBlock as ElectraBeaconBlock, SignedBeaconBlock as ElectraSignedBeaconBlock,
+            },
+        },
         fulu::{
-            containers::{DataColumnIdentifier, DataColumnsByRootIdentifier},
+            beacon_state::BeaconState as FuluBeaconState,
+            containers::{
+                BeaconBlock as FuluBeaconBlock, DataColumnIdentifier, DataColumnsByRootIdentifier,
+                SignedBeaconBlock as FuluSignedBeaconBlock,
+            },
             primitives::ColumnIndex,
         },
         nonstandard::Phase,
@@ -3525,12 +3546,15 @@ mod tests {
             consts::FAR_FUTURE_EPOCH,
             primitives::{Epoch, H256, Slot},
         },
-        preset::Mainnet,
+        preset::{Mainnet, Minimal},
     };
 
-    use crate::network::{
-        MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, end_slot_exclusive, requested_column_indices,
-        requested_data_column_ids,
+    use crate::{
+        gossip_block_limit::Pool,
+        network::{
+            MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, end_slot_exclusive, gossip_block_pool,
+            requested_column_indices, requested_data_column_ids,
+        },
     };
 
     fn by_root_identifier(
@@ -3644,5 +3668,101 @@ mod tests {
             chain_config.version(expected_version_phase),
         );
         assert_eq!(enr_fork_id.next_fork_epoch, expected_next_fork_epoch);
+    }
+
+    // Minimal preset: the head state is at slot 8, the start of epoch 1.
+    // The lookahead names validator 5 for slot 9.
+    #[test_case(9, 9, 5 => Pool::ExpectedProposer; "current slot, expected proposer")]
+    #[test_case(9, 9, 6 => Pool::Other; "current slot, other proposer")]
+    #[test_case(9, 8, 5 => Pool::Other; "future slot")]
+    #[test_case(8, 9, 0 => Pool::Other; "past slot")]
+    fn gossip_block_pool_by_slot_and_proposer(
+        block_slot: Slot,
+        current_slot: Slot,
+        proposer_index: u64,
+    ) -> Pool {
+        let mut state = FuluBeaconState::<Minimal> {
+            slot: 8,
+            ..FuluBeaconState::default()
+        };
+
+        *state
+            .proposer_lookahead
+            .get_mut(1)
+            .expect("the lookahead covers two epochs") = 5;
+
+        let block = FuluSignedBeaconBlock::<Minimal> {
+            message: FuluBeaconBlock {
+                slot: block_slot,
+                proposer_index,
+                ..FuluBeaconBlock::default()
+            }
+            .into(),
+            signature: SignatureBytes::default(),
+        };
+
+        gossip_block_pool(
+            &BeaconState::Fulu(state.into()),
+            current_slot,
+            &SignedBeaconBlock::Fulu(block),
+        )
+    }
+
+    #[test]
+    fn gossip_block_pool_when_head_is_at_block_slot() {
+        let mut state = FuluBeaconState::<Minimal> {
+            slot: 9,
+            ..FuluBeaconState::default()
+        };
+
+        *state
+            .proposer_lookahead
+            .get_mut(1)
+            .expect("the lookahead covers two epochs") = 5;
+
+        let block = FuluSignedBeaconBlock::<Minimal> {
+            message: FuluBeaconBlock {
+                slot: 9,
+                proposer_index: 5,
+                ..FuluBeaconBlock::default()
+            }
+            .into(),
+            signature: SignatureBytes::default(),
+        };
+
+        assert_eq!(
+            gossip_block_pool(
+                &BeaconState::Fulu(state.into()),
+                9,
+                &SignedBeaconBlock::Fulu(block),
+            ),
+            Pool::Other,
+        );
+    }
+
+    #[test]
+    fn gossip_block_pool_before_fulu() {
+        let state = ElectraBeaconState::<Minimal> {
+            slot: 8,
+            ..ElectraBeaconState::default()
+        };
+
+        let block = ElectraSignedBeaconBlock::<Minimal> {
+            message: ElectraBeaconBlock {
+                slot: 9,
+                ..ElectraBeaconBlock::default()
+            }
+            .into(),
+            signature: SignatureBytes::default(),
+        };
+
+        assert_eq!(
+            gossip_block_pool(
+                &BeaconState::Electra(state.into()),
+                9,
+                &SignedBeaconBlock::Electra(block),
+            ),
+            Pool::Other,
+        );
     }
 }
