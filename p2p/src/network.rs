@@ -78,7 +78,7 @@ use types::{
 };
 
 use crate::{
-    gossip_block_limit::GossipBlockLimit,
+    gossip_block_limit::{GossipBlockLimit, Pool},
     messages::{
         ApiToP2p, P2pToSlasher, P2pToSync, P2pToValidator, ServiceInboundMessage,
         ServiceOutboundMessage, SubnetServiceToP2p, SyncToP2p, ValidatorToP2p,
@@ -2531,9 +2531,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 }
 
                 // The block counts against the limit until its result is reported.
-                if let Err(limit_reached) = self
-                    .gossip_block_limit
-                    .try_insert(&gossip_id, self.controller.slot())
+                let pool = if self.is_expected_proposer(&beacon_block) {
+                    Pool::ExpectedProposer
+                } else {
+                    Pool::Other
+                };
+
+                if let Err(limit_reached) =
+                    self.gossip_block_limit
+                        .try_insert(&gossip_id, self.controller.slot(), pool)
                 {
                     debug_with_peers!(
                         "ignoring gossip block because too many are waiting for validation \
@@ -2548,7 +2554,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     return;
                 }
 
-                // The slasher queue is unbounded too, so it only gets blocks that passed the limit.
+                // The slasher queue is unbounded too.
+                // Blocks over the limit or out of range never reach it.
                 if let Some(network_to_slasher_tx) = &self.channels.network_to_slasher_tx {
                     P2pToSlasher::Block(beacon_block.clone_arc()).send(network_to_slasher_tx);
                 }
@@ -3155,6 +3162,26 @@ impl<P: Preset, W: Wait> Network<P, W> {
         {
             ServiceInboundMessage::SubscribeKind(kind).send(&self.network_to_service_tx);
         }
+    }
+
+    // Whether the head state's proposer lookahead names the block's proposer for its slot.
+    // Slots outside the lookahead and pre-Fulu states give `false`.
+    fn is_expected_proposer(&self, block: &SignedBeaconBlock<P>) -> bool {
+        let state = self.controller.head_state().value;
+
+        let Some(post_fulu) = state.post_fulu() else {
+            return false;
+        };
+
+        let start_slot =
+            misc::compute_start_slot_at_epoch::<P>(accessors::get_current_epoch(&state));
+
+        block
+            .message()
+            .slot()
+            .checked_sub(start_slot)
+            .and_then(|offset| post_fulu.proposer_lookahead().get(offset).ok())
+            .is_some_and(|proposer_index| *proposer_index == block.message().proposer_index())
     }
 
     fn report_outcome(&mut self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
