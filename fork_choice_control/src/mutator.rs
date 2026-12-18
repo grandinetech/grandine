@@ -3413,10 +3413,6 @@ where
                 reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(publishable)));
             }
             Ok(ProposerPreferencesAction::DelayUntilBlock(signed_preferences)) => {
-                if let Some(metrics) = self.metrics.as_ref() {
-                    metrics.register_mutator_proposer_preferences(&["delayed_until_block"]);
-                }
-
                 let dependent_root = signed_preferences.message.dependent_root;
 
                 self.delay_proposer_preferences_until_block(
@@ -5189,6 +5185,11 @@ where
                 }
 
                 return;
+            }
+
+            // Counted here, after the cap check.
+            if let Some(metrics) = self.metrics.as_ref() {
+                metrics.register_mutator_proposer_preferences(&["delayed_until_block"]);
             }
 
             trace_with_peers!(
