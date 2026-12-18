@@ -3483,7 +3483,7 @@ fn run_network_service<P: Preset>(
 /// head state's lookahead names, while no block of that slot is the head yet.
 /// Other junk could hold them without a penalty:
 /// - Fork choice delays future blocks before checking their signature.
-/// - Copies of a known block with another signature are ignored as duplicates.
+/// - Copies of a block that is already the head are ignored as duplicates.
 fn gossip_block_pool<P: Preset>(
     head_state: &BeaconState<P>,
     current_slot: Slot,
@@ -3675,7 +3675,7 @@ mod tests {
     #[test_case(9, 9, 5 => Pool::ExpectedProposer; "current slot, expected proposer")]
     #[test_case(9, 9, 6 => Pool::Other; "current slot, other proposer")]
     #[test_case(9, 8, 5 => Pool::Other; "future slot")]
-    #[test_case(8, 9, 0 => Pool::Other; "past slot")]
+    #[test_case(9, 10, 5 => Pool::Other; "past slot")]
     fn gossip_block_pool_by_slot_and_proposer(
         block_slot: Slot,
         current_slot: Slot,

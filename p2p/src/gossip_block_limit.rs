@@ -35,7 +35,8 @@ pub enum LimitReached {
 /// See `gossip_block_pool` in `network.rs`.
 ///
 /// Junk naming that proposer still takes places in that pool until fork choice rejects it.
-/// Each such block fails the signature check, which penalizes the peer.
+/// Each such block fails the signature check, which penalizes the peer, unless it copies a block
+/// already received. Such a copy is ignored as a duplicate without a penalty.
 /// Checking the signature here would need the block root, which is the expensive part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pool {
