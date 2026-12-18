@@ -1426,6 +1426,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         } = match beacon_nodes
             .produce_block(
                 slot_head.slot(),
+                proposer_index,
                 randao_reveal,
                 graffiti,
                 builder_boost_factor,

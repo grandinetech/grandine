@@ -35,6 +35,7 @@ use types::{
         primitives::{CommitteeIndex, Epoch, Gwei, H256, Slot, Uint256, ValidatorIndex},
     },
     preset::Preset,
+    traits::BeaconBlock as _,
 };
 
 /// Duties of an epoch with the root they depend on, which a reorg can change.
@@ -58,6 +59,16 @@ pub struct ProducedBlock<P: Preset> {
 }
 
 impl<P: Preset> ProducedBlock<P> {
+    #[must_use]
+    pub fn slot_and_proposer(&self) -> (Slot, ValidatorIndex) {
+        match &self.block {
+            ValidatorBlindedBlock::BlindedBeaconBlock(block) => {
+                (block.slot(), block.proposer_index())
+            }
+            ValidatorBlindedBlock::BeaconBlock(block) => (block.slot(), block.proposer_index()),
+        }
+    }
+
     #[must_use]
     pub const fn without_blobs(block: ValidatorBlindedBlock<P>) -> Self {
         Self {
@@ -188,9 +199,17 @@ pub trait BeaconNodeApi<P: Preset> {
     /// <https://ethereum.github.io/beacon-APIs/#/Validator/produceBlockV4> from it on.
     ///
     /// `min_bid` and `builders` only apply from Gloas on, when bids are requested from `builders`.
+    ///
+    /// `proposer_index` is the proposer the block is for. A block for another slot or proposer
+    /// cannot be signed, so with several nodes the next one is asked instead.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the parameters of the produceBlock endpoints"
+    )]
     fn produce_block(
         &self,
         slot: Slot,
+        proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,

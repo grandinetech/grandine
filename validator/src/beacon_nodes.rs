@@ -620,9 +620,12 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
         Ok(duties)
     }
 
+    // A block for another slot or proposer cannot be signed.
+    // Treating it as a failure lets the next node produce one.
     async fn produce_block(
         &self,
         slot: Slot,
+        proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
@@ -631,16 +634,27 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
     ) -> Result<ProducedBlock<P>> {
         let (producer, block) = self
             .first_success("produce a block", |node| async move {
-                BeaconNodeApi::<P>::produce_block(
+                let produced = BeaconNodeApi::<P>::produce_block(
                     node,
                     slot,
+                    proposer_index,
                     randao_reveal,
                     graffiti,
                     builder_boost_factor,
                     min_bid,
                     builders,
                 )
-                .await
+                .await?;
+
+                let (block_slot, block_proposer_index) = produced.slot_and_proposer();
+
+                ensure!(
+                    (block_slot, block_proposer_index) == (slot, proposer_index),
+                    "block for slot {block_slot} and proposer {block_proposer_index} \
+                     where slot {slot} and proposer {proposer_index} were requested",
+                );
+
+                Ok(produced)
             })
             .await?;
 
@@ -1064,6 +1078,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
     async fn produce_block(
         &self,
         slot: Slot,
+        proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
@@ -1074,6 +1089,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
             Self::Local(node) => {
                 node.produce_block(
                     slot,
+                    proposer_index,
                     randao_reveal,
                     graffiti,
                     builder_boost_factor,
@@ -1086,6 +1102,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
                 remotes
                     .produce_block(
                         slot,
+                        proposer_index,
                         randao_reveal,
                         graffiti,
                         builder_boost_factor,
@@ -1343,6 +1360,79 @@ mod tests {
 
     use super::*;
     use crate::health::Health;
+
+    // A block for another slot cannot be signed, so the next node is asked for one.
+    #[tokio::test]
+    async fn a_block_for_another_slot_makes_the_next_node_produce() -> Result<()> {
+        use http_api_utils::{ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED};
+        use httpmock::{Method, MockServer};
+        use mime::APPLICATION_OCTET_STREAM;
+        use reqwest::header::CONTENT_TYPE;
+        use ssz::SszWrite as _;
+        use types::gloas::containers::BeaconBlock as GloasBeaconBlock;
+
+        let chain_config = Arc::new(ChainConfig::mainnet().rapid_upgrade());
+        let slot = helper_functions::misc::compute_start_slot_at_epoch::<Mainnet>(
+            chain_config.gloas_fork_epoch,
+        );
+        let proposer_index = 5;
+
+        let mock_block = |server: &MockServer, block_slot| {
+            let block = GloasBeaconBlock::<Mainnet> {
+                slot: block_slot,
+                proposer_index,
+                ..GloasBeaconBlock::default()
+            };
+
+            server.mock(|when, then| {
+                when.method(Method::POST)
+                    .path(format!("/eth/v4/validator/blocks/{slot}"));
+
+                then.status(200)
+                    .header(CONTENT_TYPE.as_str(), APPLICATION_OCTET_STREAM.as_ref())
+                    .header(ETH_CONSENSUS_VERSION, "gloas")
+                    .header(ETH_EXECUTION_PAYLOAD_INCLUDED, "false")
+                    .body(block.to_ssz().expect("a block can be serialized"));
+            });
+        };
+
+        let wrong = MockServer::start_async().await;
+        let right = MockServer::start_async().await;
+
+        mock_block(&wrong, slot + 1);
+        mock_block(&right, slot);
+
+        let node = |url: String| -> Result<_> {
+            Ok(Arc::new(RemoteBeaconNode::new(
+                chain_config.clone_arc(),
+                Client::new(),
+                url.parse()?,
+                32,
+            )))
+        };
+
+        let remotes = RemoteBeaconNodes::new(
+            vec![node(wrong.base_url())?, node(right.base_url())?],
+            vec![],
+            false,
+        );
+
+        let produced = BeaconNodeApi::<Mainnet>::produce_block(
+            &RemoteNodes::new(&remotes, slot, 32),
+            slot,
+            proposer_index,
+            SignatureBytes::default(),
+            None,
+            Uint256::from_u64(100),
+            0,
+            &ContiguousList::default(),
+        )
+        .await?;
+
+        assert_eq!(produced.slot_and_proposer(), (slot, proposer_index));
+
+        Ok(())
+    }
 
     // A head streamed by a node that cannot serve duties is not acted on.
     #[tokio::test]
