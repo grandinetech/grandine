@@ -86,6 +86,7 @@ use crate::{
     misc::{
         AttestationSubnetActions, RPCRequestType, SubnetPeerDiscovery, SyncCommitteeSubnetAction,
     },
+    status_deadline::StatusDeadline,
     upnp::PortMappings,
 };
 
@@ -151,6 +152,7 @@ pub struct Network<P: Preset, W: Wait> {
     backfill_custody_groups: bool,
     storage_mode: StorageMode,
     gossip_block_limit: GossipBlockLimit,
+    status_deadline: StatusDeadline,
 }
 
 impl<P: Preset, W: Wait> Network<P, W> {
@@ -306,6 +308,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
             backfill_custody_groups,
             storage_mode,
             gossip_block_limit: GossipBlockLimit::default(),
+            status_deadline: StatusDeadline::default(),
         };
 
         Ok(network)
@@ -731,6 +734,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         P2pToSync::Slot(slot).send(&self.channels.p2p_to_sync_tx);
 
         self.gossip_block_limit.prune(slot);
+        self.disconnect_peers_without_status();
 
         let chain_config = self.controller.chain_config();
         let phase_by_slot = chain_config.phase_at_slot::<P>(slot);
@@ -1342,14 +1346,17 @@ impl<P: Preset, W: Wait> Network<P, W> {
             NetworkEvent::PeerConnectedIncoming(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected incoming");
                 self.update_peer_count();
+                self.status_deadline.on_connected(peer_id, Instant::now());
             }
             NetworkEvent::PeerConnectedOutgoing(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected outgoing");
                 self.update_peer_count();
+                self.status_deadline.on_connected(peer_id, Instant::now());
                 self.init_status_peer_request(peer_id);
             }
             NetworkEvent::PeerDisconnected(peer_id) => {
                 debug_with_peers!("peer {peer_id} disconnected");
+                self.status_deadline.on_disconnected(&peer_id);
                 P2pToSync::RemovePeer(peer_id).send(&self.channels.p2p_to_sync_tx);
                 self.update_peer_count();
             }
@@ -2813,6 +2820,32 @@ impl<P: Preset, W: Wait> Network<P, W> {
             PubsubMessage::LightClientOptimisticUpdate(_) => {
                 debug_with_peers!("received light client optimistic update as gossip");
             }
+        }
+    }
+
+    // Peers that do not complete the `Status` handshake in time cannot be used for sync.
+    // Without this they could hold every inbound connection slot.
+    fn disconnect_peers_without_status(&mut self) {
+        let expired = {
+            let peers = self.network_globals.peers.read();
+
+            self.status_deadline
+                .take_expired(Instant::now(), |peer_id| {
+                    peers
+                        .peer_info(peer_id)
+                        .is_none_or(|info| !matches!(info.sync_status(), SyncStatus::Unknown))
+                })
+        };
+
+        for peer_id in expired {
+            debug_with_peers!("disconnecting peer {peer_id}: no Status within the deadline");
+
+            ServiceInboundMessage::GoodbyePeer(
+                peer_id,
+                GoodbyeReason::UnableToVerifyNetwork,
+                ReportSource::SyncService,
+            )
+            .send(&self.network_to_service_tx);
         }
     }
 

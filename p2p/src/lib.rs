@@ -24,6 +24,7 @@ mod misc;
 mod network;
 mod network_api;
 mod range_and_root_requests;
+mod status_deadline;
 mod subnet_service;
 mod sync_committee_subnets;
 mod sync_manager;
