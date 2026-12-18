@@ -2872,6 +2872,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
     }
 
     fn check_status(&mut self, local: &StatusMessage, remote: StatusMessage, peer_id: PeerId) {
+        // The handshake is complete even if the peer is rejected below.
+        // Rejected peers get a goodbye there.
+        self.status_deadline.on_status(&peer_id);
+
         if local.fork_digest() != remote.fork_digest() {
             debug_with_peers!(
                 "local fork digest doesn't match remote fork digest \
@@ -2979,8 +2983,6 @@ impl<P: Preset, W: Wait> Network<P, W> {
             .peers
             .write()
             .update_sync_status(&peer_id, sync_status);
-
-        self.status_deadline.on_status(&peer_id);
 
         // BlockSyncService will initiate requesting blocks by range when it has info about peers
         P2pToSync::AddPeer(peer_id, remote).send(&self.channels.p2p_to_sync_tx);
@@ -3421,7 +3423,17 @@ fn run_network_service<P: Preset>(
                             service.goodbye_peer(&peer_id, goodbye_reason, report_source);
                         }
                         ServiceInboundMessage::DisconnectPeer(peer_id, goodbye_reason) => {
-                            service.peer_manager_mut().disconnect_peer(peer_id, goodbye_reason);
+                            // The peer may already be disconnecting, possibly to be banned.
+                            // Disconnecting it again would overwrite that.
+                            let is_connected = service
+                                .network_globals()
+                                .peers
+                                .read()
+                                .is_connected(&peer_id);
+
+                            if is_connected {
+                                service.peer_manager_mut().disconnect_peer(peer_id, goodbye_reason);
+                            }
                         }
                         ServiceInboundMessage::Publish(message) => {
                             service.publish(message);
