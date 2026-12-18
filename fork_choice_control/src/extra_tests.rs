@@ -4452,6 +4452,108 @@ fn zero_blob_kzg_commitment() -> KzgCommitment {
     point_at_infinity
 }
 
+// The anchor's payload is verified and no vote prefers either node.
+// `get_payload_status_tiebreaker` then prefers the full node, which has no children.
+// A child of the empty node must not become the head.
+#[test]
+fn gloas_child_of_empty_anchor_node_is_not_head_when_full_node_wins() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)
+        .expect("minimal configuration modified to start in Gloas is valid");
+
+    let (anchor_block, anchor_state) = factory::empty_block(
+        &config,
+        &pubkey_cache,
+        genesis_state,
+        start_of_epoch(1),
+        H256::default(),
+    )
+    .expect("block should be constructed successfully");
+
+    let anchor_root = anchor_block.message().hash_tree_root();
+
+    let mut context = Context::new(
+        config,
+        pubkey_cache,
+        anchor_block.clone_arc(),
+        anchor_state.clone_arc(),
+        true,
+        None,
+    );
+
+    let envelope = context.execution_payload_envelope(&anchor_block, &anchor_state);
+    let (child, _) = context.empty_block(&anchor_state, start_of_epoch(1) + 1, H256::default());
+
+    context.on_valid_execution_payload(&envelope, BlsSetting::Required, true);
+
+    // The child arrives late, so it gets no proposer boost.
+    context.on_slot(start_of_epoch(1) + 2);
+    context.on_acceptable_block(&child);
+
+    context.assert_head(start_of_epoch(1), anchor_root);
+}
+
+// Same as above, but a vote for the anchor's empty node makes it win.
+// Its child is then the head.
+#[test]
+fn gloas_child_of_empty_anchor_node_is_head_when_empty_node_wins() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)
+        .expect("minimal configuration modified to start in Gloas is valid");
+
+    let (anchor_block, anchor_state) = factory::empty_block(
+        &config,
+        &pubkey_cache,
+        genesis_state,
+        start_of_epoch(1),
+        H256::default(),
+    )
+    .expect("block should be constructed successfully");
+
+    let mut context = Context::new(
+        config.clone_arc(),
+        pubkey_cache.clone_arc(),
+        anchor_block.clone_arc(),
+        anchor_state.clone_arc(),
+        true,
+        None,
+    );
+
+    let envelope = context.execution_payload_envelope(&anchor_block, &anchor_state);
+    let (child, _) = context.empty_block(&anchor_state, start_of_epoch(1) + 1, H256::default());
+
+    context.on_valid_execution_payload(&envelope, BlsSetting::Required, true);
+
+    context.on_slot(start_of_epoch(1) + 2);
+    context.on_acceptable_block(&child);
+
+    let voter = accessors::beacon_committee(&anchor_state, start_of_epoch(1) + 1, 0)
+        .expect("the slot has a committee")
+        .into_iter()
+        .next()
+        .expect("the committee is not empty");
+
+    let (attestation, subnet_id) =
+        factory::singular_attestation(&config, &pubkey_cache, anchor_state, 1, voter, false)
+            .expect("attestation should be constructed successfully");
+
+    assert_eq!(
+        attestation.data().beacon_block_root,
+        anchor_block.message().hash_tree_root(),
+    );
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    context.assert_head(start_of_epoch(1) + 1, child.message().hash_tree_root());
+}
+
 // Proposer preferences for an unknown dependent block are queued before their signatures are checked.
 // The queue is capped, and preferences for slots that have started are dropped every slot.
 #[test]

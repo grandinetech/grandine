@@ -7130,6 +7130,21 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     slot: self.last_finalized().slot(),
                     attesting_balances: self.last_finalized_attesting_balances(),
                 });
+
+                // `update_segment_head` does not filter the first block of a segment.
+                // Branches are filtered above. Root segments must be filtered here.
+                // Otherwise a child of the finalized block's losing payload node can be the head.
+                if let Some(finalized_parent) = finalized_parent
+                    && self.ignore_child(
+                        segment.first_block(),
+                        finalized_parent,
+                        proposer_boost,
+                        &branch_children,
+                    )
+                {
+                    continue;
+                }
+
                 let score = self.score(segment.first_block(), finalized_parent, proposer_boost);
 
                 if best_root_segment_score < Some(score) {
