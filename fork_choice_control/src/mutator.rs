@@ -144,6 +144,8 @@ pub struct Mutator<P: Preset, E, W, TS, PS, LS, NS, SS, VS> {
     // Gossip payload attestations in `delayed_until_block`.
     // Counted here so the cap can be checked without scanning the map.
     delayed_gossip_payload_attestations_until_block: usize,
+    // Gossip proposer preferences in `delayed_until_block`, counted for the same reason.
+    delayed_gossip_proposer_preferences_until_block: usize,
     delayed_until_data: HashMap<H256, PendingExecutionPayloadEnvelope<P>>,
     delayed_until_envelope: HashMap<H256, Delayed<P>>,
     delayed_until_slot: BTreeMap<Slot, Delayed<P>>,
@@ -237,6 +239,7 @@ where
             delayed_until_blobs: HashMap::new(),
             delayed_until_block: HashMap::new(),
             delayed_gossip_payload_attestations_until_block: 0,
+            delayed_gossip_proposer_preferences_until_block: 0,
             delayed_until_data: HashMap::new(),
             delayed_until_envelope: HashMap::new(),
             delayed_until_slot: BTreeMap::new(),
@@ -802,6 +805,10 @@ where
             self.send_to_subnet_service(SubnetMessage::Slot(wait_group.clone(), slot));
 
             for gossip_id in self.prune_payload_attestation_messages_delayed_until_block() {
+                self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+            }
+
+            for gossip_id in self.prune_proposer_preferences_delayed_until_block() {
                 self.send_to_p2p(P2pMessage::Ignore(gossip_id));
             }
         }
@@ -5161,6 +5168,29 @@ where
         if self.store.contains_block(block_root) {
             self.retry_proposer_preferences(wait_group, pending_proposer_preferences);
         } else {
+            let from_gossip = is_gossip_proposer_preferences(&pending_proposer_preferences);
+
+            // Their signatures are checked only once the dependent block is known.
+            if from_gossip
+                && self.delayed_gossip_proposer_preferences_until_block
+                    >= max_delayed_gossip_proposer_preferences_until_block::<P>()
+            {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.register_mutator_proposer_preferences(&["delayed_until_block_full"]);
+                }
+
+                debug_with_peers!(
+                    "proposer preferences dropped: too many delayed until block \
+                     (block_root: {block_root:?})",
+                );
+
+                if let Some(gossip_id) = pending_proposer_preferences.origin.gossip_id_ref() {
+                    self.send_to_p2p(P2pMessage::Ignore(gossip_id.clone()));
+                }
+
+                return;
+            }
+
             trace_with_peers!(
                 "proposer preferences delayed until checkpoint block (block_root: {block_root:?})",
             );
@@ -5177,6 +5207,12 @@ where
                 .or_default()
                 .proposer_preferences
                 .push(pending_proposer_preferences);
+
+            if from_gossip {
+                self.delayed_gossip_proposer_preferences_until_block = self
+                    .delayed_gossip_proposer_preferences_until_block
+                    .saturating_add(1);
+            }
         }
     }
 
@@ -5582,6 +5618,16 @@ where
         self.delayed_gossip_payload_attestations_until_block = self
             .delayed_gossip_payload_attestations_until_block
             .saturating_sub(payload_attestations);
+
+        let proposer_preferences = delayed
+            .proposer_preferences
+            .iter()
+            .filter(|pending| is_gossip_proposer_preferences(pending))
+            .count();
+
+        self.delayed_gossip_proposer_preferences_until_block = self
+            .delayed_gossip_proposer_preferences_until_block
+            .saturating_sub(proposer_preferences);
 
         Some(delayed)
     }
@@ -5997,6 +6043,7 @@ where
 
         let mut gossip_ids = vec![];
         let mut pruned_gossip_payload_attestations = 0_usize;
+        let mut pruned_gossip_proposer_preferences = 0_usize;
 
         self.delayed_until_block.retain(|_, delayed| {
             let Delayed {
@@ -6113,13 +6160,16 @@ where
                     .filter_map(|pending| pending.origin.gossip_id()),
             );
 
-            gossip_ids.extend(
-                proposer_preferences
-                    .extract_if(.., |pending| {
-                        pending.signed_preferences.message.proposal_slot <= finalized_slot
-                    })
-                    .filter_map(|pending| pending.origin.gossip_id()),
-            );
+            for pending in proposer_preferences.extract_if(.., |pending| {
+                pending.signed_preferences.message.proposal_slot <= finalized_slot
+            }) {
+                if is_gossip_proposer_preferences(&pending) {
+                    pruned_gossip_proposer_preferences =
+                        pruned_gossip_proposer_preferences.saturating_add(1);
+                }
+
+                gossip_ids.extend(pending.origin.gossip_id());
+            }
 
             !delayed.is_empty()
         });
@@ -6127,6 +6177,10 @@ where
         self.delayed_gossip_payload_attestations_until_block = self
             .delayed_gossip_payload_attestations_until_block
             .saturating_sub(pruned_gossip_payload_attestations);
+
+        self.delayed_gossip_proposer_preferences_until_block = self
+            .delayed_gossip_proposer_preferences_until_block
+            .saturating_sub(pruned_gossip_proposer_preferences);
 
         gossip_ids
     }
@@ -6162,6 +6216,39 @@ where
         self.delayed_gossip_payload_attestations_until_block = self
             .delayed_gossip_payload_attestations_until_block
             .saturating_sub(pruned_gossip_payload_attestations);
+
+        gossip_ids
+    }
+
+    // Proposer preferences for a slot that has started would be ignored when retried.
+    // They are dropped every slot, so junk ones cannot hold the capped queue until finalization.
+    fn prune_proposer_preferences_delayed_until_block(&mut self) -> Vec<GossipId> {
+        let current_slot = self.store.slot();
+
+        let mut gossip_ids = vec![];
+        let mut pruned_gossip_proposer_preferences = 0_usize;
+
+        self.delayed_until_block.retain(|_, delayed| {
+            for pending in delayed.proposer_preferences.extract_if(.., |pending| {
+                pending.signed_preferences.message.proposal_slot <= current_slot
+            }) {
+                if is_gossip_proposer_preferences(&pending) {
+                    pruned_gossip_proposer_preferences =
+                        pruned_gossip_proposer_preferences.saturating_add(1);
+                }
+
+                let (gossip_id, sender) = pending.origin.split();
+
+                gossip_ids.extend(gossip_id);
+                reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
+            }
+
+            !delayed.is_empty()
+        });
+
+        self.delayed_gossip_proposer_preferences_until_block = self
+            .delayed_gossip_proposer_preferences_until_block
+            .saturating_sub(pruned_gossip_proposer_preferences);
 
         gossip_ids
     }
@@ -7200,6 +7287,18 @@ const fn max_delayed_gossip_payload_attestations_until_block<P: Preset>() -> usi
 
 const fn is_gossip_payload_attestation<P: Preset>(pending: &PayloadAttestationItem<P>) -> bool {
     matches!(pending.origin, PayloadAttestationOrigin::Gossip(_))
+}
+
+// Room for two messages for every slot proposer preferences can be sent for:
+// the current epoch and `MIN_SEED_LOOKAHEAD` epochs after it.
+const fn max_delayed_gossip_proposer_preferences_until_block<P: Preset>() -> usize {
+    P::SlotsPerEpoch::USIZE
+        .saturating_mul(P::MinSeedLookahead::USIZE.saturating_add(1))
+        .saturating_mul(2)
+}
+
+const fn is_gossip_proposer_preferences(pending: &PendingProposerPreferences) -> bool {
+    matches!(pending.origin, ProposerPreferencesOrigin::Gossip(_))
 }
 
 const fn is_requested_envelope<P: Preset>(pending: &PendingExecutionPayloadEnvelope<P>) -> bool {

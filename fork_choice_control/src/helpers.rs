@@ -38,7 +38,7 @@ use types::{
     gloas::{
         containers::{
             CombinedPayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
-            PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope,
+            PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
         },
         primitives::{BlobKzgCommitments, PayloadStatus as ExecutionPayloadStatus},
     },
@@ -2194,6 +2194,16 @@ impl<P: Preset> Context<P> {
             seen_before_deadline,
         );
 
+        self.controller().wait_for_tasks();
+        self.next_p2p_message()
+    }
+
+    pub fn on_gossip_proposer_preferences(
+        &mut self,
+        signed_preferences: Arc<SignedProposerPreferences>,
+    ) -> Option<P2pMessage<P>> {
+        self.controller()
+            .on_gossip_proposer_preferences(signed_preferences, GossipId::default());
         self.controller().wait_for_tasks();
         self.next_p2p_message()
     }

@@ -44,7 +44,8 @@ use types::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::{
             DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
-            PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+            PayloadAttestationMessage, PayloadEnvelopeIdentifier, ProposerPreferences,
+            SignedProposerPreferences,
         },
     },
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},
@@ -4449,6 +4450,53 @@ fn zero_blob_kzg_commitment() -> KzgCommitment {
     let mut point_at_infinity = KzgCommitment::zero();
     point_at_infinity.as_bytes_mut()[0] = 0xc0;
     point_at_infinity
+}
+
+// Proposer preferences for an unknown dependent block are queued before their signatures are checked.
+// The queue is capped, and preferences for slots that have started are dropped every slot.
+#[test]
+fn gloas_proposer_preferences_delayed_until_block_are_capped() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, _) = context.genesis();
+
+    context.on_slot(1);
+
+    let preferences = |proposal_slot, dependent_root_byte| {
+        Arc::new(SignedProposerPreferences {
+            message: ProposerPreferences {
+                dependent_root: H256::repeat_byte(dependent_root_byte),
+                proposal_slot,
+                ..ProposerPreferences::default()
+            },
+            ..SignedProposerPreferences::default()
+        })
+    };
+
+    let limit = 2 * 2 * <Minimal as Preset>::SlotsPerEpoch::USIZE;
+
+    for byte in 1..=limit {
+        let byte = u8::try_from(byte).expect("limit fits in u8");
+
+        assert!(matches!(
+            context.on_gossip_proposer_preferences(preferences(2, byte)),
+            Some(P2pMessage::BlockNeeded(..)),
+        ));
+    }
+
+    assert!(matches!(
+        context.on_gossip_proposer_preferences(preferences(2, u8::MAX)),
+        Some(P2pMessage::Ignore(_)),
+    ));
+
+    // Slot 2 has started, so the queued preferences are dropped.
+    context.on_slot(2);
+    context.drain_p2p_messages();
+
+    assert!(matches!(
+        context.on_gossip_proposer_preferences(preferences(3, u8::MAX)),
+        Some(P2pMessage::BlockNeeded(..)),
+    ));
 }
 
 // Payload attestation messages for an unknown block are queued before their signatures are checked.
