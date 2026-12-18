@@ -80,9 +80,6 @@ pub enum StateLoadStrategy<P: Preset> {
         era_syncer: Option<Arc<EraSyncer<P>>>,
         anchor_checkpoint_provider: AnchorCheckpointProvider<P>,
     },
-    Remote {
-        checkpoint_sync_url: RedactingUrl,
-    },
     Anchor {
         block: Arc<SignedBeaconBlock<P>>,
         state: Arc<BeaconState<P>>,
@@ -315,7 +312,7 @@ impl<P: Preset> Storage<P> {
                     } else {
                         warn_with_peers!(
                             "skipping checkpoint sync: existing database found; \
-                             pass --force-checkpoint-sync to force checkpoint sync",
+                             to resync, delete the database or pass --force-reset-beacon-db",
                         );
                     }
                 }
@@ -364,23 +361,6 @@ impl<P: Preset> Storage<P> {
                 }
 
                 loaded_from_remote = false;
-            }
-            StateLoadStrategy::Remote {
-                checkpoint_sync_url,
-            } => {
-                let FinalizedCheckpoint { block, state } =
-                    checkpoint_sync::load_finalized_from_remote(
-                        &self.config,
-                        client,
-                        &checkpoint_sync_url,
-                    )
-                    .await
-                    .context(Error::CheckpointSyncFailed)?;
-
-                anchor_block = StoredBlock::Full(block);
-                anchor_state = state;
-                unfinalized_blocks = Box::new(core::iter::empty());
-                loaded_from_remote = true;
             }
             StateLoadStrategy::Anchor { block, state } => {
                 anchor_block = StoredBlock::Full(block);

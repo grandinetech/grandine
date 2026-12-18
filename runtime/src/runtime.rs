@@ -202,7 +202,6 @@ async fn build_local_node<P: Preset>(
         beacon_node:
             BeaconNodeConfig {
                 checkpoint_sync_url,
-                force_checkpoint_sync,
                 back_sync_enabled,
                 era_sync_url,
                 era_dir,
@@ -252,20 +251,11 @@ async fn build_local_node<P: Preset>(
         ))
     });
 
-    let state_load_strategy = if force_checkpoint_sync {
-        StateLoadStrategy::Remote {
-            checkpoint_sync_url: checkpoint_sync_url.expect(
-                "the requires attribute for force_checkpoint_sync \
-                 ensures checkpoint_sync_url is present",
-            ),
-        }
-    } else {
-        StateLoadStrategy::Auto {
-            state_slot,
-            checkpoint_sync_url,
-            era_syncer: era_syncer.clone(),
-            anchor_checkpoint_provider: anchor_checkpoint_provider.clone(),
-        }
+    let state_load_strategy = StateLoadStrategy::Auto {
+        state_slot,
+        checkpoint_sync_url,
+        era_syncer: era_syncer.clone(),
+        anchor_checkpoint_provider: anchor_checkpoint_provider.clone(),
     };
 
     Feature::DebugAttestationPacker.enable();
@@ -1243,7 +1233,7 @@ struct Context {
 }
 
 impl Context {
-    fn run_with_restart<P: Preset>(self) -> Result<()> {
+    fn run_with_restart<P: Preset>(mut self) -> Result<()> {
         let mut db_size_modifier = 1;
 
         loop {
@@ -1262,8 +1252,6 @@ impl Context {
 
                     if db_size_modifier > 1 {
                         node.storage_config.print_db_sizes();
-                        // don't reset database on restart
-                        node.storage_config.reset_databases = false;
                     }
                 }
 
@@ -1271,6 +1259,10 @@ impl Context {
                 block_on(run)
             }))
             .map_err(panics::payload_into_error);
+
+            if let Some(node) = self.config.beacon_node_config_mut() {
+                node.storage_config.reset_databases = false;
+            }
 
             if Feature::InhibitApplicationRestart.is_enabled() {
                 break result?;

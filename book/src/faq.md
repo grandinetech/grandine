@@ -83,9 +83,10 @@ there are more of them. Limit this with `--unfinalized-states-in-memory`. See
 
 ### How do I resync from scratch?
 
-Stop Grandine and start it once with `--force-checkpoint-sync` and `--checkpoint-sync-url`. To delete
-the beacon databases instead, use `--force-reset-beacon-db`. Neither touches the slashing protection
-database or your keys.
+Stop Grandine and start it once with `--force-reset-beacon-db` and `--checkpoint-sync-url`. This
+deletes the whole beacon database and checkpoint syncs into an empty one. It does not touch the
+slashing protection database or your keys. Remove `--force-reset-beacon-db` after this start, or the
+next start deletes the database again.
 
 ### How much disk space do I need?
 
