@@ -3422,6 +3422,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // > Get state at the `target` to fully validate attestation
         //
+        // The state transition of the block checked the signature of a block attestation against
+        // the committees of the block's branch. Its signature is not checked again here.
+        // Under another shuffling its bits name validators that did not sign it.
+        // `on_attestation` would reject such a vote, as the signature would not verify.
+        if let AttestationOrigin::Block(block_root) = attestation.origin
+            && self.shuffling_dependent_root(block_root, target.epoch)
+                != self.shuffling_dependent_root(target.root, target.epoch)
+        {
+            return Ok(AttestationAction::Ignore(attestation));
+        }
+
         // This should only be done after `Store::validate_attestation_internal` to ensure that the
         // block corresponding to the FFG vote target is present in the store.
         //

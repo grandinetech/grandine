@@ -63,8 +63,9 @@ use types::{
 };
 
 use fork_choice_store::{
-    Error as StoreError, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence, StoreConfig,
+    AttestationAction, Error as StoreError, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
+    StoreConfig,
 };
 
 use crate::{
@@ -5499,6 +5500,46 @@ fn gossip_block_from_future_slot_stops_counting_against_gossip_limit() {
     context.on_slot(1);
     context.drain_p2p_messages();
     context.assert_head(1, block_1.message().hash_tree_root());
+}
+
+// A block attestation was checked against the committees of the block's branch.
+// Under the shuffling of another branch its bits name validators that did not sign it.
+#[test]
+fn block_attestation_under_another_shuffling_is_ignored() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // The branches split before the shuffling of epoch 2 is decided at the end of epoch 0.
+    let (block_a, state_a) = context.empty_block(&state_0, 1, H256::default());
+    let (block_b, _) = context.empty_block(&state_0, 2, H256::default());
+
+    let root_a = block_a.message().hash_tree_root();
+    let root_b = block_b.message().hash_tree_root();
+
+    context.on_slot(start_of_epoch(2) + 1);
+    context.on_acceptable_block(&block_a);
+    context.on_acceptable_block(&block_b);
+
+    let (attestation, _) =
+        factory::singular_attestation(&config, &pubkey_cache, state_a, 2, 0, false)
+            .expect("attestation should be constructed successfully");
+
+    assert_eq!(attestation.data().target.root, root_a);
+
+    let attestation = Arc::new(attestation);
+
+    assert!(matches!(
+        context.validate_block_attestation(attestation.clone_arc(), root_b),
+        Ok(AttestationAction::Ignore(_)),
+    ));
+
+    assert!(matches!(
+        context.validate_block_attestation(attestation, root_a),
+        Ok(AttestationAction::Accept { .. }),
+    ));
 }
 
 // A vote in slot 1 for the block of slot 2 passes every gossip rule.

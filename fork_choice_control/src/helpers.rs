@@ -14,10 +14,10 @@ use execution_engine::{
     ForkchoiceUpdatedHead, MockExecutionEngine, PayloadStatusV1, PayloadValidationStatus,
 };
 use fork_choice_store::{
-    AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
-    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, FastConfirmationStore, PayloadPresence,
-    StoreConfig,
+    AggregateAndProofOrigin, AttestationAction, AttestationItem, AttestationOrigin,
+    AttestationValidationError, AttesterSlashingOrigin, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus,
+    FastConfirmationStore, PayloadPresence, StoreConfig,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use helper_functions::{accessors, misc, signing::SignForSingleFork as _, verifier::NullVerifier};
@@ -2195,6 +2195,18 @@ impl<P: Preset> Context<P> {
 
         self.controller().wait_for_tasks();
         self.next_p2p_message()
+    }
+
+    // Validates `attestation` the way attestations included in the block `block_root` are.
+    pub fn validate_block_attestation(
+        &self,
+        attestation: Arc<Attestation<P>>,
+        block_root: H256,
+    ) -> Result<AttestationAction<P, GossipId>, AttestationValidationError<P, GossipId>> {
+        self.controller().store_snapshot().validate_attestation(
+            AttestationItem::unverified(attestation, AttestationOrigin::Block(block_root)),
+            true,
+        )
     }
 
     pub fn on_gossip_proposer_preferences(
