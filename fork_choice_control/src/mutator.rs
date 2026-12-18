@@ -1343,14 +1343,8 @@ where
                         Ok(evicted) => {
                             debug_with_peers!("block delayed until parent: {block_root:?}");
 
-                            // Request the parent only for parked blocks.
-                            // A peer could otherwise make us look up any number of made-up roots.
-                            self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
-
-                            if let Some(gossip_id) = gossip_id {
-                                self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
-                            }
-
+                            // Sync forgets the evicted root.
+                            // Do that first, in case it is the root requested below.
                             if let Some(evicted) = evicted {
                                 let evicted_root = evicted.block.item.message().hash_tree_root();
 
@@ -1364,6 +1358,14 @@ where
                                         block_root: evicted_root,
                                     },
                                 ));
+                            }
+
+                            // Request the parent only for parked blocks.
+                            // A peer could otherwise make us look up any number of made-up roots.
+                            self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
+
+                            if let Some(gossip_id) = gossip_id {
+                                self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
                             }
                         }
                         Err(error) => {
@@ -4801,9 +4803,15 @@ where
             })
     }
 
-    // Removes the verified gossip block with the lowest slot below `slot` parked until its parent.
+    // Removes the verified gossip block with the lowest slot below `slot` parked until its parent,
+    // only from `proposer_index` if given.
     // Low slots go first: their parents are the least likely to arrive.
-    fn evict_delayed_gossip_block_until_block(&mut self, slot: Slot) -> Option<PendingBlock<P>> {
+    // Blocks that other parked blocks wait for are kept, so importing them still cascades.
+    fn evict_delayed_gossip_block_until_block(
+        &mut self,
+        slot: Slot,
+        proposer_index: Option<ValidatorIndex>,
+    ) -> Option<PendingBlock<P>> {
         let (parent_root, index, _) = self
             .delayed_until_block
             .iter()
@@ -4814,11 +4822,19 @@ where
                     .enumerate()
                     .map(move |(index, pending)| (*parent_root, index, pending))
             })
-            .filter(|(_, _, pending)| matches!(pending.origin, BlockOrigin::Gossip(_)))
+            .filter(|(_, _, pending)| {
+                let message = pending.block.item.message();
+
+                matches!(pending.origin, BlockOrigin::Gossip(_))
+                    && message.slot() < slot
+                    && proposer_index.is_none_or(|index| message.proposer_index() == index)
+                    && !self
+                        .delayed_until_block
+                        .contains_key(&message.hash_tree_root())
+            })
             .map(|(parent_root, index, pending)| {
                 (parent_root, index, pending.block.item.message().slot())
             })
-            .filter(|(_, _, evicted_slot)| *evicted_slot < slot)
             .min_by_key(|(_, _, evicted_slot)| *evicted_slot)?;
 
         let delayed = self.delayed_until_block.get_mut(&parent_root)?;
@@ -4845,18 +4861,23 @@ where
         if pending_block.block.base_signature_status.is_verified() {
             if matches!(pending_block.origin, BlockOrigin::Gossip(_)) {
                 let proposer_index = pending_block.block.item.message().proposer_index();
+                let slot = pending_block.block.item.message().slot();
                 let (total, from_proposer) = self.delayed_gossip_blocks_until_block(proposer_index);
 
-                if from_proposer >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER {
-                    return Err(Error::<P>::DelayedUntilParentQueueFull.into());
-                }
+                // Without eviction, stale blocks would hold the places until finalization.
+                // Making room in the proposer's quota also makes room in the total.
+                let evict_from =
+                    if from_proposer >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER {
+                        Some(Some(proposer_index))
+                    } else if total >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK {
+                        Some(None)
+                    } else {
+                        None
+                    };
 
-                // Without eviction, stale blocks would hold the queue until finalization.
-                if total >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK {
-                    let slot = pending_block.block.item.message().slot();
-
+                if let Some(proposer_index) = evict_from {
                     evicted = Some(
-                        self.evict_delayed_gossip_block_until_block(slot)
+                        self.evict_delayed_gossip_block_until_block(slot, proposer_index)
                             .ok_or(Error::<P>::DelayedUntilParentQueueFull)?,
                     );
                 }

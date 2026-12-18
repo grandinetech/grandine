@@ -5115,6 +5115,7 @@ fn rejects_single_attestation_from_validator_outside_committee() {
 
 // A validator can sign blocks with made-up parents for its own index.
 // Only a few of them may wait for their parent.
+// A newer block takes the place of the proposer's oldest one. An older block is ignored.
 #[test]
 fn verified_gossip_blocks_delayed_until_parent_are_capped_per_proposer() {
     let mut context = Context::minimal();
@@ -5124,23 +5125,62 @@ fn verified_gossip_blocks_delayed_until_parent_are_capped_per_proposer() {
     // Block 1 is never delivered, so its children wait for it.
     let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
 
-    let blocks = (2..96)
+    let last_slot = 200;
+
+    let blocks = (2..=last_slot)
         .map(|slot| context.empty_block(&state_1, slot, H256::default()).0)
         .into_group_map_by(|block| block.message().proposer_index())
+        .into_values()
+        .find(|blocks| blocks.len() >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER + 2)
+        .expect("some validator proposes at least 4 times in these slots");
+
+    let [oldest, parked @ .., newest] =
+        &blocks[..MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER + 2]
+    else {
+        unreachable!("the slice has at least 3 elements");
+    };
+
+    context.on_slot(last_slot);
+
+    for block in parked {
+        context.on_block_with_unknown_parent(block);
+    }
+
+    context.on_block_with_unknown_parent_over_limit(oldest);
+    context.on_block_with_unknown_parent_evicting(newest, &parked[0]);
+}
+
+// Importing a parked block still imports the blocks waiting for it.
+// So it is not evicted while other parked blocks wait for it.
+#[test]
+fn verified_gossip_block_with_parked_children_is_not_evicted() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 200;
+
+    let blocks = (2..last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()))
+        .into_group_map_by(|(block, _)| block.message().proposer_index())
         .into_values()
         .find(|blocks| blocks.len() > MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
         .expect("some validator proposes more than twice in these slots");
 
-    let (accepted, over_limit) =
-        blocks.split_at(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER);
+    let [(oldest, oldest_state), (middle, _), (newest, _), ..] = blocks.as_slice() else {
+        unreachable!("the group has at least 3 blocks");
+    };
 
-    context.on_slot(95);
+    let (child, _) = context.empty_block(oldest_state, last_slot, H256::default());
 
-    for block in accepted {
-        context.on_block_with_unknown_parent(block);
-    }
-
-    context.on_block_with_unknown_parent_over_limit(&over_limit[0]);
+    context.on_slot(last_slot);
+    context.on_block_with_unknown_parent(oldest);
+    context.on_block_with_unknown_parent(middle);
+    context.on_block_with_unknown_parent(&child);
+    context.on_block_with_unknown_parent_evicting(newest, middle);
 }
 
 // Many validators together cannot park more than the total either.

@@ -748,17 +748,24 @@ impl<P: Preset> Context<P> {
         block: &Arc<SignedBeaconBlock<P>>,
         evicted: &SignedBeaconBlock<P>,
     ) {
-        self.on_block_with_unknown_parent(block);
-
         let evicted_root = evicted.message().hash_tree_root();
 
         assert!(matches!(
-            self.next_p2p_message(),
+            self.on_block(block),
             Some(P2pMessage::IgnoreWithReason(
                 _,
                 MutatorIgnoreReason::BlockQueueFull { block_root },
             )) if block_root == evicted_root,
         ));
+
+        let parent_root = block.message().parent_root();
+
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == parent_root,
+        ));
+
+        self.assert_gossip_block_delayed();
     }
 
     // A block delayed until its parent is retried once the parent is accepted.
