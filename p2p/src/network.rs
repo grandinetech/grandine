@@ -3166,7 +3166,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
     // Whether the head state's proposer lookahead names the block's proposer for its slot.
     // Slots outside the lookahead and pre-Fulu states give `false`.
+    //
+    // Blocks from future slots give `false` too.
+    // Fork choice delays them before checking the signature, so junk naming the next proposer
+    // would hold places without a penalty.
     fn is_expected_proposer(&self, block: &SignedBeaconBlock<P>) -> bool {
+        if block.message().slot() > self.controller.slot() {
+            return false;
+        }
+
         let state = self.controller.head_state().value;
 
         let Some(post_fulu) = state.post_fulu() else {

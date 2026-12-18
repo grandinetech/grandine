@@ -31,8 +31,12 @@ pub enum LimitReached {
 /// Which places a block takes.
 ///
 /// Junk blocks can name any proposer, so they could take every place before the real block
-/// arrives. Blocks from the proposer the head state expects get places of their own.
-/// Junk naming that proposer fails the signature check, which penalizes the peer.
+/// arrives. Blocks of the current slot from the proposer the head state expects get places of
+/// their own.
+///
+/// Junk naming that proposer still takes places in that pool until fork choice rejects it.
+/// Each such block fails the signature check, which penalizes the peer.
+/// Checking the signature here would need the block root, which is the expensive part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pool {
     ExpectedProposer,
@@ -202,16 +206,34 @@ mod tests {
         let mut limit = GossipBlockLimit::default();
         let attacker = PeerId::random();
 
-        for message in 0..u8::try_from(MAX_PENDING_BLOCKS).expect("limit fits in u8") {
-            let _ = limit.try_insert(&gossip_id(PeerId::random(), message), 0, Pool::Other);
+        // The attacker fills its own places with junk naming other proposers.
+        assert_eq!(
+            limit.try_insert(&gossip_id(attacker, 0), 0, Pool::Other),
+            Ok(())
+        );
+        assert_eq!(
+            limit.try_insert(&gossip_id(attacker, 1), 0, Pool::Other),
+            Ok(())
+        );
+        assert_eq!(
+            limit.try_insert(&gossip_id(attacker, 2), 0, Pool::Other),
+            Err(LimitReached::Peer),
+        );
+
+        // Other peers fill the rest of the pool.
+        for message in 3..=u8::try_from(MAX_PENDING_BLOCKS).expect("limit fits in u8") {
+            assert_eq!(
+                limit.try_insert(&gossip_id(PeerId::random(), message), 0, Pool::Other),
+                Ok(()),
+            );
         }
 
         assert_eq!(
-            limit.try_insert(&gossip_id(attacker, 100), 0, Pool::Other),
+            limit.try_insert(&gossip_id(PeerId::random(), 100), 0, Pool::Other),
             Err(LimitReached::Total),
         );
 
-        // The attacker relays the real block after filling the other pool.
+        // The real block relayed by the attacker still gets a place.
         assert_eq!(
             limit.try_insert(&gossip_id(attacker, 101), 0, Pool::ExpectedProposer),
             Ok(()),
