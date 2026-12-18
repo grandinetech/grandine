@@ -352,7 +352,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                 );
 
                 if valid {
-                    context.on_valid_execution_payload(&envelope, meta.bls_setting);
+                    context.on_valid_execution_payload(&envelope, meta.bls_setting, false);
                 } else {
                     context.on_invalid_execution_payload(&envelope, meta.bls_setting);
                 }

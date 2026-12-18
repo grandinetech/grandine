@@ -7,6 +7,7 @@ use std::{
 use anyhow::Result;
 use clock::Tick;
 use crossbeam_utils::sync::WaitGroup;
+use database::Database;
 use eth2_libp2p::{GossipId, PeerId};
 use execution_engine::{
     EngineGetBlobsParams, EngineGetBlobsV1Params, EngineGetBlobsV2Params, ExecutionServiceMessage,
@@ -41,7 +42,7 @@ use types::{
         },
         primitives::{BlobKzgCommitments, PayloadStatus as ExecutionPayloadStatus},
     },
-    nonstandard::{PayloadStatus, Phase, TimedPowBlock, ValidationOutcome},
+    nonstandard::{PayloadStatus, Phase, StorageMode, TimedPowBlock, ValidationOutcome},
     phase0::{
         consts::GENESIS_SLOT,
         containers::Checkpoint,
@@ -61,9 +62,13 @@ use crate::{
     misc::{MutatorIgnoreReason, MutatorRejectionReason},
     queries::BlockWithRoot,
     specialized::{TestController, TestExecutionEngine},
-    storage::StoredBlock,
+    state_storage_config::StateStorageConfig,
+    storage::{DEFAULT_ZSTD_COMPRESSION_LEVEL, Storage, StoredBlock},
     unbounded_sink::UnboundedSink,
 };
+
+// Storage to start on and the unfinalized blocks to replay from it.
+type ExistingStorage<P> = (Arc<Storage<P>>, Vec<Arc<SignedBeaconBlock<P>>>);
 
 // Keeps only what the tests look at.
 // Other messages hold `WaitGroup`s, which would make `Controller::wait_for_tasks` hang.
@@ -155,6 +160,7 @@ impl<P: Preset> Context<P> {
             tick,
             true,
             None,
+            None,
         ))
     }
 
@@ -179,6 +185,26 @@ impl<P: Preset> Context<P> {
             tick,
             optimistic_merge_block_validation,
             thread_pool_size,
+            None,
+        )
+    }
+
+    /// A node restarted on the storage of this one.
+    /// `unfinalized_blocks` stand in for the ones `Storage::load` would return.
+    #[must_use]
+    pub fn restarted(&self, unfinalized_blocks: Vec<Arc<SignedBeaconBlock<P>>>) -> Self {
+        let controller = self.controller();
+
+        Self::with_store_config(
+            controller.chain_config().clone_arc(),
+            self.pubkey_cache.clone_arc(),
+            controller.store_config(),
+            self.anchor_block(),
+            self.anchor_state(),
+            controller.tick(),
+            true,
+            None,
+            Some((controller.owned_storage(), unfinalized_blocks)),
         )
     }
 
@@ -192,6 +218,7 @@ impl<P: Preset> Context<P> {
         tick: Tick,
         optimistic_merge_block_validation: bool,
         thread_pool_size: Option<usize>,
+        existing_storage: Option<ExistingStorage<P>>,
     ) -> Self {
         let (service_tx, service_rx) = futures::channel::mpsc::unbounded();
 
@@ -212,19 +239,35 @@ impl<P: Preset> Context<P> {
 
         let phase = anchor_block.phase();
 
-        let (controller, mutator_handle) = TestController::with_p2p_tx(
-            config,
-            pubkey_cache.clone_arc(),
-            anchor_block,
-            anchor_state,
-            tick,
-            execution_engine.clone_arc(),
-            p2p_tx,
-            PreparedPayloadSink(prepared_payload_tx),
-            store_config,
-            event_channels,
-            thread_pool_size,
-        );
+        let (controller, mutator_handle) = match existing_storage {
+            None => TestController::with_p2p_tx(
+                config,
+                pubkey_cache.clone_arc(),
+                anchor_block,
+                anchor_state,
+                tick,
+                execution_engine.clone_arc(),
+                p2p_tx,
+                PreparedPayloadSink(prepared_payload_tx),
+                store_config,
+                event_channels,
+                thread_pool_size,
+            ),
+            Some((storage, unfinalized_blocks)) => TestController::with_storage(
+                config,
+                pubkey_cache.clone_arc(),
+                anchor_block,
+                anchor_state,
+                tick,
+                execution_engine.clone_arc(),
+                p2p_tx,
+                PreparedPayloadSink(prepared_payload_tx),
+                store_config,
+                event_channels,
+                storage,
+                unfinalized_blocks,
+            ),
+        };
 
         if phase.is_peerdas_activated() {
             controller.on_store_sampling_columns((0..P::NumberOfColumns::U64).collect());
@@ -907,9 +950,10 @@ impl<P: Preset> Context<P> {
         &mut self,
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
+        seen_before_deadline: bool,
     ) {
         assert!(matches!(
-            self.on_execution_payload(envelope, bls_setting),
+            self.on_execution_payload(envelope, bls_setting, seen_before_deadline),
             Some(
                 P2pMessage::Accept(_)
                     | P2pMessage::Ignore(_)
@@ -926,9 +970,10 @@ impl<P: Preset> Context<P> {
         &mut self,
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
+        seen_before_deadline: bool,
     ) {
         assert!(matches!(
-            self.on_execution_payload(envelope, bls_setting),
+            self.on_execution_payload(envelope, bls_setting, seen_before_deadline),
             Some(P2pMessage::Accept(_)),
         ));
     }
@@ -942,11 +987,12 @@ impl<P: Preset> Context<P> {
         &mut self,
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
+        seen_before_deadline: bool,
     ) {
         let expected_block_root = envelope.message.beacon_block_root;
 
         assert!(matches!(
-            self.on_execution_payload(envelope, bls_setting),
+            self.on_execution_payload(envelope, bls_setting, seen_before_deadline),
             Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == expected_block_root,
         ));
     }
@@ -956,7 +1002,7 @@ impl<P: Preset> Context<P> {
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
     ) {
-        let message = self.on_execution_payload(envelope, bls_setting);
+        let message = self.on_execution_payload(envelope, bls_setting, false);
         assert_execution_payload_rejected(message.as_ref(), envelope);
     }
 
@@ -967,6 +1013,13 @@ impl<P: Preset> Context<P> {
     ) {
         let message = self.next_p2p_message();
         assert_execution_payload_rejected(message.as_ref(), envelope);
+    }
+
+    pub fn assert_delayed_execution_payload_accepted(&mut self) {
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::Accept(_))
+        ));
     }
 
     pub fn on_requested_execution_payload(
@@ -1036,7 +1089,7 @@ impl<P: Preset> Context<P> {
         bls_setting: BlsSetting,
     ) {
         assert!(matches!(
-            self.on_execution_payload(envelope, bls_setting),
+            self.on_execution_payload(envelope, bls_setting, false),
             Some(
                 P2pMessage::Ignore(_)
                     | P2pMessage::IgnoreWithReason(
@@ -1054,7 +1107,7 @@ impl<P: Preset> Context<P> {
         bls_setting: BlsSetting,
     ) {
         assert!(matches!(
-            self.on_execution_payload(envelope, bls_setting),
+            self.on_execution_payload(envelope, bls_setting, false),
             Some(P2pMessage::Ignore(_)),
         ));
 
@@ -1100,7 +1153,7 @@ impl<P: Preset> Context<P> {
         bls_setting: BlsSetting,
     ) {
         let expected_block_root = envelope.message.beacon_block_root;
-        let next_message = self.on_execution_payload(envelope, bls_setting);
+        let next_message = self.on_execution_payload(envelope, bls_setting, false);
 
         match next_message {
             Some(P2pMessage::BlockNeeded(actual_block_root, _peer_id)) => {
@@ -1782,6 +1835,42 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    pub fn assert_execution_payload_envelope_persisted_timely(
+        &self,
+        block: &SignedBeaconBlock<P>,
+        expected_timely: bool,
+    ) {
+        assert_eq!(
+            self.controller()
+                .storage()
+                .is_execution_payload_envelope_timely(block.message().hash_tree_root())
+                .expect("timeliness lookup should not fail"),
+            expected_timely,
+        );
+    }
+
+    pub fn assert_payload_verified(&self, block: &SignedBeaconBlock<P>, expected_verified: bool) {
+        assert_eq!(
+            self.controller()
+                .store_snapshot()
+                .is_payload_verified(block.message().hash_tree_root()),
+            expected_verified,
+        );
+    }
+
+    pub fn assert_payload_present_timely(
+        &self,
+        block: &SignedBeaconBlock<P>,
+        expected_timely: bool,
+    ) {
+        assert_eq!(
+            self.controller()
+                .store_snapshot()
+                .is_payload_present_timely(block.message().hash_tree_root()),
+            expected_timely,
+        );
+    }
+
     pub fn assert_payload_status(
         &self,
         block: &SignedBeaconBlock<P>,
@@ -2034,9 +2123,13 @@ impl<P: Preset> Context<P> {
         &mut self,
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
+        seen_before_deadline: bool,
     ) -> Option<P2pMessage<P>> {
-        self.controller()
-            .on_test_execution_payload(envelope.clone_arc(), bls_setting);
+        self.controller().on_test_execution_payload(
+            envelope.clone_arc(),
+            bls_setting,
+            seen_before_deadline,
+        );
 
         self.controller().wait_for_tasks();
         self.next_p2p_message()
@@ -2349,6 +2442,43 @@ impl Context<Minimal> {
     pub fn gloas_minimal() -> Self {
         Self::with_config(Config::minimal().start_and_stay_in(Phase::Gloas))
             .expect("minimal configuration modified to start in Gloas is valid")
+    }
+
+    /// Stores envelopes blinded, as a node that does not store payloads does.
+    #[must_use]
+    pub fn gloas_minimal_without_stored_payloads() -> Self {
+        let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+        let pubkey_cache = Arc::new(PubkeyCache::default());
+        let (genesis_state, _) = factory::min_genesis_state(&config, &pubkey_cache)
+            .expect("minimal configuration modified to start in Gloas is valid");
+        let genesis_block = Arc::new(genesis::beacon_block(&genesis_state));
+        let store_config = StoreConfig::aggressive(&config);
+        let tick = Tick::block_proposal(&genesis_block);
+
+        let storage = Storage::new(
+            config.clone_arc(),
+            pubkey_cache.clone_arc(),
+            Database::in_memory(),
+            StorageMode::Standard {
+                custom_data_availability_window: None,
+            },
+            false,
+            DEFAULT_ZSTD_COMPRESSION_LEVEL,
+            StateStorageConfig::default_for_mode(StorageMode::default()),
+        )
+        .expect("the default state cache sizes are valid");
+
+        Self::with_store_config(
+            config,
+            pubkey_cache,
+            store_config,
+            genesis_block,
+            genesis_state,
+            tick,
+            true,
+            None,
+            Some((Arc::new(storage), vec![])),
+        )
     }
 
     #[must_use]

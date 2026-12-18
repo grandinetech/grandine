@@ -516,11 +516,14 @@ where
         &self,
         execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
+        seen_before_deadline: bool,
     ) {
-        self.spawn_execution_payload_envelope_task(
+        self.spawn_execution_payload_envelope_task_with_timeliness(
+            self.owned_store_snapshot(),
             execution_payload_envelope,
             ExecutionPayloadEnvelopeOrigin::Test(bls_setting),
             ExecutionPayloadEnvelopeVerificationStatus::Unverified,
+            seen_before_deadline,
         );
     }
 
@@ -1099,6 +1102,23 @@ where
                 )
             });
 
+        self.spawn_execution_payload_envelope_task_with_timeliness(
+            store_snapshot,
+            execution_payload_envelope,
+            origin,
+            verification_status,
+            seen_before_deadline,
+        );
+    }
+
+    fn spawn_execution_payload_envelope_task_with_timeliness(
+        &self,
+        store_snapshot: Arc<Store<P, Storage<P>>>,
+        execution_payload_envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        origin: ExecutionPayloadEnvelopeOrigin,
+        verification_status: ExecutionPayloadEnvelopeVerificationStatus,
+        seen_before_deadline: bool,
+    ) {
         self.spawn(ExecutionPayloadEnvelopeTask {
             store_snapshot,
             mutator_tx: self.owned_mutator_tx(),
