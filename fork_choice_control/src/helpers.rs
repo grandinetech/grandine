@@ -727,6 +727,24 @@ impl<P: Preset> Context<P> {
         self.assert_gossip_block_delayed();
     }
 
+    // The queue of blocks waiting for their parent is full, so the block is ignored.
+    pub fn on_block_with_unknown_parent_over_limit(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        let parent_root = block.message().parent_root();
+
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == parent_root,
+        ));
+
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::IgnoreWithReason(
+                _,
+                MutatorIgnoreReason::BlockQueueFull { .. },
+            )),
+        ));
+    }
+
     // A block delayed until its parent is retried once the parent is accepted.
     pub fn assert_delayed_block_accepted(&mut self) {
         assert!(matches!(

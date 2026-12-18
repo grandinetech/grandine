@@ -111,6 +111,13 @@ use crate::{
 const DATA_COLUMN_RETAIN_DURATION_IN_SLOTS: Slot = 2;
 const MAX_DELAYED_FUTURE_BLOCKS_PER_SLOT: usize = 16;
 pub const MAX_DELAYED_BLOCKS_UNTIL_BLOCK: usize = 64;
+
+// Gossip blocks with a verified signature parked until their parent.
+// Any validator can sign blocks with made-up parents for its own index, and only finalization
+// prunes them. Honest proposers rarely have more than one block waiting.
+// Requested blocks are not limited: they come from our own requests.
+pub const MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK: usize = 64;
+pub const MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER: usize = 2;
 // Failed archives keep their blocks in memory, so a persistent failure must not keep them forever.
 const MAX_CONSECUTIVE_FAILED_ARCHIVES: u8 = 2;
 // Room for requested envelopes waiting for their blocks.
@@ -4754,6 +4761,23 @@ where
             .sum::<usize>()
     }
 
+    // Gossip blocks with a verified signature parked until their parent:
+    // in total and from `proposer_index`.
+    fn delayed_gossip_blocks_until_block(&self, proposer_index: ValidatorIndex) -> (usize, usize) {
+        self.delayed_until_block
+            .values()
+            .flat_map(|delayed| &delayed.blocks)
+            .filter(|pending| matches!(pending.origin, BlockOrigin::Gossip(_)))
+            .fold((0, 0), |(total, from_proposer), pending| {
+                let same_proposer = pending.block.item.message().proposer_index() == proposer_index;
+
+                (
+                    total.saturating_add(1),
+                    from_proposer.saturating_add(usize::from(same_proposer)),
+                )
+            })
+    }
+
     fn try_delay_block_until_parent(&mut self, pending_block: PendingBlock<P>) -> Result<()> {
         // Blocks produced by the application itself should never be delayed.
         assert!(!matches!(pending_block.origin, BlockOrigin::Own));
@@ -4761,6 +4785,17 @@ where
         let parent_root = pending_block.block.item.message().parent_root();
 
         if pending_block.block.base_signature_status.is_verified() {
+            if matches!(pending_block.origin, BlockOrigin::Gossip(_)) {
+                let proposer_index = pending_block.block.item.message().proposer_index();
+                let (total, from_proposer) = self.delayed_gossip_blocks_until_block(proposer_index);
+
+                if total >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK
+                    || from_proposer >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER
+                {
+                    return Err(Error::<P>::DelayedUntilParentQueueFull.into());
+                }
+            }
+
             self.delayed_until_block
                 .entry(parent_root)
                 .or_default()

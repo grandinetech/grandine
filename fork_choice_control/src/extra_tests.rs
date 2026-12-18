@@ -69,7 +69,10 @@ use crate::{
     helpers::{Context, Status, epoch_at_slot, is_at_start_of_epoch, start_of_epoch},
     messages::P2pMessage,
     misc::{MutatorIgnoreReason, MutatorRejectionReason},
-    mutator::MAX_DELAYED_BLOCKS_UNTIL_BLOCK,
+    mutator::{
+        MAX_DELAYED_BLOCKS_UNTIL_BLOCK, MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK,
+        MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER,
+    },
     storage::StoredBlock,
 };
 
@@ -5108,6 +5111,73 @@ fn rejects_single_attestation_from_validator_outside_committee() {
         context.on_gossip_attestation(forged, subnet_id),
         Some(P2pMessage::Reject(_, _)),
     ));
+}
+
+// A validator can sign blocks with made-up parents for its own index.
+// Only a few of them may wait for their parent.
+#[test]
+fn verified_gossip_blocks_delayed_until_parent_are_capped_per_proposer() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let blocks = (2..96)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()).0)
+        .into_group_map_by(|block| block.message().proposer_index())
+        .into_values()
+        .find(|blocks| blocks.len() > MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
+        .expect("some validator proposes more than twice in these slots");
+
+    let (accepted, over_limit) =
+        blocks.split_at(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER);
+
+    context.on_slot(95);
+
+    for block in accepted {
+        context.on_block_with_unknown_parent(block);
+    }
+
+    context.on_block_with_unknown_parent_over_limit(&over_limit[0]);
+}
+
+// Many validators together cannot park more than the total either.
+#[test]
+fn verified_gossip_blocks_delayed_until_parent_are_capped_in_total() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 300;
+
+    let blocks = (2..=last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()).0)
+        .into_group_map_by(|block| block.message().proposer_index())
+        .into_values()
+        .flat_map(|blocks| {
+            blocks
+                .into_iter()
+                .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
+        })
+        .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 1)
+        .collect_vec();
+
+    assert_eq!(blocks.len(), MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 1);
+
+    let (accepted, over_limit) = blocks.split_at(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK);
+
+    context.on_slot(last_slot);
+
+    for block in accepted {
+        context.on_block_with_unknown_parent(block);
+    }
+
+    context.on_block_with_unknown_parent_over_limit(&over_limit[0]);
 }
 
 // Blocks from a future slot wait in their own capped queue.
