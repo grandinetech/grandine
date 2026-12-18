@@ -14,6 +14,8 @@ const REQUEST_BY_RANGE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_BY_ROOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct RangeAndRootRequests<K, P: Preset> {
+    // The time is that of the request or its latest response, so a large batch that is still
+    // streaming does not expire.
     requests_by_range: SizedCache<AppRequestId, (SyncBatch<P>, Instant)>,
     requests_by_root: TimedSizedCache<K, HashSet<PeerId>>,
 }
@@ -55,8 +57,9 @@ impl<K: Hash + Eq + Clone, P: Preset> RangeAndRootRequests<K, P> {
         peer_id: &PeerId,
         app_request_id: AppRequestId,
     ) {
-        if let Some((batch, _)) = self.requests_by_range.cache_get_mut(&app_request_id) {
+        if let Some((batch, time)) = self.requests_by_range.cache_get_mut(&app_request_id) {
             batch.response_received = true;
+            *time = Instant::now();
             return;
         }
 
