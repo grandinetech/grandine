@@ -55,7 +55,7 @@ use types::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
             IndexedAttestation,
         },
-        primitives::{H256, Slot},
+        primitives::{H256, Slot, SubnetId},
     },
     preset::{Minimal, Preset},
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -5344,26 +5344,68 @@ fn gossip_block_from_future_slot_stops_counting_against_gossip_limit() {
 }
 
 // A vote in slot 1 for the block of slot 2 passes every gossip rule.
-// Fork choice must not count it, but the peer that relayed it did nothing wrong.
+// It is accepted and forwarded, but fork choice does not count it.
 #[test]
-fn ignores_gossip_attestation_for_block_newer_than_its_slot() {
-    let config = Config::minimal().start_and_stay_in(Phase::Electra);
+fn accepts_gossip_attestation_for_block_newer_than_its_slot_without_counting_it() {
     let mut context = Context::electra_minimal();
 
     let (_, state_0) = context.genesis();
     let (block_2, _) = context.empty_block(&state_0, 2, H256::default());
+    let block_root = block_2.message().hash_tree_root();
 
     context.on_slot(2);
     context.on_acceptable_block(&block_2);
 
-    let member = accessors::beacon_committee(&state_0, 1, 0)
+    let (attestation, subnet_id) = future_block_vote(&context, &state_0, block_root, true);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    context.on_slot(3);
+
+    assert_eq!(context.stored_attestation_score(block_root), Some(0));
+}
+
+// The fork choice rule must not hide gossip rules: a bad signature is still rejected.
+#[test]
+fn rejects_gossip_attestation_for_block_newer_than_its_slot_with_invalid_signature() {
+    let mut context = Context::electra_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_2, _) = context.empty_block(&state_0, 2, H256::default());
+    let block_root = block_2.message().hash_tree_root();
+
+    context.on_slot(2);
+    context.on_acceptable_block(&block_2);
+
+    let (attestation, subnet_id) = future_block_vote(&context, &state_0, block_root, false);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::Reject(_, _)),
+    ));
+}
+
+// A single attestation in slot 1 voting for `block_root`.
+// Signed over the changed data if `sign` is set, otherwise left with the old signature.
+fn future_block_vote(
+    context: &Context<Minimal>,
+    state_0: &Arc<BeaconState<Minimal>>,
+    block_root: H256,
+    sign: bool,
+) -> (Attestation<Minimal>, SubnetId) {
+    let config = Config::minimal().start_and_stay_in(Phase::Electra);
+
+    let member = accessors::beacon_committee(state_0, 1, 0)
         .expect("slot 1 has a committee in the genesis state")
         .into_iter()
         .next()
         .expect("the committee is not empty");
 
     let (attestation, subnet_id) =
-        context.single_attestation_signed_by(&state_0, GENESIS_EPOCH, member, member);
+        context.single_attestation_signed_by(state_0, GENESIS_EPOCH, member, member);
 
     let Attestation::Single(mut single_attestation) = attestation else {
         unreachable!("single_attestation_signed_by builds a single attestation");
@@ -5371,16 +5413,16 @@ fn ignores_gossip_attestation_for_block_newer_than_its_slot() {
 
     assert_eq!(single_attestation.data.slot, 1);
 
-    single_attestation.data.beacon_block_root = block_2.message().hash_tree_root();
-    single_attestation.signature = single_attestation
-        .data
-        .sign(&config, &*state_0, &interop::secret_key(member))
-        .into();
+    single_attestation.data.beacon_block_root = block_root;
 
-    assert!(matches!(
-        context.on_gossip_attestation(Attestation::Single(single_attestation), subnet_id),
-        Some(P2pMessage::Ignore(_)),
-    ));
+    if sign {
+        single_attestation.signature = single_attestation
+            .data
+            .sign(&config, &**state_0, &interop::secret_key(member))
+            .into();
+    }
+
+    (Attestation::Single(single_attestation), subnet_id)
 }
 
 // Passes the structural checks that run before the future slot check. Nothing else is valid.

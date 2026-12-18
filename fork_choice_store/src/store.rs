@@ -3711,17 +3711,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         }
 
-        // > Attestations must not be for blocks in the future.
-        // > If not, the attestation should not be considered
-        //
-        // This validation is present in the fork choice rule but not the Networking specification.
-        // The vote passes every gossip rule, so the peer that relayed it must not be penalized.
-        // Ignore it instead of rejecting it. Lighthouse also keeps such votes out of fork choice
-        // without penalizing the sender.
-        if ghost_vote_block.message().slot() > slot {
-            return Ok(PartialAttestationAction::Ignore);
-        }
-
         let ancestor_at_target_epoch_start = self
             .ancestor(beacon_block_root, Self::start_of_epoch(target.epoch))
             .expect(
@@ -6412,6 +6401,18 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 target: Checkpoint { epoch, .. },
                 ..
             } = data;
+
+            // > Attestations must not be for blocks in the future.
+            // > If not, the attestation should not be considered
+            //
+            // This rule is in the Fork Choice specification but not the Networking specification.
+            // Such votes pass gossip validation and are forwarded, but they are not counted.
+            if self
+                .chain_link(root)
+                .is_some_and(|chain_link| chain_link.slot() > slot)
+            {
+                continue;
+            }
 
             // > Attestations can only affect the fork choice of subsequent slots.
             // > Delay consideration in the fork choice until their slot is in the past.
