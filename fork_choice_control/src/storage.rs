@@ -1326,6 +1326,7 @@ impl<P: Preset> Storage<P> {
             let value = BlockRootBySlotValue::from_ssz_default(decompress(&value_bytes)?)?;
 
             if let Some(block_root) = value.block_root() {
+                keys_to_remove.push(FinalizedBlockByRoot::legacy(block_root).to_string().into());
                 keys_to_remove.push(FinalizedBlockByRoot::full(block_root).to_string().into());
                 keys_to_remove.push(FinalizedBlockByRoot::blinded(block_root).to_string().into());
             }
@@ -1625,19 +1626,7 @@ impl<P: Preset> Storage<P> {
     }
 
     pub(crate) fn contains_finalized_block(&self, block_root: H256) -> Result<bool> {
-        let Some(key_bytes) = self
-            .database
-            .next_key(FinalizedBlockByRoot::full(block_root).to_string())?
-        else {
-            return Ok(false);
-        };
-
-        // The next key may belong to another block or not be a finalized block key at all.
-        let Ok(key) = FinalizedBlockByRoot::try_from(key_bytes.as_slice()) else {
-            return Ok(false);
-        };
-
-        Ok(key.block_root == block_root)
+        self.contains_prefixed_key(FinalizedBlockByRoot::prefix(block_root))
     }
 
     pub(crate) fn contains_unfinalized_block(&self, block_root: H256) -> Result<bool> {
@@ -1650,7 +1639,7 @@ impl<P: Preset> Storage<P> {
     ) -> Result<Option<StoredBlock<P>>> {
         let Some((key_bytes, value_bytes)) = self
             .database
-            .next_raw(FinalizedBlockByRoot::full(block_root).to_string())?
+            .next_raw(FinalizedBlockByRoot::prefix(block_root))?
         else {
             return Ok(None);
         };
@@ -1664,14 +1653,22 @@ impl<P: Preset> Storage<P> {
             return Ok(None);
         }
 
-        if !key.is_blinded() {
-            return Ok(Some(StoredBlock::Full(Arc::from_ssz(
-                self.config.as_ref(),
-                decompress(&value_bytes)?,
-            )?)));
-        }
+        let value_bytes = match key.encoding {
+            BlockEncoding::LegacySnappy => {
+                return Ok(Some(StoredBlock::Full(Arc::from_ssz(
+                    self.config.as_ref(),
+                    decompress(&value_bytes)?,
+                )?)));
+            }
+            BlockEncoding::Full => {
+                return Ok(Some(StoredBlock::Full(Arc::from_ssz(
+                    self.config.as_ref(),
+                    zstd::decode_all(value_bytes.as_slice())?,
+                )?)));
+            }
+            BlockEncoding::Blinded => zstd::decode_all(value_bytes.as_slice())?,
+        };
 
-        let value_bytes = zstd::decode_all(value_bytes.as_slice())?;
         let blinded_block =
             SignedBlindedBeaconBlock::<P>::from_ssz(self.config.as_ref(), value_bytes)?;
 
@@ -2433,7 +2430,7 @@ impl<P: Preset> Storage<P> {
         keep_payload: bool,
     ) -> Result<()> {
         let Some(payload) = block.clone().execution_payload_body() else {
-            batch.push(serialize(FinalizedBlockByRoot::full(block_root), block)?);
+            batch.push(self.serialize_zstd(FinalizedBlockByRoot::full(block_root), block)?);
             return Ok(());
         };
 
@@ -2553,7 +2550,7 @@ impl<P: Preset> Storage<P> {
     pub fn finalized_block_count(&self) -> Result<usize> {
         let results = self
             .database
-            .iterator_ascending_raw(FinalizedBlockByRoot::full(H256::zero()).to_string()..)?;
+            .iterator_ascending_raw(FinalizedBlockByRoot::prefix(H256::zero())..)?;
 
         itertools::process_results(results, |pairs| {
             pairs
@@ -2864,21 +2861,37 @@ impl SszWrite for BlockRootBySlotValue {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockEncoding {
+    LegacySnappy,
+    Full,
+    Blinded,
+}
+
 pub struct FinalizedBlockByRoot {
     block_root: H256,
-    blinded: bool,
+    encoding: BlockEncoding,
 }
 
 impl FinalizedBlockByRoot {
     // Appended to the key when the block is stored blinded, i.e. without its execution payload.
     const BLINDED_SUFFIX: &'static str = "b";
+    const FULL_SUFFIX: &'static str = "z";
     const BLOCK_ROOT_HEX_LENGTH: usize = H256::len_bytes() * 2;
+
+    #[must_use]
+    pub const fn legacy(block_root: H256) -> Self {
+        Self {
+            block_root,
+            encoding: BlockEncoding::LegacySnappy,
+        }
+    }
 
     #[must_use]
     pub const fn full(block_root: H256) -> Self {
         Self {
             block_root,
-            blinded: false,
+            encoding: BlockEncoding::Full,
         }
     }
 
@@ -2886,13 +2899,12 @@ impl FinalizedBlockByRoot {
     pub const fn blinded(block_root: H256) -> Self {
         Self {
             block_root,
-            blinded: true,
+            encoding: BlockEncoding::Blinded,
         }
     }
 
-    #[must_use]
-    pub const fn is_blinded(&self) -> bool {
-        self.blinded
+    fn prefix(block_root: H256) -> String {
+        format!("{}{:x}", Self::PREFIX, block_root)
     }
 }
 
@@ -2910,14 +2922,15 @@ impl TryFrom<&[u8]> for FinalizedBlockByRoot {
         let string = core::str::from_utf8(payload)?;
 
         // The suffix cannot be stripped blindly because the block root may end with the same character.
-        let (block_root, blinded) = match string.split_at_checked(Self::BLOCK_ROOT_HEX_LENGTH) {
-            Some((block_root, Self::BLINDED_SUFFIX)) => (block_root, true),
-            _ => (string, false),
+        let (block_root, encoding) = match string.split_at_checked(Self::BLOCK_ROOT_HEX_LENGTH) {
+            Some((block_root, Self::BLINDED_SUFFIX)) => (block_root, BlockEncoding::Blinded),
+            Some((block_root, Self::FULL_SUFFIX)) => (block_root, BlockEncoding::Full),
+            _ => (string, BlockEncoding::LegacySnappy),
         };
 
         Ok(Self {
             block_root: block_root.parse()?,
-            blinded,
+            encoding,
         })
     }
 }
@@ -2930,8 +2943,10 @@ impl fmt::Display for FinalizedBlockByRoot {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(formatter, "{}{:x}", Self::PREFIX, self.block_root)?;
 
-        if self.blinded {
-            formatter.write_str(Self::BLINDED_SUFFIX)?;
+        match self.encoding {
+            BlockEncoding::LegacySnappy => {}
+            BlockEncoding::Full => formatter.write_str(Self::FULL_SUFFIX)?,
+            BlockEncoding::Blinded => formatter.write_str(Self::BLINDED_SUFFIX)?,
         }
 
         Ok(())
@@ -3494,6 +3509,9 @@ mod tests {
             beacon_state::BeaconState as ElectraBeaconState,
             containers::{PendingConsolidation, PendingDeposit, PendingPartialWithdrawal},
         },
+        gloas::containers::{
+            BeaconBlock as GloasBeaconBlock, SignedBeaconBlock as GloasSignedBeaconBlock,
+        },
         nonstandard::{EffectiveBalanceList, PartialValidatorList},
         phase0::{
             balances_patch::BalancesPatch,
@@ -3814,7 +3832,7 @@ mod tests {
         database.put_batch_raw(vec![
             // Slot 1
             serialize(BlockRootBySlot(1), H256::repeat_byte(1))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(1)), &block_1)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(1)), &block_1)?,
             serialize(SlotByStateRoot(H256::repeat_byte(1)), 1_u64)?,
             serialize(
                 StateByBlockRoot::legacy_snapshot(H256::repeat_byte(1)),
@@ -3822,13 +3840,13 @@ mod tests {
             )?,
             // Slot 3
             serialize(BlockRootBySlot(3), H256::repeat_byte(3))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(3)), &block_3)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(3)), &block_3)?,
             // Slot 5
             serialize(BlockRootBySlot(5), H256::repeat_byte(5))?,
             serialize(UnfinalizedBlockByRoot(H256::repeat_byte(5)), &block_5)?,
             //Slot 6
             serialize(BlockRootBySlot(6), H256::repeat_byte(6))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(6)), &block_6)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(6)), &block_6)?,
             serialize(UnfinalizedBlockByRoot(H256::repeat_byte(6)), &block_6)?,
             serialize(SlotByStateRoot(H256::repeat_byte(6)), 6_u64)?,
             serialize(
@@ -3892,7 +3910,7 @@ mod tests {
         database.put_batch_raw(vec![
             // Slot 1
             serialize(BlockRootBySlot(1), H256::repeat_byte(1))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(1)), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(1)), &block)?,
             serialize(SlotByStateRoot(H256::repeat_byte(1)), 1_u64)?,
             serialize(
                 StateByBlockRoot::legacy_snapshot(H256::repeat_byte(1)),
@@ -3900,7 +3918,7 @@ mod tests {
             )?,
             // Slot 3
             serialize(BlockRootBySlot(3), H256::repeat_byte(3))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(3)), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(3)), &block)?,
             // Slot 5
             serialize(BlockRootBySlot(5), H256::repeat_byte(5))?,
             serialize(UnfinalizedBlockByRoot(H256::repeat_byte(5)), &block)?,
@@ -3968,21 +3986,21 @@ mod tests {
 
         database.put_batch_raw(vec![
             serialize(BlockRootBySlot(0), H256::repeat_byte(0))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(0)), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(0)), &block)?,
             serialize(SlotByStateRoot(H256::repeat_byte(0)), 0_u64)?,
             serialize(
                 StateByBlockRoot::legacy_snapshot(H256::repeat_byte(0)),
                 0_u64,
             )?,
             serialize(BlockRootBySlot(8), H256::repeat_byte(8))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(8)), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(8)), &block)?,
             serialize(SlotByStateRoot(H256::repeat_byte(8)), 8_u64)?,
             serialize(
                 StateByBlockRoot::legacy_snapshot(H256::repeat_byte(8)),
                 8_u64,
             )?,
             serialize(BlockRootBySlot(32), H256::repeat_byte(32))?,
-            serialize(FinalizedBlockByRoot::full(H256::repeat_byte(32)), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(H256::repeat_byte(32)), &block)?,
             serialize(SlotByStateRoot(H256::repeat_byte(32)), 32_u64)?,
             serialize(
                 StateByBlockRoot::legacy_snapshot(H256::repeat_byte(32)),
@@ -4047,9 +4065,9 @@ mod tests {
 
         storage.database.put_batch_raw(vec![
             serialize(BlockRootBySlot(0), anchor_root)?,
-            serialize(FinalizedBlockByRoot::full(anchor_root), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(anchor_root), &block)?,
             serialize(BlockRootBySlot(4), pruned_root)?,
-            serialize(FinalizedBlockByRoot::full(pruned_root), &block)?,
+            serialize(FinalizedBlockByRoot::legacy(pruned_root), &block)?,
         ])?;
 
         storage.append_finalized_states(
@@ -4107,12 +4125,12 @@ mod tests {
         storage.database.put_batch_raw(vec![
             serialize(BlockRootBySlot(0), epoch_start_root)?,
             serialize(
-                FinalizedBlockByRoot::full(epoch_start_root),
+                FinalizedBlockByRoot::legacy(epoch_start_root),
                 block_with_slot(0),
             )?,
             serialize(BlockRootBySlot(8), mid_epoch_root)?,
             serialize(
-                FinalizedBlockByRoot::full(mid_epoch_root),
+                FinalizedBlockByRoot::legacy(mid_epoch_root),
                 block_with_slot(8),
             )?,
         ])?;
@@ -4290,6 +4308,72 @@ mod tests {
             storage.envelope_by_root(H256::repeat_byte(10))?,
             Some(StoredEnvelope::Full(envelope)) if *envelope == kept_envelope,
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn finalized_blocks_without_payloads_are_stored_zstd_compressed() -> Result<()> {
+        fn gloas_block(slot: Slot) -> SignedBeaconBlock<Mainnet> {
+            SignedBeaconBlock::Gloas(GloasSignedBeaconBlock {
+                message: GloasBeaconBlock {
+                    slot,
+                    ..GloasBeaconBlock::default()
+                }
+                .into(),
+                signature: SignatureBytes::default(),
+            })
+        }
+
+        let storage = Storage::<Mainnet>::new(
+            Arc::new(Config::mainnet().start_and_stay_in(Phase::Gloas)),
+            Arc::new(PubkeyCache::default()),
+            Database::in_memory(),
+            StorageMode::default(),
+            true,
+            DEFAULT_ZSTD_COMPRESSION_LEVEL,
+            StateStorageConfig::default_for_mode(StorageMode::default()),
+        )?;
+
+        let legacy_root = H256::repeat_byte(1);
+        let gloas_root = H256::repeat_byte(3);
+        let legacy_block = gloas_block(1);
+        let gloas_block = gloas_block(3);
+
+        let mut batch = vec![
+            serialize(BlockRootBySlot(1), legacy_root)?,
+            serialize(FinalizedBlockByRoot::legacy(legacy_root), &legacy_block)?,
+            serialize(BlockRootBySlot(3), gloas_root)?,
+        ];
+
+        storage.append_finalized_block_to_batch(&mut batch, gloas_root, &gloas_block, false)?;
+        storage.database.put_batch_raw(batch)?;
+
+        let gloas_bytes = storage
+            .database
+            .get_raw(FinalizedBlockByRoot::full(gloas_root).to_string())?
+            .expect("the Gloas block is stored under the zstd key");
+
+        assert_eq!(
+            zstd::decode_all(gloas_bytes.as_slice())?,
+            gloas_block.to_ssz()?
+        );
+
+        assert!(matches!(
+            storage.finalized_block_by_root(legacy_root)?,
+            Some(StoredBlock::Full(block)) if *block == legacy_block,
+        ));
+        assert!(matches!(
+            storage.finalized_block_by_root(gloas_root)?,
+            Some(StoredBlock::Full(block)) if *block == gloas_block,
+        ));
+        assert!(storage.contains_finalized_block(legacy_root)?);
+        assert!(storage.contains_finalized_block(gloas_root)?);
+        assert_eq!(storage.finalized_block_count()?, 2);
+
+        storage.prune_old_blocks_and_states(5)?;
+
+        assert_eq!(storage.finalized_block_count()?, 0);
 
         Ok(())
     }
@@ -4836,7 +4920,7 @@ mod tests {
                     BlockRootBySlotValue::Block(block_root),
                 )?);
                 batch.push(serialize(
-                    FinalizedBlockByRoot::full(block_root),
+                    FinalizedBlockByRoot::legacy(block_root),
                     block.as_ref(),
                 )?);
 
@@ -6574,13 +6658,13 @@ mod tests {
                 },
             )?,
             serialize(BlockRootBySlot(1), BlockRootBySlotValue::Block(root_1))?,
-            serialize(FinalizedBlockByRoot::full(root_1), block_with_slot(1))?,
+            serialize(FinalizedBlockByRoot::legacy(root_1), block_with_slot(1))?,
             serialize(
                 BlockRootBySlot(2),
                 BlockRootBySlotValue::Blockless(H256::repeat_byte(0xaa)),
             )?,
             serialize(BlockRootBySlot(3), BlockRootBySlotValue::Block(root_3))?,
-            serialize(FinalizedBlockByRoot::full(root_3), block_with_slot(3))?,
+            serialize(FinalizedBlockByRoot::legacy(root_3), block_with_slot(3))?,
         ])?;
 
         let (state, _, blocks) = storage
@@ -6614,9 +6698,15 @@ mod tests {
 
         storage.database.put_batch_raw(vec![
             serialize(BlockRootBySlot(0), BlockRootBySlotValue::Block(anchor_root))?,
-            serialize(FinalizedBlockByRoot::full(anchor_root), block_with_slot(0))?,
+            serialize(
+                FinalizedBlockByRoot::legacy(anchor_root),
+                block_with_slot(0),
+            )?,
             serialize(BlockRootBySlot(40), BlockRootBySlotValue::Block(child_root))?,
-            serialize(FinalizedBlockByRoot::full(child_root), block_with_slot(40))?,
+            serialize(
+                FinalizedBlockByRoot::legacy(child_root),
+                block_with_slot(40),
+            )?,
         ])?;
 
         storage.append_finalized_states(
@@ -6724,13 +6814,19 @@ mod tests {
 
         storage.database.put_batch_raw(vec![
             serialize(BlockRootBySlot(0), BlockRootBySlotValue::Block(anchor_root))?,
-            serialize(FinalizedBlockByRoot::full(anchor_root), block_with_slot(0))?,
+            serialize(
+                FinalizedBlockByRoot::legacy(anchor_root),
+                block_with_slot(0),
+            )?,
             serialize(
                 BlockRootBySlot(8),
                 BlockRootBySlotValue::Blockless(H256::repeat_byte(0xaa)),
             )?,
             serialize(BlockRootBySlot(16), BlockRootBySlotValue::Block(child_root))?,
-            serialize(FinalizedBlockByRoot::full(child_root), block_with_slot(16))?,
+            serialize(
+                FinalizedBlockByRoot::legacy(child_root),
+                block_with_slot(16),
+            )?,
         ])?;
 
         storage.append_finalized_states(
