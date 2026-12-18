@@ -5110,6 +5110,46 @@ fn rejects_single_attestation_from_validator_outside_committee() {
     ));
 }
 
+// A vote in slot 1 for the block of slot 2 passes every gossip rule.
+// Fork choice must not count it, but the peer that relayed it did nothing wrong.
+#[test]
+fn ignores_gossip_attestation_for_block_newer_than_its_slot() {
+    let config = Config::minimal().start_and_stay_in(Phase::Electra);
+    let mut context = Context::electra_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_2, _) = context.empty_block(&state_0, 2, H256::default());
+
+    context.on_slot(2);
+    context.on_acceptable_block(&block_2);
+
+    let member = accessors::beacon_committee(&state_0, 1, 0)
+        .expect("slot 1 has a committee in the genesis state")
+        .into_iter()
+        .next()
+        .expect("the committee is not empty");
+
+    let (attestation, subnet_id) =
+        context.single_attestation_signed_by(&state_0, GENESIS_EPOCH, member, member);
+
+    let Attestation::Single(mut single_attestation) = attestation else {
+        unreachable!("single_attestation_signed_by builds a single attestation");
+    };
+
+    assert_eq!(single_attestation.data.slot, 1);
+
+    single_attestation.data.beacon_block_root = block_2.message().hash_tree_root();
+    single_attestation.signature = single_attestation
+        .data
+        .sign(&config, &*state_0, &interop::secret_key(member))
+        .into();
+
+    assert!(matches!(
+        context.on_gossip_attestation(Attestation::Single(single_attestation), subnet_id),
+        Some(P2pMessage::Ignore(_)),
+    ));
+}
+
 // Passes the structural checks that run before the future slot check. Nothing else is valid.
 fn fulu_data_column_sidecar_at_slot(slot: Slot) -> DataColumnSidecar<Minimal> {
     let mut sidecar = FuluDataColumnSidecar::<Minimal> {

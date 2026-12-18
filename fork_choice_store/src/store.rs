@@ -3715,13 +3715,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // > If not, the attestation should not be considered
         //
         // This validation is present in the fork choice rule but not the Networking specification.
-        ensure!(
-            ghost_vote_block.message().slot() <= slot,
-            Error::AttestationForFutureBlock {
-                attestation: attestation.clone_arc(),
-                block: ghost_vote_block.clone_arc(),
-            },
-        );
+        // The vote passes every gossip rule, so the peer that relayed it must not be penalized.
+        // Ignore it instead of rejecting it. Lighthouse also keeps such votes out of fork choice
+        // without penalizing the sender.
+        if ghost_vote_block.message().slot() > slot {
+            return Ok(PartialAttestationAction::Ignore);
+        }
 
         let ancestor_at_target_epoch_start = self
             .ancestor(beacon_block_root, Self::start_of_epoch(target.epoch))

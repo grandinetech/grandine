@@ -36,14 +36,6 @@ pub enum Error<P: Preset> {
         aggregate_and_proof: Arc<SignedAggregateAndProof<P>>,
         committee: Box<[ValidatorIndex]>,
     },
-    #[error(
-        "attestation votes for a block from the future \
-         (attestation: {attestation:?}, block: {block:?})"
-    )]
-    AttestationForFutureBlock {
-        attestation: Arc<Attestation<P>>,
-        block: Arc<SignedBeaconBlock<P>>,
-    },
     #[error("block being voted for failed validation (attestation: {attestation:?})")]
     AttestationForRejectedBlock { attestation: Arc<Attestation<P>> },
     #[error("attestation asserts a payload the execution engine rejected: {attestation:?}")]
