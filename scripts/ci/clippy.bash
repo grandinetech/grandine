@@ -59,6 +59,7 @@ options=(
     --package operation_pools
     --package p2p
     --package panics
+    --package pq_telemetry
     --package predefined_chains
     --package prometheus_metrics
     --package pubkey_cache

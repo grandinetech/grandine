@@ -986,6 +986,17 @@ struct TelemetryOptions {
     /// Optional OTLP service name.
     #[clap(long, requires("telemetry_metrics_url"), default_value_t = APPLICATION_NAME.to_string())]
     telemetry_service_name: String,
+
+    /// Telemetry event families to export as OTLP logs: `cl` and `cl-attestation`.
+    /// Configured with the standard `OTEL_EXPORTER_OTLP_LOGS_*` and `OTEL_RESOURCE_ATTRIBUTES`
+    /// variables, which must contain `eth.node.id`.
+    #[clap(long, value_parser = pq_telemetry::parse_selectors)]
+    telemetry_events: Option<pq_telemetry::Families>,
+
+    /// Slot positions within an epoch whose individual attestations `cl-attestation` records,
+    /// for example `4,8,16,24`. All slots by default.
+    #[clap(long, requires("telemetry_events"))]
+    telemetry_attestation_slots: Option<String>,
 }
 
 impl TelemetryOptions {
@@ -2098,6 +2109,8 @@ impl GrandineArgs {
             default_gas_limit,
             disable_wait_for_late_blocks,
             telemetry_config: telemetry_options.telemetry_config(),
+            telemetry_events: telemetry_options.telemetry_events,
+            telemetry_attestation_slots: telemetry_options.telemetry_attestation_slots,
             mode,
         };
 
@@ -3431,6 +3444,29 @@ mod tests {
     fn telemetry_config_disabled_by_default() {
         let config = config_from_args([]);
         assert!(config.telemetry_config.is_none());
+        assert!(config.telemetry_events.is_none());
+    }
+
+    #[test]
+    fn telemetry_events() {
+        let cl = pq_telemetry::Families {
+            cl: true,
+            ..pq_telemetry::Families::default()
+        };
+
+        assert_eq!(
+            config_from_args(["--telemetry-events", "cl"]).telemetry_events,
+            Some(cl)
+        );
+        assert_eq!(
+            config_from_args(["--telemetry-events=cl,cl"]).telemetry_events,
+            Some(cl)
+        );
+
+        try_config_from_args(["--telemetry-events", "cl,pq"]).expect_err("pq is not supported");
+        try_config_from_args(["--telemetry-attestation-slots", "4"])
+            .expect_err("needs --telemetry-events");
+        try_config_from_args(["--telemetry-events", ""]).expect_err("selects nothing");
     }
 
     #[test]

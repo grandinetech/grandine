@@ -48,6 +48,7 @@ members = [
     'metrics',
     'operation_pools',
     'p2p',
+    'pq_telemetry',
     'panics',
     'predefined_chains',
     'prometheus_metrics',
@@ -393,6 +394,7 @@ openssl = '0.10'
 opentelemetry = '0.31'
 opentelemetry_sdk = '0.31'
 opentelemetry-otlp = { version = '0.31', features = ['grpc-tonic'] }
+opentelemetry-proto = { version = '0.31', default-features = false, features = ['gen-tonic', 'logs'] }
 parking_lot = '0.12'
 parse-display = '0.10'
 pathdiff = '0.2'
@@ -459,6 +461,7 @@ tokio-io-timeout = '1'
 tokio-stream = { version = '0.1', features = ['sync'] }
 tokio-util = { version = '0.7', features = ['codec', 'compat', 'time'] }
 toml = '1'
+tonic = { version = '0.14', features = ['gzip'] }
 tower = { version = '0.5', features = ['timeout'] }
 tower-http = { version = '0.6', features = ['cors', 'trace'] }
 tracing = '0.1'
@@ -529,6 +532,7 @@ logging = { path = 'logging' }
 metrics = { path = 'metrics' }
 operation_pools = { path = 'operation_pools' }
 p2p = { path = 'p2p' }
+pq_telemetry = { path = 'pq_telemetry' }
 panics = { path = 'panics' }
 predefined_chains = { path = 'predefined_chains' }
 prometheus_metrics = { path = 'prometheus_metrics' }

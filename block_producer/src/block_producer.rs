@@ -1599,8 +1599,40 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         Some((beacon_block, block_rewards))
     }
 
-    #[expect(clippy::too_many_lines)]
     async fn produce_beacon_block(
+        &self,
+        block_without_state_root: BeaconBlock<P>,
+        local_execution_payload_handle: Option<LocalExecutionPayloadJoinHandle<P>>,
+        builder_api_bids_handle: Option<BuilderApiBidsJoinHandle<P>>,
+    ) -> Result<
+        Option<(
+            WithBlobsAndMev<BeaconBlock<P>, P>,
+            Option<BlockRewards>,
+            Option<BuilderUrl>,
+        )>,
+    > {
+        let result = self
+            .produce_beacon_block_without_telemetry(
+                block_without_state_root,
+                local_execution_payload_handle,
+                builder_api_bids_handle,
+            )
+            .await;
+
+        if self.beacon_state.is_post_pq() {
+            pq_telemetry::proposal_attempt(
+                self.beacon_state.slot(),
+                self.proposer_index,
+                self.head_block_root,
+                matches!(result, Ok(Some(_))),
+            );
+        }
+
+        result
+    }
+
+    #[expect(clippy::too_many_lines)]
+    async fn produce_beacon_block_without_telemetry(
         &self,
         block_without_state_root: BeaconBlock<P>,
         local_execution_payload_handle: Option<LocalExecutionPayloadJoinHandle<P>>,

@@ -15,7 +15,7 @@ use eth1_api::{BlobFetcherToP2p, RealController};
 use eth2_libp2p::{
     Context, GossipId, GossipTopic, MessageAcceptance, MessageId, NetworkConfig, NetworkEvent,
     NetworkGlobals, PeerAction, PeerId, PubsubMessage, ReportSource, Response, ShutdownReason,
-    Subnet, SubnetDiscovery, SyncInfo, SyncStatus, TaskExecutor,
+    Subnet, SubnetDiscovery, SyncInfo, SyncStatus, TaskExecutor, TopicHash,
     rpc::{
         GoodbyeReason, InboundRequestId, RequestType, StatusMessage, StatusMessageV2,
         methods::{
@@ -378,7 +378,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                     let success = match message {
                         ApiToP2p::PublishBeaconBlock(beacon_block) => {
-                            self.publish_beacon_block(beacon_block);
+                            self.publish_beacon_block(
+                                beacon_block,
+                                pq_telemetry::PublicationRole::ApiSubmission,
+                            );
                             true
                         },
                         ApiToP2p::PublishDataColumnSidecar(data_column_sidecar) => {
@@ -394,7 +397,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
                             true
                         }
                         ApiToP2p::PublishSingularAttestation(attestation, subnet_id) => {
-                            self.publish_singular_attestation(attestation, subnet_id);
+                            self.publish_singular_attestation(
+                                attestation,
+                                subnet_id,
+                                pq_telemetry::PublicationRole::ApiSubmission,
+                            );
                             true
                         }
                         ApiToP2p::PublishSyncCommitteeMessage(message) => {
@@ -406,7 +413,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
                             true
                         }
                         ApiToP2p::PublishExecutionPayloadEnvelope(envelope) => {
-                            self.publish_execution_payload_envelope(envelope);
+                            self.publish_execution_payload_envelope(
+                                envelope,
+                                pq_telemetry::PublicationRole::ApiSubmission,
+                            );
                             true
                         }
                         ApiToP2p::PublishProposerSlashing(proposer_slashing) => {
@@ -605,16 +615,26 @@ impl<P: Preset, W: Wait> Network<P, W> {
                             );
                         }
                         ValidatorToP2p::PublishBeaconBlock(beacon_block) => {
-                            self.publish_beacon_block(beacon_block);
+                            self.publish_beacon_block(
+                                beacon_block,
+                                pq_telemetry::PublicationRole::LocalDuty,
+                            );
                         }
                         ValidatorToP2p::PublishDataColumnSidecar(data_column_sidecar) => {
                             self.publish_data_column_sidecar(data_column_sidecar);
                         }
                         ValidatorToP2p::PublishExecutionPayloadEnvelope(envelope) => {
-                            self.publish_execution_payload_envelope(envelope);
+                            self.publish_execution_payload_envelope(
+                                envelope,
+                                pq_telemetry::PublicationRole::LocalDuty,
+                            );
                         }
                         ValidatorToP2p::PublishSingularAttestation(attestation, subnet_id) => {
-                            self.publish_singular_attestation(attestation, subnet_id);
+                            self.publish_singular_attestation(
+                                attestation,
+                                subnet_id,
+                                pq_telemetry::PublicationRole::LocalDuty,
+                            );
                         }
                         ValidatorToP2p::PublishAggregateAndProof(aggregate_and_proof) => {
                             self.publish_aggregate_and_proof(aggregate_and_proof);
@@ -817,7 +837,13 @@ impl<P: Preset, W: Wait> Network<P, W> {
         NodeId::from_be_bytes(self.network_globals.local_enr().node_id().raw())
     }
 
-    fn publish_beacon_block(&self, beacon_block: Arc<SignedBeaconBlock<P>>) {
+    fn publish_beacon_block(
+        &self,
+        beacon_block: Arc<SignedBeaconBlock<P>>,
+        role: pq_telemetry::PublicationRole,
+    ) {
+        pq_telemetry::object_handoff(Arc::as_ptr(&beacon_block) as usize, role);
+
         debug_with_peers!(
             "publishing beacon block slot: {}, root: {:?}",
             beacon_block.message().slot(),
@@ -856,7 +882,13 @@ impl<P: Preset, W: Wait> Network<P, W> {
         ))));
     }
 
-    fn publish_execution_payload_envelope(&self, envelope: Arc<SignedExecutionPayloadEnvelope<P>>) {
+    fn publish_execution_payload_envelope(
+        &self,
+        envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        role: pq_telemetry::PublicationRole,
+    ) {
+        pq_telemetry::object_handoff(Arc::as_ptr(&envelope) as usize, role);
+
         debug_with_peers!(
             "publishing execution payload envelope (block_root: {:?}, slot: {}, builder_index: {})",
             envelope.block_root(),
@@ -867,7 +899,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
         self.publish(PubsubMessage::ExecutionPayload(envelope));
     }
 
-    fn publish_singular_attestation(&self, attestation: Arc<Attestation<P>>, subnet_id: SubnetId) {
+    fn publish_singular_attestation(
+        &self,
+        attestation: Arc<Attestation<P>>,
+        subnet_id: SubnetId,
+        role: pq_telemetry::PublicationRole,
+    ) {
         if attestation.count_aggregation_bits() != 1 {
             error_with_peers!(
                 "attempted to publish singular attestation \
@@ -883,6 +920,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
         match Arc::unwrap_or_clone(attestation) {
             Attestation::PqSingle(single_attestation) => {
+                pq_telemetry::attestation_handoff(&single_attestation, role);
+
                 self.publish(PubsubMessage::PqSingleAttestation(
                     subnet_id,
                     single_attestation,
@@ -1375,9 +1414,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
             NetworkEvent::PubsubMessage {
                 id,
                 source,
+                topic,
                 message,
-                ..
-            } => self.handle_pubsub_message(id, source, message),
+            } => self.handle_pubsub_message(id, source, &topic, message),
             NetworkEvent::StatusPeer(peer_id) => self.init_status_peer_request(peer_id),
             NetworkEvent::NewListenAddr(multiaddr) => {
                 // These come from `libp2p`. We don't use them anywhere. `eth2_libp2p` outputs them
@@ -2525,10 +2564,17 @@ impl<P: Preset, W: Wait> Network<P, W> {
         &self,
         message_id: MessageId,
         source: PeerId,
+        topic: &TopicHash,
         message: PubsubMessage<P>,
     ) {
         match message {
             PubsubMessage::BeaconBlock(beacon_block) => {
+                pq_telemetry::object_received(
+                    pq_telemetry::ObjectKind::Block,
+                    topic.as_str(),
+                    &message_id.0,
+                );
+
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["beacon_block"]);
                 }
@@ -2631,6 +2677,13 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 trace_with_peers!(
                     "received PQ single attestation as gossip in subnet {subnet_id}: \
                     {single_attestation:?} from {source}",
+                );
+
+                pq_telemetry::attestation_received(
+                    topic.as_str(),
+                    &message_id.0,
+                    &single_attestation,
+                    subnet_id,
                 );
 
                 let attestation = Arc::new(Attestation::PqSingle(single_attestation));
@@ -2743,6 +2796,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     );
             }
             PubsubMessage::ExecutionPayload(execution_payload_envelope) => {
+                pq_telemetry::object_received(
+                    pq_telemetry::ObjectKind::Envelope,
+                    topic.as_str(),
+                    &message_id.0,
+                );
+
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["execution_payload_envelope"]);
                 }
@@ -3362,8 +3421,18 @@ fn run_network_service<P: Preset>(
 
         let metrics_enabled = service.network_globals().network_config.metrics_enabled;
 
+        let mut telemetry_interval =
+            IntervalStream::new(tokio::time::interval(Duration::from_secs(1))).fuse();
+
+        let telemetry = pq_telemetry::enabled();
+
         loop {
             tokio::select! {
+                _ = telemetry_interval.select_next_some(), if telemetry => {
+                    service.attestation_subscription_tick();
+                    pq_telemetry::tick();
+                },
+
                 _ = network_metrics_update_interval.select_next_some(), if metrics_enabled => {
                     let debug_info = message_debug_info("network_metrics_update_interval");
 

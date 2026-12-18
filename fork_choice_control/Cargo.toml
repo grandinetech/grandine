@@ -38,6 +38,7 @@ once_cell = { workspace = true }
 panics = { workspace = true }
 parking_lot = { workspace = true }
 prometheus_metrics = { workspace = true }
+pq_telemetry = { workspace = true }
 pubkey_cache = { workspace = true }
 reqwest = { workspace = true }
 scc = { workspace = true }
