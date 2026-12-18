@@ -17,7 +17,6 @@ use types::{
 };
 
 use crate::{
-    beacon_nodes::first_success,
     chain_events::stream_events,
     health::Health,
     messages::InternalMessage,
@@ -127,20 +126,48 @@ impl RemoteBeaconNodes {
         }
     }
 
+    // A node may not know a key, or may leave one out. The next node is asked for the keys still
+    // missing, so one node's incomplete answer cannot hide indices that another node has.
     pub async fn validator_indices(
         &self,
         public_keys: &[PublicKeyBytes],
     ) -> Result<HashMap<PublicKeyBytes, ValidatorIndex>> {
-        let mut attempts = vec![];
+        let mut missing = public_keys.to_vec();
+        let mut resolved = HashMap::new();
+        let mut any_answered = false;
 
         for node in self.serving() {
-            let attempt = node.validator_indices(public_keys);
-            attempts.push((node, attempt));
+            if missing.is_empty() {
+                break;
+            }
+
+            match node.validator_indices(&missing).await {
+                Ok(indices) => {
+                    any_answered = true;
+
+                    // Only the keys asked for. A node could name others.
+                    missing.retain(|public_key| match indices.get(public_key) {
+                        Some(validator_index) => {
+                            resolved.insert(*public_key, *validator_index);
+                            false
+                        }
+                        None => true,
+                    });
+                }
+                Err(error) => {
+                    debug_with_peers!(
+                        "{node} beacon node failed to resolve validator indices: {error:?}"
+                    );
+                }
+            }
         }
 
-        first_success("resolve validator indices", attempts)
-            .await
-            .map(|(_, indices)| indices)
+        ensure!(
+            any_answered,
+            "no beacon node was able to resolve validator indices"
+        );
+
+        Ok(resolved)
     }
 
     pub fn serving(&self) -> impl Iterator<Item = &Arc<RemoteBeaconNode>> {
@@ -239,10 +266,81 @@ impl RemoteBeaconNodes {
 
 #[cfg(test)]
 mod tests {
+    use httpmock::{Method, MockServer};
     use reqwest::Client;
+    use serde_json::json;
     use types::config::Config as ChainConfig;
 
     use super::*;
+
+    fn mock_validators(server: &MockServer, validators: &[(ValidatorIndex, PublicKeyBytes)]) {
+        let data = validators
+            .iter()
+            .map(|(index, pubkey)| {
+                json!({
+                    "index": index.to_string(),
+                    "validator": { "pubkey": pubkey },
+                })
+            })
+            .collect::<Vec<_>>();
+
+        server.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/eth/v1/beacon/states/finalized/validators");
+
+            then.status(200).json_body(json!({ "data": data }));
+        });
+    }
+
+    // A node that answers without some keys must not hide the indices another node has.
+    #[tokio::test]
+    async fn validator_indices_missing_from_one_node_are_asked_of_the_next() -> Result<()> {
+        let key_1 = PublicKeyBytes::repeat_byte(1);
+        let key_2 = PublicKeyBytes::repeat_byte(2);
+
+        let incomplete = MockServer::start_async().await;
+        let complete = MockServer::start_async().await;
+
+        mock_validators(&incomplete, &[(1, key_1)]);
+        mock_validators(&complete, &[(1, key_1), (2, key_2)]);
+
+        let nodes = RemoteBeaconNodes::new(
+            vec![node(&incomplete.base_url())?, node(&complete.base_url())?],
+            vec![],
+            false,
+        );
+
+        let indices = nodes.validator_indices(&[key_1, key_2]).await?;
+
+        assert_eq!(indices, HashMap::from([(key_1, 1), (key_2, 2)]));
+
+        Ok(())
+    }
+
+    // Keys no node knows stay unresolved. That is not an error.
+    #[tokio::test]
+    async fn validator_indices_unknown_to_every_node_are_left_out() -> Result<()> {
+        let key_1 = PublicKeyBytes::repeat_byte(1);
+        let key_2 = PublicKeyBytes::repeat_byte(2);
+
+        let first = MockServer::start_async().await;
+        let second = MockServer::start_async().await;
+
+        mock_validators(&first, &[]);
+        mock_validators(&second, &[(1, key_1)]);
+
+        let nodes = RemoteBeaconNodes::new(
+            vec![node(&first.base_url())?, node(&second.base_url())?],
+            vec![],
+            false,
+        );
+
+        let indices = nodes.validator_indices(&[key_1, key_2]).await?;
+
+        assert_eq!(indices, HashMap::from([(key_1, 1)]));
+
+        Ok(())
+    }
 
     fn node(url: &str) -> Result<Arc<RemoteBeaconNode>> {
         Ok(Arc::new(RemoteBeaconNode::new(
