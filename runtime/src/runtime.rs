@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{Arc, RwLock},
     thread::Builder as ThreadBuilder,
-    time::{Instant, SystemTime},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use allocator as _;
@@ -878,6 +878,32 @@ fn shared_config(
     genesis: Genesis,
     tracing_handle: Option<TracingHandle>,
 ) -> SharedConfig {
+    if pq_telemetry::enabled() {
+        let chain_config = &config.chain_config;
+        let since_genesis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_secs(genesis.genesis_time));
+        let slot = since_genesis
+            .as_nanos()
+            .checked_div(chain_config.slot_duration_ms.as_nanos())
+            .and_then(|slot| u64::try_from(slot).ok())
+            .unwrap_or_default();
+        let epoch = slot / chain_config.preset_base.phase0_preset().slots_per_epoch();
+
+        pq_telemetry::emit_context(&pq_telemetry::Context {
+            genesis_validators_root: genesis.genesis_validators_root,
+            genesis_time: genesis.genesis_time,
+            slot_duration: chain_config.slot_duration_ms,
+            client_commit: grandine_version::APPLICATION_COMMIT,
+            fork_digest: misc::compute_fork_digest(
+                chain_config,
+                genesis.genesis_validators_root,
+                epoch,
+            ),
+        });
+    }
+
     let metrics_config = config.metrics_config.clone();
     let metrics = &metrics_config.metrics;
 
@@ -1969,6 +1995,14 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
     );
 
     config.report();
+
+    if let Some(families) = config.telemetry_events {
+        pq_telemetry::init(
+            families,
+            config.telemetry_attestation_slots.as_deref(),
+            config.chain_config.preset_base,
+        )?;
+    }
 
     if let Some(node) = config.beacon_node_config() {
         PEER_LOG_METRICS.set_target_peer_count(node.network_config.target_peers);

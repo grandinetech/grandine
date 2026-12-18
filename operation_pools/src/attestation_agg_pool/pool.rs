@@ -369,10 +369,29 @@ impl<P: Preset> Pool<P> {
         state: &PqBeaconState<P>,
         reserved_signatures: u64,
     ) -> Result<Vec<PqAttestation<P>>> {
-        self.pq_attestations
-            .read()
-            .await
-            .pack(state, reserved_signatures)
+        let started = pq_telemetry::now();
+        let pool = self.pq_attestations.read().await;
+        let selection_cut = pq_telemetry::now();
+        let result = pool.pack_with_counts(state, reserved_signatures);
+
+        if let (Some(started), Some(selection_cut), Some(finished)) =
+            (started, selection_cut, pq_telemetry::now())
+        {
+            pq_telemetry::packing(
+                state.slot,
+                pq_telemetry::Packing {
+                    started,
+                    selection_cut,
+                    finished,
+                    counts: result.as_ref().ok().map(|(_, counts)| *counts),
+                    reserved_signatures,
+                    ordinary_limit: P::MAX_ATTESTATION_SIGNATURES_PER_BLOCK
+                        .saturating_sub(reserved_signatures),
+                },
+            );
+        }
+
+        result.map(|(attestations, _)| attestations)
     }
 
     pub async fn registered_validator_indices(&self) -> HashSet<ValidatorIndex> {

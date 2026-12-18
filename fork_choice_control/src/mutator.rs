@@ -1012,6 +1012,10 @@ where
         block_root: H256,
         tracing_span: Span,
     ) -> Result<()> {
+        if let Some(disposition) = block_disposition(&result) {
+            telemetry_processed(origin.gossip_id_ref(), disposition);
+        }
+
         match *result {
             Ok(BlockAction::Accept(mut chain_link, attester_slashing_results)) => {
                 let block_root = chain_link.block_root;
@@ -1309,6 +1313,7 @@ where
                 };
 
                 if self.store.contains_block(parent_root) {
+                    telemetry_processed(pending_block.origin.gossip_id_ref(), UNKNOWN_PARENT);
                     self.retry_block(wait_group, pending_block);
                 } else {
                     let pending_block = reply_delayed_block_validation_result(
@@ -1333,6 +1338,8 @@ where
                     let gossip_id = pending_block.origin.gossip_id_ref().cloned();
 
                     if let Err(error) = self.try_delay_block_until_parent(pending_block) {
+                        telemetry_processed(gossip_id.as_ref(), pq_telemetry::Disposition::Dropped);
+
                         debug_with_peers!(
                             "unable to delay block until parent: {block_root:?} {error:?}"
                         );
@@ -1342,6 +1349,7 @@ where
                             MutatorIgnoreReason::BlockQueueFull { block_root },
                         ));
                     } else {
+                        telemetry_processed(gossip_id.as_ref(), UNKNOWN_PARENT);
                         debug_with_peers!("block delayed until parent: {block_root:?}");
                     }
                 }
@@ -1387,6 +1395,7 @@ where
                 };
 
                 if slot <= self.store.slot() {
+                    telemetry_processed(pending_block.origin.gossip_id_ref(), OTHER_DELAY);
                     self.retry_block(wait_group, pending_block);
                 } else if matches!(pending_block.origin, BlockOrigin::Test(_)) {
                     // Spec test runners drop blocks from future slots.
@@ -1402,6 +1411,7 @@ where
                     let gossip_id = pending_block.origin.gossip_id_ref().cloned();
 
                     if let Err(error) = self.try_delay_block_until_slot(pending_block) {
+                        telemetry_processed(gossip_id.as_ref(), pq_telemetry::Disposition::Dropped);
                         debug_with_peers!("failed to delay block until slot: {error}");
 
                         self.send_to_p2p(P2pMessage::IgnoreWithReason(
@@ -1409,6 +1419,7 @@ where
                             MutatorIgnoreReason::BlockQueueFull { block_root },
                         ));
                     } else {
+                        telemetry_processed(gossip_id.as_ref(), OTHER_DELAY);
                         debug_with_peers!("block delayed until slot: {block_root:?}");
                         trace_with_peers!("block delayed until slot");
                     }
@@ -2613,6 +2624,10 @@ where
         processing_timings: ProcessingTimings,
         tracing_span: Span,
     ) {
+        if let Some(disposition) = envelope_disposition(&result) {
+            telemetry_processed(origin.gossip_id_ref(), disposition);
+        }
+
         match result {
             Ok(ExecutionPayloadEnvelopeAction::Accept(envelope)) => {
                 if let Some(metrics) = self.metrics.as_ref() {
@@ -2658,6 +2673,7 @@ where
                     );
                 }
 
+                let stage_source = origin.stage_source();
                 let (gossip_id, sender) = origin.split();
 
                 if let Some(gossip_id) = gossip_id
@@ -2676,6 +2692,7 @@ where
                     envelope,
                     seen_before_deadline,
                     is_persisted,
+                    &stage_source,
                 );
 
                 if should_generate_event
@@ -2788,11 +2805,20 @@ where
                     .filter(|_| !gossip_outcome_reported)
                     .cloned();
 
+                // A known block makes the call below retry the envelope at once.
+                let retried = self.store.contains_block(beacon_block_root);
+
+                if retried {
+                    telemetry_processed(gossip_id.as_ref(), OTHER_DELAY);
+                }
+
                 if let Err(error) = self.try_delay_execution_payload_envelope_until_block(
                     wait_group,
                     pending_envelope,
                     beacon_block_root,
                 ) {
+                    telemetry_processed(gossip_id.as_ref(), pq_telemetry::Disposition::Dropped);
+
                     debug_with_peers!(
                         "unable to delay execution payload envelope until block \
                          (beacon_block_root: {beacon_block_root:?}): {error:?}"
@@ -2804,6 +2830,8 @@ where
                             payload_envelope_identifier,
                         },
                     ));
+                } else if !retried {
+                    telemetry_processed(gossip_id.as_ref(), OTHER_DELAY);
                 }
             }
             Ok(ExecutionPayloadEnvelopeAction::DelayUntilState(
@@ -3994,7 +4022,16 @@ where
         let is_persisted = matches!(origin, BlockOrigin::Persisted);
         let is_valid = chain_link.is_valid();
         let post_state = chain_link.state.clone();
-        let changes = self.store_mut().apply_block(chain_link)?;
+        let stage_source = origin.stage_source();
+
+        let changes = self.store_mut().apply_block(chain_link).inspect_err(|_| {
+            pq_telemetry::object_imported(
+                &block.as_ref().into(),
+                Some(block_root),
+                &stage_source,
+                false,
+            );
+        })?;
 
         // Verify the deposit signatures now, a block at a time.
         // The Gloas fork transition would otherwise verify the whole queue at once.
@@ -4225,6 +4262,13 @@ where
 
         reply_block_validation_result_to_http_api(sender, Ok(outcome));
 
+        pq_telemetry::object_imported(
+            &block.as_ref().into(),
+            Some(block_root),
+            &stage_source,
+            true,
+        );
+
         // Pre-Gloas, do not send API events about optimistic blocks.
         // Clients treat all head events as non-optimistic.
         // Post-Gloas they go out regardless, flagged like head events.
@@ -4372,9 +4416,11 @@ where
         envelope: Arc<impl traits::SignedExecutionPayloadEnvelope<P>>,
         is_before_deadline: bool,
         is_persisted: bool,
+        stage_source: &pq_telemetry::StageSource,
     ) -> bool {
         let beacon_block_root = envelope.message().block_root();
         let execution_block_hash = envelope.message().block_hash();
+        let stage_object = envelope.message().into();
         let old_head = self.store.head().clone();
         let head_was_optimistic = self.store.head_node_payload_status().is_optimistic();
 
@@ -4386,6 +4432,8 @@ where
         );
 
         self.update_store_snapshot();
+
+        pq_telemetry::object_imported(&stage_object, None, stage_source, true);
 
         // Handled before the delayed payload statuses, which compare against the head after this.
         let head_changed = self.handle_potential_head_change(
@@ -5541,6 +5589,10 @@ where
 
         let processing_timings = processing_timings.processing();
 
+        if let Some(gossip_id) = origin.gossip_id_ref() {
+            pq_telemetry::object_admitted(&gossip_id.message_id.0, block.item.as_ref().into());
+        }
+
         self.spawn(BlockTask {
             store_snapshot: self.owned_store(),
             block_processor: self.block_processor.clone_arc(),
@@ -5590,6 +5642,13 @@ where
             processing_timings,
             tracing_span,
         } = pending_execution_payload_envelope;
+
+        if let Some(gossip_id) = origin.gossip_id_ref() {
+            pq_telemetry::object_admitted(
+                &gossip_id.message_id.0,
+                execution_payload_envelope.as_ref().into(),
+            );
+        }
 
         self.spawn(ExecutionPayloadEnvelopeTask {
             store_snapshot: self.owned_store(),
@@ -7342,6 +7401,60 @@ fn reply_delayed_data_column_sidecar_validation_result<P: Preset>(
             submission_time,
         }
     }
+}
+
+const UNKNOWN_PARENT: pq_telemetry::Disposition = pq_telemetry::Disposition::Deferred {
+    unknown_parent: true,
+};
+
+const OTHER_DELAY: pq_telemetry::Disposition = pq_telemetry::Disposition::Deferred {
+    unknown_parent: false,
+};
+
+fn telemetry_processed(gossip_id: Option<&GossipId>, disposition: pq_telemetry::Disposition) {
+    if let Some(gossip_id) = gossip_id {
+        pq_telemetry::object_processed(&gossip_id.message_id.0, disposition);
+    }
+}
+
+// `None` for delays into bounded queues: their arms report whether the object was queued.
+const fn block_disposition<P: Preset>(
+    result: &Result<BlockAction<P>>,
+) -> Option<pq_telemetry::Disposition> {
+    let disposition = match result {
+        Ok(BlockAction::Accept(..) | BlockAction::WaitForJustifiedState(..)) => {
+            pq_telemetry::Disposition::Accepted
+        }
+        Ok(BlockAction::Ignore(publishable)) => pq_telemetry::Disposition::Ignored {
+            duplicate: *publishable,
+        },
+        Ok(BlockAction::DelayUntilParent(_) | BlockAction::DelayUntilSlot(_)) => return None,
+        Ok(BlockAction::DelayUntilBlobs(..) | BlockAction::DelayUntilPayload(_)) => OTHER_DELAY,
+        Err(_) => pq_telemetry::Disposition::Rejected,
+    };
+
+    Some(disposition)
+}
+
+const fn envelope_disposition<P: Preset, E>(
+    result: &Result<ExecutionPayloadEnvelopeAction<P, E>>,
+) -> Option<pq_telemetry::Disposition> {
+    let disposition = match result {
+        Ok(ExecutionPayloadEnvelopeAction::Accept(_)) => pq_telemetry::Disposition::Accepted,
+        Ok(ExecutionPayloadEnvelopeAction::Ignore(publishable)) => {
+            pq_telemetry::Disposition::Ignored {
+                duplicate: *publishable,
+            }
+        }
+        Ok(ExecutionPayloadEnvelopeAction::DelayUntilBeaconBlock(..)) => return None,
+        Ok(
+            ExecutionPayloadEnvelopeAction::DelayUntilState(..)
+            | ExecutionPayloadEnvelopeAction::DelayUntilData(..),
+        ) => OTHER_DELAY,
+        Err(_) => pq_telemetry::Disposition::Rejected,
+    };
+
+    Some(disposition)
 }
 
 #[cfg(test)]

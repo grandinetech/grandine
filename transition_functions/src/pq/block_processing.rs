@@ -116,7 +116,7 @@ pub fn verify_block_signature<P: Preset>(
 pub fn verify_body_signatures<P: Preset>(
     config: &Config,
     state: &BeaconState<P>,
-    block: &BeaconBlock<P>,
+    block: &Hc<BeaconBlock<P>>,
 ) -> Result<()> {
     // Checked again in `process_operations`. Here it stops a block from making nodes verify more
     // signatures than a block may carry.
@@ -144,11 +144,44 @@ pub fn verify_body_signatures<P: Preset>(
         }
     }
 
-    for attestation in &block.body.attestations {
-        validate_attestation(config, state, attestation, true)?;
-    }
+    let Some(started) = pq_telemetry::verification_started() else {
+        for attestation in &block.body.attestations {
+            validate_attestation(config, state, attestation, true)?;
+        }
 
-    Ok(())
+        return Ok(());
+    };
+
+    let mut verified = 0_u64;
+
+    let result = block.body.attestations.iter().try_for_each(|attestation| {
+        validate_attestation(config, state, attestation, true)?;
+        verified = attestation.signature.len_u64().saturating_add(verified);
+        Ok(())
+    });
+
+    pq_telemetry::block_verification(
+        block.slot,
+        || block.hash_tree_root(),
+        started,
+        block
+            .body
+            .attestations
+            .iter()
+            .map(|attestation| attestation.signature.len_u64())
+            .fold(0, u64::saturating_add),
+        result
+            .as_ref()
+            .map(|()| verified)
+            .map_err(|error: &anyhow::Error| {
+                matches!(
+                    error.downcast_ref(),
+                    Some(helper_functions::error::Error::SignatureInvalid(_)),
+                )
+            }),
+    );
+
+    result
 }
 
 pub fn custom_process_block<P: Preset>(

@@ -34,6 +34,7 @@ logging = { workspace = true }
 lru = { workspace = true }
 nonzero_ext = { workspace = true }
 operation_pools = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }

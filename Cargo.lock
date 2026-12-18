@@ -915,6 +915,7 @@ dependencies = [
  "keymanager",
  "logging",
  "operation_pools",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "reqwest 0.13.5",
@@ -2862,6 +2863,7 @@ dependencies = [
  "memoffset",
  "nonzero_ext",
  "panics",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "reqwest 0.13.5",
@@ -2920,6 +2922,7 @@ dependencies = [
  "libp2p-mplex",
  "logging",
  "parking_lot",
+ "pq_telemetry",
  "prometheus",
  "prometheus-client",
  "proptest",
@@ -3268,6 +3271,7 @@ dependencies = [
  "once_cell",
  "panics",
  "parking_lot",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "regex",
@@ -3324,6 +3328,7 @@ dependencies = [
  "kzg_utils",
  "logging",
  "parking_lot",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "scc",
@@ -6285,6 +6290,7 @@ dependencies = [
  "helper_functions",
  "itertools 0.14.0",
  "logging",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "serde",
@@ -6363,6 +6369,7 @@ dependencies = [
  "lru",
  "nonzero_ext",
  "operation_pools",
+ "pq_telemetry",
  "prometheus-client",
  "prometheus_metrics",
  "rand 0.8.8",
@@ -6754,6 +6761,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "pq_telemetry"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "logging",
+ "opentelemetry-proto",
+ "prometheus",
+ "ssz",
+ "tokio",
+ "tonic",
+ "tracing",
+ "types",
+ "uuid",
+ "xmss",
 ]
 
 [[package]]
@@ -7723,6 +7748,7 @@ dependencies = [
  "operation_pools",
  "p2p",
  "panics",
+ "pq_telemetry",
  "predefined_chains",
  "prometheus-client",
  "prometheus_metrics",
@@ -9550,8 +9576,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "http-body",
@@ -9561,6 +9589,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "socket2",
  "sync_wrapper",
  "tokio",
  "tokio-stream",
@@ -9761,6 +9790,7 @@ dependencies = [
  "helper_functions",
  "itertools 0.14.0",
  "num-integer",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "rayon",
@@ -10077,6 +10107,7 @@ dependencies = [
  "once_cell",
  "operation_pools",
  "p2p",
+ "pq_telemetry",
  "prometheus_metrics",
  "pubkey_cache",
  "rand 0.8.8",

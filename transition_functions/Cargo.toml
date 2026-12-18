@@ -18,6 +18,7 @@ hashing = { workspace = true }
 helper_functions = { workspace = true }
 itertools = { workspace = true }
 num-integer = { workspace = true }
+pq_telemetry = { workspace = true }
 prometheus_metrics = { workspace = true, optional = true }
 pubkey_cache = { workspace = true }
 serde = { workspace = true }

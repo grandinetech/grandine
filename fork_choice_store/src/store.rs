@@ -4770,14 +4770,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         //
         // This must come after the checks above. Delayed envelopes are forwarded to other peers and
         // only one is kept for each block, so an unsigned one must never be delayed.
-        if origin.data_availability_policy().check()
-            && self.should_check_data_availability_at_slot(slot)
-            && !self.indices_of_missing_data_columns(block).is_empty()
-        {
+        let data_checked = origin.data_availability_policy().check()
+            && self.should_check_data_availability_at_slot(slot);
+
+        if data_checked && !self.indices_of_missing_data_columns(block).is_empty() {
             return Ok(ExecutionPayloadEnvelopeAction::DelayUntilData(
                 envelope,
                 block.clone_arc(),
             ));
+        }
+
+        let stage_source = origin.stage_source();
+
+        if data_checked {
+            pq_telemetry::object_data_available(&envelope.message().into(), &stage_source);
         }
 
         let parent_beacon_block_root = state.latest_block_header().parent_root;
@@ -4797,6 +4803,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     .execution_requests()
                     .payload_params(versioned_hashes, parent_beacon_block_root),
             );
+
+            pq_telemetry::object_execution_requested(envelope.message().into(), &stage_source);
 
             // TODO(Gloas): review envelope validation for HTTP API
             execution_engine.notify_new_payload(

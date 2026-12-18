@@ -51,6 +51,16 @@ impl PqAttestations {
         self.signatures.retain(|data, _| data.target.epoch >= epoch);
     }
 
+    #[cfg(test)]
+    pub fn pack<P: Preset>(
+        &self,
+        state: &BeaconState<P>,
+        reserved_signatures: u64,
+    ) -> Result<Vec<Attestation<P>>> {
+        self.pack_with_counts(state, reserved_signatures)
+            .map(|(attestations, _)| attestations)
+    }
+
     /// The attestations for a block on `state`, which must reflect the parent payload.
     ///
     /// Only attesters that would set a new participation flag are included. Attestations from the
@@ -58,11 +68,18 @@ impl PqAttestations {
     /// those with a timely source vote.
     ///
     /// `reserved_signatures` is the number of signatures in the attester slashings of the block.
-    pub fn pack<P: Preset>(
+    ///
+    /// Also returns the counts reported by `orbit` telemetry.
+    pub fn pack_with_counts<P: Preset>(
         &self,
         state: &BeaconState<P>,
         reserved_signatures: u64,
-    ) -> Result<Vec<Attestation<P>>> {
+    ) -> Result<(Vec<Attestation<P>>, pq_telemetry::PackingCounts)> {
+        let mut counts = pq_telemetry::PackingCounts {
+            eligible_complete: true,
+            ..pq_telemetry::PackingCounts::default()
+        };
+
         let candidates = self
             .signatures
             .iter()
@@ -91,6 +108,7 @@ impl PqAttestations {
 
         for (data, flags, signatures) in candidates {
             if signatures_left == 0 || attestations.len() == P::MaxAttestationsPq::USIZE {
+                counts.eligible_complete = false;
                 break;
             }
 
@@ -120,13 +138,23 @@ impl PqAttestations {
                     let packed = packed_flags.entry((epoch, validator_index)).or_default();
                     let known_flags = participation.get(validator_index)? | *packed;
 
-                    if flags & !known_flags == 0
-                        || signatures_left == 0
-                        || (in_orbit && orbit_signatures_left == 0)
-                    {
+                    if flags & !known_flags == 0 {
                         continue;
                     }
 
+                    let (eligible, selected) = if in_orbit {
+                        (&mut counts.eligible_orbit, &mut counts.selected_orbit)
+                    } else {
+                        (&mut counts.eligible_core, &mut counts.selected_core)
+                    };
+
+                    *eligible = eligible.saturating_add(1);
+
+                    if signatures_left == 0 || (in_orbit && orbit_signatures_left == 0) {
+                        continue;
+                    }
+
+                    *selected = selected.saturating_add(1);
                     *packed |= flags;
                     signatures_left = signatures_left.saturating_sub(1);
 
@@ -158,7 +186,7 @@ impl PqAttestations {
             });
         }
 
-        Ok(attestations)
+        Ok((attestations, counts))
     }
 }
 

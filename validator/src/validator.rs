@@ -52,6 +52,7 @@ use logging::{debug_with_peers, error_with_peers, info_with_peers, warn_with_pee
 use once_cell::sync::OnceCell;
 use operation_pools::{AttestationKey, Origin, PoolAdditionOutcome, SyncCommitteeAggPool};
 use p2p::{P2pToValidator, ToSubnetService, ValidatorToP2p};
+use pq_telemetry::DutyFailure;
 use prometheus_metrics::Metrics;
 use signer::{Signer, SigningMessage, SigningTriple, Snapshot};
 use slasher::{SlasherToValidator, ValidatorToSlasher};
@@ -1383,6 +1384,10 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             slot_head.slot()
         );
 
+        let slot = slot_head.slot();
+
+        pq_telemetry::proposal_duty_known(slot, proposer_index);
+
         let _propose_timer = self
             .metrics
             .as_ref()
@@ -1397,6 +1402,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .sign_randao_reveal(&signer_snapshot, beacon_nodes, proposer_index, public_key)
             .await
         else {
+            pq_telemetry::proposal_duty_failed(slot, proposer_index, DutyFailure::Signing);
             return Ok(());
         };
 
@@ -1449,6 +1455,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     "validator {proposer_index} skipping beacon block proposal in slot {}: {error}",
                     slot_head.slot(),
                 );
+                pq_telemetry::proposal_duty_failed(slot, proposer_index, DutyFailure::Construction);
                 return Ok(());
             }
         };
@@ -1473,6 +1480,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 slot_head.slot(),
             );
 
+            pq_telemetry::proposal_duty_failed(slot, proposer_index, DutyFailure::Reorg);
             return Ok(());
         }
 
@@ -1489,8 +1497,11 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     )
                     .await
                 else {
+                    pq_telemetry::proposal_duty_failed(slot, proposer_index, DutyFailure::Signing);
                     return Ok(());
                 };
+
+                pq_telemetry::proposal_duty_signed(slot, proposer_index, block_root);
 
                 info_with_peers!(
                     "validator {proposer_index} proposing beacon block with root {block_root:?} \
@@ -1514,8 +1525,11 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     .await
                     .map(Arc::new)
                 else {
+                    pq_telemetry::proposal_duty_failed(slot, proposer_index, DutyFailure::Signing);
                     return Ok(());
                 };
+
+                pq_telemetry::proposal_duty_signed(slot, proposer_index, block_root);
 
                 if let Some(builder_index) = builder_index
                     && builder_index != BUILDER_INDEX_SELF_BUILD
@@ -1552,8 +1566,11 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 warn_with_peers!("failed to publish beacon block: {error:?}");
             }
 
+            pq_telemetry::proposal_duty_failed(slot, proposer_index, DutyFailure::Publication);
             return Ok(());
         }
+
+        pq_telemetry::proposal_duty_publish_returned(slot, proposer_index);
 
         // A self-built payload is revealed after the block, so the payload timeliness committee
         // has seen the bid before the payload arrives.
