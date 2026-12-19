@@ -116,6 +116,8 @@ pub struct SyncManager<P: Preset> {
     execution_payload_envelope_roots_by_request: SizedCache<AppRequestId, H256>,
     last_sync_head: Slot,
     last_sync_range: Range<Slot>,
+    // The last slot of forward block batches that came back without blocks since the last round.
+    empty_forward_range_end: Option<Slot>,
     sequential_redownloads: usize,
     status_updates_cache: TimedSizedCache<Epoch, ()>,
     storage_mode: StorageMode,
@@ -147,6 +149,7 @@ impl<P: Preset> SyncManager<P> {
             ),
             last_sync_range: 0..0,
             last_sync_head: 0,
+            empty_forward_range_end: None,
             sequential_redownloads: 0,
             status_updates_cache: TimedSizedCache::with_size_and_lifespan(5, PEER_UPDATE_COOLDOWN),
             storage_mode,
@@ -636,9 +639,23 @@ impl<P: Preset> SyncManager<P> {
             self.sync_from_finalized = false;
         }
 
+        let empty_forward_range_end = self.empty_forward_range_end.take();
+
         let sync_start_slot = {
             if self.sync_from_finalized {
                 core::cmp::max(self.last_sync_range.end, local_finalized_slot).saturating_add(1)
+            } else if let Some(end) = empty_forward_range_end
+                .filter(|end| *end >= self.last_sync_range.end && *end > local_head_slot)
+            {
+                // The last range had no blocks, as after a stretch of empty slots.
+                // Requesting it again would never move the head, so continue after it.
+                self.log(
+                    Level::Debug,
+                    format_args!("last sync range up to slot {end} had no blocks"),
+                );
+
+                self.sequential_redownloads = 0;
+                end.saturating_add(1)
             } else if local_head_slot <= self.last_sync_head {
                 self.log(Level::Debug, "local head not progressing");
                 self.sequential_redownloads = self.sequential_redownloads.saturating_add(1);
@@ -1163,6 +1180,22 @@ impl<P: Preset> SyncManager<P> {
         }
     }
 
+    fn forward_blocks_batch_finished(&mut self, sync_batch: &SyncBatch<P>) {
+        if sync_batch.response_received || sync_batch.target != SyncTarget::Block {
+            return;
+        }
+
+        let end = sync_batch
+            .start_slot
+            .saturating_add(sync_batch.count)
+            .saturating_sub(1);
+
+        self.empty_forward_range_end = Some(
+            self.empty_forward_range_end
+                .map_or(end, |previous| previous.max(end)),
+        );
+    }
+
     pub fn blocks_by_range_request_finished(
         &mut self,
         controller: &RealController<P>,
@@ -1187,6 +1220,10 @@ impl<P: Preset> SyncManager<P> {
                     sync_batch.response_received, sync_batch.count, sync_batch.retry_count,
                 ),
             );
+
+            if request_direction == Some(SyncDirection::Forward) {
+                self.forward_blocks_batch_finished(&sync_batch);
+            }
 
             if request_direction == Some(SyncDirection::Back) && !sync_batch.response_received {
                 if misc::compute_epoch_at_slot::<P>(
@@ -1951,6 +1988,50 @@ mod tests {
                 .map(|batch| (batch.start_slot, batch.count, batch.target)),
             [(13, 1, SyncTarget::Block)],
         );
+    }
+
+    // After a stretch of empty slots longer than a batch, a batch can come back without blocks.
+    // Requesting it again would never move the head, so sync continues after it.
+    #[tokio::test]
+    async fn test_build_forward_sync_batches_after_an_empty_range() {
+        let config = Arc::new(Config::mainnet());
+        let mut sync_manager = build_sync_manager::<Mainnet>(config.clone_arc());
+        let sampling_columns = HashSet::new();
+
+        let peer_status = StatusMessage::V1(StatusMessageV1 {
+            fork_digest: H32::default(),
+            finalized_root: H256::default(),
+            finalized_epoch: 0,
+            head_root: H256::default(),
+            head_slot: 145,
+        });
+
+        sync_manager.add_peer(PeerId::random(), peer_status);
+
+        let batches = sync_manager
+            .build_forward_sync_batches(&config, 150, 14, 0, false, &sampling_columns)
+            .await;
+
+        let last_end = batches
+            .iter()
+            .filter(|batch| batch.target == SyncTarget::Block)
+            .map(|batch| {
+                sync_manager.forward_blocks_batch_finished(batch);
+                batch.start_slot + batch.count - 1
+            })
+            .max()
+            .expect("some block batches should be built");
+
+        let batches = sync_manager
+            .build_forward_sync_batches(&config, 150, 14, 0, false, &sampling_columns)
+            .await;
+
+        let first_block_batch = batches
+            .iter()
+            .find(|batch| batch.target == SyncTarget::Block)
+            .expect("a block batch should be built");
+
+        assert_eq!(first_block_batch.start_slot, last_end + 1);
     }
 
     #[tokio::test]
