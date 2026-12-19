@@ -3231,6 +3231,46 @@ fn unsigned_block_is_rejected_before_parent_state_is_advanced() {
     context.on_acceptable_block(&block);
 }
 
+// From Fulu the parent state names the proposers of its epoch and the next one.
+// A block signed by another validator is rejected before the parent state is advanced.
+// Anyone with one validator key could otherwise make the node advance and cache many states.
+#[test]
+fn block_from_unexpected_proposer_is_rejected_before_parent_state_is_advanced() {
+    let mut context = Context::fulu_minimal();
+
+    let (genesis, state_0) = context.genesis();
+    let genesis_root = genesis.message().hash_tree_root();
+    let slot = start_of_epoch(1) + 1;
+    let (block, _) = context.empty_block(&state_0, slot, H256::default());
+
+    let (message, _) = block.as_ref().clone().split();
+
+    let BeaconBlock::Fulu(mut message) = message else {
+        panic!("the configuration starts in Fulu");
+    };
+
+    let other_validator = (message.proposer_index + 1) % state_0.validators().len_u64();
+
+    message.proposer_index = other_validator;
+
+    let message = BeaconBlock::Fulu(message);
+    let signature = message
+        .sign(
+            &Config::minimal().start_and_stay_in(Phase::Fulu),
+            &state_0,
+            &interop::secret_key(other_validator),
+        )
+        .into();
+    let block_from_other_validator = Arc::new(message.with_signature(signature));
+
+    context.on_slot(slot);
+
+    context.on_rejected_block(&block_from_other_validator);
+    context.assert_no_state_cached_at(genesis_root, slot);
+
+    context.on_acceptable_block(&block);
+}
+
 // ```text
 // 0 - 1 - 2
 // ```

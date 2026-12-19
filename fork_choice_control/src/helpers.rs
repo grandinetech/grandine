@@ -727,7 +727,6 @@ impl<P: Preset> Context<P> {
         ));
     }
 
-    // Sync must be told to forget the root, so the genuine block can still arrive.
     // Rejected for a fault in the message itself, so its root is condemned.
     pub fn on_rejected_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         assert!(matches!(
@@ -736,6 +735,7 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    // Sync must be told to forget the root, so the genuine block can still arrive.
     pub fn on_block_with_invalid_signature(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         let expected_root = block.message().hash_tree_root();
 
@@ -749,10 +749,7 @@ impl<P: Preset> Context<P> {
     }
 
     pub fn on_block_not_descending_from_finalized(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
-        assert!(matches!(
-            self.on_block(block),
-            Some(P2pMessage::Reject(_, MutatorRejectionReason::InvalidBlock)),
-        ));
+        self.on_rejected_block(block);
     }
 
     pub fn on_block_with_unknown_parent(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
@@ -2236,7 +2233,6 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    // Drops the states of `block_root` from the state cache, as pruning may.
     pub fn assert_no_state_cached_at(&self, block_root: H256, slot: Slot) {
         let store = self.controller().store_snapshot();
 
@@ -2248,6 +2244,7 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    // Drops the states of `block_root` from the state cache, as pruning may.
     pub fn evict_cached_states(&self, block_root: H256) {
         self.controller()
             .store_snapshot()

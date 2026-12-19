@@ -93,6 +93,14 @@ pub enum Error<P: Preset> {
     BlockNotFound { block_root: H256 },
     #[error("block proposer index is past the parent state's validators: {block:?}")]
     BlockProposerIndexOutOfRange { block: Arc<SignedBeaconBlock<P>> },
+    #[error(
+        "block is not from the expected proposer \
+         (expected proposer index: {expected_proposer_index}, block: {block:?})"
+    )]
+    BlockProposerUnexpected {
+        block: Arc<SignedBeaconBlock<P>>,
+        expected_proposer_index: ValidatorIndex,
+    },
     #[error("block rejected without a valid proposer signature (block root: {block_root:?})")]
     BlockWithoutValidProposerSignature { block_root: H256 },
     #[error("block parent rejected (block: {block:?}")]

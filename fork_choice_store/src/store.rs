@@ -79,7 +79,8 @@ use types::{
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{
-        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode, WithStatus,
+        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, RelativeEpoch,
+        StorageMode, WithStatus,
     },
     phase0::{
         consts::{
@@ -2510,6 +2511,24 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 },
             );
 
+            // From Fulu the parent state holds the proposers of its epoch and the next one.
+            // Blocks after a longer gap are checked by the state transition.
+            if parent.is_some()
+                && let Some(expected_proposer_index) = Self::proposer_from_lookahead(
+                    &self.chain_config,
+                    &state,
+                    block.item.message().slot(),
+                )
+            {
+                ensure!(
+                    proposer_index == expected_proposer_index,
+                    Error::<P>::BlockProposerUnexpected {
+                        block: block.item.clone_arc(),
+                        expected_proposer_index,
+                    },
+                );
+            }
+
             let pubkey = accessors::public_key(&state, proposer_index)
                  .inspect_err(|error| {
                      debug_with_peers!(
@@ -2583,6 +2602,24 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         );
 
         Ok(Either::Left(block))
+    }
+
+    // Reading the lookahead needs no slot processing.
+    fn proposer_from_lookahead(
+        config: &ChainConfig,
+        state: &BeaconState<P>,
+        slot: Slot,
+    ) -> Option<ValidatorIndex> {
+        state.post_fulu()?;
+
+        let epoch = misc::compute_epoch_at_slot::<P>(slot);
+
+        match accessors::relative_epoch(state, epoch).ok()? {
+            RelativeEpoch::Current | RelativeEpoch::Next => {
+                accessors::get_beacon_proposer_index_at_slot(config, state, slot).ok()
+            }
+            RelativeEpoch::Previous => None,
+        }
     }
 
     pub fn validate_block_for_gossip(
