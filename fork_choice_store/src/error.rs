@@ -173,11 +173,14 @@ pub enum Error<P: Preset> {
     DelayedUntilParentQueueFull,
     #[error("delayed objects until state queue is full")]
     DelayedUntilStateQueueFull,
-    #[error("bid's block hash equals its parent block hash: {payload_bid:?}")]
+    #[error("bid's block hash equals its parent block hash: {}", bid_summary(.payload_bid))]
     ExecutionPayloadBidBlockHashEqualsParent {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     },
-    #[error("execution payload bid's builder is not active at epoch {epoch}: {payload_bid:?}")]
+    #[error(
+        "execution payload bid's builder is not active at epoch {epoch}: {}",
+        bid_summary(.payload_bid),
+    )]
     ExecutionPayloadBidBuilderInactive {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
         epoch: Epoch,
@@ -186,7 +189,10 @@ pub enum Error<P: Preset> {
         "execution payload bid's slot {bid_slot} is not greater than parent slot {parent_slot}"
     )]
     ExecutionPayloadBidSlotNotGreaterThanParent { bid_slot: Slot, parent_slot: Slot },
-    #[error("off-protocol payment is disallowed in gossip: {payload_bid:?}")]
+    #[error(
+        "off-protocol payment is disallowed in gossip: {}",
+        bid_summary(.payload_bid),
+    )]
     ExecutionPayloadBidOffProtocolPaymentDisallowed {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     },
@@ -197,13 +203,17 @@ pub enum Error<P: Preset> {
         bid_prev_randao: Box<H256>,
         prev_randao: Box<H256>,
     },
-    #[error("self-build execution payload bids are never broadcast: {payload_bid:?}")]
+    #[error(
+        "self-build execution payload bids are never broadcast: {}",
+        bid_summary(.payload_bid),
+    )]
     ExecutionPayloadBidSelfBuild {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     },
     #[error(
         "execution payload bid's builder version mismatch \
-         (payload_bid: {payload_bid:?}, builder_version: {builder_version}, expected: {expected})"
+         (payload_bid: {}, builder_version: {builder_version}, expected: {expected})",
+        bid_summary(.payload_bid),
     )]
     ExecutionPayloadBidBuilderVersionMismatch {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
@@ -300,7 +310,10 @@ pub enum Error<P: Preset> {
     },
     #[error("block has invalid execution payload")]
     InvalidExecutionPayload,
-    #[error("execution payload bid has invalid signature: {payload_bid:?}")]
+    #[error(
+        "execution payload bid has invalid signature: {}",
+        bid_summary(.payload_bid),
+    )]
     InvalidExecutionPayloadBidSignature {
         payload_bid: Arc<SignedExecutionPayloadBid<P>>,
     },
@@ -354,3 +367,54 @@ pub enum Error<P: Preset> {
 }
 
 assert_eq_size!(Error<Mainnet>, [usize; 5]);
+
+// A bid carries up to `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments.
+// Anyone can send a bid that is rejected, so errors name it without them.
+fn bid_summary<P: Preset>(payload_bid: &SignedExecutionPayloadBid<P>) -> String {
+    let bid = &payload_bid.message;
+
+    format!(
+        "slot: {}, builder_index: {}, parent_block_root: {:?}, block_hash: {:?}, value: {}, \
+         blob_kzg_commitments: {}",
+        bid.slot,
+        bid.builder_index,
+        bid.parent_block_root,
+        bid.block_hash,
+        bid.value,
+        bid.blob_kzg_commitments.len(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use ssz::ProgressiveList;
+    use typenum::Unsigned as _;
+    use types::{
+        deneb::primitives::KzgCommitment, gloas::containers::ExecutionPayloadBid, preset::Mainnet,
+    };
+
+    use super::*;
+
+    // A rejected bid must not turn into a log line with every commitment.
+    #[test]
+    fn rejected_bid_is_logged_without_its_commitments() {
+        let commitments = <Mainnet as Preset>::MaxBlobCommitmentsPerBlock::USIZE;
+
+        let payload_bid = Arc::new(SignedExecutionPayloadBid::<Mainnet> {
+            message: ExecutionPayloadBid {
+                blob_kzg_commitments: ProgressiveList::try_from(vec![
+                    KzgCommitment::default();
+                    commitments
+                ])
+                .expect("the list is at its limit"),
+                ..ExecutionPayloadBid::default()
+            },
+            ..SignedExecutionPayloadBid::default()
+        });
+
+        let message = Error::ExecutionPayloadBidSelfBuild { payload_bid }.to_string();
+
+        assert!(message.len() < 400, "{} bytes: {message}", message.len());
+        assert!(message.contains(&format!("blob_kzg_commitments: {commitments}")));
+    }
+}
