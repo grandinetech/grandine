@@ -357,7 +357,7 @@ http = '1'
 http-body-util = '0.1'
 httparse = '1'
 httpmock = '0.8'
-igd-next = '0.17'
+igd-next = '0.18'
 # Possible optimization: fork `im` and make it use `triomphe`.
 # It's easy to do, but the amount of memory it saves is negligible.
 im = '15'
