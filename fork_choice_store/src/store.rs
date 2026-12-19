@@ -3420,19 +3420,31 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         }
 
+        // The state transition of a block checked the signatures of its attestations against the
+        // committees of the block's branch, so they are not checked again here. If the target is
+        // on a branch with another shuffling, the committees may differ, and the bits would name
+        // validators that did not sign. `on_attestation` would reject such a vote, as the signature
+        // would not verify. The indices are then computed with the block's state too and must
+        // match. An including block that is no longer in the store cannot be checked.
+        let including_block_state = match attestation.origin {
+            AttestationOrigin::Block(block_root)
+                if self.shuffling_dependent_root(target.root, target.epoch)
+                    != self
+                        .contains_block(block_root)
+                        .then(|| self.shuffling_dependent_root(block_root, target.epoch))
+                        .flatten() =>
+            {
+                let Some(chain_link) = self.chain_link(block_root) else {
+                    return Ok(AttestationAction::Ignore(attestation));
+                };
+
+                Some(chain_link.state(self))
+            }
+            _ => None,
+        };
+
         // > Get state at the `target` to fully validate attestation
         //
-        // The state transition of the block checked the signature of a block attestation against
-        // the committees of the block's branch. Its signature is not checked again here.
-        // Under another shuffling its bits name validators that did not sign it.
-        // `on_attestation` would reject such a vote, as the signature would not verify.
-        if let AttestationOrigin::Block(block_root) = attestation.origin
-            && self.shuffling_dependent_root(block_root, target.epoch)
-                != self.shuffling_dependent_root(target.root, target.epoch)
-        {
-            return Ok(AttestationAction::Ignore(attestation));
-        }
-
         // This should only be done after `Store::validate_attestation_internal` to ensure that the
         // block corresponding to the FFG vote target is present in the store.
         //
@@ -3449,11 +3461,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 .state_cache
                 .before_or_at_slot_in_cache_only(target.root, slot);
 
+            // During state transition, all block attestations are validated against block state.
+            // Same logic applies here, but only where the block's committees are the target's.
             if let AttestationOrigin::Block(block_root) = attestation.origin
                 && target_state.is_none()
+                && including_block_state.is_none()
             {
-                // During state transition, all block attestations are validated against block state.
-                // Same logic applies here.
                 target_state = self
                     .chain_link(block_root)
                     .map(|chain_link| chain_link.state(self));
@@ -3523,6 +3536,16 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 });
             }
         };
+
+        if let Some(block_state) = including_block_state
+            && self
+                .attesting_indices(&block_state, &attestation.item, false)
+                .ok()
+                .as_ref()
+                != Some(&attesting_indices)
+        {
+            return Ok(AttestationAction::Ignore(attestation));
+        }
 
         // > [IGNORE] No other valid attestation seen for this validator and target epoch
         //

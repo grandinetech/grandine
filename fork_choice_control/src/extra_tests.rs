@@ -5513,31 +5513,83 @@ fn block_attestation_under_another_shuffling_is_ignored() {
     let (_, state_0) = context.genesis();
 
     // The branches split before the shuffling of epoch 2 is decided at the end of epoch 0.
-    let (block_a, state_a) = context.empty_block(&state_0, 1, H256::default());
-    let (block_b, _) = context.empty_block(&state_0, 2, H256::default());
+    let (block_a_1, state_a_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_b_1, state_b_1) = context.empty_block(&state_0, 2, H256::default());
 
-    let root_a = block_a.message().hash_tree_root();
-    let root_b = block_b.message().hash_tree_root();
+    // The target of the attestation, and blocks that could include it.
+    let (target, target_state) =
+        context.empty_block(&state_a_1, start_of_epoch(2), H256::default());
+    let (block_a_2, _) = context.empty_block(&target_state, start_of_epoch(2) + 1, H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 1, H256::default());
 
-    context.on_slot(start_of_epoch(2) + 1);
-    context.on_acceptable_block(&block_a);
-    context.on_acceptable_block(&block_b);
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_block(&block_b_1);
+    context.on_acceptable_block(&target);
+    context.on_acceptable_block(&block_a_2);
+    context.on_acceptable_requested_block(&block_b_2);
 
     let (attestation, _) =
-        factory::singular_attestation(&config, &pubkey_cache, state_a, 2, 0, false)
+        factory::singular_attestation(&config, &pubkey_cache, target_state, 2, 0, false)
             .expect("attestation should be constructed successfully");
 
-    assert_eq!(attestation.data().target.root, root_a);
+    assert_eq!(
+        attestation.data().target.root,
+        target.message().hash_tree_root(),
+    );
 
     let attestation = Arc::new(attestation);
 
     assert!(matches!(
-        context.validate_block_attestation(attestation.clone_arc(), root_b),
+        context.validate_block_attestation(
+            attestation.clone_arc(),
+            block_b_2.message().hash_tree_root(),
+        ),
         Ok(AttestationAction::Ignore(_)),
     ));
 
     assert!(matches!(
-        context.validate_block_attestation(attestation, root_a),
+        context.validate_block_attestation(attestation, block_a_2.message().hash_tree_root()),
+        Ok(AttestationAction::Accept { .. }),
+    ));
+}
+
+// Two blocks of one proposer at the dependent slot have the same RANDAO reveal.
+// Their branches have different dependent roots but the same committees, so the vote counts.
+#[test]
+fn block_attestation_under_the_same_shuffling_counts_across_branches() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    let dependent_slot = start_of_epoch(1) - 1;
+
+    let (block_a_1, state_a_1) =
+        context.empty_block(&state_0, dependent_slot, H256::repeat_byte(1));
+    let (block_b_1, state_b_1) =
+        context.empty_block(&state_0, dependent_slot, H256::repeat_byte(2));
+
+    let (target, target_state) =
+        context.empty_block(&state_a_1, start_of_epoch(2), H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 1, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_requested_block(&block_b_1);
+    context.on_acceptable_block(&target);
+    context.on_acceptable_block(&block_b_2);
+
+    let (attestation, _) =
+        factory::singular_attestation(&config, &pubkey_cache, target_state, 2, 0, false)
+            .expect("attestation should be constructed successfully");
+
+    assert!(matches!(
+        context.validate_block_attestation(
+            Arc::new(attestation),
+            block_b_2.message().hash_tree_root(),
+        ),
         Ok(AttestationAction::Accept { .. }),
     ));
 }
