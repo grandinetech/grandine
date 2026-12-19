@@ -5550,7 +5550,8 @@ where
         pending_data_column_sidecar: PendingDataColumnSidecar<P>,
         block_root: H256,
     ) -> Result<()> {
-        // Same policy as sidecars delayed until state.
+        // Gossip sidecars waiting for their block (Gloas) or their parent (before Gloas) are
+        // evicted oldest first, as in the until-state queue. Sync keeps the lowest slots.
         // Gloas sidecars are queued after only a shape check, so anyone can fill the queue.
         // Junk at a low slot must not keep newer gossip sidecars out until finalization.
         let eviction = if pending_data_column_sidecar.origin.is_from_sync() {
