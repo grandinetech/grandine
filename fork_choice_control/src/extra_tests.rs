@@ -1220,6 +1220,31 @@ fn accepts_attestations_with_target_block_2_epochs_before_target_epoch() {
     context.on_acceptable_singular_attestation(&state_1, attestation_epoch, 0);
 }
 
+// The target state is built before signatures are checked, so anyone can ask for it.
+// Only the canonical target checkpoint is advanced. A vote for an old block off the canonical chain
+// would cost a state transition and a cached state per block, so it is ignored.
+#[test]
+fn ignores_attestations_with_old_non_canonical_target() {
+    let attestation_epoch = 2;
+
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 2, H256::default());
+    let (block_1a, state_1a) = context.empty_block(&state_0, 1, H256::repeat_byte(1));
+
+    context.on_slot(start_of_epoch(attestation_epoch + 1));
+
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_requested_block(&block_1a);
+
+    context.assert_head(2, block_2.message().hash_tree_root());
+
+    context.on_ignorable_singular_attestation(&state_1a, attestation_epoch, 0);
+}
+
 // Same as `accepts_attestations_with_target_block_2_epochs_before_target_epoch`, for aggregates.
 #[test]
 fn accepts_aggregates_with_target_block_2_epochs_before_target_epoch() {

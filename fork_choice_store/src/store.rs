@@ -3653,6 +3653,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     /// This is what [`store_target_checkpoint_state`] does. The advance is bounded like other
     /// state lookups for attestations. Returns `None` if the state cannot be advanced.
     ///
+    /// The state is built before any signature is checked, so anyone can ask for it.
+    /// Only the target checkpoint of the canonical chain is advanced, once per epoch, and the
+    /// result is cached. Votes for other old targets are ignored, as before.
+    ///
     /// [`store_target_checkpoint_state`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/phase0/fork-choice.md#store_target_checkpoint_state
     fn advance_target_state(
         &self,
@@ -3663,14 +3667,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return Some(state);
         }
 
+        let target_slot = misc::compute_start_slot_at_epoch::<P>(target.epoch);
+
+        if self.ancestor(self.head().block_root, target_slot) != Some(target.root) {
+            return None;
+        }
+
         self.state_cache
-            .try_state_at_slot(
-                &self.pubkey_cache,
-                self,
-                target.root,
-                misc::compute_start_slot_at_epoch::<P>(target.epoch),
-                self.is_forward_synced(),
-            )
+            .try_state_at_slot(&self.pubkey_cache, self, target.root, target_slot, true)
             .ok()
             .flatten()
     }
