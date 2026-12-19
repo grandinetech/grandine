@@ -205,23 +205,19 @@ impl<P: Preset> BlockProcessor<P> {
                 .cloned()
         };
 
-        store.validate_block_for_gossip(
-            BlockItem::unverified(block.clone_arc()),
-            state_fn,
-            |parent| {
-                // > Make a copy of the state to avoid mutability issues
-                let state = state_fn().unwrap_or_else(|| parent.state(store));
+        store.validate_block_for_gossip(BlockItem::unverified(block.clone_arc()), |parent| {
+            // > Make a copy of the state to avoid mutability issues
+            let state = state_fn().unwrap_or_else(|| parent.state(store));
 
-                combined::process_block_for_gossip(
-                    &self.chain_config,
-                    &self.pubkey_cache,
-                    &state,
-                    block,
-                )?;
+            combined::process_block_for_gossip(
+                &self.chain_config,
+                &self.pubkey_cache,
+                &state,
+                block,
+            )?;
 
-                Ok(None)
-            },
-        )
+            Ok(None)
+        })
     }
 
     #[instrument(ret(level = "debug"), level = "debug", skip_all)]
@@ -248,7 +244,6 @@ impl<P: Preset> BlockProcessor<P> {
         store.validate_block_with_custom_state_transition(
             block,
             data_availability_policy,
-            state_fn,
             |block, parent| {
                 // > Make a copy of the state to avoid mutability issues
                 let state = state_fn().unwrap_or_else(|| parent.state(store));

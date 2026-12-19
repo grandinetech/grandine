@@ -29,7 +29,10 @@ use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedBeaconBlock},
+    combined::{
+        Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
+        SignedBeaconBlock,
+    },
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -3189,6 +3192,43 @@ fn gossip_ignores_second_block_of_proposer_in_slot() {
     context.on_ignorable_block(&block_1b);
 
     context.assert_head(1, block_1a.message().hash_tree_root());
+}
+
+// Advancing the parent state to the block's slot costs slot and epoch processing,
+// and the result is cached. Anyone can send unsigned blocks for many slots.
+// They must be rejected before the state is advanced.
+#[test]
+fn unsigned_block_is_rejected_before_parent_state_is_advanced() {
+    let mut context = Context::minimal();
+
+    let (genesis, state_0) = context.genesis();
+    let genesis_root = genesis.message().hash_tree_root();
+    let slot = start_of_epoch(2) + 1;
+    let (block, _) = context.empty_block(&state_0, slot, H256::default());
+
+    let with_proposer_index = |proposer_index| {
+        let (message, _) = block.as_ref().clone().split();
+
+        let BeaconBlock::Phase0(mut message) = message else {
+            panic!("the minimal configuration starts in Phase 0");
+        };
+
+        message.proposer_index = proposer_index;
+
+        Arc::new(BeaconBlock::Phase0(message).with_zero_signature())
+    };
+
+    context.on_slot(slot);
+
+    // No such validator: rejected for good.
+    context.on_rejected_block(&with_proposer_index(ValidatorIndex::MAX));
+    context.assert_no_state_cached_at(genesis_root, slot);
+
+    // A real validator without its signature: this copy is rejected.
+    context.on_block_with_invalid_signature(&with_proposer_index(0));
+    context.assert_no_state_cached_at(genesis_root, slot);
+
+    context.on_acceptable_block(&block);
 }
 
 // ```text

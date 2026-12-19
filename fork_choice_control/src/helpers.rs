@@ -728,6 +728,14 @@ impl<P: Preset> Context<P> {
     }
 
     // Sync must be told to forget the root, so the genuine block can still arrive.
+    // Rejected for a fault in the message itself, so its root is condemned.
+    pub fn on_rejected_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::Reject(_, MutatorRejectionReason::InvalidBlock)),
+        ));
+    }
+
     pub fn on_block_with_invalid_signature(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         let expected_root = block.message().hash_tree_root();
 
@@ -2229,6 +2237,17 @@ impl<P: Preset> Context<P> {
     }
 
     // Drops the states of `block_root` from the state cache, as pruning may.
+    pub fn assert_no_state_cached_at(&self, block_root: H256, slot: Slot) {
+        let store = self.controller().store_snapshot();
+
+        assert!(
+            store
+                .state_cache()
+                .existing_state_at_slot(&store, block_root, slot)
+                .is_none()
+        );
+    }
+
     pub fn evict_cached_states(&self, block_root: H256) {
         self.controller()
             .store_snapshot()

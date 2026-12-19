@@ -2385,7 +2385,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 .clone()
         };
 
-        self.validate_block_with_custom_state_transition(BlockItem::unverified(block.clone_arc()), data_availability_policy, state_fn, |block, parent| {
+        self.validate_block_with_custom_state_transition(BlockItem::unverified(block.clone_arc()), data_availability_policy, |block, parent| {
             // > Make a copy of the state to avoid mutability issues
             let mut state = state_fn()
                 .unwrap_or_else(|| {
@@ -2475,7 +2475,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         mut block: BlockItem<P>,
         block_root: H256,
-        state_for_signature: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
     ) -> Result<Either<BlockItem<P>, BlockAction<P>>> {
         // Skip blocks that are already known.
         if self.contains_block(block_root) {
@@ -2493,9 +2492,25 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
 
         if !block.base_signature_status.is_verified() {
-            let state = state_for_signature().unwrap_or_else(|| self.head().state(self));
+            // The signature is checked before the parent state is advanced to the block's slot.
+            // Advancing and caching a state for every unsigned block would let anyone fill memory.
+            // Slot processing adds no validator that can propose, so the parent state is enough.
+            let parent = self.chain_link(block.item.message().parent_root());
+            let state = parent.map_or_else(|| self.head().state(self), |parent| parent.state(self));
+            let proposer_index = block.item.message().proposer_index();
 
-            let pubkey = accessors::public_key(&state, block.item.message().proposer_index())
+            // # [REJECT] The block is proposed by the expected proposer_index for the block's slot
+            //
+            // An index past the parent's registry is never the expected proposer.
+            // Without a parent the head state is used, which may lack recent deposits.
+            ensure!(
+                parent.is_none() || proposer_index < state.validators().len_u64(),
+                Error::<P>::BlockProposerIndexOutOfRange {
+                    block: block.item.clone_arc(),
+                },
+            );
+
+            let pubkey = accessors::public_key(&state, proposer_index)
                  .inspect_err(|error| {
                      debug_with_peers!(
                          "unable to verify block {block_root:?} signature for gossip validation: {error:?}"
@@ -2573,7 +2588,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     pub fn validate_block_for_gossip(
         &self,
         block: BlockItem<P>,
-        state_for_signature: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         state_transition_for_gossip: impl FnOnce(&ChainLink<P>) -> Result<Option<BlockAction<P>>>,
     ) -> Result<Option<BlockAction<P>>> {
         let block_root = block.item.message().hash_tree_root();
@@ -2582,7 +2596,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             bail!("blacklisted beacon block: (block root: {block_root:?})");
         }
 
-        let block_or_action = self.validate_gossip_rules(block, block_root, state_for_signature)?;
+        let block_or_action = self.validate_gossip_rules(block, block_root)?;
 
         let block = match block_or_action {
             Either::Left(block_item) => block_item,
@@ -2604,7 +2618,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         block: BlockItem<P>,
         data_availability_policy: DataAvailabilityPolicy,
-        state_for_signature: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         state_transition: impl FnOnce(
             &BlockItem<P>,
             &ChainLink<P>,
@@ -2617,7 +2630,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             bail!("blacklisted beacon block: (block root: {block_root:?})");
         }
 
-        let block_or_action = self.validate_gossip_rules(block, block_root, state_for_signature)?;
+        let block_or_action = self.validate_gossip_rules(block, block_root)?;
 
         let block = match block_or_action {
             Either::Left(block_item) => block_item,
