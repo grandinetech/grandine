@@ -2367,6 +2367,20 @@ impl<P: Preset> Context<P> {
 
     // The single attestation `member` would send in `epoch`, signed by `signer`. `state` must
     // already be in `epoch`, as the genesis state is for epoch 0.
+    /// The `(pending, empty, full)` attesting balances of an unfinalized block.
+    pub fn stored_attesting_balances(&self, block_root: H256) -> Option<(Gwei, Gwei, Gwei)> {
+        self.controller()
+            .store_snapshot()
+            .unfinalized()
+            .values()
+            .flatten()
+            .find(|unfinalized_block| unfinalized_block.block_root() == block_root)
+            .map(|unfinalized_block| {
+                let balances = unfinalized_block.attesting_balances;
+                (balances.pending, balances.empty, balances.full)
+            })
+    }
+
     pub fn single_attestation_signed_by(
         &self,
         state: &Arc<BeaconState<P>>,

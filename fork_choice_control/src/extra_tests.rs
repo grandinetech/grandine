@@ -3292,6 +3292,57 @@ fn stalled_head_state_is_advanced_past_the_usual_limit() -> anyhow::Result<()> {
     Ok(())
 }
 
+// A vote cast in the slot of its block, or before Gloas, counts only toward the block's pending
+// node. A later Gloas vote for the same block and payload counts toward its empty or full node too.
+// It used to be recorded without that weight when only the fork had changed, and the weight was
+// then taken away when the validator voted elsewhere, so the balance went below zero.
+#[test]
+fn post_gloas_vote_for_the_same_pre_gloas_block_counts_toward_its_empty_node() {
+    let mut context = Context::gloas_at_epoch_1_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let block_root = block_1.message().hash_tree_root();
+
+    assert_eq!(block_1.phase(), Phase::Fulu);
+
+    context.on_slot(start_of_epoch(1) - 1);
+    context.on_acceptable_block(&block_1);
+
+    // A validator whose epoch 0 vote comes after the block's slot.
+    let (validator_index, pre_gloas_vote, pre_gloas_subnet) = (0..64)
+        .map(|validator_index| {
+            let (vote, subnet_id) =
+                context.single_attestation_signed_by(&state_1, 0, validator_index, validator_index);
+            (validator_index, vote, subnet_id)
+        })
+        .find(|(_, vote, _)| vote.data().slot > 1)
+        .expect("some validator should attest after slot 1 in epoch 0");
+
+    assert!(matches!(
+        context.on_gossip_attestation(pre_gloas_vote, pre_gloas_subnet),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    let (pending, empty, _) = context
+        .stored_attesting_balances(block_root)
+        .expect("block 1 should be unfinalized");
+
+    assert!(pending > 0);
+    assert_eq!(empty, 0);
+
+    // The same validator in epoch 1, again for block 1 and without its payload.
+    context.on_slot(start_of_epoch(2) - 1);
+    context.on_acceptable_singular_attestation(&state_1, 1, validator_index);
+    context.on_slot(start_of_epoch(2));
+
+    assert_eq!(
+        context.stored_attesting_balances(block_root),
+        Some((pending, pending, 0)),
+    );
+}
+
 // A rejected root is remembered so its descendants are rejected too.
 // Anyone can add roots by sending invalid blocks, so they are forgotten once finalized.
 #[test]

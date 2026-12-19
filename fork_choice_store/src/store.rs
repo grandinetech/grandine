@@ -6588,16 +6588,19 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     }
 
                     if old_root == root && payload_present == old_payload_present {
-                        // Even if root and payload presence are unchanged, this vote may have
-                        // moved from "pending" (vote for the current-slot block, doesn't count
-                        // toward empty/full) to "empty" (vote for a now-previous-slot block) if
-                        // `chain_link.slot()` was equal to `old_slot` but is now less than
-                        // `slot` - balances still need updating in that case.
-                        let payload_status_changed = old_message
-                            .post_gloas::<P>(&self.chain_config)
-                            && self.chain_link(old_root).is_some_and(|chain_link| {
-                                (old_slot..slot).contains(&chain_link.slot())
-                            });
+                        // Even if root and payload presence are unchanged, the vote may now count
+                        // toward the empty or full node. Only a vote cast after Gloas and after
+                        // the slot of its block does. The old one may have been cast in that slot
+                        // or before Gloas. Balances still need updating in that case.
+                        let counts_toward_payload = |message: &LatestMessage| {
+                            message.post_gloas::<P>(&self.chain_config)
+                                && self
+                                    .chain_link(root)
+                                    .is_some_and(|chain_link| chain_link.slot() < message.slot)
+                        };
+
+                        let payload_status_changed = counts_toward_payload(old_message)
+                            != counts_toward_payload(&latest_message);
 
                         if !payload_status_changed {
                             // If nothing changed, it should still update latest message's slot
