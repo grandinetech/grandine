@@ -64,3 +64,32 @@ impl_settings!(
     mcl_settings,
     rust_kzg_mcl::types::kzg_settings::MclKZGSettings
 );
+
+/// Loads the trusted setup of `backend` now rather than on its first use.
+///
+/// Loading takes seconds, and longer on a busy host. Without this the first block with blobs or
+/// data columns pays for it on the block path.
+pub fn initialize_settings(backend: crate::KzgBackend) {
+    match backend {
+        #[cfg(feature = "arkworks")]
+        crate::KzgBackend::Arkworks => {
+            arkworks_settings();
+        }
+        #[cfg(feature = "blst")]
+        crate::KzgBackend::Blst => {
+            blst_settings();
+        }
+        #[cfg(feature = "constantine")]
+        crate::KzgBackend::Constantine => {
+            constantine_settings();
+        }
+        #[cfg(feature = "mcl")]
+        crate::KzgBackend::Mcl => {
+            mcl_settings();
+        }
+        #[cfg(feature = "zkcrypto")]
+        crate::KzgBackend::Zkcrypto => {
+            zkcrypto_settings();
+        }
+    }
+}

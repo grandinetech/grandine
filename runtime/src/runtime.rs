@@ -412,6 +412,14 @@ async fn build_local_node<P: Preset>(
 
     let is_anchor_genesis = anchor_block.message().slot() == GENESIS_SLOT;
     let current_tick = Tick::current::<P>(chain_config, genesis_time)?;
+
+    // Loading the trusted setup takes seconds. Do it now, off the path of the first block with
+    // blobs or data columns.
+    let kzg_backend = store_config.kzg_backend;
+
+    std::thread::Builder::new()
+        .name("kzg-setup".to_owned())
+        .spawn(move || kzg_utils::initialize_settings(kzg_backend))?;
     let event_channels = Arc::new(EventChannels::new(max_events));
     let sidecars_construction_started = Arc::new(SccHashMap::new());
 
