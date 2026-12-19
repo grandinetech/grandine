@@ -102,12 +102,17 @@ impl<P: Preset> Pool<P> {
         }
     }
 
+    /// Returns `false` without adding the contribution if another one from the same aggregator,
+    /// slot and subcommittee was added first.
+    ///
+    /// [`Self::contribution_and_proof_exists`] runs before the signature checks, so two
+    /// contributions checked at the same time may both pass it. Only one of them is added.
     pub async fn add_sync_committee_contribution(
         &self,
         aggregator_index: ValidatorIndex,
         contribution: SyncCommitteeContribution<P>,
         beacon_state: &BeaconState<P>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let contribution_data = ContributionData::from(contribution);
 
         let SyncCommitteeContribution {
@@ -117,11 +122,15 @@ impl<P: Preset> Pool<P> {
             ..
         } = contribution;
 
-        self.aggregator_contributions.write().await.insert((
+        let claimed = self.aggregator_contributions.write().await.insert((
             aggregator_index,
             contribution.slot,
             contribution.subcommittee_index,
         ));
+
+        if !claimed {
+            return Ok(false);
+        }
 
         let state = beacon_state
             .post_altair()
@@ -172,7 +181,7 @@ impl<P: Preset> Pool<P> {
             .await
             .push(aggregate);
 
-        Ok(())
+        Ok(true)
     }
 
     pub async fn add_sync_committee_messages(
@@ -183,16 +192,9 @@ impl<P: Preset> Pool<P> {
         let epoch = misc::compute_epoch_at_slot::<P>(contribution_data.slot);
         let pool_messages = self.sync_committee_messages(contribution_data).await;
         let mut pool_messages = pool_messages.write().await;
-        let mut message_validators = self.sync_committee_message_validators.write().await;
 
         for message in messages {
             pool_messages.insert(message);
-
-            message_validators.insert((
-                message.validator_index,
-                contribution_data.slot,
-                contribution_data.subcommittee_index,
-            ));
 
             if let Some(validator_statistics) = self.validator_statistics.as_ref() {
                 validator_statistics
@@ -360,8 +362,8 @@ impl<P: Preset> Pool<P> {
             .contains(&(message.validator_index, message.slot, subcommittee_index))
     }
 
-    /// Records the validator, slot and subcommittee of a valid message.
-    /// Returns `false` if another message already took them.
+    /// Records the validator, slot and subcommittee of a valid message, before it is added with
+    /// [`Self::add_sync_committee_messages`]. Returns `false` if another message already took them.
     ///
     /// [`Self::sync_committee_message_exists`] runs before the signature check, so two messages
     /// checked at the same time may both pass it. Only one of them can claim the key.
@@ -469,11 +471,10 @@ mod tests {
         let first = message(H256::repeat_byte(1));
         let other_root = message(H256::repeat_byte(2));
 
-        pool.add_sync_committee_messages(
-            ContributionData::from_message(first, subcommittee_index),
-            [first],
-        )
-        .await;
+        assert!(
+            pool.claim_sync_committee_message(first, subcommittee_index)
+                .await
+        );
 
         assert!(
             pool.sync_committee_message_exists(first, subcommittee_index)
