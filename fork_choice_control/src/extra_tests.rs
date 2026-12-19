@@ -23,7 +23,7 @@ use helper_functions::{accessors, misc, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::{BitVector, ContiguousList, ProgressiveList};
+use ssz::{BitVector, ContiguousList, ProgressiveList, SszHash};
 use std_ext::ArcExt as _;
 use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
@@ -3232,17 +3232,18 @@ fn unsigned_block_is_rejected_before_parent_state_is_advanced() {
 }
 
 // A chain without blocks for longer than the usual slot processing limit is moved on only by its
-// next block. The built-in validator needs the head state at the current slot to find the proposer,
-// so it advances the state as far as block production may. The usual limit used to fail its tick.
-#[tokio::test(flavor = "multi_thread")]
-async fn head_state_for_duties_can_be_advanced_past_the_usual_limit() {
+// next block. The built-in validator finds the proposer in the head state at the current slot.
+// Past the usual limit it advances the head state itself, as far as block production may.
+// It keeps the result and passes it back, so each slot costs one slot of processing.
+#[test]
+fn stalled_head_state_is_advanced_past_the_usual_limit() -> anyhow::Result<()> {
     let mut context = Context::minimal();
 
-    let (genesis, _) = context.genesis();
+    let (genesis, state_0) = context.genesis();
     let genesis_root = genesis.message().hash_tree_root();
     let slot = start_of_epoch(12);
 
-    context.on_slot(slot);
+    context.on_slot(slot + 1);
 
     let error = context
         .state_post_block(genesis_root, slot)
@@ -3253,12 +3254,38 @@ async fn head_state_for_duties_can_be_advanced_past_the_usual_limit() {
         Some(StateCacheError::StateFarBehind { .. }),
     ));
 
-    let state = context
-        .state_for_duties(genesis_root, slot)
-        .await
-        .expect("block production may advance a state this far");
-
+    let state = context.stalled_head_state(slot, None)?;
     assert_eq!(state.slot(), slot);
+
+    // Continuing from the kept state gives the same state as starting over.
+    let continued = context.stalled_head_state(slot + 1, Some(state))?;
+    let from_scratch = context.stalled_head_state(slot + 1, None)?;
+    assert_eq!(continued.slot(), slot + 1);
+    assert_eq!(
+        SszHash::hash_tree_root(&*continued),
+        SszHash::hash_tree_root(&*from_scratch),
+    );
+
+    // A kept state of another head is not continued.
+    let (other_block, other_state) = context.empty_block(&state_0, 1, H256::default());
+    assert_ne!(other_block.message().hash_tree_root(), genesis_root);
+    let not_continued = context.stalled_head_state(slot + 1, Some(other_state))?;
+    assert_eq!(
+        not_continued.hash_tree_root(),
+        from_scratch.hash_tree_root()
+    );
+
+    // Block production may not go further either.
+    let error = context
+        .stalled_head_state(slot + 100 * 32 * 2, None)
+        .expect_err("block production allows 100 times `max_empty_slots`");
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StateCacheError::StateFarBehind { .. }),
+    ));
+
+    Ok(())
 }
 
 // A rejected root is remembered so its descendants are rejected too.

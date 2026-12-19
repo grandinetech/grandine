@@ -2233,15 +2233,16 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
-    // As the built-in validator advances its head for duties.
-    pub async fn state_for_duties(
+    // As the built-in validator advances its head for duties on a stalled chain.
+    pub fn stalled_head_state(
         &self,
-        block_root: H256,
         slot: Slot,
+        previous: Option<Arc<BeaconState<P>>>,
     ) -> Result<Arc<BeaconState<P>>> {
+        let head = self.controller().head().value;
+
         self.controller()
-            .preprocessed_state_for_block_production(block_root, slot)
-            .await
+            .stalled_head_state_blocking(&head, slot, previous)
     }
 
     // As the Beacon API advances a state for a requested slot.

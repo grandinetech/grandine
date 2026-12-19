@@ -160,6 +160,11 @@ enum HeadFarBehind {
         slot: Slot,
         current_epoch: Epoch,
     },
+    #[error(
+        "validator client cannot perform duties: no peer has a later head, but the head is too far \
+         behind to propose on (head slot: {head_slot}, current slot: {slot})"
+    )]
+    Stalled { head_slot: Slot, slot: Slot },
 }
 
 /// The validator's channels: what drives it, and with the built-in beacon node the node's own.
@@ -239,6 +244,8 @@ pub struct Validator<P: Preset, W: Wait> {
     network_globals: Option<Arc<NetworkGlobals>>,
     submitted_builder_preferences: Arc<Mutex<HashSet<(Slot, ValidatorIndex)>>>,
     signed_builder_request_auths: Arc<Mutex<SignedBuilderRequestAuths>>,
+    /// The head state last advanced for duties on a stalled chain, so the next slot starts there.
+    stalled_head_state: Mutex<Option<Arc<BeaconState<P>>>>,
 }
 
 /// Request auth signatures by signer, proposal slot and auth data, reused for the bid requests.
@@ -322,6 +329,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             network_globals,
             submitted_builder_preferences: Arc::default(),
             signed_builder_request_auths: Arc::default(),
+            stalled_head_state: Mutex::default(),
         }
     }
 
@@ -1234,8 +1242,10 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let head_epoch = misc::compute_epoch_at_slot::<P>(head_slot);
         let current_epoch = misc::compute_epoch_at_slot::<P>(slot);
 
-        let far_behind = || {
-            if controller.finished_initial_forward_sync() {
+        if head_epoch.saturating_add(1) < current_epoch
+            && self.any_peer_ahead_of(head_slot).unwrap_or(true)
+        {
+            let error = if controller.finished_initial_forward_sync() {
                 HeadFarBehind::OutOfSync {
                     head_slot,
                     head_epoch,
@@ -1249,13 +1259,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     slot,
                     current_epoch,
                 }
-            }
-        };
+            };
 
-        if head_epoch.saturating_add(1) < current_epoch
-            && self.any_peer_ahead_of(head_slot).unwrap_or(true)
-        {
-            return Ok(Err(far_behind()));
+            return Ok(Err(error));
         }
 
         match self.slot_head_at(controller, &head, slot).await {
@@ -1268,7 +1274,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     Some(StateCacheError::StateFarBehind { .. }),
                 ) =>
             {
-                Ok(Err(far_behind()))
+                Ok(Err(HeadFarBehind::Stalled { head_slot, slot }))
             }
             Err(error) => Err(error),
         }
@@ -1276,10 +1282,6 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
     // `LocalHead` for `head` with its state advanced to `slot`.
     // The built-in beacon node computes duties from the state, so an older head must be advanced.
-    //
-    // `Validator::slot_head` gets here with a head epochs behind only if no peer has a later one.
-    // The chain is then stalled, and only the next block moves it on. The state is advanced as
-    // far as block production allows, or the duties would stop before the proposal.
     async fn slot_head_at(
         &self,
         controller: &ApiController<P, W>,
@@ -1287,9 +1289,35 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         slot: Slot,
     ) -> Result<LocalHead<P>> {
         let beacon_state = if head.slot() < slot {
-            controller
-                .preprocessed_state_for_block_production(head.block_root, slot)
-                .await?
+            let controller = controller.clone_arc();
+            let block_root = head.block_root;
+
+            let result = tokio::task::spawn_blocking(move || {
+                controller.preprocessed_state_post_block_blocking(block_root, slot)
+            })
+            .await?;
+
+            match result {
+                Ok(state) => {
+                    // The chain moved on. The state kept for a stall is no longer needed.
+                    if let Some(mut stalled_head_state) = self.stalled_head_state.try_lock() {
+                        stalled_head_state.take();
+                    }
+
+                    state
+                }
+                // `Validator::slot_head` gets here with a head this far behind only if no peer has
+                // a later one. The chain is stalled, and only the next block moves it on.
+                Err(error)
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(StateCacheError::StateFarBehind { .. }),
+                    ) =>
+                {
+                    self.stalled_head_state_at(head, slot).await?
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             controller.state_by_chain_link(head)
         };
@@ -1302,6 +1330,29 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         );
 
         Ok((slot_head, beacon_state))
+    }
+
+    async fn stalled_head_state_at(
+        &self,
+        head: &ChainLink<P>,
+        slot: Slot,
+    ) -> Result<Arc<BeaconState<P>>> {
+        let Some(controller) = self.chain_source.controller().map(ArcExt::clone_arc) else {
+            bail!("the built-in beacon node does not serve duties");
+        };
+
+        let mut stalled_head_state = self.stalled_head_state.lock().await;
+        let previous = stalled_head_state.take();
+        let head = head.clone();
+
+        let state = tokio::task::spawn_blocking(move || {
+            controller.stalled_head_state_blocking(&head, slot, previous)
+        })
+        .await??;
+
+        *stalled_head_state = Some(state.clone_arc());
+
+        Ok(state)
     }
 
     fn any_peer_ahead_of(&self, head_slot: Slot) -> Option<bool> {
