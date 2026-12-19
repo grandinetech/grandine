@@ -2573,13 +2573,16 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let parent_root = block.item.message().parent_root();
 
         let Some(parent) = self.chain_link(parent_root) else {
-            // The execution engine found the parent's payload invalid,
-            // so its verification by an execution node is complete:
-            // > [IGNORE] The block's parent (defined by `block.parent_root`) passes all validation
-            // > (including execution node verification of the `block.body.execution_payload`).
-            if self.invalid_payload_block_roots.contains_key(&parent_root) {
-                return Ok(Either::Right(BlockAction::Ignore(false)));
-            }
+            // > [IGNORE] The block's parent failed validation and its execution payload is processed
+            //
+            // The parent's payload, or that of one of its ancestors, was found invalid.
+            // The block is ignored, and remembered so that its own descendants are ignored too.
+            ensure!(
+                !self.invalid_payload_block_roots.contains_key(&parent_root),
+                Error::<P>::BlockParentHasInvalidPayload {
+                    block: block.item.clone_arc()
+                },
+            );
 
             // # [REJECT] The block's parent passes validation
             ensure!(

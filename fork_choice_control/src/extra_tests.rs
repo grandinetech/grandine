@@ -3498,15 +3498,24 @@ fn gossip_ignores_block_with_invalid_payload_and_its_child() {
     let (block_0, state_0) = context.genesis();
     let (block_1, state_1) =
         context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
-    let (block_2, _) =
+    let (block_2, state_2) =
         context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+    let (block_3, _) =
+        context.block_with_payload(&state_2, 3, H256::default(), H256::repeat_byte(3));
 
-    context.on_slot(block_2.message().slot());
+    context.on_slot(block_3.message().slot());
 
     context.on_notified_invalid_payload(&block_1, None);
 
     context.on_ignorable_block(&block_1);
     context.on_ignorable_block(&block_2);
+
+    // Descendants are ignored too, rather than waiting for a parent that will never be imported.
+    context.on_ignorable_block(&block_3);
+
+    // A peer serving them by request is not penalized either.
+    context.on_unimportable_requested_block_without_penalty(&block_2);
+    context.on_unimportable_requested_block_without_penalty(&block_3);
 
     context.assert_head(0, block_0.message().hash_tree_root());
 }

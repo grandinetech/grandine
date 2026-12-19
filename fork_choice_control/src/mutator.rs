@@ -4401,14 +4401,18 @@ where
             Some(Error::<P>::BlockWithoutValidProposerSignature { .. }),
         );
 
-        // > Blocks with execution enabled will be permitted to propagate regardless of the
-        // > validity of the execution payload. This prevents network segregation between
-        // > optimistic and non-optimistic nodes.
+        // The block or one of its ancestors has an invalid execution payload, so it cannot be
+        // imported. Optimistic peers forward such blocks without fault, so they are ignored rather
+        // than rejected, and the peer is not penalized:
         //
-        // The block cannot be imported, but the peer that sent it is not at fault.
+        // > transmission of an INVALID execution payload via the Req/Resp domain SHOULD NOT cause
+        // > a node to be down-scored or disconnected.
         let invalid_payload = matches!(
             error.downcast_ref(),
-            Some(Error::<P>::InvalidExecutionPayload),
+            Some(
+                Error::<P>::InvalidExecutionPayload
+                    | Error::<P>::BlockParentHasInvalidPayload { .. }
+            ),
         );
 
         let rejection_reason = if condemns_root {
@@ -4429,7 +4433,9 @@ where
             }
             BlockOrigin::Api(sender) => sender,
             BlockOrigin::Requested(peer_id) => {
-                if let Some(peer_id) = peer_id {
+                if let Some(peer_id) = peer_id
+                    && !invalid_payload
+                {
                     // During block sync (and especially during non-finality events)
                     // it's important to drop peers that send invalid blocks
                     self.send_to_p2p(P2pMessage::PenalizePeer(peer_id, rejection_reason));

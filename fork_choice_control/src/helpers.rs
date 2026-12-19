@@ -695,6 +695,26 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    // A requested block that is not imported, and whose sender is not penalized.
+    pub fn on_unimportable_requested_block_without_penalty(
+        &mut self,
+        block: &Arc<SignedBeaconBlock<P>>,
+    ) {
+        self.controller()
+            .on_requested_block(block.clone_arc(), Some(PeerId::random()));
+        self.controller().wait_for_tasks();
+
+        while let Some(message) = self.next_p2p_message() {
+            assert!(!matches!(message, P2pMessage::PenalizePeer(..)));
+        }
+
+        assert!(
+            !self
+                .controller()
+                .contains_block(block.message().hash_tree_root())
+        );
+    }
+
     pub fn on_ignorable_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         assert!(matches!(
             self.on_block(block),

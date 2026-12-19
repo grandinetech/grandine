@@ -103,6 +103,8 @@ pub enum Error<P: Preset> {
     },
     #[error("block rejected without a valid proposer signature (block root: {block_root:?})")]
     BlockWithoutValidProposerSignature { block_root: H256 },
+    #[error("block parent or one of its ancestors has an invalid payload (block: {block:?})")]
+    BlockParentHasInvalidPayload { block: Arc<SignedBeaconBlock<P>> },
     #[error("block parent rejected (block: {block:?}")]
     BlockParentRejectedBlock { block: Arc<SignedBeaconBlock<P>> },
     #[error("the current finalized_checkpoint is not an ancestor of the block: {block:?}")]
