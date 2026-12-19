@@ -478,7 +478,7 @@ impl<P: Preset> BlockSyncService<P> {
                                 }
                                 SyncDirection::Back => {
                                     if let Some(back_sync) = self.back_sync.as_mut() {
-                                        back_sync.push_block(&self.controller, block);
+                                        back_sync.push_block(&self.controller, block, peer_id);
                                     }
                                 }
                             }
@@ -761,6 +761,7 @@ impl<P: Preset> BlockSyncService<P> {
         };
 
         let self_tx = self.self_tx.clone();
+        let sync_to_p2p_tx = self.sync_to_p2p_tx.clone();
         let config = self.config.clone_arc();
         let database = self.database.clone_arc();
         let controller = self.controller.clone_arc();
@@ -770,6 +771,17 @@ impl<P: Preset> BlockSyncService<P> {
             .spawn(async move {
                 if let Err(error) = back_sync.verify_blocks(&config, &database, &controller) {
                     warn_with_peers!("error occurred while verifying back-sync data: {error:?}");
+
+                    // Without a penalty the batch is requested again from the same peers.
+                    for peer_id in back_sync.faulty_peers(&error) {
+                        SyncToP2p::ReportPeer(
+                            peer_id,
+                            PeerAction::LowToleranceError,
+                            ReportSource::SyncService,
+                            PeerReportReason::InvalidBackSyncBatch,
+                        )
+                        .send(&sync_to_p2p_tx);
+                    }
 
                     if let Some(BackSyncError::FinalCheckpointMismatch::<P> { .. }) =
                         error.downcast_ref()
