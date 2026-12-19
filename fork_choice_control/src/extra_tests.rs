@@ -1184,7 +1184,7 @@ fn ignores_attestations_that_vote_for_old_blocks() {
 
     let (_, state_0) = context.genesis();
     let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
-    let (block_2, _) = context.empty_block(&state_0, head_slot, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, head_slot, H256::default());
 
     context.on_slot(start_of_epoch(attestation_epoch + 1));
 
@@ -5924,6 +5924,65 @@ fn gossip_block_from_future_slot_stops_counting_against_gossip_limit() {
     context.on_slot(1);
     context.drain_p2p_messages();
     context.assert_head(1, block_1.message().hash_tree_root());
+}
+
+// A block attestation whose target block is two epochs older than the target epoch is checked
+// against the state of the block that includes it, as in its state transition. The target need not
+// be on the canonical chain: the block's state transition already verified the signature.
+#[test]
+fn block_attestation_with_old_target_off_the_canonical_chain_is_accepted() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    let (block_a_1, state_a_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_a_2, _) = context.empty_block(&state_a_1, start_of_epoch(2) + 1, H256::default());
+    let (block_b_1, state_b_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 2, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_block(&block_a_2);
+    context.on_acceptable_requested_block(&block_b_1);
+    context.on_acceptable_requested_block(&block_b_2);
+
+    // Use the branch that did not become the head.
+    let head_root = context.head_root();
+
+    let (target, target_state, including_block) =
+        if head_root == block_a_2.message().hash_tree_root() {
+            (block_b_1, state_b_1, block_b_2)
+        } else {
+            (block_a_1, state_a_1, block_a_2)
+        };
+
+    let (attestation, _) = factory::singular_attestation(
+        &config,
+        &pubkey_cache,
+        target_state.clone_arc(),
+        2,
+        0,
+        false,
+    )
+    .expect("attestation should be constructed successfully");
+
+    assert_eq!(
+        attestation.data().target.root,
+        target.message().hash_tree_root(),
+    );
+
+    // The block's own post-state, from epoch 0, is too old for the committees of epoch 2.
+    context.cache_only_post_state(target.message().hash_tree_root(), &target_state);
+
+    assert!(matches!(
+        context.validate_block_attestation(
+            Arc::new(attestation),
+            including_block.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Accept { .. }),
+    ));
 }
 
 // A block attestation was checked against the committees of the block's branch.

@@ -2297,6 +2297,19 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    // Leaves only `state`, the post-state of `block_root`, in the state cache for that block.
+    pub fn cache_only_post_state(&self, block_root: H256, state: &Arc<BeaconState<P>>) {
+        self.evict_cached_states(block_root);
+
+        self.controller()
+            .store_snapshot()
+            .state_cache()
+            .get_or_insert_with(block_root, state.slot(), true, || {
+                Ok((state.clone_arc(), None))
+            })
+            .expect("inserting a state into the state cache should succeed");
+    }
+
     // Drops the states of `block_root` from the state cache, as pruning may.
     pub fn evict_cached_states(&self, block_root: H256) {
         self.controller()

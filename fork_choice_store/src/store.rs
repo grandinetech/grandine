@@ -3335,7 +3335,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 ));
             };
 
-            let Some(state) = self.advance_target_state(state, target) else {
+            let Some(state) = self.advance_target_state(state, target, false) else {
                 return Ok(AggregateAndProofAction::Ignore);
             };
 
@@ -3547,8 +3547,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
             // During state transition, all block attestations are validated against block state.
             // Same logic applies here, but only where the block's committees are the target's.
+            // A cached target state too old for the target epoch would need a long advance.
             if let AttestationOrigin::Block(block_root) = attestation.origin
-                && target_state.is_none()
+                && target_state
+                    .as_ref()
+                    .is_none_or(|state| accessors::relative_epoch(state, target.epoch).is_err())
                 && including_block_state.is_none()
             {
                 target_state = self
@@ -3565,7 +3568,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 return Ok(AttestationAction::DelayUntilBlock(attestation, target.root));
             };
 
-            let Some(state) = self.advance_target_state(state, target) else {
+            let Some(state) =
+                self.advance_target_state(state, target, attestation.origin.is_from_block())
+            else {
                 return Ok(AttestationAction::Ignore(attestation));
             };
 
@@ -3660,15 +3665,18 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     /// This is what [`store_target_checkpoint_state`] does. The advance is bounded like other
     /// state lookups for attestations. Returns `None` if the state cannot be advanced.
     ///
-    /// The state is built before any signature is checked, so anyone can ask for it.
-    /// Only the target checkpoint of the canonical chain is advanced, once per epoch, and the
-    /// result is cached. Votes for other old targets are ignored, as before.
+    /// For other than block attestations the state is built before any signature is checked, so
+    /// anyone can ask for it. Only the canonical target checkpoint
+    /// (`ancestor(head, start of target epoch) == target.root`) is advanced for them. The result is
+    /// cached per checkpoint. Votes for other old targets are ignored. Block attestations were
+    /// verified by the state transition of their block, so their targets need not be canonical.
     ///
     /// [`store_target_checkpoint_state`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/phase0/fork-choice.md#store_target_checkpoint_state
     fn advance_target_state(
         &self,
         state: Arc<BeaconState<P>>,
         target: Checkpoint,
+        is_from_block: bool,
     ) -> Option<Arc<BeaconState<P>>> {
         if accessors::relative_epoch(&state, target.epoch).is_ok() {
             return Some(state);
@@ -3676,7 +3684,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         let target_slot = misc::compute_start_slot_at_epoch::<P>(target.epoch);
 
-        if self.ancestor(self.head().block_root, target_slot) != Some(target.root) {
+        if !is_from_block && self.ancestor(self.head().block_root, target_slot) != Some(target.root)
+        {
             return None;
         }
 
