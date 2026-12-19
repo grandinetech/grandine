@@ -693,7 +693,8 @@ impl<P: Preset> SyncManager<P> {
             return vec![];
         }
 
-        if remote_head_slot <= sync_start_slot {
+        // The batch includes `sync_start_slot`, so a remote head at that slot still needs it.
+        if remote_head_slot < sync_start_slot {
             if redownloads_increased {
                 self.sequential_redownloads = self.sequential_redownloads.saturating_sub(1);
             }
@@ -1919,6 +1920,36 @@ mod tests {
                 .into_iter()
                 .map(|batch| (batch.start_slot, batch.count, batch.target)),
             vec![(198, 3, SyncTarget::Block)],
+        );
+    }
+
+    // After a stretch without blocks, peers may be only one block ahead. A node that is not
+    // forward synced is not subscribed to block gossip, so range sync must fetch that block.
+    #[tokio::test]
+    async fn test_build_forward_sync_batches_when_peers_are_one_slot_ahead() {
+        let config = Arc::new(Config::mainnet());
+        let mut sync_manager = build_sync_manager::<Mainnet>(config.clone_arc());
+        let sampling_columns = HashSet::new();
+
+        let peer_status = StatusMessage::V1(StatusMessageV1 {
+            fork_digest: H32::default(),
+            finalized_root: H256::default(),
+            finalized_epoch: 0,
+            head_root: H256::default(),
+            head_slot: 13,
+        });
+
+        sync_manager.add_peer(PeerId::random(), peer_status);
+
+        let batches = sync_manager
+            .build_forward_sync_batches(&config, 97, 12, 0, false, &sampling_columns)
+            .await;
+
+        itertools::assert_equal(
+            batches
+                .into_iter()
+                .map(|batch| (batch.start_slot, batch.count, batch.target)),
+            [(13, 1, SyncTarget::Block)],
         );
     }
 
