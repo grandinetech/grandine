@@ -2356,17 +2356,10 @@ impl<P: Preset> Context<P> {
 
     /// Returns the score of an unfinalized block as kept by the fork choice store.
     pub fn stored_attestation_score(&self, block_root: H256) -> Option<Gwei> {
-        self.controller()
-            .store_snapshot()
-            .unfinalized()
-            .values()
-            .flatten()
-            .find(|unfinalized_block| unfinalized_block.block_root() == block_root)
-            .map(|unfinalized_block| unfinalized_block.attesting_balances.pending)
+        self.stored_attesting_balances(block_root)
+            .map(|(pending, _, _)| pending)
     }
 
-    // The single attestation `member` would send in `epoch`, signed by `signer`. `state` must
-    // already be in `epoch`, as the genesis state is for epoch 0.
     /// The `(pending, empty, full)` attesting balances of an unfinalized block.
     pub fn stored_attesting_balances(&self, block_root: H256) -> Option<(Gwei, Gwei, Gwei)> {
         self.controller()
@@ -2381,6 +2374,8 @@ impl<P: Preset> Context<P> {
             })
     }
 
+    // The single attestation `member` would send in `epoch`, signed by `signer`. `state` must
+    // already be in `epoch`, as the genesis state is for epoch 0.
     pub fn single_attestation_signed_by(
         &self,
         state: &Arc<BeaconState<P>>,

@@ -3294,8 +3294,7 @@ fn stalled_head_state_is_advanced_past_the_usual_limit() -> anyhow::Result<()> {
 
 // A vote cast in the slot of its block, or before Gloas, counts only toward the block's pending
 // node. A later Gloas vote for the same block and payload counts toward its empty or full node too.
-// It used to be recorded without that weight when only the fork had changed, and the weight was
-// then taken away when the validator voted elsewhere, so the balance went below zero.
+// Without that weight, voting elsewhere later would take away weight that was never added.
 #[test]
 fn post_gloas_vote_for_the_same_pre_gloas_block_counts_toward_its_empty_node() {
     let mut context = Context::gloas_at_epoch_1_minimal();
