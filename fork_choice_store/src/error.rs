@@ -375,12 +375,13 @@ fn bid_summary<P: Preset>(payload_bid: &SignedExecutionPayloadBid<P>) -> String 
 
     format!(
         "slot: {}, builder_index: {}, parent_block_root: {:?}, block_hash: {:?}, value: {}, \
-         blob_kzg_commitments: {}",
+         execution_payment: {}, blob_kzg_commitments: {}",
         bid.slot,
         bid.builder_index,
         bid.parent_block_root,
         bid.block_hash,
         bid.value,
+        bid.execution_payment,
         bid.blob_kzg_commitments.len(),
     )
 }
