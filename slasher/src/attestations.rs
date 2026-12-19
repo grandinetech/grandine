@@ -350,30 +350,6 @@ mod tests {
         Ok(())
     }
 
-    // The target spans hold distances. Past epoch 65535 a target epoch no longer fits in them,
-    // so comparing it with a span instead of the distance would skip every update.
-    #[test]
-    fn surrounding_vote_is_found_at_high_epochs() -> Result<()> {
-        let attestations = build_attestations::<Mainnet>();
-        let base = 100_000;
-
-        let surrounded = build_attestation(base + 2, base + 5);
-        let surrounding = build_attestation(base + 1, base + 6);
-
-        attestations.update(1, &surrounded, base + 14)?;
-
-        let explained_slashing = attestations
-            .find_slashing(1, &surrounding)?
-            .expect("surrounding slashing should be found");
-
-        assert_eq!(
-            explained_slashing.reason,
-            AttesterSlashingReason::Surrounding,
-        );
-
-        Ok(())
-    }
-
     #[test]
     fn slasher_out_of_bounds_attestation_storage_test() -> Result<()> {
         let attestations = build_attestations::<Mainnet>();

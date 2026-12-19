@@ -528,7 +528,8 @@ async fn build_local_node<P: Preset>(
             } else {
                 let db_size = ByteSize::gib(128);
 
-                // The `_v2_` databases use big-endian keys, so that pruning by key range works.
+                // The vote, attestation and block `_v2_` databases use big-endian keys,
+                // so that pruning by key range works.
                 // Records in the older ones cannot be read with the new keys and are not used.
                 // The target spans move too: they point at votes, so they must start over with them.
                 Databases {

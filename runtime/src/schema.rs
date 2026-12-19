@@ -61,9 +61,10 @@ const META_FILE_NAME: &str = "meta.json";
 //
 // ## 0.2.5
 //
-// The slasher databases moved to `*/beacon/slasher_*_v2_*_db`. Records are keyed by big-endian
-// epochs and slots, so that pruning by key range works. The old directories are no longer read
-// and can be deleted.
+// The slasher databases moved to `*/beacon/slasher_*_v2_*_db`. Votes, indexed attestations and
+// blocks are keyed by big-endian epochs and slots, so that pruning by key range works. The min and
+// max target databases moved with them, as their spans point at those votes. The old directories
+// are no longer read and can be deleted.
 const SCHEMA_VERSION: &str = "0.2.5";
 
 // Semantic Versioning by itself only achieves forward compatibility.
