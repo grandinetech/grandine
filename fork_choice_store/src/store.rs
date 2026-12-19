@@ -335,6 +335,9 @@ pub struct Store<P: Preset, S: Storage<P>> {
     // Keyed by the store slot when the block was rejected. A rejected block is never imported,
     // so its own slot is not at hand. Entries are dropped once that slot is finalized.
     rejected_block_roots: HashMap<H256, Slot>,
+    // Roots of blocks rejected only because the execution engine found their payload invalid.
+    // A subset of `rejected_block_roots`, keyed and pruned the same way.
+    invalid_payload_block_roots: HashMap<H256, Slot>,
     finished_initial_forward_sync: bool,
     finished_back_sync: bool,
     blacklisted_blocks: StdHashSet<H256>,
@@ -456,6 +459,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             execution_payload_envelope_cache: ExecutionPayloadEnvelopeCache::default(),
             rejected_envelopes: HashMap::default(),
             rejected_block_roots: HashMap::default(),
+            invalid_payload_block_roots: HashMap::default(),
             finished_initial_forward_sync,
             finished_back_sync,
             blacklisted_blocks,
@@ -2569,6 +2573,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let parent_root = block.item.message().parent_root();
 
         let Some(parent) = self.chain_link(parent_root) else {
+            // The execution engine found the parent's payload invalid,
+            // so its verification by an execution node is complete:
+            // > [IGNORE] The block's parent (defined by `block.parent_root`) passes all validation
+            // > (including execution node verification of the `block.body.execution_payload`).
+            if self.invalid_payload_block_roots.contains_key(&parent_root) {
+                return Ok(Either::Right(BlockAction::Ignore(false)));
+            }
+
             // # [REJECT] The block's parent passes validation
             ensure!(
                 !self.rejected_block_roots.contains_key(&parent_root),
@@ -6400,6 +6412,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .retain(|_, slot| finalized_slot <= *slot);
         self.rejected_block_roots
             .retain(|_, slot| finalized_slot <= *slot);
+        self.invalid_payload_block_roots
+            .retain(|_, slot| finalized_slot <= *slot);
         self.block_timeliness
             .retain(|block_root, _| self.unfinalized_locations.contains_key(block_root));
         let last_finalized_root = self.last_finalized().block_root;
@@ -8078,6 +8092,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
     pub fn register_rejected_block(&mut self, block_root: H256) {
         self.rejected_block_roots.insert(block_root, self.slot());
+    }
+
+    pub fn register_block_with_invalid_payload(&mut self, block_root: H256) {
+        self.rejected_block_roots.insert(block_root, self.slot());
+        self.invalid_payload_block_roots
+            .insert(block_root, self.slot());
     }
 
     pub fn has_unpersisted_blob_sidecars(&self) -> bool {
