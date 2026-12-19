@@ -33,7 +33,8 @@ impl<P: Preset> IndexedAttestations<P> {
 
     fn key(target_epoch: Epoch, attestation_data_hash: H256) -> IndexedAttestationKey {
         let mut key = [0; INDEXED_ATTESTATION_KEY_LENGTH];
-        key[..EPOCH_SIZE].copy_from_slice(&target_epoch.to_le_bytes());
+        // Big-endian, so that the database orders keys by epoch and a key range is an epoch range.
+        key[..EPOCH_SIZE].copy_from_slice(&target_epoch.to_be_bytes());
         key[EPOCH_SIZE..].copy_from_slice(attestation_data_hash.as_bytes());
         key
     }
@@ -65,13 +66,13 @@ impl<P: Preset> IndexedAttestations<P> {
     }
 
     pub fn cleanup(&self, current_epoch: Epoch, epochs_to_keep: u64) -> Result<()> {
-        let to_epoch = current_epoch.saturating_sub(epochs_to_keep.saturating_add(1));
-        let from_epoch = to_epoch.saturating_sub(epochs_to_keep);
+        // Attestations with target epochs up to and including this one are deleted.
+        let last_deleted_epoch = current_epoch.saturating_sub(epochs_to_keep.saturating_add(1));
 
-        let first_key = Self::key(from_epoch, H256::zero());
-        let last_key = Self::key(to_epoch, H256::repeat_byte(255_u8));
+        let first_key = Self::key(0, H256::zero());
+        let end_key = Self::key(last_deleted_epoch.saturating_add(1), H256::zero());
 
-        self.db.delete_range(&first_key..&last_key)?;
+        self.db.delete_range(&first_key..&end_key)?;
 
         Ok(())
     }

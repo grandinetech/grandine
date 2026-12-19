@@ -528,6 +528,8 @@ async fn build_local_node<P: Preset>(
             } else {
                 let db_size = ByteSize::gib(128);
 
+                // The `_v2_` databases use big-endian keys, so that pruning by key range works.
+                // Records in the older ones cannot be read with the new keys and are not used.
                 Databases {
                     votes_db: Database::persistent(
                         "SLASHER_ATTESTATION_VOTES",
@@ -535,7 +537,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_attestation_votes_{fork_version:?}_db")),
+                            .join(format!("slasher_attestation_votes_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -546,7 +548,9 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_indexed_attestations_{fork_version:?}_db")),
+                            .join(format!(
+                                "slasher_indexed_attestations_v2_{fork_version:?}_db"
+                            )),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -579,7 +583,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_blocks_{fork_version:?}_db")),
+                            .join(format!("slasher_blocks_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
