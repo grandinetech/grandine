@@ -1028,47 +1028,12 @@ where
         tracing_span: Span,
     ) -> Result<()> {
         match *result {
-            Ok(BlockAction::Accept(mut chain_link, attester_slashing_results)) => {
+            Ok(BlockAction::Accept(chain_link, attester_slashing_results)) => {
                 let block_root = chain_link.block_root;
-                let parent_root = chain_link.parent_root();
 
                 if origin.should_send_gossip_event() {
                     self.event_channels
                         .send_block_gossip_event(chain_link.slot(), block_root);
-                }
-
-                if let Some(delayed) = self.delayed_until_block.get_mut(&block_root)
-                    && let Some((payload_status, _)) = delayed.payload_status.take()
-                {
-                    debug_with_peers!(
-                        "applying delayed payload status \
-                            (payload_status: {payload_status:?}, beacon_block_root: {block_root:?})",
-                    );
-
-                    if let Some(valid_hash) = payload_status.latest_valid_hash
-                        && let Some(parent) = self.store.chain_link(parent_root)
-                    {
-                        let parent_execution_block_hash = parent.block.execution_block_hash();
-
-                        self.store_mut()
-                            .update_chain_payload_statuses(valid_hash, parent_execution_block_hash);
-
-                        self.update_store_snapshot();
-                    }
-
-                    if payload_status.status.is_valid() {
-                        chain_link.payload_status = PayloadStatus::Valid;
-                    }
-
-                    if payload_status.status.is_invalid() && chain_link.block.phase() < Phase::Gloas
-                    {
-                        self.reject_block(
-                            Error::<P>::InvalidExecutionPayload.into(),
-                            block_root,
-                            origin,
-                        );
-                        return Ok(());
-                    }
                 }
 
                 let pending_chain_link = PendingChainLink {
@@ -3955,7 +3920,7 @@ where
         pending_chain_link: PendingChainLink<P>,
     ) -> Result<()> {
         let PendingChainLink {
-            chain_link,
+            mut chain_link,
             attester_slashing_results,
             origin,
             processing_timings,
@@ -4025,6 +3990,41 @@ where
             reply_block_validation_result_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
 
             return Ok(());
+        }
+
+        // Applied here rather than when the block is validated, so that a status
+        // that arrives while the block waits for a checkpoint state is not lost.
+        if let Some(delayed) = self.delayed_until_block.get_mut(&block_root)
+            && let Some((payload_status, _)) = delayed.payload_status.take()
+        {
+            debug_with_peers!(
+                "applying delayed payload status \
+                        (payload_status: {payload_status:?}, beacon_block_root: {block_root:?})",
+            );
+
+            if let Some(valid_hash) = payload_status.latest_valid_hash
+                && let Some(parent) = self.store.chain_link(parent_root)
+            {
+                let parent_execution_block_hash = parent.block.execution_block_hash();
+
+                self.store_mut()
+                    .update_chain_payload_statuses(valid_hash, parent_execution_block_hash);
+
+                self.update_store_snapshot();
+            }
+
+            if payload_status.status.is_valid() {
+                chain_link.payload_status = PayloadStatus::Valid;
+            }
+
+            if payload_status.status.is_invalid() && chain_link.block.phase() < Phase::Gloas {
+                self.reject_block(
+                    Error::<P>::InvalidExecutionPayload.into(),
+                    block_root,
+                    origin,
+                );
+                return Ok(());
+            }
         }
 
         // The block was validated against a snapshot. If an epoch started since, it is now from
