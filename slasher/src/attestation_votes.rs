@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn cleanup_keeps_recent_epochs_and_deletes_old_ones() -> Result<()> {
         for current_epoch in [200_000, 210_406] {
-            let recent = [current_epoch - 1, current_epoch - 2, current_epoch];
+            let recent = [current_epoch - LIMIT, current_epoch - 1, current_epoch];
             let old = [100_000, 120_000, current_epoch - LIMIT - 1];
             let votes = votes_with(&[recent, old].concat())?;
 

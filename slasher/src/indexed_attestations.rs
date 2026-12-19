@@ -77,3 +77,58 @@ impl<P: Preset> IndexedAttestations<P> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use types::{
+        phase0::containers::{AttestationData, Checkpoint},
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    const LIMIT: u64 = 54_000;
+
+    fn attestation_at(target_epoch: Epoch) -> IndexedAttestation<Minimal> {
+        IndexedAttestation {
+            data: AttestationData {
+                target: Checkpoint {
+                    epoch: target_epoch,
+                    ..Checkpoint::default()
+                },
+                ..AttestationData::default()
+            },
+            ..IndexedAttestation::default()
+        }
+    }
+
+    // Epochs past 255 put the bytes of an epoch out of order in little-endian keys,
+    // so a key range would miss old epochs or hit recent ones.
+    #[test]
+    fn cleanup_keeps_recent_epochs_and_deletes_old_ones() -> Result<()> {
+        for current_epoch in [200_000, 210_406] {
+            let attestations = IndexedAttestations::<Minimal>::new(Database::in_memory());
+            let recent = [current_epoch - LIMIT, current_epoch - 1, current_epoch];
+            let old = [100_000, 120_000, current_epoch - LIMIT - 1];
+
+            for epoch in recent.into_iter().chain(old) {
+                attestations.insert(epoch, &attestation_at(epoch))?;
+            }
+
+            attestations.cleanup(current_epoch, LIMIT)?;
+
+            let find =
+                |epoch| attestations.find(attestation_at(epoch).data.hash_tree_root(), epoch);
+
+            for epoch in recent {
+                assert!(find(epoch)?.is_some(), "recent epoch {epoch} was deleted");
+            }
+
+            for epoch in old {
+                assert!(find(epoch)?.is_none(), "old epoch {epoch} was kept");
+            }
+        }
+
+        Ok(())
+    }
+}

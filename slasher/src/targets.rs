@@ -119,7 +119,8 @@ impl<P: Preset> Targets<P> {
             epoch = epoch.saturating_sub(1);
             let index = usize::try_from(epoch % TARGETS_LENGTH)?;
 
-            if target_epoch < min_targets[index].into() {
+            // The spans hold distances from their epoch, not epochs.
+            if target_epoch.saturating_sub(epoch) < u64::from(min_targets[index]) {
                 min_targets[index] = u16::try_from(target_epoch.saturating_sub(epoch))?;
             } else {
                 break;
@@ -145,7 +146,8 @@ impl<P: Preset> Targets<P> {
 
         while epoch <= current_epoch {
             let index = usize::try_from(epoch % TARGETS_LENGTH)?;
-            if target_epoch > max_targets[index].into() {
+            // The spans hold distances from their epoch, not epochs.
+            if target_epoch.saturating_sub(epoch) > u64::from(max_targets[index]) {
                 max_targets[index] = u16::try_from(target_epoch.saturating_sub(epoch))?;
                 epoch = epoch.saturating_add(1);
             } else {

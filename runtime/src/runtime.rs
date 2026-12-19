@@ -530,6 +530,7 @@ async fn build_local_node<P: Preset>(
 
                 // The `_v2_` databases use big-endian keys, so that pruning by key range works.
                 // Records in the older ones cannot be read with the new keys and are not used.
+                // The target spans move too: they point at votes, so they must start over with them.
                 Databases {
                     votes_db: Database::persistent(
                         "SLASHER_ATTESTATION_VOTES",
@@ -561,7 +562,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_min_targets_{fork_version:?}_db")),
+                            .join(format!("slasher_min_targets_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -572,7 +573,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_max_targets_{fork_version:?}_db")),
+                            .join(format!("slasher_max_targets_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,

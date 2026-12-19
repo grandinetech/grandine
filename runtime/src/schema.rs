@@ -58,7 +58,13 @@ const META_FILE_NAME: &str = "meta.json";
 // ## 0.2.4
 //
 // Persist execution payload envelope timeliness.
-const SCHEMA_VERSION: &str = "0.2.4";
+//
+// ## 0.2.5
+//
+// The slasher databases moved to `*/beacon/slasher_*_v2_*_db`. Records are keyed by big-endian
+// epochs and slots, so that pruning by key range works. The old directories are no longer read
+// and can be deleted.
+const SCHEMA_VERSION: &str = "0.2.5";
 
 // Semantic Versioning by itself only achieves forward compatibility.
 // Backward compatibility is achieved using a version requirement separate from the schema version.
