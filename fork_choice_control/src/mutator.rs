@@ -2638,11 +2638,6 @@ where
                     );
                 }
 
-                if should_generate_event {
-                    self.event_channels
-                        .send_execution_payload_available_event(slot, beacon_block_root);
-                }
-
                 if should_send_gossip_event {
                     self.event_channels.send_execution_payload_gossip_event(
                         slot,
@@ -2671,6 +2666,14 @@ where
                     seen_before_deadline,
                     is_persisted,
                 );
+
+                // Sent only once the envelope is applied and the snapshot updated.
+                // Validator clients request payload attestation data as soon as they see it,
+                // and the data says whether the payload is present.
+                if should_generate_event {
+                    self.event_channels
+                        .send_execution_payload_available_event(slot, beacon_block_root);
+                }
 
                 if should_generate_event
                     && let Some(chain_link) = self.store.chain_link(beacon_block_root)
