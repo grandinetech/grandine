@@ -116,7 +116,8 @@ pub struct SyncManager<P: Preset> {
     execution_payload_envelope_roots_by_request: SizedCache<AppRequestId, H256>,
     last_sync_head: Slot,
     last_sync_range: Range<Slot>,
-    // The last slot of forward block batches that came back without blocks since the last round.
+    // The highest last slot of forward block batches that finished without blocks since the last
+    // round that sent batches.
     empty_forward_range_end: Option<Slot>,
     sequential_redownloads: usize,
     status_updates_cache: TimedSizedCache<Epoch, ()>,
@@ -645,9 +646,11 @@ impl<P: Preset> SyncManager<P> {
         let sync_start_slot = {
             if self.sync_from_finalized {
                 core::cmp::max(self.last_sync_range.end, local_finalized_slot).saturating_add(1)
-            } else if let Some(end) = empty_forward_range_end
-                .filter(|end| *end >= self.last_sync_range.end && *end > local_head_slot)
-            {
+            } else if let Some(end) = empty_forward_range_end.filter(|end| {
+                *end >= self.last_sync_range.end
+                    && *end > local_head_slot
+                    && *end < remote_head_slot
+            }) {
                 // The last range had no blocks, as after a stretch of empty slots.
                 // Requesting it again would never move the head, so continue after it.
                 // The redownload count is kept, so that it still escalates if nothing imports.
@@ -2034,6 +2037,48 @@ mod tests {
             .expect("a block batch should be built");
 
         assert_eq!(first_block_batch.start_slot, last_end + 1);
+    }
+
+    // An empty range that reaches the remote head leaves nothing to skip to.
+    // The usual retry from the head applies instead of a round that builds nothing.
+    #[tokio::test]
+    async fn test_build_forward_sync_batches_after_an_empty_range_up_to_the_remote_head() {
+        let config = Arc::new(Config::mainnet());
+        let mut sync_manager = build_sync_manager::<Mainnet>(config.clone_arc());
+        let sampling_columns = HashSet::new();
+
+        let peer_status = StatusMessage::V1(StatusMessageV1 {
+            fork_digest: H32::default(),
+            finalized_root: H256::default(),
+            finalized_epoch: 0,
+            head_root: H256::default(),
+            head_slot: 30,
+        });
+
+        sync_manager.add_peer(PeerId::random(), peer_status);
+
+        let batches = sync_manager
+            .build_forward_sync_batches(&config, 40, 14, 0, false, &sampling_columns)
+            .await;
+
+        for batch in batches
+            .iter()
+            .filter(|batch| batch.target == SyncTarget::Block)
+        {
+            assert_eq!(batch.start_slot + batch.count - 1, 30);
+            sync_manager.forward_blocks_batch_finished(batch);
+        }
+
+        let batches = sync_manager
+            .build_forward_sync_batches(&config, 40, 14, 0, false, &sampling_columns)
+            .await;
+
+        let first_block_batch = batches
+            .iter()
+            .find(|batch| batch.target == SyncTarget::Block)
+            .expect("the range should be requested again");
+
+        assert_eq!(first_block_batch.start_slot, 15);
     }
 
     #[tokio::test]
