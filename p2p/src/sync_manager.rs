@@ -204,6 +204,11 @@ impl<P: Preset> SyncManager<P> {
         );
     }
 
+    /// The slots of a pending blocks-by-range request.
+    pub fn block_request_slots(&mut self, app_request_id: AppRequestId) -> Option<Range<Slot>> {
+        self.block_requests.requested_slots(app_request_id)
+    }
+
     pub fn request_direction(&mut self, app_request_id: AppRequestId) -> Option<SyncDirection> {
         self.block_requests
             .request_direction(app_request_id)

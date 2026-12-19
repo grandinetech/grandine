@@ -477,8 +477,25 @@ impl<P: Preset> BlockSyncService<P> {
                                     }
                                 }
                                 SyncDirection::Back => {
-                                    if let Some(back_sync) = self.back_sync.as_mut() {
-                                        back_sync.push_block(&self.controller, block, peer_id);
+                                    let requested_slots = match request_type {
+                                        RPCRequestType::Range => self.sync_manager.block_request_slots(request_id),
+                                        RPCRequestType::Root => None,
+                                    };
+
+                                    // A block outside the requested range breaks the protocol.
+                                    // Keeping it would also let a peer fill slots asked of others.
+                                    if let Some(requested) = &requested_slots
+                                        && !requested.contains(&block.message().slot())
+                                    {
+                                        SyncToP2p::ReportPeer(
+                                            peer_id,
+                                            PeerAction::LowToleranceError,
+                                            ReportSource::SyncService,
+                                            PeerReportReason::InvalidBackSyncBatch,
+                                        )
+                                        .send(&self.sync_to_p2p_tx);
+                                    } else if let Some(back_sync) = self.back_sync.as_mut() {
+                                        back_sync.push_block(&self.controller, block, peer_id, requested_slots);
                                     }
                                 }
                             }
