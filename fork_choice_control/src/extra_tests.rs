@@ -5549,8 +5549,20 @@ fn block_attestation_under_another_shuffling_is_ignored() {
     ));
 
     assert!(matches!(
-        context.validate_block_attestation(attestation, block_a_2.message().hash_tree_root()),
+        context.validate_block_attestation(
+            attestation.clone_arc(),
+            block_a_2.message().hash_tree_root(),
+        ),
         Ok(AttestationAction::Accept { .. }),
+    ));
+
+    // Without a cached target state, the state of the including block must not stand in for it.
+    // Its committees would credit the signer with a vote for the other branch.
+    context.evict_cached_states(target.message().hash_tree_root());
+
+    assert!(matches!(
+        context.validate_block_attestation(attestation, block_b_2.message().hash_tree_root()),
+        Ok(AttestationAction::Ignore(_)),
     ));
 }
 

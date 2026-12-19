@@ -1,5 +1,6 @@
 use core::{ops::Range, time::Duration};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -2195,6 +2196,15 @@ impl<P: Preset> Context<P> {
 
         self.controller().wait_for_tasks();
         self.next_p2p_message()
+    }
+
+    // Drops the states of `block_root` from the state cache, as pruning may.
+    pub fn evict_cached_states(&self, block_root: H256) {
+        self.controller()
+            .store_snapshot()
+            .state_cache()
+            .prune(0, &HashSet::new(), &HashSet::from([block_root]))
+            .expect("pruning the state cache should succeed");
     }
 
     // Validates `attestation` the way attestations included in the block `block_root` are.
