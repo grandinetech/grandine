@@ -335,7 +335,7 @@ pub struct Store<P: Preset, S: Storage<P>> {
     // Keyed by the store slot when the block was rejected. A rejected block is never imported,
     // so its own slot is not at hand. Entries are dropped once that slot is finalized.
     rejected_block_roots: HashMap<H256, Slot>,
-    // Roots of blocks rejected only because the execution engine found their payload invalid.
+    // Roots of blocks whose own payload, or an ancestor's, the execution engine found invalid.
     // A subset of `rejected_block_roots`, keyed and pruned the same way.
     invalid_payload_block_roots: HashMap<H256, Slot>,
     finished_initial_forward_sync: bool,
@@ -2577,6 +2577,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             //
             // The parent's payload, or that of one of its ancestors, was found invalid.
             // The block is ignored, and remembered so that its own descendants are ignored too.
+            // Only a signed block is remembered. Anyone could add unsigned ones without penalty.
+            if self.invalid_payload_block_roots.contains_key(&parent_root)
+                && !block.base_signature_status.is_verified()
+            {
+                return Ok(Either::Right(BlockAction::Ignore(false)));
+            }
+
             ensure!(
                 !self.invalid_payload_block_roots.contains_key(&parent_root),
                 Error::<P>::BlockParentHasInvalidPayload {

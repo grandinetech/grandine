@@ -3510,12 +3510,12 @@ fn block_from_unexpected_proposer_is_rejected_before_parent_state_is_advanced() 
 }
 
 // ```text
-// 0 - 1 - 2
+// 0 - 1 - 2 - 3
 // ```
 //
 // The execution engine finds the payload of 1 invalid before 1 is imported.
-// Blocks propagate regardless of the validity of their payloads,
-// so neither 1 nor 2 is rejected: the peers that sent them are not at fault.
+// 1 and its descendants are ignored, not rejected: the peers that sent or served them are not at
+// fault.
 #[test]
 fn gossip_ignores_block_with_invalid_payload_and_its_child() {
     let mut context = Context::bellatrix_minimal();
@@ -3543,6 +3543,54 @@ fn gossip_ignores_block_with_invalid_payload_and_its_child() {
     context.on_unimportable_requested_block_without_penalty(&block_3);
 
     context.assert_head(0, block_0.message().hash_tree_root());
+}
+
+// A child of an invalid-payload block is remembered so its own children are ignored.
+// One whose signature could not be checked is ignored without being remembered.
+// Otherwise anyone could add roots without a penalty.
+#[test]
+fn unsigned_child_of_block_with_invalid_payload_is_not_remembered() {
+    let mut context = Context::bellatrix_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let (block_2, _) =
+        context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+
+    // No such validator, so the signature cannot be checked.
+    let (message, _) = block_2.as_ref().clone().split();
+    let BeaconBlock::Bellatrix(mut message) = message else {
+        panic!("the configuration starts in Bellatrix");
+    };
+    message.proposer_index = ValidatorIndex::MAX;
+    let unsigned_child = Arc::new(BeaconBlock::Bellatrix(message).with_zero_signature());
+    let unsigned_child_root = unsigned_child.message().hash_tree_root();
+
+    let (grandchild_message, _) = block_2.as_ref().clone().split();
+    let BeaconBlock::Bellatrix(mut grandchild_message) = grandchild_message else {
+        panic!("the configuration starts in Bellatrix");
+    };
+    grandchild_message.slot = 3;
+    grandchild_message.parent_root = unsigned_child_root;
+    let proposer_index = grandchild_message.proposer_index;
+    let grandchild_message = BeaconBlock::Bellatrix(grandchild_message);
+    let signature = grandchild_message
+        .sign(
+            &Config::minimal().start_and_stay_in(Phase::Bellatrix),
+            &state_1,
+            &interop::secret_key(proposer_index),
+        )
+        .into();
+    let grandchild = Arc::new(grandchild_message.with_signature(signature));
+
+    context.on_slot(3);
+    context.on_notified_invalid_payload(&block_1, None);
+    context.on_ignorable_block(&block_1);
+    context.on_ignorable_block(&unsigned_child);
+
+    // The unsigned child was not remembered, so its child waits for it like any orphan.
+    context.on_block_with_unknown_parent(&grandchild);
 }
 
 // ```text
