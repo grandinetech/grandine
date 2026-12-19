@@ -639,7 +639,8 @@ impl<P: Preset> SyncManager<P> {
             self.sync_from_finalized = false;
         }
 
-        let empty_forward_range_end = self.empty_forward_range_end.take();
+        // Cleared only once a round sends batches, so a round that builds none does not lose it.
+        let empty_forward_range_end = self.empty_forward_range_end;
 
         let sync_start_slot = {
             if self.sync_from_finalized {
@@ -649,12 +650,12 @@ impl<P: Preset> SyncManager<P> {
             {
                 // The last range had no blocks, as after a stretch of empty slots.
                 // Requesting it again would never move the head, so continue after it.
+                // The redownload count is kept, so that it still escalates if nothing imports.
                 self.log(
                     Level::Debug,
                     format_args!("last sync range up to slot {end} had no blocks"),
                 );
 
-                self.sequential_redownloads = 0;
                 end.saturating_add(1)
             } else if local_head_slot <= self.last_sync_head {
                 self.log(Level::Debug, "local head not progressing");
@@ -908,6 +909,7 @@ impl<P: Preset> SyncManager<P> {
             }
         } else {
             self.last_sync_range = sync_start_slot..max_slot;
+            self.empty_forward_range_end = None;
         }
 
         sync_batches
