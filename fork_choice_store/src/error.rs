@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Error as AnyhowError;
+use ssz::SszList;
 use static_assertions::assert_eq_size;
 use thiserror::Error;
 use types::{
@@ -99,43 +100,61 @@ pub enum Error<P: Preset> {
     #[error("delayed until slot block queue is full (slot: {slot})")]
     BlockSlotQueueFull { slot: Slot },
     #[error(
-        "the current finalized_checkpoint is not an ancestor of the sidecar's block: {data_column_sidecar:?}"
+        "the current finalized_checkpoint is not an ancestor of the sidecar's block: {}",
+        sidecar_summary(.data_column_sidecar),
     )]
     DataColumnSidecarBlockNotADescendantOfFinalized {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
     },
     #[error(
-        "data column sidecar's block has no signed execution payload bid: {data_column_sidecar:?}"
+        "data column sidecar's block has no signed execution payload bid: {}",
+        sidecar_summary(.data_column_sidecar),
     )]
     DataColumnSidecarBlockWithoutPayloadBid {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
     },
-    #[error("data column sidecar is invalid: {data_column_sidecar:?}")]
+    #[error(
+        "data column sidecar is invalid: {}",
+        sidecar_summary(.data_column_sidecar),
+    )]
     DataColumnSidecarInvalid {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
     },
-    #[error("data column sidecar's kzg commitments is invalid: {data_column_sidecar:?}")]
+    #[error(
+        "data column sidecar's kzg commitments is invalid: {}",
+        sidecar_summary(.data_column_sidecar),
+    )]
     DataColumnSidecarInvalidKzgCommitments {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
     },
     // TODO(feature/deneb): This is vague.
     //                      The validation that fails with this error actually checks commitments.
-    #[error("data column sidecar's kzg proofs is invalid: {data_column_sidecar:?} error: {error}")]
+    #[error(
+        "data column sidecar's kzg proofs is invalid: {} error: {error}",
+        sidecar_summary(.data_column_sidecar),
+    )]
     DataColumnSidecarInvalidKzgProofs {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
         error: AnyhowError,
     },
-    #[error("data column sidecar's block's parent is invalid: {data_column_sidecar:?}")]
+    #[error(
+        "data column sidecar's block's parent is invalid: {}",
+        sidecar_summary(.data_column_sidecar),
+    )]
     DataColumnSidecarInvalidParentOfBlock {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
     },
-    #[error("data column sidecar contains invalid inclusion proof: {data_column_sidecar:?}")]
+    #[error(
+        "data column sidecar contains invalid inclusion proof: {}",
+        sidecar_summary(.data_column_sidecar),
+    )]
     DataColumnSidecarInvalidInclusionProof {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
     },
     #[error(
         "data column sidecar is not newer than block parent \
-         (data_column_sidecar: {data_column_sidecar:?}, parent_slot: {parent_slot})"
+         (data_column_sidecar: {}, parent_slot: {parent_slot})",
+        sidecar_summary(.data_column_sidecar),
     )]
     DataColumnSidecarNotNewerThanBlockParent {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
@@ -143,7 +162,8 @@ pub enum Error<P: Preset> {
     },
     #[error(
         "data column sidecar published on incorrect subnet \
-         (data_column_sidecar: {data_column_sidecar:?}, expected: {expected}, actual: {actual})"
+         (data_column_sidecar: {}, expected: {expected}, actual: {actual})",
+        sidecar_summary(.data_column_sidecar),
     )]
     DataColumnSidecarOnIncorrectSubnet {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
@@ -151,7 +171,8 @@ pub enum Error<P: Preset> {
         actual: SubnetId,
     },
     #[error(
-        "data column sidecar's slot mismatch the slot in beacon block: {data_column_sidecar:?}, block_slot: {block_slot}"
+        "data column sidecar's slot mismatch the slot in beacon block: {}, block_slot: {block_slot}",
+        sidecar_summary(.data_column_sidecar),
     )]
     DataColumnSidecarSlotMismatch {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
@@ -161,7 +182,8 @@ pub enum Error<P: Preset> {
     DataColumnSidecarSlotQueueFull { slot: Slot },
     #[error(
         "data column sidecar has incorrect proposer index \
-         (data_column_sidecar: {data_column_sidecar:?}, computed: {computed})"
+         (data_column_sidecar: {}, computed: {computed})",
+        sidecar_summary(.data_column_sidecar),
     )]
     DataColumnSidecarProposerIndexMismatch {
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
@@ -368,6 +390,22 @@ pub enum Error<P: Preset> {
 
 assert_eq_size!(Error<Mainnet>, [usize; 5]);
 
+// A sidecar carries a whole column with its proofs and, before Gloas, up to
+// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments. Anyone can send one that is rejected, so errors name
+// it without them.
+fn sidecar_summary<P: Preset>(data_column_sidecar: &DataColumnSidecar<P>) -> String {
+    format!(
+        "index: {}, slot: {}, beacon_block_root: {:?}, cells: {}, kzg_commitments: {:?}",
+        data_column_sidecar.index(),
+        data_column_sidecar.slot(),
+        data_column_sidecar.beacon_block_root(),
+        data_column_sidecar.column().len_usize(),
+        data_column_sidecar
+            .kzg_commitments()
+            .map(SszList::len_usize),
+    )
+}
+
 // A bid carries up to `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments.
 // Anyone can send a bid that is rejected, so errors name it without them.
 fn bid_summary<P: Preset>(payload_bid: &SignedExecutionPayloadBid<P>) -> String {
@@ -388,10 +426,12 @@ fn bid_summary<P: Preset>(payload_bid: &SignedExecutionPayloadBid<P>) -> String 
 
 #[cfg(test)]
 mod tests {
-    use ssz::ProgressiveList;
+    use ssz::{ContiguousList, ProgressiveList};
     use typenum::Unsigned as _;
     use types::{
-        deneb::primitives::KzgCommitment, gloas::containers::ExecutionPayloadBid, preset::Mainnet,
+        deneb::primitives::KzgCommitment,
+        fulu::containers::DataColumnSidecar as FuluDataColumnSidecar,
+        gloas::containers::ExecutionPayloadBid, preset::Mainnet,
     };
 
     use super::*;
@@ -417,5 +457,27 @@ mod tests {
 
         assert!(message.len() < 400, "{} bytes: {message}", message.len());
         assert!(message.contains(&format!("blob_kzg_commitments: {commitments}")));
+    }
+
+    // A rejected sidecar must not turn into a log line with every commitment.
+    #[test]
+    fn rejected_data_column_sidecar_is_logged_without_its_commitments() {
+        let commitments = <Mainnet as Preset>::MaxBlobCommitmentsPerBlock::USIZE;
+
+        let data_column_sidecar = Arc::new(DataColumnSidecar::Fulu(FuluDataColumnSidecar::<
+            Mainnet,
+        > {
+            kzg_commitments: ContiguousList::try_from(vec![KzgCommitment::default(); commitments])
+                .expect("the list is at its limit"),
+            ..FuluDataColumnSidecar::default()
+        }));
+
+        let message = Error::DataColumnSidecarInvalid {
+            data_column_sidecar,
+        }
+        .to_string();
+
+        assert!(message.len() < 400, "{} bytes: {message}", message.len());
+        assert!(message.contains(&format!("kzg_commitments: Some({commitments})")));
     }
 }
