@@ -3244,7 +3244,6 @@ dependencies = [
  "mime",
  "num-traits",
  "num_cpus",
- "once_cell",
  "panics",
  "parking_lot",
  "prometheus_metrics",

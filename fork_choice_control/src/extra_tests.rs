@@ -56,8 +56,8 @@ use types::{
     phase0::{
         consts::{GENESIS_EPOCH, GENESIS_SLOT},
         containers::{
-            AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
-            IndexedAttestation,
+            AttestationData, AttesterSlashing as Phase0AttesterSlashing,
+            BeaconBlock as Phase0BeaconBlock, Checkpoint, IndexedAttestation,
         },
         primitives::{H256, Slot, SubnetId, ValidatorIndex},
     },
@@ -3259,6 +3259,69 @@ async fn head_state_for_duties_can_be_advanced_past_the_usual_limit() {
         .expect("block production may advance a state this far");
 
     assert_eq!(state.slot(), slot);
+}
+
+// A rejected root is remembered so its descendants are rejected too.
+// Anyone can add roots by sending invalid blocks, so they are forgotten once finalized.
+#[test]
+fn rejected_block_roots_are_forgotten_after_finalization() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, 1, H256::default());
+    let (block_4, state_4) = context.empty_block(&state_0, start_of_epoch(2), H256::default());
+    let (block_5, state_5) = context.block_justifying_current_epoch(&state_4, 2, H256::default());
+    let (block_6, _) = context.block_justifying_current_epoch(&state_5, 3, H256::default());
+
+    let config = Config::minimal();
+
+    let resigned = |block: &Arc<SignedBeaconBlock<Minimal>>,
+                    edit: &dyn Fn(&mut Phase0BeaconBlock<Minimal>)| {
+        let (message, _) = block.as_ref().clone().split();
+
+        let BeaconBlock::Phase0(mut message) = message else {
+            panic!("the minimal configuration starts in Phase 0");
+        };
+
+        edit(&mut message);
+
+        let secret_key = interop::secret_key(message.proposer_index);
+        let message = BeaconBlock::Phase0(message);
+        let signature = message.sign(&config, &state_0, &secret_key).into();
+
+        Arc::new(message.with_signature(signature))
+    };
+
+    // Not the expected proposer: the block is invalid and its root is remembered.
+    let invalid_block = resigned(&block_1, &|message| {
+        message.proposer_index = (message.proposer_index + 1) % state_0.validators().len_u64();
+    });
+    let invalid_root = invalid_block.message().hash_tree_root();
+
+    let child_of_invalid = |slot| {
+        let (block, _) = context.empty_block(&state_0, slot, H256::default());
+        resigned(&block, &|message| message.parent_root = invalid_root)
+    };
+
+    let early_child = child_of_invalid(2);
+    let late_child = child_of_invalid(start_of_epoch(6));
+
+    context.on_slot(2);
+    context.on_rejected_block(&invalid_block);
+    context.on_rejected_block(&early_child);
+
+    context.on_slot(start_of_epoch(6));
+    context.on_acceptable_block(&block_4);
+    context.on_acceptable_block(&block_5);
+    context.on_acceptable_block(&block_6);
+
+    context.assert_finalized_checkpoint(Checkpoint {
+        epoch: 2,
+        root: block_4.message().hash_tree_root(),
+    });
+
+    // The root was rejected before the finalized slot. A child is now merely waiting for it.
+    context.on_block_with_unknown_parent(&late_child);
 }
 
 // From Fulu the parent state names the proposers of its epoch and the next one.

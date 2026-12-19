@@ -1,5 +1,4 @@
 use core::{
-    cell::OnceCell,
     cmp::Ordering::{Equal, Greater, Less},
     ops::{Bound, RangeInclusive},
     time::Duration,
@@ -333,7 +332,9 @@ pub struct Store<P: Preset, S: Storage<P>> {
     data_column_cache: DataColumnCache<P>,
     execution_payload_envelope_cache: ExecutionPayloadEnvelopeCache<P>,
     rejected_envelopes: HashMap<H256, Slot>,
-    rejected_block_roots: HashSet<H256>,
+    // Keyed by the store slot when the block was rejected. A rejected block is never imported,
+    // so its own slot is not at hand. Entries are dropped once that slot is finalized.
+    rejected_block_roots: HashMap<H256, Slot>,
     finished_initial_forward_sync: bool,
     finished_back_sync: bool,
     blacklisted_blocks: StdHashSet<H256>,
@@ -454,7 +455,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             data_column_cache: DataColumnCache::default(),
             execution_payload_envelope_cache: ExecutionPayloadEnvelopeCache::default(),
             rejected_envelopes: HashMap::default(),
-            rejected_block_roots: HashSet::default(),
+            rejected_block_roots: HashMap::default(),
             finished_initial_forward_sync,
             finished_back_sync,
             blacklisted_blocks,
@@ -2372,18 +2373,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         execution_engine: impl ExecutionEngine<P> + Send,
         mut verifier: impl Verifier + Send,
     ) -> Result<BlockAction<P>> {
-        let cached = OnceCell::new();
-
         let state_fn = || {
-            cached
-                .get_or_init(|| {
-                    self.state_cache.before_or_at_slot(
-                        self,
-                        block.message().parent_root(),
-                        block.message().slot(),
-                    )
-                })
-                .clone()
+            self.state_cache.before_or_at_slot(
+                self,
+                block.message().parent_root(),
+                block.message().slot(),
+            )
         };
 
         self.validate_block_with_custom_state_transition(BlockItem::unverified(block.clone_arc()), data_availability_policy, |block, parent| {
@@ -2576,7 +2571,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let Some(parent) = self.chain_link(parent_root) else {
             // # [REJECT] The block's parent passes validation
             ensure!(
-                !self.rejected_block_roots.contains(&parent_root),
+                !self.rejected_block_roots.contains_key(&parent_root),
                 Error::<P>::BlockParentRejectedBlock {
                     block: block.item.clone_arc()
                 },
@@ -3748,7 +3743,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let Some(ghost_vote_block) = self.block(beacon_block_root).map(WithStatus::value) else {
             // [REJECT] The block being voted for passes validation
             ensure!(
-                !self.rejected_block_roots.contains(&beacon_block_root),
+                !self.rejected_block_roots.contains_key(&beacon_block_root),
                 Error::AttestationForRejectedBlock {
                     attestation: attestation.clone_arc()
                 },
@@ -4120,7 +4115,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         ensure!(
             !self
                 .rejected_block_roots
-                .contains(&block_header.parent_root),
+                .contains_key(&block_header.parent_root),
             Error::BlobSidecarInvalidParentOfBlock { blob_sidecar },
         );
 
@@ -4424,7 +4419,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             ensure!(
                 !self
                     .rejected_block_roots
-                    .contains(&block_header.parent_root),
+                    .contains_key(&block_header.parent_root),
                 Error::DataColumnSidecarInvalidParentOfBlock {
                     data_column_sidecar
                 },
@@ -4820,7 +4815,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // [REJECT] block passes validation.
         ensure!(
-            !self.rejected_block_roots.contains(&beacon_block_root),
+            !self.rejected_block_roots.contains_key(&beacon_block_root),
             Error::<P>::PayloadEnvelopeInvalidBlock {
                 block_root: beacon_block_root,
             },
@@ -5165,7 +5160,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
 
         // [REJECT] The message's block data.beacon_block_root passes validation.
-        if self.rejected_block_roots.contains(&block_root) {
+        if self.rejected_block_roots.contains_key(&block_root) {
             return Err(
                 PayloadAttestationValidationError::PayloadAttestationInvalidBlock {
                     payload_attestation: Box::new(payload_attestation),
@@ -6402,6 +6397,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.execution_payload_envelope_cache
             .prune_finalized(finalized_slot);
         self.rejected_envelopes
+            .retain(|_, slot| finalized_slot <= *slot);
+        self.rejected_block_roots
             .retain(|_, slot| finalized_slot <= *slot);
         self.block_timeliness
             .retain(|block_root, _| self.unfinalized_locations.contains_key(block_root));
@@ -8077,7 +8074,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     pub fn register_rejected_block(&mut self, block_root: H256) {
-        self.rejected_block_roots.insert(block_root);
+        self.rejected_block_roots.insert(block_root, self.slot());
     }
 
     pub fn has_unpersisted_blob_sidecars(&self) -> bool {
