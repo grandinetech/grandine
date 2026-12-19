@@ -2626,8 +2626,17 @@ where
         bail!(Error::StateNotFound { block_root })
     }
 
+    /// Whether advancing a state from `state_slot` to `slot` is past the usual limit.
+    #[must_use]
+    pub fn is_past_usual_slot_processing(&self, state_slot: Slot, slot: Slot) -> bool {
+        let store = self.store_snapshot();
+
+        state_slot.saturating_add(StateCacheProcessor::allowed_empty_slots(&store)) < slot
+    }
+
     /// The state of `head` advanced to `slot`, for duties on a stalled chain.
     ///
+    /// For a head past the usual limit (see [`Self::is_past_usual_slot_processing`]).
     /// Only the next block moves a stalled chain on, so the limit is the one of block production.
     /// The result is not cached: nothing is pruned during a stall, so a state per slot would pile
     /// up. The caller keeps it and passes it back as `previous`, so each slot costs one slot.

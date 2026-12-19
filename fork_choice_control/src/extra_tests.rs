@@ -3257,6 +3257,10 @@ fn stalled_head_state_is_advanced_past_the_usual_limit() -> anyhow::Result<()> {
     let state = context.stalled_head_state(slot, None)?;
     assert_eq!(state.slot(), slot);
 
+    // The kept state is used: at its own slot it comes back as is.
+    let again = context.stalled_head_state(slot, Some(state.clone_arc()))?;
+    assert!(Arc::ptr_eq(&again, &state));
+
     // Continuing from the kept state gives the same state as starting over.
     let continued = context.stalled_head_state(slot + 1, Some(state))?;
     let from_scratch = context.stalled_head_state(slot + 1, None)?;

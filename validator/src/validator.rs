@@ -1289,34 +1289,23 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         slot: Slot,
     ) -> Result<LocalHead<P>> {
         let beacon_state = if head.slot() < slot {
-            let controller = controller.clone_arc();
-            let block_root = head.block_root;
-
-            let result = tokio::task::spawn_blocking(move || {
-                controller.preprocessed_state_post_block_blocking(block_root, slot)
-            })
-            .await?;
-
-            match result {
-                Ok(state) => {
-                    // The chain moved on. The state kept for a stall is no longer needed.
-                    if let Some(mut stalled_head_state) = self.stalled_head_state.try_lock() {
-                        stalled_head_state.take();
-                    }
-
-                    state
-                }
+            if controller.is_past_usual_slot_processing(head.slot(), slot) {
                 // `Validator::slot_head` gets here with a head this far behind only if no peer has
                 // a later one. The chain is stalled, and only the next block moves it on.
-                Err(error)
-                    if matches!(
-                        error.downcast_ref(),
-                        Some(StateCacheError::StateFarBehind { .. }),
-                    ) =>
-                {
-                    self.stalled_head_state_at(head, slot).await?
+                self.stalled_head_state_at(controller, head, slot).await?
+            } else {
+                // The state kept for a stall is no longer needed.
+                if let Some(mut stalled_head_state) = self.stalled_head_state.try_lock() {
+                    stalled_head_state.take();
                 }
-                Err(error) => return Err(error),
+
+                let controller = controller.clone_arc();
+                let block_root = head.block_root;
+
+                tokio::task::spawn_blocking(move || {
+                    controller.preprocessed_state_post_block_blocking(block_root, slot)
+                })
+                .await??
             }
         } else {
             controller.state_by_chain_link(head)
@@ -1334,13 +1323,11 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
     async fn stalled_head_state_at(
         &self,
+        controller: &ApiController<P, W>,
         head: &ChainLink<P>,
         slot: Slot,
     ) -> Result<Arc<BeaconState<P>>> {
-        let Some(controller) = self.chain_source.controller().map(ArcExt::clone_arc) else {
-            bail!("the built-in beacon node does not serve duties");
-        };
-
+        let controller = controller.clone_arc();
         let mut stalled_head_state = self.stalled_head_state.lock().await;
         let previous = stalled_head_state.take();
         let head = head.clone();
