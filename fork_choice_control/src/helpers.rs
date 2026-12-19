@@ -2233,6 +2233,23 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
+    // As the built-in validator advances its head for duties.
+    pub async fn state_for_duties(
+        &self,
+        block_root: H256,
+        slot: Slot,
+    ) -> Result<Arc<BeaconState<P>>> {
+        self.controller()
+            .preprocessed_state_for_block_production(block_root, slot)
+            .await
+    }
+
+    // As the Beacon API advances a state for a requested slot.
+    pub fn state_post_block(&self, block_root: H256, slot: Slot) -> Result<Arc<BeaconState<P>>> {
+        self.controller()
+            .preprocessed_state_post_block_blocking(block_root, slot)
+    }
+
     pub fn assert_no_state_cached_at(&self, block_root: H256, slot: Slot) {
         let store = self.controller().store_snapshot();
 

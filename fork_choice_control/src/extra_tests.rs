@@ -68,7 +68,7 @@ use types::{
 use fork_choice_store::{
     AttestationAction, Error as StoreError, ExecutionPayloadEnvelopeAction,
     ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
-    StoreConfig,
+    StateCacheError, StoreConfig,
 };
 
 use crate::{
@@ -3229,6 +3229,36 @@ fn unsigned_block_is_rejected_before_parent_state_is_advanced() {
     context.assert_no_state_cached_at(genesis_root, slot);
 
     context.on_acceptable_block(&block);
+}
+
+// A chain without blocks for longer than the usual slot processing limit is moved on only by its
+// next block. The built-in validator needs the head state at the current slot to find the proposer,
+// so it advances the state as far as block production may. The usual limit used to fail its tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn head_state_for_duties_can_be_advanced_past_the_usual_limit() {
+    let mut context = Context::minimal();
+
+    let (genesis, _) = context.genesis();
+    let genesis_root = genesis.message().hash_tree_root();
+    let slot = start_of_epoch(12);
+
+    context.on_slot(slot);
+
+    let error = context
+        .state_post_block(genesis_root, slot)
+        .expect_err("the usual limit is 64 slots");
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StateCacheError::StateFarBehind { .. }),
+    ));
+
+    let state = context
+        .state_for_duties(genesis_root, slot)
+        .await
+        .expect("block production may advance a state this far");
+
+    assert_eq!(state.slot(), slot);
 }
 
 // From Fulu the parent state names the proposers of its epoch and the next one.

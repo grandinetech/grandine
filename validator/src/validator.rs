@@ -1234,10 +1234,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let head_epoch = misc::compute_epoch_at_slot::<P>(head_slot);
         let current_epoch = misc::compute_epoch_at_slot::<P>(slot);
 
-        if head_epoch.saturating_add(1) < current_epoch
-            && self.any_peer_ahead_of(head_slot).unwrap_or(true)
-        {
-            let error = if controller.finished_initial_forward_sync() {
+        let far_behind = || {
+            if controller.finished_initial_forward_sync() {
                 HeadFarBehind::OutOfSync {
                     head_slot,
                     head_epoch,
@@ -1251,16 +1249,37 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     slot,
                     current_epoch,
                 }
-            };
+            }
+        };
 
-            return Ok(Err(error));
+        if head_epoch.saturating_add(1) < current_epoch
+            && self.any_peer_ahead_of(head_slot).unwrap_or(true)
+        {
+            return Ok(Err(far_behind()));
         }
 
-        self.slot_head_at(controller, &head, slot).await.map(Ok)
+        match self.slot_head_at(controller, &head, slot).await {
+            Ok(local_head) => Ok(Ok(local_head)),
+            // Not even block production may advance a state this far.
+            // Skip duties instead of failing the tick, which would restart the runtime.
+            Err(error)
+                if matches!(
+                    error.downcast_ref(),
+                    Some(StateCacheError::StateFarBehind { .. }),
+                ) =>
+            {
+                Ok(Err(far_behind()))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     // `LocalHead` for `head` with its state advanced to `slot`.
     // The built-in beacon node computes duties from the state, so an older head must be advanced.
+    //
+    // `Validator::slot_head` gets here with a head epochs behind only if no peer has a later one.
+    // The chain is then stalled, and only the next block moves it on. The state is advanced as
+    // far as block production allows, or the duties would stop before the proposal.
     async fn slot_head_at(
         &self,
         controller: &ApiController<P, W>,
@@ -1268,13 +1287,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         slot: Slot,
     ) -> Result<LocalHead<P>> {
         let beacon_state = if head.slot() < slot {
-            let controller = controller.clone_arc();
-            let block_root = head.block_root;
-
-            tokio::task::spawn_blocking(move || {
-                controller.preprocessed_state_post_block_blocking(block_root, slot)
-            })
-            .await??
+            controller
+                .preprocessed_state_for_block_production(head.block_root, slot)
+                .await?
         } else {
             controller.state_by_chain_link(head)
         };
