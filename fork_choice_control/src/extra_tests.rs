@@ -5899,6 +5899,41 @@ fn gloas_data_column_sidecar(
     })
 }
 
+// Gloas sidecars for an unknown block are queued after only a shape check, so anyone can fill
+// the queue. A newer gossip sidecar evicts the oldest one, so junk cannot keep it out.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_data_column_sidecars_delayed_until_block_evict_the_oldest() {
+    let mut context = Context::gloas_minimal();
+
+    context.on_slot(1);
+
+    let limit = MAX_DELAYED_BLOCKS_UNTIL_BLOCK * <Minimal as Preset>::NumberOfColumns::USIZE;
+
+    for junk in 0..limit {
+        let block_root = H256::from_low_u64_be(junk.try_into().expect("limit fits in u64"));
+
+        assert!(matches!(
+            context
+                .on_data_column_sidecar(gloas_data_column_sidecar(1, block_root, 1, 1))
+                .await,
+            Some(P2pMessage::BlockNeeded(..)),
+        ));
+    }
+
+    context.on_slot(2);
+
+    let honest_root = H256::repeat_byte(0xff);
+    let honest = gloas_data_column_sidecar(2, honest_root, 1, 1);
+
+    // The honest sidecar is queued and a junk one is evicted to make room.
+    assert!(matches!(
+        context.on_data_column_sidecar(honest).await,
+        Some(P2pMessage::BlockNeeded(needed, _)) if needed == honest_root,
+    ));
+
+    context.assert_data_column_evicted_for_other_root(honest_root);
+}
+
 // A Gloas sidecar for an unknown block is parked until the block arrives.
 // A malformed one must be rejected instead: it would take a queue slot and could evict good ones.
 #[tokio::test(flavor = "multi_thread")]

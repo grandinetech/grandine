@@ -635,6 +635,17 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    // A queued data column sidecar was evicted to make room, not the one for `kept_root`.
+    pub fn assert_data_column_evicted_for_other_root(&mut self, kept_root: H256) {
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::IgnoreWithReason(
+                Some(_),
+                MutatorIgnoreReason::DataColumnQueueFull { data_column_identifier },
+            )) if data_column_identifier.block_root != kept_root,
+        ));
+    }
+
     // A retried column whose block is unknown asks sync for that block.
     pub fn assert_block_needed(&mut self, expected_root: H256, expected_peer_id: PeerId) {
         assert!(matches!(

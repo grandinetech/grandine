@@ -5550,11 +5550,20 @@ where
         pending_data_column_sidecar: PendingDataColumnSidecar<P>,
         block_root: H256,
     ) -> Result<()> {
+        // Same policy as sidecars delayed until state.
+        // Gloas sidecars are queued after only a shape check, so anyone can fill the queue.
+        // Junk at a low slot must not keep newer gossip sidecars out until finalization.
+        let eviction = if pending_data_column_sidecar.origin.is_from_sync() {
+            Eviction::HighestSlot
+        } else {
+            Eviction::LowestSlot
+        };
+
         let evicted = make_room_for_delayed_data_column_sidecar(
             &mut self.delayed_until_block,
             &pending_data_column_sidecar,
             self.store.sampling_columns_count(),
-            Eviction::HighestSlot,
+            eviction,
         )?;
 
         if let Some((evicted_block_root, evicted)) = evicted {
