@@ -70,6 +70,13 @@ impl<P: Preset> Pool<P> {
                 "sync_committee_messages",
                 self.sync_committee_messages.read().await.len(),
             );
+
+            metrics.set_collection_length(
+                module_path!(),
+                &type_name,
+                "sync_committee_message_validators",
+                self.sync_committee_message_validators.read().await.len(),
+            );
         }
 
         if let Some(previous_slot) = slot.checked_sub(1) {
@@ -353,6 +360,22 @@ impl<P: Preset> Pool<P> {
             .contains(&(message.validator_index, message.slot, subcommittee_index))
     }
 
+    /// Records the validator, slot and subcommittee of a valid message.
+    /// Returns `false` if another message already took them.
+    ///
+    /// [`Self::sync_committee_message_exists`] runs before the signature check, so two messages
+    /// checked at the same time may both pass it. Only one of them can claim the key.
+    pub async fn claim_sync_committee_message(
+        &self,
+        message: SyncCommitteeMessage,
+        subcommittee_index: SubcommitteeIndex,
+    ) -> bool {
+        self.sync_committee_message_validators
+            .write()
+            .await
+            .insert((message.validator_index, message.slot, subcommittee_index))
+    }
+
     async fn aggregates(&self, data: ContributionData) -> Arc<RwLock<Vec<Aggregate<P>>>> {
         self.aggregates
             .write()
@@ -402,6 +425,32 @@ mod tests {
         .await;
 
         assert!(pool.aggregates.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_one_message_claims_a_validator_slot_and_subcommittee() {
+        let pool = Pool::<Minimal>::new(None);
+
+        let message = |beacon_block_root| SyncCommitteeMessage {
+            slot: 3,
+            beacon_block_root,
+            validator_index: 7,
+            signature: SignatureBytes::default(),
+        };
+
+        assert!(
+            pool.claim_sync_committee_message(message(H256::repeat_byte(1)), 1)
+                .await
+        );
+        assert!(
+            !pool
+                .claim_sync_committee_message(message(H256::repeat_byte(2)), 1)
+                .await
+        );
+        assert!(
+            pool.claim_sync_committee_message(message(H256::repeat_byte(2)), 2)
+                .await
+        );
     }
 
     #[tokio::test]

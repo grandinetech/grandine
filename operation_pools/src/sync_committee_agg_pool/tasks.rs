@@ -315,6 +315,10 @@ impl<P: Preset, W: Wait> HandleExternalMessageTask<P, W> {
         )?;
 
         if is_valid {
+            if !pool.claim_sync_committee_message(message, subnet_id).await {
+                return Ok(ValidationOutcome::Ignore(false));
+            }
+
             pool.add_sync_committee_messages(contribution_data, vec![message])
                 .await;
             pool.aggregate_messages(contribution_data, vec![message], &beacon_state)
