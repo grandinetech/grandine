@@ -647,16 +647,22 @@ impl<P: Preset> SyncManager<P> {
             if self.sync_from_finalized {
                 core::cmp::max(self.last_sync_range.end, local_finalized_slot).saturating_add(1)
             } else if let Some(end) = empty_forward_range_end.filter(|end| {
-                *end >= self.last_sync_range.end
+                local_head_slot <= self.last_sync_head
+                    && *end >= self.last_sync_range.end
                     && *end > local_head_slot
                     && *end < remote_head_slot
+                    && end.saturating_add(1)
+                        < local_head_slot.saturating_add(MAX_SYNC_DISTANCE_IN_SLOTS)
             }) {
-                // The last range had no blocks, as after a stretch of empty slots.
+                // The batch ending the last range had no blocks, as after a stretch of empty slots.
                 // Requesting it again would never move the head, so continue after it.
                 // The redownload count is kept, so that it still escalates if nothing imports.
                 self.log(
                     Level::Debug,
-                    format_args!("last sync range up to slot {end} had no blocks"),
+                    format_args!(
+                        "forward block batch ending at slot {end} had no blocks, \
+                         continuing after it"
+                    ),
                 );
 
                 end.saturating_add(1)
@@ -1194,6 +1200,16 @@ impl<P: Preset> SyncManager<P> {
             .start_slot
             .saturating_add(sync_batch.count)
             .saturating_sub(1);
+
+        // A peer whose head is below the end of the batch may simply not have the blocks yet.
+        let peer_claims_range = self
+            .peers
+            .get(&sync_batch.peer_id)
+            .is_some_and(|status| status.head_slot() >= end);
+
+        if !peer_claims_range {
+            return;
+        }
 
         self.empty_forward_range_end = Some(
             self.empty_forward_range_end
@@ -2079,6 +2095,52 @@ mod tests {
             .expect("the range should be requested again");
 
         assert_eq!(first_block_batch.start_slot, 15);
+    }
+
+    // A peer whose head is below the end of its batch may simply not have the blocks yet.
+    // Its empty answer says nothing about the range.
+    #[test]
+    fn empty_batch_from_a_peer_behind_it_is_not_recorded() {
+        let config = Arc::new(Config::mainnet());
+        let mut sync_manager = build_sync_manager::<Mainnet>(config);
+
+        let peer_with_head = |head_slot| {
+            let peer_id = PeerId::random();
+
+            let status = StatusMessage::V1(StatusMessageV1 {
+                fork_digest: H32::default(),
+                finalized_root: H256::default(),
+                finalized_epoch: 0,
+                head_root: H256::default(),
+                head_slot,
+            });
+
+            (peer_id, status)
+        };
+
+        let (behind, behind_status) = peer_with_head(40);
+        let (ahead, ahead_status) = peer_with_head(200);
+
+        sync_manager.add_peer(behind, behind_status);
+        sync_manager.add_peer(ahead, ahead_status);
+
+        let batch = |peer_id| SyncBatch {
+            target: SyncTarget::Block,
+            direction: SyncDirection::Forward,
+            peer_id,
+            start_slot: 47,
+            count: 32,
+            response_received: false,
+            retry_count: 0,
+            data_columns: None,
+            is_delayed: false,
+        };
+
+        sync_manager.forward_blocks_batch_finished(&batch(behind));
+        assert_eq!(sync_manager.empty_forward_range_end, None);
+
+        sync_manager.forward_blocks_batch_finished(&batch(ahead));
+        assert_eq!(sync_manager.empty_forward_range_end, Some(78));
     }
 
     #[tokio::test]
