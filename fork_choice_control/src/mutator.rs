@@ -1483,31 +1483,7 @@ where
                 if self.store.contains_checkpoint_state(checkpoint) {
                     self.accept_block(&wait_group, pending_chain_link)?;
                 } else {
-                    debug_with_peers!(
-                        "block waiting for checkpoint state \
-                         (block_root: {:?}, checkpoint: {checkpoint:?})",
-                        pending_chain_link.chain_link.block_root,
-                    );
-
-                    trace_with_peers!(
-                        "block waiting for checkpoint state \
-                         (block_root: {:?}, block: {:?}, checkpoint: {checkpoint:?})",
-                        pending_chain_link.chain_link.block_root,
-                        pending_chain_link.chain_link.block,
-                    );
-
-                    let waiting = self
-                        .waiting_for_checkpoint_states
-                        .entry(checkpoint)
-                        .or_default();
-
-                    let new = waiting.is_empty();
-
-                    waiting.chain_links.push(pending_chain_link);
-
-                    if new {
-                        self.spawn_checkpoint_state_task(wait_group, checkpoint);
-                    }
+                    self.wait_for_checkpoint_state(&wait_group, pending_chain_link, checkpoint);
                 }
             }
             Err(error) => self.reject_block(error, block_root, origin),
@@ -3937,6 +3913,39 @@ where
         self.update_store_snapshot();
     }
 
+    fn wait_for_checkpoint_state(
+        &mut self,
+        wait_group: &W,
+        pending_chain_link: PendingChainLink<P>,
+        checkpoint: Checkpoint,
+    ) {
+        debug_with_peers!(
+            "block waiting for checkpoint state \
+             (block_root: {:?}, checkpoint: {checkpoint:?})",
+            pending_chain_link.chain_link.block_root,
+        );
+
+        trace_with_peers!(
+            "block waiting for checkpoint state \
+             (block_root: {:?}, block: {:?}, checkpoint: {checkpoint:?})",
+            pending_chain_link.chain_link.block_root,
+            pending_chain_link.chain_link.block,
+        );
+
+        let waiting = self
+            .waiting_for_checkpoint_states
+            .entry(checkpoint)
+            .or_default();
+
+        let new = waiting.is_empty();
+
+        waiting.chain_links.push(pending_chain_link);
+
+        if new {
+            self.spawn_checkpoint_state_task(wait_group.clone(), checkpoint);
+        }
+    }
+
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     #[instrument(level = "debug", skip_all)]
@@ -4014,6 +4023,21 @@ where
             }
 
             reply_block_validation_result_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
+
+            return Ok(());
+        }
+
+        // The block was validated against a snapshot. If an epoch started since, it is now from
+        // a prior epoch, and its unrealized justified checkpoint may become the justified one.
+        if let Some(checkpoint) = self.store.justified_state_to_wait_for(&chain_link) {
+            let pending_chain_link = PendingChainLink {
+                chain_link,
+                attester_slashing_results,
+                origin,
+                processing_timings: processing_timings.delayed(),
+            };
+
+            self.wait_for_checkpoint_state(wait_group, pending_chain_link, checkpoint);
 
             return Ok(());
         }

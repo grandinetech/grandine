@@ -452,6 +452,28 @@ fn best_child_is_updated_when_it_falls_behind_the_2nd_best_one() {
 // [pull request #2727]:              https://github.com/ethereum/consensus-specs/pull/2727
 // [comments for pull request #3290]: https://github.com/ethereum/consensus-specs/pull/3290/files#r1135866084
 // [reported this as a bug]:          https://notes.ethereum.org/1gK1XfrDSpiFSFwSnJ-dAw
+// A block is validated against a snapshot. If an epoch starts before it is applied,
+// it becomes a block from a prior epoch, and its unrealized justified checkpoint becomes the
+// justified one. That checkpoint's state was never requested. Applying the block must wait for it.
+#[test]
+fn block_waits_for_justified_state_if_epoch_starts_during_validation() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, start_of_epoch(2), H256::default());
+    let (block_2, _) = context.block_justifying_current_epoch(&state_1, 2, H256::default());
+
+    context.on_slot(block_2.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    context.on_acceptable_block_during_slot_change(&block_2, start_of_epoch(3));
+
+    context.assert_justified_checkpoint(Checkpoint {
+        epoch: 2,
+        root: block_1.message().hash_tree_root(),
+    });
+}
+
 #[test]
 fn survives_and_recovers_from_justified_block_being_pruned() {
     let mut context = Context::minimal();

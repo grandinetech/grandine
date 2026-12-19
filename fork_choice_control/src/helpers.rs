@@ -655,6 +655,25 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    // The block task takes its snapshot first. The tick reaches the mutator before its result,
+    // since the task runs a state transition.
+    pub fn on_acceptable_block_during_slot_change(
+        &mut self,
+        block: &Arc<SignedBeaconBlock<P>>,
+        new_slot: Slot,
+    ) {
+        self.controller()
+            .on_requested_block(block.clone_arc(), None);
+        self.controller().on_slot(new_slot);
+        self.controller().wait_for_tasks();
+        self.drain_p2p_messages();
+
+        assert!(
+            self.controller()
+                .contains_block(block.message().hash_tree_root())
+        );
+    }
+
     pub fn on_acceptable_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         assert!(matches!(self.on_block(block), Some(P2pMessage::Accept(_))));
     }

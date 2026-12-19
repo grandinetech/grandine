@@ -2063,6 +2063,33 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         checkpoint.epoch > self.anchor_epoch() && !self.contains_checkpoint_state(checkpoint)
     }
 
+    /// The checkpoint whose state must be in the store before `chain_link` is applied.
+    ///
+    /// Ensures that the new justified state is present in the store when
+    /// `Store::update_balances_after_justification` is executed. This prevents the problem
+    /// described in <https://github.com/ethereum/consensus-specs/issues/1887>.
+    ///
+    /// The answer depends on the current epoch. The mutator asks again right before applying the
+    /// block, since an epoch may have started after it was validated.
+    #[must_use]
+    pub fn justified_state_to_wait_for(&self, chain_link: &ChainLink<P>) -> Option<Checkpoint> {
+        let justified_checkpoint = chain_link.current_justified_checkpoint;
+        let unrealized_justified_checkpoint = chain_link.unrealized_justified_checkpoint;
+
+        if self.should_wait_for_justified_state(justified_checkpoint) {
+            return Some(justified_checkpoint);
+        }
+
+        // > If the block is from a prior epoch, apply the realized values
+        if self.is_block_from_prior_epoch(chain_link)
+            && self.should_wait_for_justified_state(unrealized_justified_checkpoint)
+        {
+            return Some(unrealized_justified_checkpoint);
+        }
+
+        None
+    }
+
     fn is_block_from_prior_epoch(&self, chain_link: &ChainLink<P>) -> bool {
         chain_link.epoch() < self.current_epoch()
     }
@@ -2735,25 +2762,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             parent_payload_presence,
         };
 
-        // Ensure that the new justified state is present in the store when
-        // `Store::update_balances_after_justification` is executed. This prevents the problem
-        // described in <https://github.com/ethereum/consensus-specs/issues/1887>.
-        if self.should_wait_for_justified_state(justified_checkpoint) {
+        if let Some(checkpoint) = self.justified_state_to_wait_for(&chain_link) {
             return Ok(BlockAction::WaitForJustifiedState(
                 chain_link,
                 attester_slashing_results,
-                justified_checkpoint,
-            ));
-        }
-
-        // > If the block is from a prior epoch, apply the realized values
-        if self.is_block_from_prior_epoch(&chain_link)
-            && self.should_wait_for_justified_state(unrealized_justified_checkpoint)
-        {
-            return Ok(BlockAction::WaitForJustifiedState(
-                chain_link,
-                attester_slashing_results,
-                unrealized_justified_checkpoint,
+                checkpoint,
             ));
         }
 
