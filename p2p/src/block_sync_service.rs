@@ -1837,6 +1837,13 @@ impl<P: Preset> BlockSyncService<P> {
         signature: SignatureBytes,
         slot: Slot,
     ) -> bool {
+        // Once the block is imported, other copies are no use, and they would only grow the list.
+        if self.received_block_roots.contains_key(&block_root)
+            && self.controller.contains_block(block_root)
+        {
+            return false;
+        }
+
         register_new_received_block(&mut self.received_block_roots, block_root, signature, slot)
     }
 
@@ -1950,11 +1957,6 @@ pub fn print_sync_database_info(database: &Database) -> Result<()> {
     Ok(())
 }
 
-// Copies with other signatures are forwarded to fork choice while the first copy is validated.
-// A copy whose signature fails makes sync forget the root, so a few copies are enough,
-// and the cap keeps a flood of forged copies from growing the list.
-const MAX_SIGNATURES_PER_BLOCK_ROOT: usize = 4;
-
 // Signatures of the copies received for one block root.
 struct ReceivedBlock {
     slot: Slot,
@@ -1963,8 +1965,11 @@ struct ReceivedBlock {
 
 // A block root does not cover the signature.
 // A copy with another signature is a different message and must be validated on its own.
-// Dropping it would let a copy with an invalid signature hide the genuine block
-// until the copy fails validation.
+// Dropping it would let a copy with an invalid signature hide the genuine block for good:
+// gossipsub does not deliver a dropped message again.
+//
+// The list needs no cap. Gossip block limits bound the copies in flight, a copy that fails on its
+// signature makes sync forget the whole root, and no copy is recorded once the block is imported.
 fn register_new_received_block(
     received_block_roots: &mut HashMap<H256, ReceivedBlock>,
     block_root: H256,
@@ -1978,9 +1983,7 @@ fn register_new_received_block(
             signatures: vec![],
         });
 
-    if received_block.signatures.contains(&signature)
-        || received_block.signatures.len() >= MAX_SIGNATURES_PER_BLOCK_ROOT
-    {
+    if received_block.signatures.contains(&signature) {
         return false;
     }
 
@@ -2014,26 +2017,5 @@ mod tests {
         assert!(register(valid_signature));
         assert!(!register(invalid_signature));
         assert!(!register(valid_signature));
-    }
-
-    #[test]
-    fn copies_of_one_root_are_capped() {
-        let mut received_block_roots = HashMap::new();
-        let block_root = H256::repeat_byte(1);
-
-        let mut register = |byte| {
-            register_new_received_block(
-                &mut received_block_roots,
-                block_root,
-                SignatureBytes::repeat_byte(byte),
-                1,
-            )
-        };
-
-        for byte in 1..=4 {
-            assert!(register(byte));
-        }
-
-        assert!(!register(5));
     }
 }
