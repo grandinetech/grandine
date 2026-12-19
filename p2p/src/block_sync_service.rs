@@ -477,10 +477,8 @@ impl<P: Preset> BlockSyncService<P> {
                                     }
                                 }
                                 SyncDirection::Back => {
-                                    let requested_slots = match request_type {
-                                        RPCRequestType::Range => self.sync_manager.block_request_slots(request_id),
-                                        RPCRequestType::Root => None,
-                                    };
+                                    // Back-sync only requests blocks by range.
+                                    let requested_slots = self.sync_manager.block_request_slots(request_id);
 
                                     // A block outside the requested range breaks the protocol.
                                     // Keeping it would also let a peer fill slots asked of others.
@@ -790,7 +788,7 @@ impl<P: Preset> BlockSyncService<P> {
                     warn_with_peers!("error occurred while verifying back-sync data: {error:?}");
 
                     // Without a penalty the batch is requested again from the same peers.
-                    for peer_id in back_sync.faulty_peers(&error) {
+                    if let Some(peer_id) = back_sync.faulty_peer(&error) {
                         SyncToP2p::ReportPeer(
                             peer_id,
                             PeerAction::LowToleranceError,

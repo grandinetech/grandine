@@ -174,9 +174,9 @@ impl<P: Preset> BackSync<P> {
         }
     }
 
-    /// The peers that sent the blocks that made the batch fail with `error`.
-    pub fn faulty_peers(&self, error: &AnyhowError) -> Vec<PeerId> {
-        self.batch.faulty_peers(error)
+    /// The sender proven at fault for `error`, if any. See `Batch::faulty_peer`.
+    pub fn faulty_peer(&self, error: &AnyhowError) -> Option<PeerId> {
+        self.batch.faulty_peer(error)
     }
 
     pub fn push_data_column_sidecar(
@@ -362,7 +362,7 @@ impl<P: Preset> Batch<P> {
     // above, that sender is at fault either way. Otherwise the parent may belong to another
     // peer's range, and nobody is blamed. An honest peer that cut its response short may be
     // blamed too, which needs a short response to a request of at most an epoch.
-    fn faulty_peers(&self, error: &AnyhowError) -> Vec<PeerId> {
+    fn faulty_peer(&self, error: &AnyhowError) -> Option<PeerId> {
         let source = match error.downcast_ref::<Error<P>>() {
             Some(Error::BlockSignatureInvalid { slot, .. }) => self.block_sources.get(slot),
             Some(Error::BlockRootMismatch {
@@ -375,7 +375,7 @@ impl<P: Preset> Batch<P> {
             _ => None,
         };
 
-        source.map(|source| source.peer_id).into_iter().collect()
+        source.map(|source| source.peer_id)
     }
 
     fn push_data_column_sidecar(&mut self, data_column_sidecar: Arc<DataColumnSidecar<P>>) {
@@ -1082,7 +1082,7 @@ mod tests {
             error: anyhow::anyhow!("invalid signature"),
         };
 
-        assert_eq!(batch.faulty_peers(&error.into()), [attacker]);
+        assert_eq!(batch.faulty_peer(&error.into()), Some(attacker));
     }
 
     // The sender was asked for every slot from the bad block up to the trusted one above it.
@@ -1090,9 +1090,9 @@ mod tests {
     fn root_mismatch_within_one_request_blames_its_sender() {
         let (attacker, honest) = (PeerId::random(), PeerId::random());
 
-        let batch = batch_with_blocks(&[(2, attacker, Some(0..8)), (9, honest, Some(8..16))]);
+        let batch = batch_with_blocks(&[(2, attacker, Some(0..8)), (8, honest, Some(8..16))]);
 
-        assert_eq!(batch.faulty_peers(&mismatch(2, 8)), [attacker]);
+        assert_eq!(batch.faulty_peer(&mismatch(2, 8)), Some(attacker));
     }
 
     // The parent may belong to a slot asked of another peer, so nobody can be blamed.
@@ -1102,7 +1102,7 @@ mod tests {
 
         let batch = batch_with_blocks(&[(2, first, Some(0..4)), (9, second, Some(8..16))]);
 
-        assert!(batch.faulty_peers(&mismatch(2, 9)).is_empty());
+        assert!(batch.faulty_peer(&mismatch(2, 9)).is_none());
     }
 
     // Without the request, the range the sender was asked for is unknown.
@@ -1110,7 +1110,7 @@ mod tests {
     fn root_mismatch_of_an_unknown_request_blames_nobody() {
         let batch = batch_with_blocks(&[(2, PeerId::random(), None)]);
 
-        assert!(batch.faulty_peers(&mismatch(2, 3)).is_empty());
+        assert!(batch.faulty_peer(&mismatch(2, 3)).is_none());
     }
 
     // Missing sidecars may come from other peers. They are not blamed on block senders.
@@ -1120,8 +1120,8 @@ mod tests {
 
         assert!(
             batch
-                .faulty_peers(&anyhow::anyhow!("something else"))
-                .is_empty()
+                .faulty_peer(&anyhow::anyhow!("something else"))
+                .is_none()
         );
     }
 
