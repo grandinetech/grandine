@@ -78,7 +78,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
     ///
     /// With remote nodes it is if any of them reports it: in a head event while synced with a
     /// current head, or when asked. One node cannot make duties another node served look stale.
-    /// A node that keeps reporting an old root keeps duties under it current.
+    /// Nodes that are behind, syncing or down count only when no usable node reports a root.
     pub async fn is_current_dependent_root(
         &self,
         epoch: Epoch,
@@ -167,8 +167,10 @@ impl RemoteNodes {
     // Duties may come from a failover node, so another node's root must not make them look stale.
     //
     // Roots from head events go first, sparing requests. A node that is down keeps the roots of
-    // its last head event, so they count only from synced nodes with a current head. The other
-    // nodes are asked, usable ones first: an answer is live, whatever the node's health.
+    // its last head event, so they count only from synced nodes with a current head.
+    //
+    // Usable nodes without a head event are asked next. The others may be stuck on an old branch,
+    // so they are asked only if no usable node reported a root.
     async fn is_current_dependent_root<P: Preset>(
         &self,
         epoch: Epoch,
@@ -195,18 +197,23 @@ impl RemoteNodes {
             }
         }
 
-        to_ask.extend(unusable);
-
         for node in to_ask {
-            match BeaconNodeApi::<P>::dependent_root(node.as_ref(), epoch, validator_index).await {
-                Ok(reported) if reported == dependent_root => return Ok(true),
-                Ok(_) => any_reported = true,
-                Err(error) => {
-                    debug_with_peers!(
-                        "{node} beacon node failed to produce the dependent root of epoch \
-                         {epoch}: {error:?}",
-                    );
-                }
+            match Self::ask_dependent_root::<P>(node, epoch, validator_index).await {
+                Some(reported) if reported == dependent_root => return Ok(true),
+                Some(_) => any_reported = true,
+                None => {}
+            }
+        }
+
+        if any_reported {
+            return Ok(false);
+        }
+
+        for node in unusable {
+            match Self::ask_dependent_root::<P>(node, epoch, validator_index).await {
+                Some(reported) if reported == dependent_root => return Ok(true),
+                Some(_) => any_reported = true,
+                None => {}
             }
         }
 
@@ -216,6 +223,22 @@ impl RemoteNodes {
         );
 
         Ok(false)
+    }
+
+    async fn ask_dependent_root<P: Preset>(
+        node: &Arc<RemoteBeaconNode>,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+    ) -> Option<H256> {
+        BeaconNodeApi::<P>::dependent_root(node.as_ref(), epoch, validator_index)
+            .await
+            .inspect_err(|error| {
+                debug_with_peers!(
+                    "{node} beacon node failed to produce the dependent root of epoch \
+                     {epoch}: {error:?}",
+                );
+            })
+            .ok()
     }
 
     pub fn new(remotes: &RemoteBeaconNodes, current_slot: Slot, max_empty_slots: u64) -> Self {
@@ -1626,6 +1649,79 @@ mod tests {
                 .is_current_dependent_root::<Mainnet>(3, 0, H256::repeat_byte(1))
                 .await?
         );
+
+        Ok(())
+    }
+
+    // A node stuck on an old branch still answers with the old root.
+    // It counts only when no usable node reports a root.
+    #[tokio::test]
+    async fn a_stale_node_is_asked_only_when_no_usable_node_reports_a_root() -> Result<()> {
+        use httpmock::{Method, MockServer};
+
+        use crate::chain_events::DependentRoots;
+
+        let slot = 3 * 32;
+        let old_root = H256::repeat_byte(1);
+
+        let stale = MockServer::start_async().await;
+
+        let duties = stale.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/eth/v1/validator/duties/attester/3");
+
+            then.status(200).json_body(serde_json::json!({
+                "dependent_root": old_root,
+                "execution_optimistic": false,
+                "data": [],
+            }));
+        });
+
+        let node = |url: String, head_slot| -> Result<_> {
+            let node = Arc::new(RemoteBeaconNode::new(
+                Arc::new(ChainConfig::mainnet()),
+                Client::new(),
+                url.parse()?,
+                32,
+            ));
+
+            node.set_health(Health::Ready);
+            node.chain_head().update(head_slot, H256::repeat_byte(9));
+
+            Ok(node)
+        };
+
+        let stale_node = node(stale.base_url(), 0)?;
+        let usable_node = node("http://usable".to_owned(), slot)?;
+
+        usable_node
+            .chain_head()
+            .record_dependent_roots(DependentRoots {
+                epoch: 3,
+                current: H256::repeat_byte(2),
+                next: H256::repeat_byte(2),
+            });
+
+        let remotes =
+            RemoteBeaconNodes::new(vec![usable_node, stale_node.clone_arc()], vec![], false);
+
+        assert!(
+            !RemoteNodes::new(&remotes, slot, 32)
+                .is_current_dependent_root::<Mainnet>(3, 0, old_root)
+                .await?
+        );
+
+        duties.assert_calls(0);
+
+        let remotes = RemoteBeaconNodes::new(vec![stale_node], vec![], false);
+
+        assert!(
+            RemoteNodes::new(&remotes, slot, 32)
+                .is_current_dependent_root::<Mainnet>(3, 0, old_root)
+                .await?
+        );
+
+        duties.assert_calls(1);
 
         Ok(())
     }
