@@ -6049,6 +6049,68 @@ fn block_attestation_under_another_shuffling_is_ignored() {
     ));
 }
 
+// A block can include votes for an old target on another branch.
+// Its state is advanced to check them, but only canonical target states are kept.
+#[test]
+fn old_target_state_off_the_canonical_chain_is_not_cached() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // The branches split before the shuffling of epoch 2 is decided at the end of epoch 0.
+    let (block_a_1, state_a_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_a_2, _) = context.empty_block(&state_a_1, start_of_epoch(2) + 1, H256::default());
+    let (block_b_1, state_b_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 2, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_block(&block_a_2);
+    context.on_acceptable_requested_block(&block_b_1);
+    context.on_acceptable_requested_block(&block_b_2);
+
+    // The target is on the branch that did not become the head.
+    // The including block is on the head branch, with another shuffling.
+    let head_root = context.head_root();
+
+    let (target, target_state, including_block) =
+        if head_root == block_a_2.message().hash_tree_root() {
+            (block_b_1, state_b_1, block_a_2)
+        } else {
+            (block_a_1, state_a_1, block_b_2)
+        };
+
+    let (attestation, _) = factory::singular_attestation(
+        &config,
+        &pubkey_cache,
+        target_state.clone_arc(),
+        2,
+        0,
+        false,
+    )
+    .expect("attestation should be constructed successfully");
+
+    let target_root = target.message().hash_tree_root();
+
+    assert_eq!(attestation.data().target.root, target_root);
+
+    // The block's own post-state, from epoch 0, is too old for the committees of epoch 2.
+    context.cache_only_post_state(target_root, &target_state);
+
+    // The committees of the including block's branch name other validators.
+    assert!(matches!(
+        context.validate_block_attestation(
+            Arc::new(attestation),
+            including_block.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Ignore(_)),
+    ));
+
+    context.assert_no_state_cached_at(target_root, start_of_epoch(2));
+}
+
 // Two blocks of one proposer at the dependent slot have the same RANDAO reveal.
 // Their branches have different dependent roots but the same committees, so the vote counts.
 #[test]

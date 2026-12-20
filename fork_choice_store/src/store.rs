@@ -3667,9 +3667,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     ///
     /// For other than block attestations the state is built before any signature is checked, so
     /// anyone can ask for it. Only the canonical target checkpoint
-    /// (`ancestor(head, start of target epoch) == target.root`) is advanced for them. The result is
-    /// cached per checkpoint. Votes for other old targets are ignored. Block attestations were
-    /// verified by the state transition of their block, so their targets need not be canonical.
+    /// (`ancestor(head, start of target epoch) == target.root`) is advanced for them. Votes for
+    /// other old targets are ignored. Block attestations were verified by the state transition of
+    /// their block, so their targets need not be canonical.
+    ///
+    /// Only the canonical state is cached, per checkpoint. A block can name old targets on other
+    /// branches, and cached states are kept until finalization.
     ///
     /// [`store_target_checkpoint_state`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/phase0/fork-choice.md#store_target_checkpoint_state
     fn advance_target_state(
@@ -3684,13 +3687,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         let target_slot = misc::compute_start_slot_at_epoch::<P>(target.epoch);
 
-        if !is_from_block && self.ancestor(self.head().block_root, target_slot) != Some(target.root)
-        {
+        let canonical = self.ancestor(self.head().block_root, target_slot) == Some(target.root);
+
+        if !is_from_block && !canonical {
             return None;
         }
 
         self.state_cache
-            .try_state_at_slot(&self.pubkey_cache, self, target.root, target_slot, true)
+            .try_state_at_slot(
+                &self.pubkey_cache,
+                self,
+                target.root,
+                target_slot,
+                canonical,
+            )
             .ok()
             .flatten()
     }
