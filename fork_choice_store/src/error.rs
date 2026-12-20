@@ -13,6 +13,7 @@ use types::{
         Epoch, ExecutionBlockHash, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
     },
     preset::{Mainnet, Preset},
+    traits::SignedBeaconBlock as _,
 };
 
 #[derive(Debug, Error)]
@@ -91,11 +92,15 @@ pub enum Error<P: Preset> {
     },
     #[error("block with root {block_root} not found in fork choice")]
     BlockNotFound { block_root: H256 },
-    #[error("block proposer index is past the parent state's validators: {block:?}")]
+    #[error(
+        "block proposer index is past the parent state's validators: {}",
+        block_summary(.block),
+    )]
     BlockProposerIndexOutOfRange { block: Arc<SignedBeaconBlock<P>> },
     #[error(
         "block is not from the expected proposer \
-         (expected proposer index: {expected_proposer_index}, block: {block:?})"
+         (expected proposer index: {expected_proposer_index}, block: {})",
+        block_summary(.block),
     )]
     BlockProposerUnexpected {
         block: Arc<SignedBeaconBlock<P>>,
@@ -402,6 +407,20 @@ pub enum Error<P: Preset> {
 
 assert_eq_size!(Error<Mainnet>, [usize; 5]);
 
+// A block carries its payload or, from Gloas, a bid. Errors raised before the proposer signature is
+// checked can be caused by anyone, so they name the block without them.
+fn block_summary<P: Preset>(block: &SignedBeaconBlock<P>) -> String {
+    let message = block.message();
+
+    format!(
+        "slot: {}, proposer_index: {}, parent_root: {:?}, block_root: {:?}",
+        message.slot(),
+        message.proposer_index(),
+        message.parent_root(),
+        message.hash_tree_root(),
+    )
+}
+
 // A sidecar carries a whole column with its proofs and, before Gloas, up to
 // `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments. Anyone can send one that is rejected, so errors name
 // it without them.
@@ -438,15 +457,57 @@ fn bid_summary<P: Preset>(payload_bid: &SignedExecutionPayloadBid<P>) -> String 
 
 #[cfg(test)]
 mod tests {
-    use ssz::{ContiguousList, ProgressiveList};
+    use ssz::{ByteList, ContiguousList, ProgressiveList};
     use typenum::Unsigned as _;
     use types::{
+        bellatrix::containers::{
+            BeaconBlock as BellatrixBeaconBlock, BeaconBlockBody as BellatrixBeaconBlockBody,
+            ExecutionPayload, SignedBeaconBlock as BellatrixSignedBeaconBlock,
+        },
         deneb::primitives::KzgCommitment,
         fulu::containers::DataColumnSidecar as FuluDataColumnSidecar,
-        gloas::containers::ExecutionPayloadBid, preset::Mainnet,
+        gloas::containers::ExecutionPayloadBid,
+        preset::Mainnet,
     };
 
     use super::*;
+
+    // A block rejected before its signature is checked must not turn into a log line with its
+    // payload.
+    #[test]
+    fn block_rejected_before_its_signature_is_logged_without_its_payload() {
+        let transaction = ByteList::try_from(vec![0; 10_000]).expect("the transaction fits");
+
+        let block = Arc::new(SignedBeaconBlock::<Mainnet>::from(
+            BellatrixSignedBeaconBlock {
+                message: BellatrixBeaconBlock {
+                    proposer_index: 7,
+                    body: BellatrixBeaconBlockBody {
+                        execution_payload: ExecutionPayload {
+                            transactions: Arc::new(
+                                ContiguousList::try_from(vec![transaction])
+                                    .expect("one transaction fits"),
+                            ),
+                            ..ExecutionPayload::default()
+                        },
+                        ..BellatrixBeaconBlockBody::default()
+                    },
+                    ..BellatrixBeaconBlock::default()
+                }
+                .into(),
+                ..BellatrixSignedBeaconBlock::default()
+            },
+        ));
+
+        let message = Error::BlockProposerUnexpected {
+            block,
+            expected_proposer_index: 8,
+        }
+        .to_string();
+
+        assert!(message.len() < 400, "{} bytes: {message}", message.len());
+        assert!(message.contains("proposer_index: 7"));
+    }
 
     // A rejected bid must not turn into a log line with every commitment.
     #[test]
