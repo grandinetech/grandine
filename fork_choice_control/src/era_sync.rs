@@ -44,6 +44,7 @@ pub struct EraSyncer<P: Preset> {
 }
 
 impl<P: Preset> EraSyncer<P> {
+    #[expect(clippy::too_many_arguments)]
     #[must_use]
     pub const fn new(
         config: Arc<Config>,
@@ -52,6 +53,7 @@ impl<P: Preset> EraSyncer<P> {
         era_dir: Option<PathBuf>,
         keep_downloaded: bool,
         concurrent_imports: Option<NonZeroUsize>,
+        concurrent_downloads: NonZeroUsize,
         download_dir: PathBuf,
     ) -> Self {
         Self {
@@ -60,6 +62,7 @@ impl<P: Preset> EraSyncer<P> {
                 client,
                 url,
                 keep_downloaded,
+                concurrent_downloads,
                 era_dir,
                 download_dir,
             ),

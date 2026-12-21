@@ -1,4 +1,4 @@
-use core::{iter, marker::PhantomData, time::Duration};
+use core::{iter, marker::PhantomData, num::NonZeroUsize, time::Duration};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,7 @@ use pubkey_cache::PubkeyCache;
 use regex::Regex;
 use reqwest::Client;
 use std_ext::ArcExt as _;
-use tokio::io::AsyncWriteExt as _;
+use tokio::{io::AsyncWriteExt as _, time::timeout};
 use transition_functions::{
     combined,
     unphased::{ProcessSlots, StateRootPolicy},
@@ -28,13 +28,15 @@ use types::{
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(2);
 const MAX_DOWNLOAD_ATTEMPTS: usize = 10;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_hours(24);
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 
 pub struct EraDownloader<P: Preset> {
     config: Arc<Config>,
     client: Client,
     url: Option<RedactingUrl>,
     keep_downloaded: bool,
-    concurrent_downloads: usize,
+    concurrent_downloads: NonZeroUsize,
     provided_dir: Option<PathBuf>,
     download_dir: PathBuf,
     phantom: PhantomData<P>,
@@ -47,6 +49,7 @@ impl<P: Preset> EraDownloader<P> {
         client: Client,
         url: Option<RedactingUrl>,
         keep_downloaded: bool,
+        concurrent_downloads: NonZeroUsize,
         provided_dir: Option<PathBuf>,
         download_dir: PathBuf,
     ) -> Self {
@@ -55,7 +58,7 @@ impl<P: Preset> EraDownloader<P> {
             client,
             url,
             keep_downloaded,
-            concurrent_downloads: 2,
+            concurrent_downloads,
             provided_dir,
             download_dir,
             phantom: PhantomData,
@@ -86,7 +89,7 @@ impl<P: Preset> EraDownloader<P> {
                     delete,
                 ))
             })
-            .buffered(self.concurrent_downloads)
+            .buffered(self.concurrent_downloads.get())
             .map(|joined| joined?.map(Arc::new));
 
         let pairs = files
@@ -293,16 +296,18 @@ async fn fetch<P: Preset>(
             attempt = attempt.saturating_add(1);
 
             let download = async {
-                let mut response = client
+                let request = client
                     .get(url.clone().into_url())
-                    .timeout(Duration::from_hours(1))
-                    .send()
-                    .await?
+                    .timeout(DOWNLOAD_TIMEOUT)
+                    .send();
+
+                let mut response = timeout(DOWNLOAD_IDLE_TIMEOUT, request)
+                    .await??
                     .error_for_status()?;
 
                 let mut file = fs::File::create(&part_path).await?;
 
-                while let Some(chunk) = response.chunk().await? {
+                while let Some(chunk) = timeout(DOWNLOAD_IDLE_TIMEOUT, response.chunk()).await?? {
                     file.write_all(&chunk).await?;
                 }
 

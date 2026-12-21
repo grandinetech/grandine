@@ -1,10 +1,14 @@
-use core::{num::NonZeroU16, time::Duration};
+use core::{
+    num::{NonZeroU16, NonZeroUsize},
+    time::Duration,
+};
 
 use bytesize::ByteSize;
 use grandine_version::APPLICATION_VERSION_WITH_COMMIT_AND_PLATFORM;
 use nonzero_ext::nonzero;
 use p2p::NetworkConfig;
 
+pub const DEFAULT_ERA_DOWNLOAD_CONCURRENCY: NonZeroUsize = nonzero!(8_usize);
 pub const DEFAULT_ETH1_DB_SIZE: ByteSize = ByteSize::gib(16);
 pub const DEFAULT_ETH2_DB_SIZE: ByteSize = ByteSize::gib(1024);
 pub const DEFAULT_LIBP2P_IPV4_PORT: NonZeroU16 = nonzero!(9000_u16);
