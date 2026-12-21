@@ -2134,6 +2134,7 @@ dependencies = [
  "im",
  "itertools 0.14.0",
  "logging",
+ "mdbx_copy",
  "reth-libmdbx",
  "snap",
  "std_ext",
@@ -5603,6 +5604,14 @@ version = "1.0.3"
 source = "git+https://github.com/herumi/mcl-rust.git?tag=v1.0.3#f8c96482a6831a64e4cdd5b201e0d874abc84415"
 dependencies = [
  "cmake",
+]
+
+[[package]]
+name = "mdbx_copy"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "reth-libmdbx",
 ]
 
 [[package]]

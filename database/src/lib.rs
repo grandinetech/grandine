@@ -5,10 +5,16 @@ use std::{
     borrow::Cow,
     sync::{Arc, Mutex},
 };
+#[cfg(not(any(target_os = "windows", target_os = "zkvm")))]
+use std::{io::Write as _, os::unix::fs::MetadataExt as _};
 
 use anyhow::Result;
 #[cfg(not(target_os = "zkvm"))]
+use anyhow::{Context as _, ensure};
+#[cfg(not(target_os = "zkvm"))]
 use bytesize::ByteSize;
+#[cfg(not(target_os = "zkvm"))]
+use fs_err::PathExt as _;
 #[cfg(not(target_os = "zkvm"))]
 use futures::channel::mpsc::UnboundedSender;
 use im::OrdMap;
@@ -16,10 +22,11 @@ use im::OrdMap;
 use itertools::Either;
 #[cfg(not(target_os = "zkvm"))]
 use libmdbx::{
-    DatabaseFlags, Environment, Geometry, Info, ObjectLength, RO, Stat, Transaction, WriteFlags,
+    DatabaseFlags, Environment, EnvironmentFlags, Geometry, Info, ObjectLength, RO, Stat,
+    Transaction, WriteFlags,
 };
 #[cfg(not(target_os = "zkvm"))]
-use logging::{debug_with_peers, error_with_peers};
+use logging::{debug_with_peers, error_with_peers, info_with_peers};
 use snap::raw::{Decoder, Encoder};
 use std_ext::ArcExt as _;
 use tap::Pipe as _;
@@ -32,6 +39,9 @@ const GROWTH_STEP: ByteSize = ByteSize::mib(256);
 
 #[cfg(not(target_os = "zkvm"))]
 const MAX_NAMED_DATABASES: usize = 10;
+
+#[cfg(not(any(target_os = "windows", target_os = "zkvm")))]
+const META_PAGES: usize = 3;
 
 pub trait PrefixableKey {
     const PREFIX: &'static str;
@@ -149,6 +159,91 @@ impl Database {
             environment,
             restart_tx,
         }))
+    }
+
+    #[cfg(not(target_os = "zkvm"))]
+    pub fn compact(directory: impl AsRef<Path>) -> Result<()> {
+        let directory = directory.as_ref();
+        let data_file = directory.join("mdbx.dat");
+        let compacted_file = directory.join("mdbx.dat.compact");
+        let metadata_before = fs_err::symlink_metadata(&data_file)?;
+        let size_before = metadata_before.len();
+
+        ensure!(
+            metadata_before.is_file(),
+            "{} is not a regular file, compact the database it links to instead",
+            data_file.display(),
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        ensure!(
+            metadata_before.nlink() == 1,
+            "{} has other hard links that would keep its space in use, remove them first",
+            data_file.display(),
+        );
+
+        info_with_peers!(
+            "compacting database {} ({})",
+            directory.display(),
+            ByteSize(size_before),
+        );
+
+        let environment = Environment::builder()
+            .set_flags(EnvironmentFlags {
+                exclusive: true,
+                ..EnvironmentFlags::default()
+            })
+            .open_with_permissions(directory, DatabaseMode::ReadWrite.permissions())
+            .with_context(|| {
+                format!(
+                    "failed to open database {} exclusively, is the node still running?",
+                    directory.display(),
+                )
+            })?;
+
+        if compacted_file.fs_err_try_exists()? {
+            fs_err::remove_file(&compacted_file)?;
+        }
+
+        mdbx_copy::compacting_copy(&environment, &compacted_file)?;
+
+        fs_err::set_permissions(&compacted_file, metadata_before.permissions())?;
+
+        #[cfg(target_os = "windows")]
+        drop(environment);
+
+        #[cfg(not(target_os = "windows"))]
+        let mut replaced_file = fs_err::OpenOptions::new().write(true).open(&data_file)?;
+
+        let lock_file = directory.join("mdbx.lck");
+
+        if lock_file.fs_err_try_exists()? {
+            fs_err::remove_file(lock_file)?;
+        }
+
+        fs_err::rename(&compacted_file, &data_file)?;
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs_err::File::open(directory)?.sync_all()?;
+
+            if replaced_file.metadata()?.nlink() == 0 {
+                let page_size = usize::try_from(environment.stat()?.page_size())?;
+
+                replaced_file.write_all(&vec![u8::MAX; page_size.saturating_mul(META_PAGES)])?;
+            }
+
+            drop(environment);
+        }
+
+        info_with_peers!(
+            "compacted database {} from {} to {}",
+            directory.display(),
+            ByteSize(size_before),
+            ByteSize(fs_err::metadata(&data_file)?.len()),
+        );
+
+        Ok(())
     }
 
     #[must_use]
@@ -920,6 +1015,9 @@ fn handle_write_error(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "windows"))]
+    use std::io::Read as _;
+
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1358,6 +1456,126 @@ mod tests {
         assert_pairs_eq(iterator, [("A", "1"), ("B", "2"), ("C", "3"), ("E", "5")])?;
 
         Ok(())
+    }
+
+    #[test]
+    fn test_compact() -> Result<()> {
+        let directory = TempDir::new()?;
+        let value = vec![0_u8; 4096];
+
+        let last_page_before = {
+            let database = Database::persistent(
+                "test_db",
+                directory.path(),
+                ByteSize::mib(64),
+                DatabaseMode::ReadWrite,
+                None,
+            )?;
+
+            let pairs = (0_u32..1000)
+                .map(|index| (index.to_be_bytes(), value.as_slice()))
+                .collect();
+
+            database.put_batch_raw(pairs)?;
+            database.delete_range(10_u32.to_be_bytes()..1000_u32.to_be_bytes())?;
+
+            database
+                .env_info()?
+                .expect("database is persistent")
+                .last_pgno()
+        };
+
+        Database::compact(directory.path())?;
+
+        let database = Database::persistent(
+            "test_db",
+            directory.path(),
+            ByteSize::mib(64),
+            DatabaseMode::ReadOnly,
+            None,
+        )?;
+
+        let last_page_after = database
+            .env_info()?
+            .expect("database is persistent")
+            .last_pgno();
+
+        assert!(last_page_after < last_page_before / 10);
+
+        let pairs = database
+            .iterator_ascending_raw(0_u32.to_be_bytes()..)?
+            .collect::<Result<Vec<_>>>()?;
+
+        let expected_pairs = (0_u32..10)
+            .map(|index| (index.to_be_bytes().to_vec(), value.clone()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(pairs, expected_pairs);
+
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_compact_invalidates_replaced_file() -> Result<()> {
+        let directory = TempDir::new()?;
+
+        build_database_with_record(directory.path())?;
+
+        let mut replaced_file = fs_err::File::open(directory.path().join("mdbx.dat"))?;
+
+        Database::compact(directory.path())?;
+
+        let mut header = [0; 4096];
+        replaced_file.read_exact(&mut header)?;
+
+        assert_eq!(header, [u8::MAX; 4096]);
+
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test_case(|original, link| fs_err::hard_link(original, link))]
+    #[test_case(|original, link| fs_err::os::unix::fs::symlink(original, link))]
+    fn test_compact_refuses_linked_database(
+        create_link: fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let original_directory = TempDir::new()?;
+        let directory = TempDir::new()?;
+
+        build_database_with_record(original_directory.path())?;
+
+        create_link(
+            &original_directory.path().join("mdbx.dat"),
+            &directory.path().join("mdbx.dat"),
+        )?;
+
+        Database::compact(directory.path()).expect_err("linked database should be refused");
+
+        let database = Database::persistent(
+            "test_db",
+            directory.path(),
+            ByteSize::mib(1),
+            DatabaseMode::ReadOnly,
+            None,
+        )?;
+
+        assert_eq!(database.get("key")?, Some(b"value".to_vec()));
+
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn build_database_with_record(directory: &Path) -> Result<()> {
+        let database = Database::persistent(
+            "test_db",
+            directory,
+            ByteSize::mib(1),
+            DatabaseMode::ReadWrite,
+            None,
+        )?;
+
+        database.put("key", "value")
     }
 
     fn build_persistent_database() -> Result<Database> {

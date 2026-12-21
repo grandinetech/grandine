@@ -45,6 +45,7 @@ members = [
     'kzg_utils',
     'liveness_tracker',
     'logging',
+    'mdbx_copy',
     'metrics',
     'operation_pools',
     'p2p',
@@ -521,6 +522,7 @@ keymanager = { path = 'keymanager' }
 kzg_utils = { path = 'kzg_utils' }
 liveness_tracker = { path = 'liveness_tracker' }
 logging = { path = 'logging' }
+mdbx_copy = { path = 'mdbx_copy' }
 metrics = { path = 'metrics' }
 operation_pools = { path = 'operation_pools' }
 p2p = { path = 'p2p' }

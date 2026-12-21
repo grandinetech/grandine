@@ -36,6 +36,19 @@ pub enum GrandineCommand {
         path: Option<PathBuf>,
     },
 
+    /// Compact a database by copying it with MDBX and replacing the original (stop the node first)
+    /// (example: grandine db-compact --database beacon)
+    DbCompact {
+        /// Type of the database
+        #[clap(short, long)]
+        database: AppDatabase,
+        /// Path to a custom directory where database files are stored
+        #[expect(clippy::doc_markdown)]
+        /// (example: grandine --network holesky db-compact -d beacon -p ~/.grandine/holesky/beacon/beacon_fork_choice)
+        #[clap(short, long)]
+        path: Option<PathBuf>,
+    },
+
     /// Export blocks and state to ssz files within slot range for debugging
     /// (example: grandine export --from 0 --to 5)
     Export {

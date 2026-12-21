@@ -108,7 +108,7 @@ use validator_key_cache::ValidatorKeyCache;
 use validator_statistics::ValidatorStatistics;
 
 use crate::{
-    commands::{GrandineCommand, InterchangeCommand},
+    commands::{AppDatabase, GrandineCommand, InterchangeCommand},
     db_info, db_stats,
     grandine_args::GrandineArgs,
     grandine_config::{BeaconNodeConfig, GrandineConfig, Mode, ValidatorClientConfig},
@@ -2113,6 +2113,14 @@ where
             db_info::print(storage_config, database, path)?
         }
         GrandineCommand::DbStats { path } => db_stats::print::<P>(storage_config, path)?,
+        GrandineCommand::DbCompact { database, path } => {
+            let path = path.unwrap_or_else(|| match database {
+                AppDatabase::Beacon => storage_config.beacon_fork_choice_database_path(),
+                AppDatabase::Sync => storage_config.sync_database_path(),
+            });
+
+            Database::compact(path)?;
+        }
         GrandineCommand::Export {
             from,
             to,

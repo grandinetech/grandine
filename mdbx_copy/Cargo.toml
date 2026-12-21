@@ -1,0 +1,11 @@
+[package]
+name = 'mdbx_copy'
+edition = { workspace = true }
+authors = ["Grandine <info@grandine.io>"]
+
+[dependencies]
+anyhow = { workspace = true }
+libmdbx = { workspace = true }
+
+[lints.cargo]
+missing_lints_inheritance = 'allow'
