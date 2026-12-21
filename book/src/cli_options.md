@@ -15,7 +15,7 @@ Grandine is a single binary that runs in one of three modes, plus a few tool sub
 | `grandine` | The beacon node. If validator keys are given, the built-in validator client runs in the same process. | General, Chain, Metrics, Telemetry, Block production, all beacon node groups, all validator groups (but not the `vc`-only "Beacon nodes" group) |
 | `grandine bn` | Only the beacon node. Validator options are refused. | General, Chain, Metrics, Telemetry, Block production, all beacon node groups |
 | `grandine vc` | Only the validator client, which performs its duties through one or more remote beacon nodes. Beacon node options are refused. | General, Chain (shared part), Metrics, Telemetry, Block production (shared part), Validator, Validator keys, Validator API, Beacon nodes |
-| `grandine db-info`, `db-stats`, `export`, `replay`, `interchange` | One-shot tools. See [Subcommands and tools](./subcommands.md). | The same options as `grandine`, given before the subcommand name |
+| `grandine db-info`, `db-stats`, `db-compact`, `export`, `replay`, `interchange` | One-shot tools. See [Subcommands and tools](./subcommands.md). | The same options as `grandine`, given before the subcommand name |
 
 Rules for placing options:
 
@@ -357,6 +357,7 @@ The tool subcommands and their own arguments are described in
 | `vc` | Run only the validator client against remote beacon nodes. |
 | `db-info --database <beacon\|sync> [--path DIR]` | Show information about database records. |
 | `db-stats [--path DIR]` | Show `beacon_fork_choice` database element sizes. |
+| `db-compact --database <beacon\|sync> [--path DIR]` | Compact a database by copying it without free pages. |
 | `export --from SLOT --to SLOT [--output-dir DIR]` | Export blocks and states in a slot range to SSZ files. |
 | `replay --from SLOT --to SLOT [--input-dir DIR]` | Replay blocks in a slot range. |
 | `interchange import FILE` / `interchange export FILE` | Import or export an EIP-3076 slashing protection interchange file. |

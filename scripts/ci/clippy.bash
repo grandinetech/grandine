@@ -55,6 +55,7 @@ options=(
     --package kzg_utils
     --package liveness_tracker
     --package logging
+    --package mdbx_copy
     --package metrics
     --package operation_pools
     --package p2p

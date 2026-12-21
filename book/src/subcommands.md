@@ -10,6 +10,7 @@ validator keys. Subcommands select a different mode or run a one-off tool and ex
 | `interchange import` / `interchange export` | Import or export slashing protection data (EIP-3076). |
 | `db-info` | Show information about the records in the beacon or sync database. |
 | `db-stats` | Show the size of each kind of entry in the beacon database. |
+| `db-compact` | Compact the beacon or sync database by copying it without free pages. |
 | `export` | Export finalized blocks and states in a slot range as SSZ files, for debugging. |
 | `replay` | Replay exported blocks and check the result against an exported state, for debugging. |
 | `help` | Print help for Grandine or for a subcommand. |
@@ -34,7 +35,7 @@ The rule differs between the run modes and the tools:
   grandine --network hoodi bn                            # refused
   ```
 
-- **The tools** (`interchange`, `db-info`, `db-stats`, `export`, `replay`) take Grandine's own
+- **The tools** (`interchange`, `db-info`, `db-stats`, `db-compact`, `export`, `replay`) take Grandine's own
   options, such as `--network` and `--data-dir`, **before** the subcommand, and the tool's own
   options after it.
 
@@ -158,6 +159,31 @@ grandine --network hoodi db-stats -p ~/.grandine/hoodi/beacon/beacon_fork_choice
 Options:
 
 - `-p`, `--path`: a custom directory that holds the `beacon_fork_choice` database files.
+
+## `db-compact`: shrink a database
+
+Copies a database with MDBX's compacting copy, the same as `mdbx_copy -c`, and replaces the
+original with the copy. Space freed inside the database is returned to the file system.
+
+```bash
+grandine --network hoodi db-compact --database beacon
+grandine --network hoodi db-compact -d beacon -p ~/.grandine/hoodi/beacon/beacon_fork_choice
+```
+
+Stop the node first: the command refuses to run while another process has the database open. It
+needs free space for the copy on the same volume, about the size of the live data. Run it as the
+user that owns the database files. It refuses to compact an `mdbx.dat` that is a symbolic link or
+has other hard links.
+
+If the command is interrupted, the original database is unchanged, but a partial `mdbx.dat.compact`
+file can stay in the database directory. Delete it, or run `db-compact` again, which replaces it.
+
+Options:
+
+- `-d`, `--database`: required. `beacon` for the `beacon_fork_choice` database or `sync` for the
+  sync database.
+- `-p`, `--path`: a custom directory that holds the database files. By default the database in the
+  store directory is used.
 
 ## `export`: dump blocks and states
 

@@ -21,6 +21,7 @@ futures = { workspace = true }
 itertools = { workspace = true }
 libmdbx = { workspace = true }
 logging = { workspace = true }
+mdbx_copy = { workspace = true }
 thiserror = { workspace = true }
 tracing ={ workspace = true }
 
