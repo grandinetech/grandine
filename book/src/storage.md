@@ -168,7 +168,13 @@ grandine --network mainnet db-stats
 
 ```text
 …: 1234 entries, key_size: …, value_size: …, total_size: …
+total size: …
+free space reclaimable by compaction: …
 ```
+
+`total size` is the size of all records. The free space comes on top of it: these are pages left
+behind by deleted data. Grandine reuses them for new data, and compacting the database would return
+them to the disk.
 
 `db-info` prints information about the records in a database. `--database` is `beacon` or `sync`:
 

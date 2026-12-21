@@ -164,5 +164,11 @@ pub fn print<P: Preset>(
         ByteSize(total_size.try_into()?).display().si()
     );
 
+    if let Some(free_bytes) = storage_database.free_bytes()? {
+        let free_space = ByteSize(free_bytes).display().si();
+
+        info!("free space reclaimable by compaction: {free_space}");
+    }
+
     Ok(())
 }

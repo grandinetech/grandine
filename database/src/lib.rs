@@ -464,6 +464,25 @@ impl Database {
         .pipe(Ok)
     }
 
+    #[cfg(not(target_os = "zkvm"))]
+    pub fn free_bytes(&self) -> Result<Option<u64>> {
+        match self.kind() {
+            #[cfg(not(target_os = "zkvm"))]
+            DatabaseKind::Persistent {
+                database_name: _,
+                environment,
+                restart_tx: _,
+            } => {
+                let page_size = environment.stat()?.page_size();
+                let free_pages = environment.freelist()?;
+
+                Some(u64::from(page_size).saturating_mul(free_pages.try_into()?))
+            }
+            DatabaseKind::InMemory { map: _ } => None,
+        }
+        .pipe(Ok)
+    }
+
     pub fn iterate_all_keys_with_lengths(
         &self,
     ) -> Result<impl Iterator<Item = Result<(Vec<u8>, usize)>>> {

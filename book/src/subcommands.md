@@ -149,7 +149,8 @@ grandine --network hoodi db-info -d sync -p ~/.grandine/hoodi/beacon/sync
 
 Prints the number of entries and the total key and value sizes of each kind of entry in the
 `beacon_fork_choice` database: blocks, states, blob and data column sidecars, and the indexes. Use
-it to see what takes up disk space. See [Storage and database](./storage.md).
+it to see what takes up disk space. The last line shows how much free space inside the database
+file compaction would release. See [Storage and database](./storage.md).
 
 ```bash
 grandine --network hoodi db-stats
