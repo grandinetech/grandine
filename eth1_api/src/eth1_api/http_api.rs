@@ -347,7 +347,7 @@ impl Eth1Api {
                 let payload_v4 = ExecutionPayloadV4::try_from(payload)
                     .context("Gloas execution payload exceeds engine API limits")?;
                 let raw_execution_requests = RawExecutionRequests::try_from(execution_requests)
-                    .context("Gloas execution requests exceed engine API limits")?;
+                    .context("Gloas execution requests exceed implementation limits")?;
 
                 let params = vec![
                     serde_json::to_value(payload_v4)?,
@@ -538,8 +538,10 @@ impl Eth1Api {
                     Some(ENGINE_GET_PAYLOAD_TIMEOUT),
                     None,
                 )
-                .await
-                .map(|with_client_info| with_client_info.map(Into::into))
+                .await?
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(Into::into)
             }
             PayloadId::Fulu(payload_id) => {
                 let params = vec![serde_json::to_value(payload_id)?];
@@ -550,8 +552,10 @@ impl Eth1Api {
                     Some(ENGINE_GET_PAYLOAD_TIMEOUT),
                     None,
                 )
-                .await
-                .map(|with_client_info| with_client_info.map(Into::into))
+                .await?
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(Into::into)
             }
             PayloadId::Gloas(payload_id) => {
                 let params = vec![serde_json::to_value(payload_id)?];
@@ -775,12 +779,16 @@ mod tests {
     use hex_literal::hex;
     use httpmock::{Method, MockServer};
     use serde_json::json;
-    use ssz::ContiguousList;
+    use ssz::{ContiguousList, ProgressiveList};
+    use typenum::Unsigned;
     use types::{
         bellatrix::containers::ExecutionPayload as BellatrixExecutionPayload,
         electra::containers::{DepositRequest, ExecutionRequests},
+        gloas::containers::{
+            ExecutionPayload as GloasExecutionPayload, ExecutionRequests as GloasExecutionRequests,
+        },
         phase0::primitives::H256,
-        preset::Mainnet,
+        preset::{Mainnet, Preset},
     };
 
     use super::*;
@@ -1203,6 +1211,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_gloas_get_payload_with_more_than_electra_deposit_limit() -> Result<()> {
+        let execution_requests = gloas_execution_requests_above_electra_limit()?;
+        let raw_execution_requests = RawExecutionRequests::try_from(execution_requests.clone())?;
+        let execution_payload =
+            ExecutionPayloadV4::try_from(GloasExecutionPayload::<Mainnet>::default())?;
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "executionPayload": serde_json::to_value(execution_payload)?,
+                "blockValue": "0x0",
+                "blobsBundle": {
+                    "commitments": [],
+                    "proofs": [],
+                    "blobs": [],
+                },
+                "shouldOverrideBuilder": false,
+                "executionRequests": serde_json::to_value(raw_execution_requests)?,
+            },
+        });
+
+        let server = MockServer::start();
+
+        server.mock(|when, then| {
+            when.method(Method::POST).path("/");
+            then.status(200).body(body.to_string());
+        });
+
+        let eth1_api = Eth1Api::new(
+            Arc::new(Config::mainnet()),
+            Client::new(),
+            Arc::default(),
+            Some(server.url("/").parse()?),
+            None,
+            None,
+        );
+
+        let payload = eth1_api
+            .get_payload::<Mainnet>(PayloadId::Gloas(H64::zero()))
+            .await?
+            .result;
+
+        assert_eq!(payload.value.phase(), Phase::Gloas);
+
+        let Some(types::combined::ExecutionRequests::Gloas(actual_requests)) =
+            payload.execution_requests
+        else {
+            anyhow::bail!("expected Gloas execution requests");
+        };
+
+        assert_eq!(actual_requests.deposits, execution_requests.deposits);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_gloas_new_payload_with_more_than_electra_deposit_limit() -> Result<()> {
+        let execution_requests = gloas_execution_requests_above_electra_limit()?;
+        let raw_execution_requests = RawExecutionRequests::try_from(execution_requests.clone())?;
+        let payload = GloasExecutionPayload::<Mainnet>::default();
+        let expected_params = json!([
+            serde_json::to_value(ExecutionPayloadV4::try_from(payload.clone())?)?,
+            [],
+            H256::zero(),
+            serde_json::to_value(raw_execution_requests)?,
+        ]);
+        let expected_request = json!({
+            "method": ENGINE_NEW_PAYLOAD_V5,
+            "params": expected_params,
+        });
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "status": "VALID",
+                "latestValidHash": null,
+                "validationError": null,
+            },
+        });
+
+        let server = MockServer::start();
+
+        let mock = server.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/")
+                .json_body_includes(expected_request.to_string());
+            then.status(200).body(response.to_string());
+        });
+
+        let eth1_api = Eth1Api::new(
+            Arc::new(Config::mainnet()),
+            Client::new(),
+            Arc::default(),
+            Some(server.url("/").parse()?),
+            None,
+            None,
+        );
+
+        let actual_status = eth1_api
+            .new_payload::<Mainnet>(
+                payload.into(),
+                Some(ExecutionPayloadParams::Gloas {
+                    versioned_hashes: Vec::new(),
+                    parent_beacon_block_root: H256::zero(),
+                    execution_requests,
+                }),
+            )
+            .await?;
+
+        assert_eq!(actual_status.status, PayloadValidationStatus::Valid);
+        mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_valid_payload_status_deserialization() -> Result<()> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -1467,6 +1591,17 @@ mod tests {
         }
 
         Ok(eth1_api)
+    }
+
+    fn gloas_execution_requests_above_electra_limit() -> Result<GloasExecutionRequests<Mainnet>> {
+        Ok(GloasExecutionRequests {
+            deposits: ProgressiveList::try_from(vec![
+                DepositRequest::default();
+                <Mainnet as Preset>::MaxDepositRequestsPerPayload::USIZE
+                    + 1
+            ])?,
+            ..GloasExecutionRequests::default()
+        })
     }
 
     fn default_payload<P: Preset>() -> ExecutionPayload<P> {

@@ -821,8 +821,10 @@ pub struct EngineGetPayloadV4Response<P: Preset> {
     pub execution_requests: RawExecutionRequests<P>,
 }
 
-impl<P: Preset> From<EngineGetPayloadV4Response<P>> for WithBlobsAndMev<ExecutionPayload<P>, P> {
-    fn from(response: EngineGetPayloadV4Response<P>) -> Self {
+impl<P: Preset> TryFrom<EngineGetPayloadV4Response<P>> for WithBlobsAndMev<ExecutionPayload<P>, P> {
+    type Error = ReadError;
+
+    fn try_from(response: EngineGetPayloadV4Response<P>) -> Result<Self, Self::Error> {
         let EngineGetPayloadV4Response {
             execution_payload,
             block_value,
@@ -839,14 +841,14 @@ impl<P: Preset> From<EngineGetPayloadV4Response<P>> for WithBlobsAndMev<Executio
             blobs,
         } = blobs_bundle;
 
-        Self::new(
+        Ok(Self::new(
             execution_payload,
             Some(commitments),
             Some(KzgProofs::Deneb(proofs)),
             Some(blobs),
             Some(block_value),
-            Some(ExecutionRequests::Electra(execution_requests.into())),
-        )
+            Some(ExecutionRequests::Electra(execution_requests.try_into()?)),
+        ))
     }
 }
 
@@ -861,8 +863,10 @@ pub struct EngineGetPayloadV5Response<P: Preset> {
     pub execution_requests: RawExecutionRequests<P>,
 }
 
-impl<P: Preset> From<EngineGetPayloadV5Response<P>> for WithBlobsAndMev<ExecutionPayload<P>, P> {
-    fn from(response: EngineGetPayloadV5Response<P>) -> Self {
+impl<P: Preset> TryFrom<EngineGetPayloadV5Response<P>> for WithBlobsAndMev<ExecutionPayload<P>, P> {
+    type Error = ReadError;
+
+    fn try_from(response: EngineGetPayloadV5Response<P>) -> Result<Self, Self::Error> {
         let EngineGetPayloadV5Response {
             execution_payload,
             block_value,
@@ -879,14 +883,14 @@ impl<P: Preset> From<EngineGetPayloadV5Response<P>> for WithBlobsAndMev<Executio
             blobs,
         } = blobs_bundle;
 
-        Self::new(
+        Ok(Self::new(
             execution_payload,
             Some(commitments),
             Some(KzgProofs::Fulu(proofs)),
             Some(blobs),
             Some(block_value),
-            Some(ExecutionRequests::Electra(execution_requests.into())),
-        )
+            Some(ExecutionRequests::Electra(execution_requests.try_into()?)),
+        ))
     }
 }
 
@@ -1096,11 +1100,11 @@ impl From<PayloadStatus> for PayloadStatusV1 {
 #[cfg_attr(test, derive(Default, Debug, Eq, PartialEq))]
 #[derive(Clone, Constructor)]
 pub struct RawExecutionRequests<P: Preset>(
-    ContiguousList<DepositRequest, P::MaxDepositRequestsPerPayload>,
-    ContiguousList<WithdrawalRequest, P::MaxWithdrawalRequestsPerPayload>,
-    ContiguousList<ConsolidationRequest, P::MaxConsolidationRequestsPerPayload>,
-    ContiguousList<BuilderDepositRequest, P::MaxBuilderDepositRequestsPerPayload>,
-    ContiguousList<BuilderExitRequest, P::MaxBuilderExitRequestsPerPayload>,
+    ProgressiveList<DepositRequest, P::GloasDepositRequestsBound>,
+    ProgressiveList<WithdrawalRequest, P::MaxWithdrawalRequestsPerPayload>,
+    ProgressiveList<ConsolidationRequest, P::MaxConsolidationRequestsPerPayload>,
+    ProgressiveList<BuilderDepositRequest, P::MaxBuilderDepositRequestsPerPayload>,
+    ProgressiveList<BuilderExitRequest, P::MaxBuilderExitRequestsPerPayload>,
 );
 
 impl<P: Preset> Serialize for RawExecutionRequests<P> {
@@ -1183,7 +1187,7 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
             bytes: B,
             request_type: RequestType,
             prev_request_type: &mut Option<RequestType>,
-        ) -> Result<ContiguousList<T, N>, E>
+        ) -> Result<ProgressiveList<T, N>, E>
         where
             E: serde::de::Error,
             B: AsRef<[u8]>,
@@ -1218,7 +1222,7 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                 ));
             }
 
-            ContiguousList::from_ssz_default(bytes).map_err(serde::de::Error::custom)
+            ProgressiveList::from_ssz_default(bytes).map_err(serde::de::Error::custom)
         }
 
         impl<'de, P: Preset> Visitor<'de> for RawExecutionRequestsVisitor<P> {
@@ -1233,11 +1237,11 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                 A: serde::de::SeqAccess<'de>,
             {
                 let mut prev_request_type = None;
-                let mut deposit_requests = ContiguousList::default();
-                let mut withdrawal_requests = ContiguousList::default();
-                let mut consolidation_requests = ContiguousList::default();
-                let mut builder_deposits = ContiguousList::default();
-                let mut builder_exits = ContiguousList::default();
+                let mut deposit_requests = ProgressiveList::default();
+                let mut withdrawal_requests = ProgressiveList::default();
+                let mut consolidation_requests = ProgressiveList::default();
+                let mut builder_deposits = ProgressiveList::default();
+                let mut builder_exits = ProgressiveList::default();
 
                 while let Some(next_element) = seq.next_element::<String>()? {
                     if let Some(digits) =
@@ -1330,31 +1334,30 @@ impl<P: Preset> From<ElectraExecutionRequests<P>> for RawExecutionRequests<P> {
         } = execution_requests;
 
         Self(
-            deposits,
-            withdrawals,
-            consolidations,
-            ContiguousList::default(),
-            ContiguousList::default(),
+            deposits.into(),
+            withdrawals.into(),
+            consolidations.into(),
+            ProgressiveList::default(),
+            ProgressiveList::default(),
         )
     }
 }
 
-impl<P: Preset> From<RawExecutionRequests<P>> for ElectraExecutionRequests<P> {
-    fn from(raw_execution_requests: RawExecutionRequests<P>) -> Self {
+impl<P: Preset> TryFrom<RawExecutionRequests<P>> for ElectraExecutionRequests<P> {
+    type Error = ReadError;
+
+    fn try_from(raw_execution_requests: RawExecutionRequests<P>) -> Result<Self, Self::Error> {
         let RawExecutionRequests(deposits, withdrawals, consolidations, ..) =
             raw_execution_requests;
 
-        Self {
-            deposits,
-            withdrawals,
-            consolidations,
-        }
+        Ok(Self {
+            deposits: deposits.try_into()?,
+            withdrawals: withdrawals.into_inner(),
+            consolidations: consolidations.into_inner(),
+        })
     }
 }
 
-// The Gloas `ExecutionRequests` lists have the same limits as the engine API type, except deposits,
-// which have no limit in Gloas (see `Preset::GloasDepositRequestsBound`). This is where they are
-// checked against `MaxDepositRequestsPerPayload`.
 impl<P: Preset> TryFrom<GloasExecutionRequests<P>> for RawExecutionRequests<P> {
     type Error = ReadError;
 
@@ -1367,12 +1370,15 @@ impl<P: Preset> TryFrom<GloasExecutionRequests<P>> for RawExecutionRequests<P> {
             builder_exits,
         } = execution_requests;
 
+        let deposits =
+            ContiguousList::<DepositRequest, P::GloasDepositRequestsBound>::try_from(deposits)?;
+
         Ok(Self(
-            deposits.try_into()?,
-            withdrawals.try_into()?,
-            consolidations.try_into()?,
-            builder_deposits.try_into()?,
-            builder_exits.try_into()?,
+            ProgressiveList::from(deposits),
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
         ))
     }
 }
@@ -1388,11 +1394,11 @@ impl<P: Preset> From<RawExecutionRequests<P>> for GloasExecutionRequests<P> {
         ) = raw_execution_requests;
 
         Self {
-            deposits: deposits.into(),
-            withdrawals: withdrawals.into(),
-            consolidations: consolidations.into(),
-            builder_deposits: builder_deposits.into(),
-            builder_exits: builder_exits.into(),
+            deposits: ProgressiveList::from(deposits.into_inner()),
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
         }
     }
 }
@@ -1964,22 +1970,51 @@ mod tests {
         );
     }
 
-    // Deposit requests have no limit in Gloas, unlike in the engine API.
+    // Deposit requests have no limit since Gloas.
     #[test]
-    fn test_gloas_execution_requests_over_limit_conversion_returns_error() -> Result<()> {
-        let deposits = ProgressiveList::try_from(vec![
-            DepositRequest::default();
-            <Mainnet as Preset>::MaxDepositRequestsPerPayload::USIZE
-                + 1
-        ])?;
-
+    fn deposit_requests_are_only_limited_in_electra() -> Result<()> {
         let execution_requests = GloasExecutionRequests::<Mainnet> {
-            deposits,
+            deposits: ProgressiveList::try_from(vec![
+                DepositRequest::default();
+                <Mainnet as Preset>::MaxDepositRequestsPerPayload::USIZE
+                    + 1
+            ])?,
             ..GloasExecutionRequests::default()
         };
 
-        RawExecutionRequests::try_from(execution_requests)
-            .expect_err("over-limit deposit requests should not convert");
+        let serialized =
+            serde_json::to_value(RawExecutionRequests::try_from(execution_requests.clone())?)?;
+        let raw_execution_requests =
+            serde_json::from_value::<RawExecutionRequests<Mainnet>>(serialized)?;
+
+        assert_eq!(
+            GloasExecutionRequests::from(raw_execution_requests.clone()),
+            execution_requests,
+        );
+
+        ElectraExecutionRequests::try_from(raw_execution_requests)
+            .expect_err("Electra limits deposit requests");
+
+        Ok(())
+    }
+
+    #[test]
+    fn raw_deposit_requests_enforce_gloas_bound() -> Result<()> {
+        let deposits: ProgressiveList<DepositRequest> = ProgressiveList::try_from(vec![
+            DepositRequest::default();
+            <Mainnet as Preset>::GloasDepositRequestsBound::USIZE
+                + 1
+        ])?;
+        let bytes = deposits.to_ssz()?;
+
+        assert!(
+            ProgressiveList::<
+                DepositRequest,
+                <Mainnet as Preset>::GloasDepositRequestsBound,
+            >::from_ssz_default(bytes)
+            .is_err(),
+            "oversized deposit request list should be rejected",
+        );
 
         Ok(())
     }
