@@ -207,6 +207,7 @@ async fn build_local_node<P: Preset>(
                 era_dir,
                 keep_downloaded_eras,
                 era_import_concurrency,
+                era_download_concurrency,
                 network_config,
                 storage_config,
                 store_config,
@@ -242,6 +243,7 @@ async fn build_local_node<P: Preset>(
             era_dir,
             keep_downloaded_eras,
             era_import_concurrency,
+            era_download_concurrency,
             storage_config
                 .directories
                 .store_directory

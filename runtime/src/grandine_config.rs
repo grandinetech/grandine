@@ -101,6 +101,7 @@ pub struct BeaconNodeConfig {
     pub era_dir: Option<PathBuf>,
     pub keep_downloaded_eras: bool,
     pub era_import_concurrency: Option<NonZeroUsize>,
+    pub era_download_concurrency: NonZeroUsize,
     pub execution_endpoint: Option<RedactingUrl>,
     pub auth_options: AuthOptions,
     pub network_config: NetworkConfig,
@@ -377,6 +378,7 @@ impl BeaconNodeConfig {
             era_dir,
             keep_downloaded_eras,
             era_import_concurrency,
+            era_download_concurrency,
             execution_endpoint,
             network_config,
             storage_config,
@@ -441,6 +443,7 @@ impl BeaconNodeConfig {
 
         if let Some(era_sync_url) = era_sync_url {
             info!("era sync url: {era_sync_url}");
+            info!("era download concurrency: {era_download_concurrency}");
         }
 
         if let Some(era_dir) = era_dir {

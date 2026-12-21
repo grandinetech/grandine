@@ -3494,6 +3494,8 @@ impl<'a, P: Preset> Iterator for StateHierarchyIter<'a, P> {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
     use bls::PublicKeyBytes;
     use bytesize::ByteSize;
     use database::DatabaseMode;
@@ -3720,6 +3722,7 @@ mod tests {
             Some(era_dir),
             false,
             None,
+            NonZeroUsize::MIN,
             directory.path().join("era_downloads"),
         ));
 

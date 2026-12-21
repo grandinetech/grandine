@@ -96,7 +96,7 @@ use crate::{
         self, CONFIG_FILE, DEPOSIT_CONTRACT_BLOCK_FILE, GENESIS_STATE_FILE, PLAIN_BOOTNODES_FILE,
     },
     default_network_config,
-    defaults::DEFAULT_RECONSTRUCTION_DELAY_MS,
+    defaults::{DEFAULT_ERA_DOWNLOAD_CONCURRENCY, DEFAULT_RECONSTRUCTION_DELAY_MS},
     grandine_config::{BeaconNodeConfig, GrandineConfig, Mode, ValidatorClientConfig},
     predefined_network::PredefinedNetwork,
     validators::Validators,
@@ -293,6 +293,10 @@ pub struct BeaconNodeOptions {
     /// [default: half of available CPUs]
     #[clap(long, requires = "era_source")]
     era_import_concurrency: Option<NonZeroUsize>,
+
+    /// Number of ERA files downloaded at the same time
+    #[clap(long, requires = "era_sync_url", default_value_t = DEFAULT_ERA_DOWNLOAD_CONCURRENCY)]
+    era_download_concurrency: NonZeroUsize,
 
     /// Delete the whole beacon database (eth1_cache, beacon_fork_choice, sync, pubkey_cache)
     /// on startup. Pass --checkpoint-sync-url to checkpoint sync into the empty database.
@@ -547,6 +551,7 @@ impl BeaconNodeOptions {
             era_dir,
             keep_downloaded_eras,
             era_import_concurrency,
+            era_download_concurrency,
             force_reset_beacon_db,
             sync_without_reconstruction,
             fast_confirmation,
@@ -758,6 +763,7 @@ impl BeaconNodeOptions {
             era_dir,
             keep_downloaded_eras,
             era_import_concurrency,
+            era_download_concurrency,
             execution_endpoint,
             auth_options,
             network_config: network_config_options.into_config(
@@ -3174,6 +3180,7 @@ mod tests {
         assert_eq!(node.era_dir, None);
         assert!(!node.keep_downloaded_eras);
         assert_eq!(node.era_import_concurrency, None);
+        assert_eq!(node.era_download_concurrency.get(), 8);
     }
 
     #[test]
@@ -3186,6 +3193,8 @@ mod tests {
             "--keep-downloaded-eras",
             "--era-import-concurrency",
             "4",
+            "--era-download-concurrency",
+            "6",
             "--archive-storage",
         ]);
 
@@ -3198,6 +3207,7 @@ mod tests {
         assert_eq!(node.era_dir, Some(PathBuf::from("/eras")));
         assert!(node.keep_downloaded_eras);
         assert_eq!(node.era_import_concurrency, NonZeroUsize::new(4));
+        assert_eq!(node.era_download_concurrency.get(), 6);
     }
 
     #[test]
@@ -3287,6 +3297,30 @@ mod tests {
             "--archive-storage",
         ])
         .expect_err("--era-import-concurrency 0 should fail");
+    }
+
+    #[test]
+    fn era_download_concurrency_requires_era_sync_url() {
+        try_config_from_args([
+            "--era-dir",
+            "/eras",
+            "--era-download-concurrency",
+            "4",
+            "--archive-storage",
+        ])
+        .expect_err("--era-download-concurrency without --era-sync-url should fail");
+    }
+
+    #[test]
+    fn era_download_concurrency_must_be_positive() {
+        try_config_from_args([
+            "--era-sync-url",
+            "https://example.com/era/",
+            "--era-download-concurrency",
+            "0",
+            "--archive-storage",
+        ])
+        .expect_err("--era-download-concurrency 0 should fail");
     }
 
     #[test]
