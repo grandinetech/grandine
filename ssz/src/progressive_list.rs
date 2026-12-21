@@ -49,8 +49,8 @@ impl<T, N> ProgressiveList<T, N> {
     }
 }
 
-// Panics if `list` does not fit in `N`. Callers convert between types with the same limit or
-// into a type without one.
+// Panics if `list` does not fit in `N`. Callers convert into a type with the same or a larger
+// limit, or without one.
 impl<T, M: Unsigned, N: Unsigned> From<ContiguousList<T, M>> for ProgressiveList<T, N> {
     fn from(list: ContiguousList<T, M>) -> Self {
         Self(ContiguousList::try_from_iter(list).expect("list should fit in ProgressiveList"))

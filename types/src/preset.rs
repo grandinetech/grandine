@@ -272,8 +272,11 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
         + Sync;
 
     // In Gloas, `ExecutionRequests.deposits` is the only request list without a limit.
-    // This bounds it where a finite length is needed, in `SignedExecutionPayloadEnvelope::full`.
+    // This bounds it where a finite length is needed: the deposits `RawExecutionRequests` accepts
+    // from the Engine API and the C binding, and `SignedExecutionPayloadEnvelope::full`.
     // A list this long does not fit in a gossip message.
+    // It must not be lower than `MaxDepositRequestsPerPayload`,
+    // or converting Electra requests panics.
     type GloasDepositRequestsBound: MerkleElements<DepositRequest> + Eq + Debug + Send + Sync;
 
     // Derived type-level variables
