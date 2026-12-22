@@ -11,7 +11,9 @@ use execution_engine::{
     PayloadStatusV1, PayloadValidationStatus, RawExecutionRequests, RequestType, WithdrawalV1,
 };
 use generic_array::ArrayLength;
-use ssz::{ByteVector, ContiguousList, ContiguousVector, SszReadDefault, SszWrite};
+use ssz::{
+    ByteVector, ContiguousList, ContiguousVector, ProgressiveList, SszReadDefault, SszWrite,
+};
 use try_from_iterator::TryFromIterator;
 use types::{
     bellatrix::primitives::Transaction,
@@ -718,11 +720,11 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
 
     fn try_into(self) -> Result<RawExecutionRequests<Mainnet>, Self::Error> {
         let mut prev_request_type = None;
-        let mut deposit_requests = ContiguousList::default();
-        let mut withdrawal_requests = ContiguousList::default();
-        let mut consolidation_requests = ContiguousList::default();
-        let mut builder_deposit_requests = ContiguousList::default();
-        let mut builder_exit_requests = ContiguousList::default();
+        let mut deposit_requests = ProgressiveList::default();
+        let mut withdrawal_requests = ProgressiveList::default();
+        let mut consolidation_requests = ProgressiveList::default();
+        let mut builder_deposit_requests = ProgressiveList::default();
+        let mut builder_exit_requests = ProgressiveList::default();
         for i in self.0 {
             let Some((ty, bytes)) = i.split_first() else {
                 anyhow::bail!("Invalid execution requests - request must have type byte");
@@ -749,19 +751,19 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
 
             match ty {
                 RequestType::Deposits => {
-                    deposit_requests = ContiguousList::from_ssz_default(bytes)?;
+                    deposit_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::Withdrawals => {
-                    withdrawal_requests = ContiguousList::from_ssz_default(bytes)?;
+                    withdrawal_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::Consolidations => {
-                    consolidation_requests = ContiguousList::from_ssz_default(bytes)?;
+                    consolidation_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::BuilderDeposits => {
-                    builder_deposit_requests = ContiguousList::from_ssz_default(bytes)?;
+                    builder_deposit_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
                 RequestType::BuilderExits => {
-                    builder_exit_requests = ContiguousList::from_ssz_default(bytes)?;
+                    builder_exit_requests = ProgressiveList::from_ssz_default(bytes)?;
                 }
             }
         }
