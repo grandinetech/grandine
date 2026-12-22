@@ -3520,7 +3520,6 @@ mod tests {
         assert!((Slot::MAX..end_slot_exclusive(Slot::MAX, 5)).is_empty());
     }
 
-    // `rapid_upgrade` puts Electra at epoch 5.
     #[test_case(6, 6, &[10], 20, Phase::Fulu, 10; "bpo before regular fork")]
     #[test_case(6, 6, &[20], 20, Phase::Gloas, 20; "bpo at regular fork")]
     #[test_case(6, 6, &[20], 10, Phase::Gloas, 10; "regular fork before bpo")]
@@ -3540,9 +3539,9 @@ mod tests {
         expected_version_phase: Phase,
         expected_next_fork_epoch: Epoch,
     ) {
-        let mut chain_config = Config::mainnet().rapid_upgrade();
+        // Forks after Gloas stay unscheduled, so later phases do not change the cases.
+        let mut chain_config = Config::mainnet().upgrade_once(Phase::Gloas, gloas_fork_epoch);
         chain_config.fulu_fork_epoch = fulu_fork_epoch;
-        chain_config.gloas_fork_epoch = gloas_fork_epoch;
         chain_config.blob_schedule = bpo_epochs
             .iter()
             .map(|epoch| BlobScheduleEntry::new(*epoch, 12))
