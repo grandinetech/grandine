@@ -389,7 +389,7 @@ impl OwnBeaconCommitteeMembers {
         });
 
         // PQ has no aggregators, and its keys cannot sign the proofs.
-        let selection_proofs = if self.config.phase_at_epoch(epoch) >= Phase::Pq {
+        let selection_proofs = if self.config.phase_at_epoch(epoch) >= Phase::Izar {
             vec![None; duties.len()]
         } else {
             let triples = duties
@@ -494,7 +494,8 @@ mod tests {
     use reqwest::Client;
     use signer::{KeyOrigin, PqKey, PqKeyRanges, Web3SignerConfig};
     use types::{
-        phase0::primitives::ExecutionBlockHash, pq::validator_list::padded_pubkey, preset::Minimal,
+        izar::validator_list::padded_pubkey, phase0::primitives::ExecutionBlockHash,
+        preset::Minimal,
     };
     use xmss::XmssPublicKey;
 
@@ -582,7 +583,7 @@ mod tests {
         )?;
         let public_key = padded_pubkey(xmss_public_key);
 
-        let config = Arc::new(ChainConfig::minimal().start_and_stay_in(Phase::Pq));
+        let config = Arc::new(ChainConfig::minimal().start_and_stay_in(Phase::Izar));
         let mut incremental = genesis::Incremental::<Minimal>::new(&config);
 
         for index in 0..VALIDATOR_COUNT {

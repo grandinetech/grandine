@@ -32,11 +32,10 @@ use types::{
 
 use crate::{
     altair::{self, EpochReport as AltairEpochReport, Statistics as AltairStatistics},
-    bellatrix, capella, deneb, electra, fulu, gloas, heze,
+    bellatrix, capella, deneb, electra, fulu, gloas, heze, izar,
     phase0::{
         self, EpochReport as Phase0EpochReport, StatisticsForReport, StatisticsForTransition,
     },
-    pq,
     unphased::{self, Error, ProcessSlots, StateRootPolicy},
 };
 
@@ -343,7 +342,7 @@ pub fn custom_state_transition<P: Preset>(
             verifier,
             slot_report,
         ),
-        (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => pq::state_transition(
+        (BeaconState::Izar(state), SignedBeaconBlock::Izar(block)) => izar::state_transition(
             config,
             pubkey_cache,
             state,
@@ -486,8 +485,8 @@ pub fn verify_base_signature_with_head_state<P: Preset>(
     head_state: &BeaconState<P>,
     block: &SignedBeaconBlock<P>,
 ) -> Result<()> {
-    if let (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) = (head_state, block) {
-        return pq::verify_block_signature(config, state, block);
+    if let (BeaconState::Izar(state), SignedBeaconBlock::Izar(block)) = (head_state, block) {
+        return izar::verify_block_signature(config, state, block);
     }
 
     let phase = config.phase_at_slot::<P>(block.message().slot());
@@ -547,8 +546,8 @@ pub fn verify_signatures<P: Preset>(
         (BeaconState::Heze(state), SignedBeaconBlock::Heze(block)) => {
             heze::verify_signatures(config, pubkey_cache, state, block, verifier)
         }
-        (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => {
-            pq::verify_signatures(config, pubkey_cache, state, block, &verifier)
+        (BeaconState::Izar(state), SignedBeaconBlock::Izar(block)) => {
+            izar::verify_signatures(config, pubkey_cache, state, block, &verifier)
         }
         _ => {
             // This match arm will silently match any new phases.
@@ -779,10 +778,10 @@ pub fn process_slots<P: Preset>(
                 }
             }
             BeaconState::Heze(heze_state) => {
-                let pq_fork_slot = config.fork_slot::<P>(Phase::Pq);
+                let izar_fork_slot = config.fork_slot::<P>(Phase::Izar);
 
                 let last_slot_in_phase = Toption::Some(slot)
-                    .min(pq_fork_slot)
+                    .min(izar_fork_slot)
                     .expect("result of min should always be Some because slot is always Some");
 
                 if heze_state.slot < last_slot_in_phase {
@@ -791,14 +790,14 @@ pub fn process_slots<P: Preset>(
                     made_progress = true;
                 }
 
-                if Toption::Some(last_slot_in_phase) == pq_fork_slot {
-                    bail!(Error::<P>::PqForkTransitionUnsupported);
+                if Toption::Some(last_slot_in_phase) == izar_fork_slot {
+                    bail!(Error::<P>::IzarForkTransitionUnsupported);
                 }
             }
-            BeaconState::Pq(pq_state) => {
+            BeaconState::Izar(izar_state) => {
                 // When adding a new phase, please make sure that last processed slot here
                 // is not farther ahead than the last slot in the phase
-                pq::process_slots(config, pubkey_cache, pq_state, slot)?;
+                izar::process_slots(config, pubkey_cache, izar_state, slot)?;
 
                 made_progress = true;
             }
@@ -851,9 +850,9 @@ pub fn process_justification_and_finalization(state: &mut BeaconState<impl Prese
             let statistics = altair::statistics(state)?;
             altair::process_justification_and_finalization(state, statistics)?;
         }
-        BeaconState::Pq(state) => {
-            let (statistics, _, _) = pq::statistics_and_summaries(state)?;
-            pq::process_justification_and_finalization(state, statistics)?;
+        BeaconState::Izar(state) => {
+            let (statistics, _, _) = izar::statistics_and_summaries(state)?;
+            izar::process_justification_and_finalization(state, statistics)?;
         }
     }
 
@@ -875,7 +874,7 @@ pub fn process_epoch(
         BeaconState::Fulu(state) => fulu::process_epoch(config, pubkey_cache, state),
         BeaconState::Gloas(state) => gloas::process_epoch(config, pubkey_cache, state),
         BeaconState::Heze(state) => heze::process_epoch(config, pubkey_cache, state),
-        BeaconState::Pq(state) => pq::process_epoch(config, pubkey_cache, state),
+        BeaconState::Izar(state) => izar::process_epoch(config, pubkey_cache, state),
     }
 }
 
@@ -898,7 +897,7 @@ pub fn epoch_report(
         BeaconState::Fulu(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
         BeaconState::Gloas(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
         BeaconState::Heze(state) => electra::epoch_report(config, pubkey_cache, state)?.into(),
-        BeaconState::Pq(state) => pq::epoch_report(config, state)?.into(),
+        BeaconState::Izar(state) => izar::epoch_report(config, state)?.into(),
     };
 
     post_process_slots_for_epoch_report(config, pubkey_cache, state)?;
@@ -1008,13 +1007,13 @@ fn post_process_slots_for_epoch_report<P: Preset>(
                 }
             }
             BeaconState::Heze(_) => {
-                let pq_fork_slot = config.fork_slot::<P>(Phase::Pq);
+                let izar_fork_slot = config.fork_slot::<P>(Phase::Izar);
 
-                if Toption::Some(post_slot) == pq_fork_slot {
-                    bail!(Error::<P>::PqForkTransitionUnsupported);
+                if Toption::Some(post_slot) == izar_fork_slot {
+                    bail!(Error::<P>::IzarForkTransitionUnsupported);
                 }
             }
-            BeaconState::Pq(_) => {}
+            BeaconState::Izar(_) => {}
         }
     }
 
@@ -1095,8 +1094,8 @@ fn process_block<P: Preset>(
         (BeaconState::Heze(state), BeaconBlock::Heze(block)) => {
             heze::process_block(config, pubkey_cache, state, block, verifier, slot_report)
         }
-        (BeaconState::Pq(state), BeaconBlock::Pq(block)) => {
-            pq::process_block(config, pubkey_cache, state, block, &verifier, slot_report)
+        (BeaconState::Izar(state), BeaconBlock::Izar(block)) => {
+            izar::process_block(config, pubkey_cache, state, block, &verifier, slot_report)
         }
         (state, _) => {
             // This match arm will silently match any new phases.
@@ -1148,8 +1147,8 @@ pub fn process_block_for_gossip<P: Preset>(
         (BeaconState::Heze(state), SignedBeaconBlock::Heze(block)) => {
             heze::process_block_for_gossip(config, pubkey_cache, state, block)
         }
-        (BeaconState::Pq(state), SignedBeaconBlock::Pq(block)) => {
-            pq::process_block_for_gossip(config, pubkey_cache, state, block)
+        (BeaconState::Izar(state), SignedBeaconBlock::Izar(block)) => {
+            izar::process_block_for_gossip(config, pubkey_cache, state, block)
         }
         (state, _) => {
             // This match arm will silently match any new phases.
@@ -1321,7 +1320,7 @@ pub fn process_deposit_data<P: Preset>(
             electra::process_deposit_data(config, pubkey_cache, state, deposit_data)
         }
         // PQ deposits carry no BLS signature and arrive as execution requests.
-        BeaconState::Pq(_) => bail!(Error::<P>::PqDepositDataUnsupported),
+        BeaconState::Izar(_) => bail!(Error::<P>::IzarDepositDataUnsupported),
     }
 }
 
@@ -1340,7 +1339,7 @@ pub fn statistics<P: Preset>(state: &BeaconState<P>) -> Result<Statistics> {
         BeaconState::Fulu(state) => altair::statistics(state)?.into(),
         BeaconState::Gloas(state) => altair::statistics(state)?.into(),
         BeaconState::Heze(state) => altair::statistics(state)?.into(),
-        BeaconState::Pq(state) => pq::statistics_and_summaries(state)?.0.altair.into(),
+        BeaconState::Izar(state) => izar::statistics_and_summaries(state)?.0.altair.into(),
     };
 
     Ok(statistics)
@@ -1382,9 +1381,9 @@ mod spec_tests {
     use ssz::Hc;
     use test_generator::test_resources;
     use types::{
-        pq::{
-            beacon_state::BeaconState as PqBeaconState,
-            containers::SignedBeaconBlock as PqSignedBeaconBlock,
+        izar::{
+            beacon_state::BeaconState as IzarBeaconState,
+            containers::SignedBeaconBlock as IzarSignedBeaconBlock,
         },
         preset::{Mainnet, Minimal},
     };
@@ -1419,9 +1418,9 @@ mod spec_tests {
         run_slots_case::<preset>(&config, case).expect("slot processing should succeed")
     }
 
-    #[test_resources("consensus-spec-tests/tests/minimal/pq/sanity/slots/*/*")]
+    #[test_resources("consensus-spec-tests/tests/minimal/izar/sanity/slots/*/*")]
     fn pq_minimal_slots(case: Case) {
-        let config = pq::spec_tests::config::<Minimal>(case);
+        let config = izar::spec_tests::config::<Minimal>(case);
         run_slots_case::<Minimal>(&config, case).expect("slot processing should succeed")
     }
 
@@ -1515,9 +1514,9 @@ mod spec_tests {
     // Block signatures in the PQ vectors are not real, so only VRF proofs are verified.
     #[duplicate_item(
         glob                                                          function_name;
-        ["consensus-spec-tests/tests/minimal/pq/finality/*/*/*"]      [pq_minimal_finality];
-        ["consensus-spec-tests/tests/minimal/pq/random/*/*/*"]        [pq_minimal_random];
-        ["consensus-spec-tests/tests/minimal/pq/sanity/blocks/*/*"]   [pq_minimal_sanity];
+        ["consensus-spec-tests/tests/minimal/izar/finality/*/*/*"]      [pq_minimal_finality];
+        ["consensus-spec-tests/tests/minimal/izar/random/*/*/*"]        [pq_minimal_random];
+        ["consensus-spec-tests/tests/minimal/izar/sanity/blocks/*/*"]   [pq_minimal_sanity];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
@@ -1525,16 +1524,16 @@ mod spec_tests {
     }
 
     fn run_pq_blocks_case<P: Preset>(case: Case) {
-        let config = pq::spec_tests::config::<P>(case);
+        let config = izar::spec_tests::config::<P>(case);
         let pubkey_cache = PubkeyCache::default();
         // Some cases put the fork after genesis but start from a PQ state.
-        let pre = BeaconState::from(case.ssz_default::<Hc<PqBeaconState<P>>>("pre"));
+        let pre = BeaconState::from(case.ssz_default::<Hc<IzarBeaconState<P>>>("pre"));
         let blocks_count = case.meta().blocks_count;
         let blocks = case
-            .numbered_default::<PqSignedBeaconBlock<P>>("blocks", 0..blocks_count)
-            .map(SignedBeaconBlock::Pq);
+            .numbered_default::<IzarSignedBeaconBlock<P>>("blocks", 0..blocks_count)
+            .map(SignedBeaconBlock::Izar);
         let post = case
-            .try_ssz_default::<Hc<PqBeaconState<P>>>("post")
+            .try_ssz_default::<Hc<IzarBeaconState<P>>>("post")
             .map(BeaconState::from);
 
         let run = || -> Result<_> {
@@ -1735,16 +1734,17 @@ mod spec_tests {
 
 #[cfg(test)]
 mod extra_tests {
-    use helper_functions::pq::compute_signing_root;
+    use helper_functions::izar::compute_signing_root;
     use ssz::Hc;
     use types::{
-        phase0::containers::Fork,
-        pq::{
-            beacon_state::BeaconState as PqBeaconState,
+        izar::{
+            beacon_state::BeaconState as IzarBeaconState,
             containers::{
-                BeaconBlock as PqBeaconBlock, SignedBeaconBlock as PqSignedBeaconBlock, Validator,
+                BeaconBlock as IzarBeaconBlock, SignedBeaconBlock as IzarSignedBeaconBlock,
+                Validator,
             },
         },
+        phase0::containers::Fork,
         preset::Minimal,
     };
     use xmss::{XmssSecretKey, XmssSignature};
@@ -1753,26 +1753,26 @@ mod extra_tests {
 
     #[test]
     fn verifies_base_signature_of_pq_block_with_head_state() -> Result<()> {
-        let config = Config::minimal().start_and_stay_in(Phase::Pq);
-        let version = config.version(Phase::Pq);
+        let config = Config::minimal().start_and_stay_in(Phase::Izar);
+        let version = config.version(Phase::Izar);
         let key = XmssSecretKey::pruned(&[1; xmss::SEED_SIZE], 0..=0)?;
 
-        let mut state = PqBeaconState::<Minimal> {
+        let mut state = IzarBeaconState::<Minimal> {
             fork: Fork {
                 previous_version: version,
                 current_version: version,
                 ..Fork::default()
             },
-            ..PqBeaconState::default()
+            ..IzarBeaconState::default()
         };
 
-        state.validators.push_pq(Validator {
+        state.validators.push_izar(Validator {
             pubkey: key.public_key(),
             ..Validator::default()
         })?;
 
         let state = BeaconState::from(Hc::from(state));
-        let message = Hc::from(PqBeaconBlock::default());
+        let message = Hc::from(IzarBeaconBlock::default());
         let domain = accessors::get_domain(&config, &state, DOMAIN_BEACON_PROPOSER, None);
         let signature = key.sign(&compute_signing_root(&message, domain), 0)?;
 
@@ -1781,7 +1781,7 @@ mod extra_tests {
                 &config,
                 &PubkeyCache::default(),
                 &state,
-                &SignedBeaconBlock::Pq(PqSignedBeaconBlock {
+                &SignedBeaconBlock::Izar(IzarSignedBeaconBlock {
                     message: message.clone(),
                     signature,
                 }),

@@ -742,7 +742,7 @@ impl Context<Minimal> {
             // Small enough to leave some validators out of the attesting sets.
             core_size: 32,
             orbit_size: 16,
-            ..ChainConfig::minimal().start_and_stay_in(Phase::Pq)
+            ..ChainConfig::minimal().start_and_stay_in(Phase::Izar)
         }
     }
 

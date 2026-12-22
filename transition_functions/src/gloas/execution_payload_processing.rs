@@ -44,7 +44,7 @@ pub fn process_execution_requests<P: Preset>(
                 &requests.builder_deposits,
                 &requests.builder_exits,
             ),
-            EnvelopeExecutionRequests::Pq(_) => {
+            EnvelopeExecutionRequests::Izar(_) => {
                 bail!("PQ execution requests in a Gloas or Heze state")
             }
         };

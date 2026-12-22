@@ -9,18 +9,18 @@ use helper_functions::{
     },
     error::SignatureKind,
     gloas::slash_validator,
-    misc::{
-        builder_payment_index_for_current_epoch, builder_payment_index_for_previous_epoch,
-        compute_epoch_at_slot,
-    },
-    mutators::{balance, increase_balance},
-    pq::{
+    izar::{
         attester_slashing_signature_count, builder_pubkey, compute_signing_root,
         get_attester_base_reward, get_orbit_attestation_signature_count,
         has_valid_signature_counts, is_valid_vrf_proof, slashable_indices, validate_attestation,
         validate_indexed_attestation, validate_indexed_attestation_structure, validator_pubkey,
         verify_signature,
     },
+    misc::{
+        builder_payment_index_for_current_epoch, builder_payment_index_for_previous_epoch,
+        compute_epoch_at_slot,
+    },
+    mutators::{balance, increase_balance},
     predicates::{
         can_builder_cover_bid, is_active_builder, is_attestation_same_slot,
         is_slashable_attestation_data, is_slashable_validator,
@@ -37,20 +37,20 @@ use types::{
         consts::{BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, PAYLOAD_BUILDER_VERSION},
         containers::{BuilderPendingPayment, BuilderPendingWithdrawal, ExecutionPayloadBid},
     },
-    nonstandard::{AttestationEpoch, SlashingKind},
-    phase0::{
-        consts::{DOMAIN_BEACON_PROPOSER, DOMAIN_RANDAO, GENESIS_SLOT},
-        containers::AttestationData,
-        primitives::{ExecutionBlockHash, Gwei, H256, Slot, ValidatorIndex},
-    },
-    pq::{
+    izar::{
         beacon_state::BeaconState,
-        consts::PARTICIPATION_FLAG_WEIGHTS_PQ,
+        consts::PARTICIPATION_FLAG_WEIGHTS_IZAR,
         containers::{
             Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, ExecutionRequests,
             HezeExecutionRequests, IndexedAttestation, ProposerSlashing, SignedBeaconBlock,
             SignedExecutionPayloadBid,
         },
+    },
+    nonstandard::{AttestationEpoch, SlashingKind},
+    phase0::{
+        consts::{DOMAIN_BEACON_PROPOSER, DOMAIN_RANDAO, GENESIS_SLOT},
+        containers::AttestationData,
+        primitives::{ExecutionBlockHash, Gwei, H256, Slot, ValidatorIndex},
     },
     preset::{Preset, SlotsPerHistoricalRoot},
     traits::{BeaconState as BeaconStateTrait, SszValidatorList as _},
@@ -58,7 +58,7 @@ use types::{
 
 use crate::{
     gloas,
-    pq::execution_requests,
+    izar::execution_requests,
     unphased::{self, Error},
 };
 
@@ -276,7 +276,7 @@ pub fn process_parent_execution_payload<P: Preset>(
     let parent_epoch = compute_epoch_at_slot::<P>(state.latest_execution_payload_bid.slot);
 
     // > [Modified in PQ:EIP8530]
-    let computed = if parent_epoch < config.pq_fork_epoch {
+    let computed = if parent_epoch < config.izar_fork_epoch {
         // > Parent was FULL before the upgrade -- its bid commits to the Heze type
         ensure!(
             parent_execution_requests
@@ -286,7 +286,7 @@ pub fn process_parent_execution_payload<P: Preset>(
                     .builder_preregistrations
                     .is_empty()
                 && parent_execution_requests.voluntary_exits.is_empty(),
-            Error::<P>::PqPreForkParentRequestsInvalid,
+            Error::<P>::IzarPreForkParentRequestsInvalid,
         );
 
         compute_pre_fork_execution_requests_root(parent_execution_requests)
@@ -901,7 +901,7 @@ pub(super) fn process_attestation<P: Preset, V: Verifier>(
         let had_no_participation = *epoch_participation == 0;
         let mut will_set_new_flag = false;
 
-        for (flag_index, weight) in PARTICIPATION_FLAG_WEIGHTS_PQ {
+        for (flag_index, weight) in PARTICIPATION_FLAG_WEIGHTS_IZAR {
             if participation_flags.get_bit(flag_index) && !epoch_participation.get_bit(flag_index) {
                 proposer_reward_numerator =
                     proposer_reward_numerator.try_add(base_reward.try_mul(weight)?)?;

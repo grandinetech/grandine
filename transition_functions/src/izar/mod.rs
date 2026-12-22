@@ -16,11 +16,11 @@ use pubkey_cache::PubkeyCache;
 use ssz::Hc;
 use types::{
     config::Config,
-    phase0::primitives::Slot,
-    pq::{
+    izar::{
         beacon_state::BeaconState,
         containers::{BeaconBlock, SignedBeaconBlock},
     },
+    phase0::primitives::Slot,
     preset::Preset,
 };
 

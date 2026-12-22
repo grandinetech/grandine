@@ -3533,8 +3533,6 @@ mod tests {
         preset::Mainnet,
     };
 
-    use types::gloas::containers::SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope;
-
     use crate::derived_fields::{
         DerivedFieldsV1, ElectraDerivedFields, ElectraSlotFields, EpochRewardInputs,
         ValidatorSnapshot,

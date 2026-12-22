@@ -24,10 +24,7 @@ use types::{
     config::Config,
     deneb::primitives::{Blob, KzgProof},
     electra::containers::{DepositRequest, PendingDeposit},
-    gloas::{
-        containers::{CombinedPayloadAttestation, PayloadAttestationMessage},
-        primitives::PayloadStatus,
-    },
+    gloas::{containers::CombinedPayloadAttestation, primitives::PayloadStatus},
     nonstandard::{Phase, TimedPowBlock},
     phase0::{
         consts::GENESIS_SLOT,
@@ -267,28 +264,28 @@ struct ViableHeadRootAndWeight {
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/payload_timeliness/*/*"]             [heze_minimal_payload_timeliness]             [Minimal] [Heze];
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/reorg/*/*"]                          [heze_minimal_reorg]                          [Minimal] [Heze];
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/withholding/*/*"]                    [heze_minimal_withholding]                    [Minimal] [Heze];
-    ["consensus-spec-tests/tests/minimal/pq/fast_confirmation/*/*/*"]                        [pq_minimal_fast_confirmation]              [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/ex_ante/*/*"]                        [pq_minimal_ex_ante]                        [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/filter_node_tree_variants/*/*"]      [pq_minimal_filter_node_tree_variants]      [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/get_head/*/*"]                       [pq_minimal_get_head]                       [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/get_parent_payload_status/*/*"]      [pq_minimal_get_parent_payload_status]      [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_attestation/*/*"]                 [pq_minimal_on_attestation]                 [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_block/*/*"]                       [pq_minimal_on_block]                       [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_execution_payload_envelope/*/*"]  [pq_minimal_on_execution_payload_envelope]  [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/on_payload_attestation_message/*/*"] [pq_minimal_on_payload_attestation_message] [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/payload_boost/*/*"]                  [pq_minimal_payload_boost]                  [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/payload_data_availability/*/*"]      [pq_minimal_payload_data_availability]      [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/payload_timeliness/*/*"]             [pq_minimal_payload_timeliness]             [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/reorg/*/*"]                          [pq_minimal_reorg]                          [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/should_apply_proposer_boost/*/*"]    [pq_minimal_should_apply_proposer_boost]    [Minimal] [Pq];
-    ["consensus-spec-tests/tests/minimal/pq/fork_choice/withholding/*/*"]                    [pq_minimal_withholding]                    [Minimal] [Pq];
+    ["consensus-spec-tests/tests/minimal/izar/fast_confirmation/*/*/*"]                        [izar_minimal_fast_confirmation]              [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/ex_ante/*/*"]                        [izar_minimal_ex_ante]                        [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/filter_node_tree_variants/*/*"]      [izar_minimal_filter_node_tree_variants]      [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/get_head/*/*"]                       [izar_minimal_get_head]                       [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/get_parent_payload_status/*/*"]      [izar_minimal_get_parent_payload_status]      [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/on_attestation/*/*"]                 [izar_minimal_on_attestation]                 [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/on_block/*/*"]                       [izar_minimal_on_block]                       [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/on_execution_payload_envelope/*/*"]  [izar_minimal_on_execution_payload_envelope]  [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/on_payload_attestation_message/*/*"] [izar_minimal_on_payload_attestation_message] [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/payload_boost/*/*"]                  [izar_minimal_payload_boost]                  [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/payload_data_availability/*/*"]      [izar_minimal_payload_data_availability]      [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/payload_timeliness/*/*"]             [izar_minimal_payload_timeliness]             [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/reorg/*/*"]                          [izar_minimal_reorg]                          [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/should_apply_proposer_boost/*/*"]    [izar_minimal_should_apply_proposer_boost]    [Minimal] [Izar];
+    ["consensus-spec-tests/tests/minimal/izar/fork_choice/withholding/*/*"]                    [izar_minimal_withholding]                    [Minimal] [Izar];
 )]
 #[test_resources(glob)]
 fn function_name(case: Case<'_>) {
     // TODO(PQ): Remove when fixed in `consensus-specs`. This case applies an attester slashing with
     //           more signatures than a block or gossip can carry.
     if case.case_path_relative_to_workspace_root.ends_with(
-        "pq/fast_confirmation/revert_finality/pyspec_tests/\
+        "izar/fast_confirmation/revert_finality/pyspec_tests/\
          fcr_reverts_when_reconfirmation_fails_at_epoch_start_due_to_late_equivocations",
     ) {
         return;
@@ -511,7 +508,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
 
                 if valid {
                     // PQ deposit requests carry no signatures.
-                    if let Some(envelope) = envelope.gloas()
+                    if !matches!(envelope.as_ref(), SignedExecutionPayloadEnvelope::Izar(_))
                         && matches!(meta.bls_setting, BlsSetting::Ignored)
                     {
                         trust_deposit_signatures(
@@ -565,8 +562,8 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                 // These steps test fork choice, not gossip.
                 // Gossip ignores a second message from the same validator, but fork choice
                 // applies it.
-                let payload_attestation = Arc::new(if config.genesis_phase() == Phase::Pq {
-                    CombinedPayloadAttestation::PqMessage(
+                let payload_attestation = Arc::new(if config.genesis_phase() == Phase::Izar {
+                    CombinedPayloadAttestation::IzarMessage(
                         case.ssz(config.as_ref(), payload_attestation_message),
                     )
                 } else {
@@ -596,7 +593,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                         AttesterSlashing::Electra(case.ssz(config, file_name))
                     }
-                    Phase::Pq => AttesterSlashing::Pq(case.ssz_default(file_name)),
+                    Phase::Izar => AttesterSlashing::Izar(case.ssz_default(file_name)),
                 };
 
                 if matches!(meta.bls_setting, BlsSetting::Ignored) {

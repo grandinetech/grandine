@@ -3404,9 +3404,9 @@ pub async fn pool_attester_slashings_v2<P: Preset, W: Wait>(
             .filter_map(AttesterSlashing::post_gloas)
             .map(|slashing| AttesterSlashing::Gloas(slashing))
             .collect(),
-        Phase::Pq => slashings
+        Phase::Izar => slashings
             .into_iter()
-            .filter(|slashing| matches!(slashing, AttesterSlashing::Pq(_)))
+            .filter(|slashing| matches!(slashing, AttesterSlashing::Izar(_)))
             .collect(),
     };
 
@@ -3633,7 +3633,7 @@ pub async fn proposer_preferences<P: Preset, W: Wait>(
 
     // The variants of the combined type have different sizes, so SSZ would encode a list of it with
     // offsets. Clients expect a list of the fixed-size container of `phase`.
-    let response = if phase < Phase::Pq {
+    let response = if phase < Phase::Izar {
         let proposer_preferences = proposer_preferences
             .iter()
             .filter_map(|preferences| preferences.gloas())
@@ -3646,7 +3646,7 @@ pub async fn proposer_preferences<P: Preset, W: Wait>(
     } else {
         let proposer_preferences = proposer_preferences
             .iter()
-            .filter_map(|preferences| preferences.pq())
+            .filter_map(|preferences| preferences.izar())
             .pipe(ProgressiveList::<_>::try_from_iter)
             .map_err(AnyhowError::new)?;
 

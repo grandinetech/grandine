@@ -755,7 +755,9 @@ pub fn process_parent_execution_payload<P: Preset>(
                 .hash_tree_root()
         }
         EnvelopeExecutionRequests::Heze(execution_requests) => execution_requests.hash_tree_root(),
-        EnvelopeExecutionRequests::Pq(_) => bail!("PQ execution requests in a Gloas or Heze state"),
+        EnvelopeExecutionRequests::Izar(_) => {
+            bail!("PQ execution requests in a Gloas or Heze state")
+        }
     };
 
     ensure!(

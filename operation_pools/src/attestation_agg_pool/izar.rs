@@ -3,21 +3,21 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use bit_field::BitField as _;
-use helper_functions::{accessors, misc, pq};
+use helper_functions::{accessors, izar, misc};
 use itertools::Itertools as _;
 use ssz::{BitList, BitVector, ProgressiveList, SszList as _};
 use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
     altair::{consts::TIMELY_SOURCE_FLAG_INDEX, primitives::ParticipationFlags},
+    izar::{
+        beacon_state::BeaconState,
+        containers::{Attestation, SingleAttestation},
+    },
     nonstandard::AttestationEpoch,
     phase0::{
         containers::AttestationData,
         primitives::{Epoch, ValidatorIndex},
-    },
-    pq::{
-        beacon_state::BeaconState,
-        containers::{Attestation, SingleAttestation},
     },
     preset::Preset,
 };
@@ -27,11 +27,11 @@ use xmss::XmssSignature;
 ///
 /// XMSS signatures cannot be aggregated. A block carries one for every attester it includes.
 #[derive(Default)]
-pub struct PqAttestations {
+pub struct IzarAttestations {
     signatures: BTreeMap<AttestationData, HashMap<ValidatorIndex, XmssSignature>>,
 }
 
-impl PqAttestations {
+impl IzarAttestations {
     pub fn insert(&mut self, attestation: &SingleAttestation) {
         let SingleAttestation {
             attester_index,
@@ -107,13 +107,13 @@ impl PqAttestations {
         let mut attestations = vec![];
 
         for (data, flags, signatures) in candidates {
-            if signatures_left == 0 || attestations.len() == P::MaxAttestationsPq::USIZE {
+            if signatures_left == 0 || attestations.len() == P::MaxAttestationsIzar::USIZE {
                 counts.eligible_complete = false;
                 break;
             }
 
             let epoch = data.target.epoch;
-            let orbit = &pq::get_attesting_set(state, epoch)?.orbit;
+            let orbit = &izar::get_attesting_set(state, epoch)?.orbit;
 
             let participation = match accessors::attestation_epoch(state, epoch)? {
                 AttestationEpoch::Previous => &state.previous_epoch_participation,
@@ -221,12 +221,12 @@ mod tests {
     use types::{
         combined::BeaconState as CombinedBeaconState,
         config::Config,
+        izar::primitives::VrfRoot,
         nonstandard::Phase,
         phase0::{
             containers::Checkpoint,
             primitives::{ExecutionBlockHash, H256, Slot},
         },
-        pq::primitives::VrfRoot,
         preset::Minimal,
     };
     use xmss::XmssPublicKey;
@@ -251,7 +251,7 @@ mod tests {
 
         combined::process_slots(config, &pubkey_cache, &mut state, slot)?;
 
-        let CombinedBeaconState::Pq(state) = state else {
+        let CombinedBeaconState::Izar(state) = state else {
             bail!("state should be a PQ state");
         };
 
@@ -261,7 +261,7 @@ mod tests {
     fn config_with_core_size(core_size: u64) -> Config {
         Config {
             core_size,
-            ..Config::minimal().start_and_stay_in(Phase::Pq)
+            ..Config::minimal().start_and_stay_in(Phase::Izar)
         }
     }
 
@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn insert_all(
-        pool: &mut PqAttestations,
+        pool: &mut IzarAttestations,
         state: &BeaconState<Minimal>,
         slot: Slot,
     ) -> Result<()> {
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn packs_signatures_in_the_order_of_attesting_indices() -> Result<()> {
         let state = state_at_slot(&config_with_core_size(64), 3)?;
-        let mut pool = PqAttestations::default();
+        let mut pool = IzarAttestations::default();
 
         insert_all(&mut pool, &state, 1)?;
         insert_all(&mut pool, &state, 2)?;
@@ -328,7 +328,7 @@ mod tests {
         );
 
         for attestation in attestations {
-            let indexed = pq::get_indexed_attestation(&state, &attestation)?;
+            let indexed = izar::get_indexed_attestation(&state, &attestation)?;
 
             assert_eq!(
                 indexed.attesting_indices.len(),
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn leaves_out_attesters_that_set_no_new_flag() -> Result<()> {
         let mut state = state_at_slot(&config_with_core_size(64), 3)?;
-        let mut pool = PqAttestations::default();
+        let mut pool = IzarAttestations::default();
 
         insert_all(&mut pool, &state, 2)?;
 
@@ -354,7 +354,7 @@ mod tests {
         *state.current_epoch_participation.get_mut(included[0])? = 0b111;
 
         let [attestation] = pool.pack(&state, 0)?.try_into().expect("one attestation");
-        let indices = pq::get_attesting_indices(&state, &attestation)?;
+        let indices = izar::get_attesting_indices(&state, &attestation)?;
 
         assert_eq!(indices, included[1..]);
 
@@ -365,18 +365,18 @@ mod tests {
     fn respects_total_and_orbit_signature_limits() -> Result<()> {
         let config = config_with_core_size(8);
         let state = state_at_slot(&config, 7)?;
-        let mut pool = PqAttestations::default();
+        let mut pool = IzarAttestations::default();
 
         for slot in 0..7 {
             insert_all(&mut pool, &state, slot)?;
         }
 
-        let orbit = &pq::get_attesting_set(&state, 0)?.orbit;
+        let orbit = &izar::get_attesting_set(&state, 0)?.orbit;
 
         let count = |attestations: &[Attestation<Minimal>]| -> Result<(u64, u64)> {
             let indices = attestations
                 .iter()
-                .map(|attestation| pq::get_attesting_indices(&state, attestation))
+                .map(|attestation| izar::get_attesting_indices(&state, attestation))
                 .flatten_ok()
                 .collect::<Result<Vec<_>>>()?;
 
@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn skips_attestations_with_another_source() -> Result<()> {
         let state = state_at_slot(&config_with_core_size(64), 3)?;
-        let mut pool = PqAttestations::default();
+        let mut pool = IzarAttestations::default();
         let mut data = data_at_slot(&state, 2)?;
         let attester_index = attesters(&state, 2)?[0];
 

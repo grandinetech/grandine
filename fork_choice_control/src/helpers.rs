@@ -2275,8 +2275,9 @@ impl<P: Preset> Context<P> {
     ) -> Arc<PayloadAttestationMessage> {
         let validator_index = accessors::get_ptc(self.config(), state, slot)
             .expect("the payload timeliness committee should be computed successfully")
-            .into_iter()
+            .iter()
             .next()
+            .copied()
             .expect("the payload timeliness committee is not empty");
 
         let data = PayloadAttestationData {

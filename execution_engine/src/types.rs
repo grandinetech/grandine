@@ -48,18 +48,18 @@ use types::{
             ValidatorPqRegistrationRequests as HezeValidatorPqRegistrationRequests,
         },
     },
+    izar::{
+        containers::ExecutionRequests as IzarExecutionRequests,
+        primitives::{
+            BuilderPreregistrationRequests, ValidatorPreregistrationRequests, VoluntaryExitRequests,
+        },
+    },
     nonstandard::{
         BlockOrDataColumnSidecar, ExecutionPayloadBody, KzgProofs, Phase, WithBlobsAndMev,
     },
     phase0::primitives::{
         ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber, Gwei, H256, Slot, UnixSeconds,
         ValidatorIndex,
-    },
-    pq::{
-        containers::ExecutionRequests as PqExecutionRequests,
-        primitives::{
-            BuilderPreregistrationRequests, ValidatorPreregistrationRequests, VoluntaryExitRequests,
-        },
     },
     preset::Preset,
 };
@@ -962,7 +962,7 @@ impl<P: Preset> EngineGetPayloadV6Response<P> {
         } = self;
 
         let execution_requests = match payload_id {
-            PayloadId::Pq(_) => ExecutionRequests::Pq(execution_requests.try_into()?),
+            PayloadId::Izar(_) => ExecutionRequests::Izar(execution_requests.try_into()?),
             // Heze keeps the Gloas Engine API methods.
             _ => execution_requests.try_into()?,
         };
@@ -996,7 +996,7 @@ pub enum PayloadAttributes<P: Preset> {
     Fulu(PayloadAttributesV3<P>),
     Gloas(PayloadAttributesV4<P>),
     // The same as Gloas. Its own variant so that the payload it starts is a PQ one.
-    Pq(PayloadAttributesV4<P>),
+    Izar(PayloadAttributesV4<P>),
 }
 
 impl<P: Preset> PayloadAttributes<P> {
@@ -1009,7 +1009,7 @@ impl<P: Preset> PayloadAttributes<P> {
             Self::Electra(_) => Phase::Electra,
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 }
@@ -1119,7 +1119,7 @@ pub enum PayloadId {
     // PQ uses the Gloas engine methods. Only the execution requests differ.
     // TODO(PQ): Use `engine_newPayloadV6` and `engine_forkchoiceUpdatedV5` once execution clients
     //           have them. They need the inclusion lists of EIP-7805.
-    Pq(H64),
+    Izar(H64),
 }
 
 #[derive(Deserialize, Debug)]
@@ -1637,11 +1637,11 @@ impl<P: Preset> From<HezeExecutionRequests<P>> for RawExecutionRequests<P> {
     }
 }
 
-impl<P: Preset> TryFrom<PqExecutionRequests<P>> for RawExecutionRequests<P> {
+impl<P: Preset> TryFrom<IzarExecutionRequests<P>> for RawExecutionRequests<P> {
     type Error = ReadError;
 
-    fn try_from(execution_requests: PqExecutionRequests<P>) -> Result<Self, Self::Error> {
-        let PqExecutionRequests {
+    fn try_from(execution_requests: IzarExecutionRequests<P>) -> Result<Self, Self::Error> {
+        let IzarExecutionRequests {
             deposits,
             withdrawals,
             consolidations,
@@ -1675,7 +1675,7 @@ impl<P: Preset> TryFrom<PqExecutionRequests<P>> for RawExecutionRequests<P> {
     }
 }
 
-impl<P: Preset> TryFrom<RawExecutionRequests<P>> for PqExecutionRequests<P> {
+impl<P: Preset> TryFrom<RawExecutionRequests<P>> for IzarExecutionRequests<P> {
     type Error = ReadError;
 
     fn try_from(raw_execution_requests: RawExecutionRequests<P>) -> Result<Self, Self::Error> {
@@ -1799,7 +1799,7 @@ impl<P: Preset> TryFrom<ExecutionRequests<P>> for RawExecutionRequests<P> {
             ExecutionRequests::Electra(requests) => Ok(requests.into()),
             ExecutionRequests::Gloas(requests) => Ok(requests.into()),
             ExecutionRequests::Heze(requests) => Ok(requests.into()),
-            ExecutionRequests::Pq(requests) => requests.try_into(),
+            ExecutionRequests::Izar(requests) => requests.try_into(),
         }
     }
 }
@@ -1856,11 +1856,11 @@ mod tests {
         electra::containers::{ConsolidationRequest, DepositRequest, WithdrawalRequest},
         gloas::containers::{BuilderDepositRequest, BuilderExitRequest},
         heze::containers::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
-        phase0::primitives::H160,
-        pq::containers::{
-            BuilderPqRegistrationRequest as PqBuilderPqRegistrationRequest,
+        izar::containers::{
+            BuilderPqRegistrationRequest as IzarBuilderPqRegistrationRequest,
             BuilderPreregistrationRequest, ValidatorPreregistrationRequest, VoluntaryExitRequest,
         },
+        phase0::primitives::H160,
         preset::Mainnet,
     };
 
@@ -2049,9 +2049,9 @@ mod tests {
 
     #[test]
     fn pq_registration_requests_are_not_sent_to_the_execution_layer() -> Result<()> {
-        let execution_requests = PqExecutionRequests::<Mainnet> {
-            builder_pq_registrations: [PqBuilderPqRegistrationRequest::default()].try_into()?,
-            ..PqExecutionRequests::default()
+        let execution_requests = IzarExecutionRequests::<Mainnet> {
+            builder_pq_registrations: [IzarBuilderPqRegistrationRequest::default()].try_into()?,
+            ..IzarExecutionRequests::default()
         };
 
         RawExecutionRequests::try_from(execution_requests)
@@ -2063,11 +2063,11 @@ mod tests {
     #[test]
     fn gloas_execution_requests_reject_pq_requests() {
         let raw_execution_requests =
-            RawExecutionRequests::try_from(PqExecutionRequests::<Mainnet> {
+            RawExecutionRequests::try_from(IzarExecutionRequests::<Mainnet> {
                 voluntary_exits: [VoluntaryExitRequest::default()]
                     .try_into()
                     .expect("one request fits in the list"),
-                ..PqExecutionRequests::default()
+                ..IzarExecutionRequests::default()
             })
             .expect("exits are sent to the execution layer");
 
@@ -2088,15 +2088,15 @@ mod tests {
                 blobs: ContiguousList::default(),
             },
             should_override_builder: false,
-            execution_requests: PqExecutionRequests {
+            execution_requests: IzarExecutionRequests {
                 voluntary_exits,
-                ..PqExecutionRequests::default()
+                ..IzarExecutionRequests::default()
             }
             .try_into()?,
         };
 
-        let Some(ExecutionRequests::Pq(execution_requests)) = response
-            .try_into_payload(PayloadId::Pq(H64::zero()))?
+        let Some(ExecutionRequests::Izar(execution_requests)) = response
+            .try_into_payload(PayloadId::Izar(H64::zero()))?
             .execution_requests
         else {
             panic!("the payload should have PQ execution requests");

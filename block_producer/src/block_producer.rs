@@ -28,7 +28,7 @@ use futures::{
     lock::Mutex,
     stream::{FuturesOrdered, FuturesUnordered, StreamExt as _},
 };
-use helper_functions::{accessors, misc, pq, predicates};
+use helper_functions::{accessors, izar, misc, predicates};
 use itertools::{Either, Itertools as _};
 use keymanager::ProposerConfigs;
 use logging::{debug_with_peers, error_with_peers, info_with_peers, warn_with_peers};
@@ -105,6 +105,19 @@ use types::{
             ExecutionRequests as HezeExecutionRequests,
         },
     },
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState,
+        containers::{
+            BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
+            ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
+            ExecutionRequests as IzarExecutionRequests,
+            SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
+        },
+        primitives::{
+            AttesterSlashings as IzarAttesterSlashings, ProposerSlashings as IzarProposerSlashings,
+            VrfProof,
+        },
+    },
     nonstandard::{BlockRewards, KzgProofs, Phase, WEI_IN_GWEI, WithBlobsAndMev},
     phase0::{
         consts::FAR_FUTURE_EPOCH,
@@ -116,19 +129,6 @@ use types::{
         primitives::{
             CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber,
             Gwei, H256, Slot, Uint256, UnixSeconds, ValidatorIndex,
-        },
-    },
-    pq::{
-        beacon_state::BeaconState as PqBeaconState,
-        containers::{
-            BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody,
-            ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
-            ExecutionRequests as PqExecutionRequests,
-            SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
-        },
-        primitives::{
-            AttesterSlashings as PqAttesterSlashings, ProposerSlashings as PqProposerSlashings,
-            VrfProof,
         },
     },
     preset::{Preset, SyncSubcommitteeSize},
@@ -376,8 +376,8 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 AttesterSlashing::Gloas(attester_slashing) => {
                     accessors::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
-                AttesterSlashing::Pq(attester_slashing) => {
-                    pq::slashable_indices(attester_slashing).any(is_still_slashable)
+                AttesterSlashing::Izar(attester_slashing) => {
+                    izar::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
             });
 
@@ -454,8 +454,8 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 AttesterSlashing::Gloas(attester_slashing) => {
                     accessors::slashable_indices(attester_slashing).collect::<HashSet<_>>()
                 }
-                AttesterSlashing::Pq(attester_slashing) => {
-                    pq::slashable_indices(attester_slashing).collect::<HashSet<_>>()
+                AttesterSlashing::Izar(attester_slashing) => {
+                    izar::slashable_indices(attester_slashing).collect::<HashSet<_>>()
                 }
             })
             .collect::<HashSet<_>>();
@@ -473,8 +473,9 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 accessors::slashable_indices(attester_slashing)
                     .all(|index| seen_indices.contains(&index))
             }
-            AttesterSlashing::Pq(ref attester_slashing) => {
-                pq::slashable_indices(attester_slashing).all(|index| seen_indices.contains(&index))
+            AttesterSlashing::Izar(ref attester_slashing) => {
+                izar::slashable_indices(attester_slashing)
+                    .all(|index| seen_indices.contains(&index))
             }
         };
 
@@ -512,8 +513,8 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 &state,
                 attester_slashing,
             ),
-            AttesterSlashing::Pq(ref attester_slashing) => {
-                transition_functions::pq::validate_attester_slashing(
+            AttesterSlashing::Izar(ref attester_slashing) => {
+                transition_functions::izar::validate_attester_slashing(
                     &self.producer_context.chain_config,
                     &state,
                     attester_slashing,
@@ -637,7 +638,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 exit,
             ),
             // PQ voluntary exits are execution layer requests.
-            BeaconState::Pq(_) => Err(anyhow!("signed voluntary exits are not used after PQ")),
+            BeaconState::Izar(_) => Err(anyhow!("signed voluntary exits are not used after PQ")),
         };
 
         let outcome = match result {
@@ -893,7 +894,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 parent_beacon_block_root,
             }
             .into(),
-            Some(ExecutionRequests::Pq(execution_requests)) => PqExecutionPayloadEnvelope {
+            Some(ExecutionRequests::Izar(execution_requests)) => IzarExecutionPayloadEnvelope {
                 payload,
                 execution_requests,
                 builder_index: BUILDER_INDEX_SELF_BUILD,
@@ -985,7 +986,7 @@ impl<P: Preset, W: Wait> ProducerContext<P, W> {
         match slashing {
             ProposerSlashing::Phase0(slashing) => {
                 // Phase0 validation would decompress the padded XMSS keys of a PQ state as BLS keys.
-                ensure!(!state.is_post_pq(), "proposer slashing is from before PQ");
+                ensure!(!state.is_post_izar(), "proposer slashing is from before PQ");
 
                 unphased::validate_proposer_slashing(
                     &self.chain_config,
@@ -994,13 +995,13 @@ impl<P: Preset, W: Wait> ProducerContext<P, W> {
                     *slashing,
                 )
             }
-            ProposerSlashing::Pq(slashing) => {
+            ProposerSlashing::Izar(slashing) => {
                 ensure!(
-                    state.is_post_pq(),
+                    state.is_post_izar(),
                     "PQ proposer slashing for a state before PQ"
                 );
 
-                transition_functions::pq::validate_proposer_slashing(
+                transition_functions::izar::validate_proposer_slashing(
                     &self.chain_config,
                     state,
                     slashing,
@@ -1216,7 +1217,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let randao_reveal = match randao_reveal {
             RandaoReveal::Bls(signature) => signature,
             RandaoReveal::Vrf(proof) => {
-                return self.build_pq_beacon_block_without_state_root(proof).await;
+                return self.build_izar_beacon_block_without_state_root(proof).await;
             }
         };
 
@@ -1362,7 +1363,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     blob_kzg_commitments: ContiguousList::default(),
                 },
             })),
-            Phase::Pq => return Err(anyhow!("a PQ block needs a VRF proof as its RANDAO reveal")),
+            Phase::Izar => {
+                return Err(anyhow!("a PQ block needs a VRF proof as its RANDAO reveal"));
+            }
             Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                 // Store results in a vec to preserve insertion order and thus the results of the packing algorithm
                 let mut results: Vec<(
@@ -1679,7 +1682,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             )
             .await;
 
-        if self.beacon_state.is_post_pq() {
+        if self.beacon_state.is_post_izar() {
             pq_telemetry::proposal_attempt(
                 self.beacon_state.slot(),
                 self.proposer_index,
@@ -1843,7 +1846,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             );
         }
 
-        if let (BeaconState::Pq(state), BeaconBlock::Pq(block)) =
+        if let (BeaconState::Izar(state), BeaconBlock::Izar(block)) =
             (&*self.beacon_state, &mut without_state_root_with_payload)
         {
             self.add_pq_attestations(state, block).await?;
@@ -1915,20 +1918,20 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
     /// The bid, the parent execution requests and the attestations are added once the payload is
     /// known.
-    async fn build_pq_beacon_block_without_state_root(
+    async fn build_izar_beacon_block_without_state_root(
         &self,
         randao_reveal: Arc<VrfProof>,
     ) -> Result<BeaconBlock<P>> {
         ensure!(
-            self.beacon_state.is_post_pq(),
+            self.beacon_state.is_post_izar(),
             "a VRF proof as the RANDAO reveal of a block before PQ",
         );
 
-        let proposer_slashings: PqProposerSlashings<P> = self
+        let proposer_slashings: IzarProposerSlashings<P> = self
             .select_proposer_slashings()
             .await
             .iter()
-            .filter_map(|slashing| slashing.pq().cloned())
+            .filter_map(|slashing| slashing.izar().cloned())
             .pipe(ProgressiveList::try_from_iter)?;
 
         let slashed_indices = IntoIterator::into_iter(&proposer_slashings)
@@ -1939,20 +1942,20 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
         info_with_peers!("block producer prepared PQ slashings");
 
-        Ok(BeaconBlock::from(Hc::new(PqBeaconBlock {
+        Ok(BeaconBlock::from(Hc::new(IzarBeaconBlock {
             slot: self.beacon_state.slot(),
             proposer_index: self.proposer_index,
             parent_root: self.head_block_root,
             // This is a placeholder that is overwritten later using `with_state_root`.
             state_root: H256::zero(),
-            body: PqBeaconBlockBody {
+            body: IzarBeaconBlockBody {
                 randao_reveal,
                 graffiti: self.options.graffiti.unwrap_or_default(),
                 proposer_slashings,
                 attester_slashings,
                 attestations: ProgressiveList::default(),
-                signed_execution_payload_bid: PqSignedExecutionPayloadBid::default(),
-                parent_execution_requests: PqExecutionRequests::default(),
+                signed_execution_payload_bid: IzarSignedExecutionPayloadBid::default(),
+                parent_execution_requests: IzarExecutionRequests::default(),
             },
         })))
     }
@@ -1960,8 +1963,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     /// Adds the parent execution requests and the attestations, which depend on them.
     async fn add_pq_attestations(
         &self,
-        state: &Hc<PqBeaconState<P>>,
-        block: &mut PqBeaconBlock<P>,
+        state: &Hc<IzarBeaconState<P>>,
+        block: &mut IzarBeaconBlock<P>,
     ) -> Result<()> {
         let started_at = std::time::Instant::now();
 
@@ -1978,13 +1981,13 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 .controller
                 .snapshot()
                 .stored_envelope_by_root(block.parent_root)?
-                .and_then(|envelope| envelope.execution_requests().pq().cloned())
+                .and_then(|envelope| envelope.execution_requests().izar().cloned())
                 .ok_or_else(|| anyhow!("missing FULL parent payload envelope"))?;
         }
 
         let mut scoring_state = state.clone();
 
-        transition_functions::pq::process_parent_execution_payload(
+        transition_functions::izar::process_parent_execution_payload(
             &self.producer_context.chain_config,
             &mut scoring_state,
             parent_block_hash,
@@ -1997,7 +2000,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .attestation_agg_pool
             .pq_proposable_attestations(
                 scoring_state,
-                pq::get_attester_slashing_signature_count(&block.body),
+                izar::get_attester_slashing_signature_count(&block.body),
             )
             .await
             .and_then(|attestations| ProgressiveList::try_from(attestations).map_err(Into::into))
@@ -2058,7 +2061,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     async fn prepare_attester_slashings_pq(
         &self,
         mut slashed_indices: HashSet<ValidatorIndex>,
-    ) -> PqAttesterSlashings<P> {
+    ) -> IzarAttesterSlashings<P> {
         let _timer = self
             .producer_context
             .metrics
@@ -2073,15 +2076,15 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let mut selected = vec![];
 
         slashings.retain(|slashing| {
-            let AttesterSlashing::Pq(slashing) = slashing else {
+            let AttesterSlashing::Izar(slashing) = slashing else {
                 return true;
             };
 
-            if selected.len() == P::MaxAttesterSlashingsPq::USIZE {
+            if selected.len() == P::MaxAttesterSlashingsIzar::USIZE {
                 return true;
             }
 
-            let Ok(slashable_indices) = transition_functions::pq::validate_attester_slashing(
+            let Ok(slashable_indices) = transition_functions::izar::validate_attester_slashing(
                 config, state, slashing, false,
             ) else {
                 return true;
@@ -2100,10 +2103,10 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 .take(max_indices)
                 .collect::<HashSet<_>>();
 
-            let restricted = pq::restrict_attester_slashing(slashing, &included_indices);
+            let restricted = izar::restrict_attester_slashing(slashing, &included_indices);
 
             // This fails if no validators are left.
-            if transition_functions::pq::validate_attester_slashing(
+            if transition_functions::izar::validate_attester_slashing(
                 config,
                 state,
                 &restricted,
@@ -2114,8 +2117,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 return true;
             }
 
-            signatures_left =
-                signatures_left.saturating_sub(pq::attester_slashing_signature_count(&restricted));
+            signatures_left = signatures_left
+                .saturating_sub(izar::attester_slashing_signature_count(&restricted));
             selected.push(restricted);
 
             slashed_indices.extend(included_indices);
@@ -2127,8 +2130,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             "attester slashings for proposal: {selected:?}"
         ));
 
-        ProgressiveList::try_from(selected)
-            .expect("the number of slashings is limited to P::MaxAttesterSlashingsPq::USIZE above")
+        ProgressiveList::try_from(selected).expect(
+            "the number of slashings is limited to P::MaxAttesterSlashingsIzar::USIZE above",
+        )
     }
 
     // Selects attester slashings in pool order, as `process_operations` applies them.
@@ -2174,7 +2178,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                         )
                     }
                     // `prepare_attester_slashings_pq` selects these.
-                    AttesterSlashing::Pq(_) => return false,
+                    AttesterSlashing::Izar(_) => return false,
                 };
 
                 let Ok(slashable_indices) = result else {
@@ -2344,8 +2348,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 AttesterSlashing::Gloas(attester_slashing) => {
                     indices.extend(accessors::slashable_indices(attester_slashing));
                 }
-                AttesterSlashing::Pq(attester_slashing) => {
-                    indices.extend(pq::slashable_indices(attester_slashing));
+                AttesterSlashing::Izar(attester_slashing) => {
+                    indices.extend(izar::slashable_indices(attester_slashing));
                 }
             }
         }
@@ -2408,7 +2412,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     state,
                     *voluntary_exit,
                 ),
-                BeaconState::Pq(_) => Err(anyhow!("signed voluntary exits are not used after PQ")),
+                BeaconState::Izar(_) => {
+                    Err(anyhow!("signed voluntary exits are not used after PQ"))
+                }
             }
             .is_ok()
         });
@@ -2582,8 +2588,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             execution_requests_root,
         };
 
-        let signed_bid = if self.beacon_state.is_post_pq() {
-            PqSignedExecutionPayloadBid {
+        let signed_bid = if self.beacon_state.is_post_izar() {
+            IzarSignedExecutionPayloadBid {
                 message: payload_bid,
                 signature: XmssSignature::empty(),
             }
@@ -2725,22 +2731,24 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     },
                 )?)
             }
-            BeaconState::Pq(state) => PayloadAttributes::Pq(self.post_gloas_payload_attributes(
-                state,
-                timestamp,
-                prev_randao,
-                suggested_fee_recipient,
-                |state, execution_requests| {
-                    // TODO(PQ): Convert the requests of a Gloas envelope at the fork boundary.
-                    transition_functions::pq::apply_parent_execution_payload(
-                        chain_config,
-                        state,
-                        execution_requests
-                            .pq()
-                            .ok_or_else(|| anyhow!("Gloas envelope after a PQ block"))?,
-                    )
-                },
-            )?),
+            BeaconState::Izar(state) => {
+                PayloadAttributes::Izar(self.post_gloas_payload_attributes(
+                    state,
+                    timestamp,
+                    prev_randao,
+                    suggested_fee_recipient,
+                    |state, execution_requests| {
+                        // TODO(PQ): Convert the requests of a Gloas envelope at the fork boundary.
+                        transition_functions::izar::apply_parent_execution_payload(
+                            chain_config,
+                            state,
+                            execution_requests
+                                .izar()
+                                .ok_or_else(|| anyhow!("Gloas envelope after a PQ block"))?,
+                        )
+                    },
+                )?)
+            }
         };
 
         Ok(Some(payload_attributes))
@@ -3115,7 +3123,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     ) -> Option<BuilderApiBidsJoinHandle<P>> {
         // Builder API bids and the request auths for them have BLS signatures.
         // TODO(PQ): Ask builders for bids once these can be signed with XMSS.
-        if builders.is_empty() || self.beacon_state.is_post_pq() {
+        if builders.is_empty() || self.beacon_state.is_post_izar() {
             return None;
         }
 
@@ -3510,8 +3518,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let payload_root = payload.hash_tree_root();
         let mut response = WithBlobsAndMev::with_default(payload);
 
-        response.execution_requests = Some(if self.beacon_state.is_post_pq() {
-            ExecutionRequests::Pq(PqExecutionRequests::default())
+        response.execution_requests = Some(if self.beacon_state.is_post_izar() {
+            ExecutionRequests::Izar(IzarExecutionRequests::default())
         } else {
             ExecutionRequests::Gloas(GloasExecutionRequests::default())
         });
@@ -5435,7 +5443,9 @@ mod payload_id_tests {
     #[tokio::test]
     async fn pq_attester_slashing_with_too_many_signatures_is_rejected() -> Result<()> {
         use transition_functions::unphased::Error;
-        use types::pq::containers::{AttesterSlashing as PqAttesterSlashing, IndexedAttestation};
+        use types::izar::containers::{
+            AttesterSlashing as IzarAttesterSlashing, IndexedAttestation,
+        };
 
         let fixture = Fixture::new(Phase::Gloas, false)?;
 
@@ -5448,7 +5458,7 @@ mod payload_id_tests {
 
         let outcome = fixture
             .producer
-            .handle_external_attester_slashing(AttesterSlashing::Pq(PqAttesterSlashing {
+            .handle_external_attester_slashing(AttesterSlashing::Izar(IzarAttesterSlashing {
                 attestation_1: attestation.clone(),
                 attestation_2: attestation,
             }))
@@ -5633,18 +5643,19 @@ mod payload_id_tests {
     async fn pq_block_is_self_built_with_slashings_and_attestations() -> Result<()> {
         use types::{
             combined::Attestation as CombinedAttestation,
+            izar::containers::{
+                AttesterSlashing as IzarAttesterSlashing, IndexedAttestation,
+                ProposerSlashing as IzarProposerSlashing, SignedBeaconBlockHeader,
+                SingleAttestation,
+            },
             phase0::{
                 consts::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER},
                 containers::BeaconBlockHeader,
             },
-            pq::containers::{
-                AttesterSlashing as PqAttesterSlashing, IndexedAttestation,
-                ProposerSlashing as PqProposerSlashing, SignedBeaconBlockHeader, SingleAttestation,
-            },
         };
         use xmss::XmssSecretKey;
 
-        let config = ChainConfig::minimal().start_and_stay_in(Phase::Pq);
+        let config = ChainConfig::minimal().start_and_stay_in(Phase::Izar);
         let pubkey_cache = PubkeyCache::default();
         let mut incremental = genesis::Incremental::<Minimal>::new(&config);
 
@@ -5698,13 +5709,13 @@ mod payload_id_tests {
                 message,
                 signature: sign(
                     first,
-                    &pq::compute_signing_root(&message, proposer_domain),
+                    &izar::compute_signing_root(&message, proposer_domain),
                     leaf_index,
                 ),
             }
         };
 
-        let proposer_slashing = PqProposerSlashing {
+        let proposer_slashing = IzarProposerSlashing {
             signed_header_1: signed_header(H256::repeat_byte(1), 1),
             signed_header_2: signed_header(H256::repeat_byte(2), 2),
         };
@@ -5714,7 +5725,7 @@ mod payload_id_tests {
                 beacon_block_root,
                 ..AttestationData::default()
             };
-            let message = pq::compute_signing_root(&data, attester_domain);
+            let message = izar::compute_signing_root(&data, attester_domain);
 
             IndexedAttestation::<Minimal> {
                 attesting_indices: attesters
@@ -5731,7 +5742,7 @@ mod payload_id_tests {
             }
         };
 
-        let attester_slashing = |attesters: &[ValidatorIndex]| PqAttesterSlashing {
+        let attester_slashing = |attesters: &[ValidatorIndex]| IzarAttesterSlashing {
             attestation_1: indexed_attestation(attesters, H256::repeat_byte(1), 2),
             attestation_2: indexed_attestation(attesters, H256::repeat_byte(2), 3),
         };
@@ -5746,7 +5757,7 @@ mod payload_id_tests {
             .attester_slashings
             .lock()
             .await
-            .push(AttesterSlashing::Pq(attester_slashing(&[first, second])));
+            .push(AttesterSlashing::Izar(attester_slashing(&[first, second])));
 
         let data = AttestationData {
             slot: 0,
@@ -5758,7 +5769,7 @@ mod payload_id_tests {
                 root: fixture.parent_root,
             },
         };
-        let message = pq::compute_signing_root(&data, attester_domain);
+        let message = izar::compute_signing_root(&data, attester_domain);
 
         let mut attesters = accessors::beacon_committees(state.as_ref(), 0)?
             .flatten()
@@ -5769,7 +5780,7 @@ mod payload_id_tests {
         for attester_index in attesters.iter().copied() {
             producer_context.attestation_agg_pool.insert_attestation(
                 wait_group.clone(),
-                Arc::new(CombinedAttestation::PqSingle(SingleAttestation {
+                Arc::new(CombinedAttestation::IzarSingle(SingleAttestation {
                     committee_index: 0,
                     attester_index,
                     data,
@@ -5793,7 +5804,8 @@ mod payload_id_tests {
         });
 
         let mut response = WithBlobsAndMev::with_default(payload.clone());
-        response.execution_requests = Some(ExecutionRequests::Pq(PqExecutionRequests::default()));
+        response.execution_requests =
+            Some(ExecutionRequests::Izar(IzarExecutionRequests::default()));
 
         producer_context.payload_cache.lock().await.cache_set(
             payload.hash_tree_root(),
@@ -5821,7 +5833,7 @@ mod payload_id_tests {
             .await?
             .expect("the block should be valid");
 
-        let BeaconBlock::Pq(block) = block.value else {
+        let BeaconBlock::Izar(block) = block.value else {
             panic!("the block should be a PQ block");
         };
 
@@ -5841,7 +5853,7 @@ mod payload_id_tests {
         attesters.sort_unstable();
 
         assert_eq!(
-            pq::get_indexed_attestation(state.as_ref(), &body.attestations.as_ref()[0])?
+            izar::get_indexed_attestation(state.as_ref(), &body.attestations.as_ref()[0])?
                 .attesting_indices
                 .as_ref(),
             attesters,
@@ -5860,7 +5872,7 @@ mod payload_id_tests {
             .await
             .expect("the payload is cached");
 
-        let CombinedExecutionPayloadEnvelope::Pq(envelope) = envelope else {
+        let CombinedExecutionPayloadEnvelope::Izar(envelope) = envelope else {
             panic!("the envelope should be a PQ envelope");
         };
 

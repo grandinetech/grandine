@@ -137,7 +137,7 @@ pub fn emit_context(
                     hook(
                         "operation_pools::Pool::pack_pq_attestations: started before taking the \
                          read lock of the PQ attestation pool, selection cut once it is held, \
-                         finished when PqAttestations::pack returns. Eligible counts are \
+                         finished when IzarAttestations::pack returns. Eligible counts are \
                          attester and data pairs that would set a new participation flag, \
                          examined until the total signature limit stops the packer. The proposal \
                          attempt spans BlockBuildContext::produce_beacon_block on a PQ state and \
@@ -148,7 +148,7 @@ pub fn emit_context(
                 (
                     "verification",
                     hook(
-                        "transition_functions::pq::block_processing::verify_body_signatures: \
+                        "transition_functions::izar::block_processing::verify_body_signatures: \
                          from before the first attestation to after the last, inline on the \
                          calling thread; each attestation's XMSS signatures are verified in \
                          parallel and verification stops at the first invalid one. There is no \

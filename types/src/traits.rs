@@ -128,6 +128,14 @@ use crate::{
             ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
         },
     },
+    izar::{
+        beacon_state::{AttestingSets, BeaconState as IzarBeaconState, PtcWindowIzar},
+        containers::{
+            BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
+            BlindedExecutionPayloadEnvelope as IzarBlindedExecutionPayloadEnvelope,
+            ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
+        },
+    },
     nonstandard::{
         EffectiveBalanceList, PartialValidator, PartialValidatorList, Phase, PubkeyList,
     },
@@ -144,14 +152,6 @@ use crate::{
         primitives::{
             DepositIndex, Epoch, ExecutionBlockHash, ExecutionBlockNumber, Gwei, H256, Slot,
             UnixSeconds, ValidatorIndex,
-        },
-    },
-    pq::{
-        beacon_state::{AttestingSets, BeaconState as PqBeaconState, PtcWindowPq},
-        containers::{
-            BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody,
-            BlindedExecutionPayloadEnvelope as PqBlindedExecutionPayloadEnvelope,
-            ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
         },
     },
     preset::{Preset, SlotsPerHistoricalRoot},
@@ -224,7 +224,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     fn is_post_heze(&self) -> bool;
 
     fn post_heze_mut(&mut self) -> Option<&mut dyn PostHezeBeaconState<P>>;
-    fn is_post_pq(&self) -> bool;
+    fn is_post_izar(&self) -> bool;
 }
 
 #[duplicate_item(
@@ -244,7 +244,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     is_post_gloas_body
     is_post_heze_body
     post_heze_mut_body
-    is_post_pq_body;
+    is_post_izar_body;
 
     [P: Preset, S: BeaconState<P> + Clone]
     [Arc<S>]
@@ -262,7 +262,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_gloas()]
     [self.as_ref().is_post_heze()]
     [self.make_mut().post_heze_mut()]
-    [self.as_ref().is_post_pq()];
+    [self.as_ref().is_post_izar()];
 
     [P: Preset, S: BeaconState<P>]
     [Hc<S>]
@@ -280,7 +280,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_gloas()]
     [self.as_ref().is_post_heze()]
     [self.as_mut().post_heze_mut()]
-    [self.as_ref().is_post_pq()];
+    [self.as_ref().is_post_izar()];
 
     [P: Preset]
     [Phase0BeaconState<P>]
@@ -445,7 +445,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false];
 
     [P: Preset]
-    [PqBeaconState<P>]
+    [IzarBeaconState<P>]
     [self.field]
     [&self.field]
     [&mut self.field]
@@ -475,7 +475,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Fulu(state) => state.field,
             Self::Gloas(state) => state.field,
             Self::Heze(state) => state.field,
-            Self::Pq(state) => state.field,
+            Self::Izar(state) => state.field,
         }
     ]
     [
@@ -489,7 +489,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Fulu(state) => &state.field,
             Self::Gloas(state) => &state.field,
             Self::Heze(state) => &state.field,
-            Self::Pq(state) => &state.field,
+            Self::Izar(state) => &state.field,
         }
     ]
     [
@@ -503,7 +503,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Fulu(state) => &mut state.field,
             Self::Gloas(state) => &mut state.field,
             Self::Heze(state) => &mut state.field,
-            Self::Pq(state) => &mut state.field,
+            Self::Izar(state) => &mut state.field,
         }
     ]
     [
@@ -517,7 +517,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Fulu(state) => state.validators_mut_with_balances(),
             Self::Gloas(state) => state.validators_mut_with_balances(),
             Self::Heze(state) => state.validators_mut_with_balances(),
-            Self::Pq(state) => state.validators_mut_with_balances(),
+            Self::Izar(state) => state.validators_mut_with_balances(),
         }
     ]
     [
@@ -531,7 +531,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Fulu(state) => state.balances_mut_with_slashings(),
             Self::Gloas(state) => state.balances_mut_with_slashings(),
             Self::Heze(state) => state.balances_mut_with_slashings(),
-            Self::Pq(state) => state.balances_mut_with_slashings(),
+            Self::Izar(state) => state.balances_mut_with_slashings(),
         }
     ]
     [self.post_electra()]
@@ -556,7 +556,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
         self.post_heze_mut()
     ]
     [
-        self.phase() >= Phase::Pq
+        self.phase() >= Phase::Izar
     ];
 )]
 impl<parameters> BeaconState<P> for implementor {
@@ -664,8 +664,8 @@ impl<parameters> BeaconState<P> for implementor {
         post_heze_mut_body
     }
 
-    fn is_post_pq(&self) -> bool {
-        is_post_pq_body
+    fn is_post_izar(&self) -> bool {
+        is_post_izar_body
     }
 }
 
@@ -758,7 +758,7 @@ pub trait PostAltairBeaconState<P: Preset>: BeaconState<P> {
     [(&mut self.field, &self.validators)];
 
     [P: Preset]
-    [PqBeaconState<P>]
+    [IzarBeaconState<P>]
     [&self.field]
     [&mut self.field]
     [(&mut self.field, &self.validators)];
@@ -888,7 +888,7 @@ impl<P: Preset> PostBellatrixBeaconState<P> for HezeBeaconState<P> {
     }
 }
 
-impl<P: Preset> PostBellatrixBeaconState<P> for PqBeaconState<P> {
+impl<P: Preset> PostBellatrixBeaconState<P> for IzarBeaconState<P> {
     fn latest_execution_payload_header(&self) -> &dyn ExecutionPayload<P> {
         &self.latest_execution_payload_bid
     }
@@ -1032,7 +1032,7 @@ impl<P: Preset> PostCapellaBeaconState<P> for HezeBeaconState<P> {
     }
 }
 
-impl<P: Preset> PostCapellaBeaconState<P> for PqBeaconState<P> {
+impl<P: Preset> PostCapellaBeaconState<P> for IzarBeaconState<P> {
     fn next_withdrawal_index(&self) -> WithdrawalIndex {
         self.next_withdrawal_index
     }
@@ -1110,7 +1110,7 @@ pub trait PostElectraBeaconState<P: Preset>: PostCapellaBeaconState<P> {
     [&mut self.field];
 
     [P: Preset]
-    [PqBeaconState<P>]
+    [IzarBeaconState<P>]
     [self.field]
     [&self.field]
     [&mut self.field];
@@ -1201,7 +1201,7 @@ impl<P: Preset> PostFuluBeaconState<P> for HezeBeaconState<P> {
     }
 }
 
-impl<P: Preset> PostFuluBeaconState<P> for PqBeaconState<P> {
+impl<P: Preset> PostFuluBeaconState<P> for IzarBeaconState<P> {
     fn proposer_lookahead(&self) -> &ProposerLookahead<P> {
         &self.proposer_lookahead
     }
@@ -1221,7 +1221,7 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     fn builders(&self) -> &Builders;
     fn next_withdrawal_builder_index(&self) -> BuilderIndex;
     fn ptc_window(&self) -> Option<&PtcWindow<P>>;
-    fn ptc_window_pq(&self) -> Option<&PtcWindowPq<P>>;
+    fn ptc_window_izar(&self) -> Option<&PtcWindowIzar<P>>;
     fn attesting_sets(&self) -> Option<&AttestingSets<P>>;
 
     fn latest_execution_payload_bid_mut(&mut self) -> &mut ExecutionPayloadBid<P>;
@@ -1243,7 +1243,7 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     get_ref_mut(field, method)
     ptc_ref
     ptc_ref_mut
-    ptc_pq_ref
+    ptc_izar_ref
     attesting_sets_ref;
 
     [P: Preset, S: PostGloasBeaconState<P>]
@@ -1253,7 +1253,7 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     [self.as_mut().method()]
     [self.as_ref().ptc_window()]
     [self.as_mut().ptc_window_mut()]
-    [self.as_ref().ptc_window_pq()]
+    [self.as_ref().ptc_window_izar()]
     [self.as_ref().attesting_sets()];
 
     [P: Preset]
@@ -1277,7 +1277,7 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     [None];
 
     [P: Preset]
-    [PqBeaconState<P>]
+    [IzarBeaconState<P>]
     [self.field]
     [&self.field]
     [&mut self.field]
@@ -1332,8 +1332,8 @@ impl<parameters> PostGloasBeaconState<P> for implementor {
         ptc_ref_mut
     }
 
-    fn ptc_window_pq(&self) -> Option<&PtcWindowPq<P>> {
-        ptc_pq_ref
+    fn ptc_window_izar(&self) -> Option<&PtcWindowIzar<P>> {
+        ptc_izar_ref
     }
 
     fn attesting_sets(&self) -> Option<&AttestingSets<P>> {
@@ -1418,7 +1418,7 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBeaconBlock<P> {
             Self::Fulu(block) => &block.message,
             Self::Gloas(block) => &block.message,
             Self::Heze(block) => &block.message,
-            Self::Pq(block) => &block.message,
+            Self::Izar(block) => &block.message,
         }
     }
 
@@ -1435,7 +1435,7 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBeaconBlock<P> {
             Self::Fulu(block) => block.signature,
             Self::Gloas(block) => block.signature,
             Self::Heze(block) => block.signature,
-            Self::Pq(_) => SignatureBytes::zero(),
+            Self::Izar(_) => SignatureBytes::zero(),
         }
     }
 }
@@ -1550,15 +1550,15 @@ pub trait ExecutionPayloadEnvelope<P: Preset>: SszHash<PackingFactor = U1> {
     [self.payload_header.withdrawals_root]
     [None];
 
-    [PqExecutionPayloadEnvelope<P>]
+    [IzarExecutionPayloadEnvelope<P>]
     [payload]
-    [EnvelopeExecutionRequests::Pq(&self.execution_requests)]
+    [EnvelopeExecutionRequests::Izar(&self.execution_requests)]
     [self.payload.withdrawals.hash_tree_root()]
     [Some(&self.payload)];
 
-    [PqBlindedExecutionPayloadEnvelope<P>]
+    [IzarBlindedExecutionPayloadEnvelope<P>]
     [payload_header]
-    [EnvelopeExecutionRequests::Pq(&self.execution_requests)]
+    [EnvelopeExecutionRequests::Izar(&self.execution_requests)]
     [self.payload_header.withdrawals_root]
     [None];
 )]
@@ -1626,7 +1626,7 @@ pub trait BeaconBlock<P: Preset>: SszHash<PackingFactor = U1> {
     [Hc<FuluBeaconBlock<P>>]         [self.field]    [&self.field];
     [Hc<GloasBeaconBlock<P>>]        [self.field]    [&self.field];
     [Hc<HezeBeaconBlock<P>>]         [self.field]    [&self.field];
-    [Hc<PqBeaconBlock<P>>]           [self.field]    [&self.field];
+    [Hc<IzarBeaconBlock<P>>]           [self.field]    [&self.field];
 
     [BellatrixBlindedBeaconBlock<P>] [self.field]    [&self.field];
     [CapellaBlindedBeaconBlock<P>]   [self.field]    [&self.field];
@@ -1646,7 +1646,7 @@ pub trait BeaconBlock<P: Preset>: SszHash<PackingFactor = U1> {
             Self::Fulu(block) => block.field,
             Self::Gloas(block) => block.field,
             Self::Heze(block) => block.field,
-            Self::Pq(block) => block.field,
+            Self::Izar(block) => block.field,
         }
     ]
     [
@@ -1660,7 +1660,7 @@ pub trait BeaconBlock<P: Preset>: SszHash<PackingFactor = U1> {
             Self::Fulu(block) => &block.field,
             Self::Gloas(block) => &block.field,
             Self::Heze(block) => &block.field,
-            Self::Pq(block) => &block.field,
+            Self::Izar(block) => &block.field,
         }
     ];
 
@@ -1856,7 +1856,7 @@ static EMPTY_DEPOSITS: LazyLock<GloasDeposits> = LazyLock::new(GloasDeposits::de
 
 // PQ replaces BLS-typed fields. Shared callers see values that are empty or never verify.
 // PQ code reads the PQ fields directly.
-impl<P: Preset> BeaconBlockBody<P> for PqBeaconBlockBody<P> {
+impl<P: Preset> BeaconBlockBody<P> for IzarBeaconBlockBody<P> {
     fn randao_reveal(&self) -> SignatureBytes {
         SignatureBytes::zero()
     }
@@ -2310,7 +2310,7 @@ impl<P: Preset> BlockBodyWithBlobKzgCommitments<P> for FuluBlindedBeaconBlockBod
     implementor;
     [GloasBeaconBlockBody<P>];
     [HezeBeaconBlockBody<P>];
-    [PqBeaconBlockBody<P>];
+    [IzarBeaconBlockBody<P>];
 )]
 impl<P: Preset> BlockBodyWithBlobKzgCommitments<P> for implementor {
     fn blob_kzg_commitments(&self) -> &dyn SszList<KzgCommitment> {
@@ -2426,7 +2426,7 @@ pub trait BlockBodyWithPayloadBid<P: Preset>: BeaconBlockBody<P> {
     implementor;
     [GloasBeaconBlockBody<P>];
     [HezeBeaconBlockBody<P>];
-    [PqBeaconBlockBody<P>];
+    [IzarBeaconBlockBody<P>];
 )]
 impl<P: Preset> BlockBodyWithPayloadBid<P> for implementor {
     fn execution_payload_bid(&self) -> &ExecutionPayloadBid<P> {

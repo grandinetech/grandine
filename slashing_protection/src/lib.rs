@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use bls::PublicKeyBytes;
 use derivative::Derivative;
 use fs_err::File;
-use helper_functions::{misc, pq::is_legacy_pubkey};
+use helper_functions::{izar::is_legacy_pubkey, misc};
 use itertools::Itertools as _;
 use logging::{debug_with_peers, info_with_peers, warn_with_peers};
 use rusqlite::{Connection, OptionalExtension, Rows, Transaction, TransactionBehavior};

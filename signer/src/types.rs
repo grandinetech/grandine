@@ -31,13 +31,13 @@ use types::{
         PayloadAttestationData, ProposerPreferences,
     },
     heze::containers::ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
+    izar::containers::ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
     phase0::{
         containers::{
             AttestationData, BeaconBlock as Phase0BeaconBlock, BeaconBlockHeader, VoluntaryExit,
         },
         primitives::{Epoch, H256, Slot},
     },
-    pq::containers::ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
     preset::Preset,
     traits::BeaconBlock as _,
 };
@@ -103,8 +103,8 @@ impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
             CombinedExecutionPayloadEnvelope::Heze(envelope) => {
                 VersionedExecutionPayloadEnvelope::Heze(envelope)
             }
-            CombinedExecutionPayloadEnvelope::Pq(envelope) => {
-                VersionedExecutionPayloadEnvelope::Pq(envelope)
+            CombinedExecutionPayloadEnvelope::Izar(envelope) => {
+                VersionedExecutionPayloadEnvelope::Izar(envelope)
             }
         };
 
@@ -123,7 +123,7 @@ impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
 pub enum VersionedExecutionPayloadEnvelope<'block, P: Preset> {
     Gloas(&'block GloasExecutionPayloadEnvelope<P>),
     Heze(&'block HezeExecutionPayloadEnvelope<P>),
-    Pq(&'block PqExecutionPayloadEnvelope<P>),
+    Izar(&'block IzarExecutionPayloadEnvelope<P>),
 }
 
 impl<P: Preset> From<PayloadAttestationData> for SigningMessage<'_, P> {
@@ -242,9 +242,9 @@ impl<'block, P: Preset> From<&'block CombinedBeaconBlock<P>> for SigningMessage<
                 let block_header = block.to_header();
                 Self::BeaconBlock(SigningBlock::Heze { block_header })
             }
-            CombinedBeaconBlock::Pq(block) => {
+            CombinedBeaconBlock::Izar(block) => {
                 let block_header = block.to_header();
-                Self::BeaconBlock(SigningBlock::Pq { block_header })
+                Self::BeaconBlock(SigningBlock::Izar { block_header })
             }
         }
     }
@@ -294,7 +294,7 @@ pub enum SigningBlock<'block, P: Preset> {
     Fulu { block_header: BeaconBlockHeader },
     Gloas { block_header: BeaconBlockHeader },
     Heze { block_header: BeaconBlockHeader },
-    Pq { block_header: BeaconBlockHeader },
+    Izar { block_header: BeaconBlockHeader },
 }
 
 impl<P: Preset> SigningBlock<'_, P> {
@@ -309,7 +309,7 @@ impl<P: Preset> SigningBlock<'_, P> {
             | SigningBlock::Fulu { block_header }
             | SigningBlock::Gloas { block_header }
             | SigningBlock::Heze { block_header }
-            | SigningBlock::Pq { block_header } => block_header.slot,
+            | SigningBlock::Izar { block_header } => block_header.slot,
         }
     }
 }

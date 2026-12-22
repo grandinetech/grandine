@@ -31,15 +31,15 @@ use types::{
     },
     combined::BeaconState,
     config::Config,
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState,
+        consts::{TIMELY_HEAD_WEIGHT_IZAR, TIMELY_SOURCE_WEIGHT_IZAR},
+    },
     nonstandard::Phase,
     phase0::{
         beacon_state::BeaconState as Phase0BeaconState,
         consts::BASE_REWARDS_PER_EPOCH,
         primitives::{Epoch, Gwei},
-    },
-    pq::{
-        beacon_state::BeaconState as PqBeaconState,
-        consts::{TIMELY_HEAD_WEIGHT_PQ, TIMELY_SOURCE_WEIGHT_PQ},
     },
     preset::Preset,
     traits::{BeaconState as _, PostAltairBeaconState},
@@ -49,12 +49,11 @@ use crate::{
     altair::{
         self, EpochDeltasForReport as AltairEpochDeltasForReport, EpochRewardScalars, RewardSummary,
     },
-    combined,
+    combined, izar,
     phase0::{
         self, EpochDeltasForReport as Phase0EpochDeltasForReport, Statistics as _,
         StatisticsForTransition,
     },
-    pq,
 };
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -271,7 +270,7 @@ pub fn attestation_rewards<P: Preset>(
         BeaconState::Fulu(state) => post_altair_rewards(config, phase, state),
         BeaconState::Gloas(state) => post_altair_rewards(config, phase, state),
         BeaconState::Heze(state) => post_altair_rewards(config, phase, state),
-        BeaconState::Pq(state) => pq_rewards(config, state),
+        BeaconState::Izar(state) => izar_rewards(config, state),
     }
 }
 
@@ -409,13 +408,13 @@ pub fn post_altair_rewards_from_inputs<P: Preset>(
 
 /// The rewards of orbit validators are scaled up, so they can be higher than the ideal reward for
 /// their effective balance, which is the reward of a core validator.
-fn pq_rewards<P: Preset>(
+fn izar_rewards<P: Preset>(
     config: &Config,
-    state: &mut PqBeaconState<P>,
+    state: &mut IzarBeaconState<P>,
 ) -> Result<AttestationRewards<P>> {
-    let (statistics, summaries, participation) = pq::statistics_and_summaries(state)?;
+    let (statistics, summaries, participation) = izar::statistics_and_summaries(state)?;
 
-    pq::process_justification_and_finalization(state, statistics)?;
+    izar::process_justification_and_finalization(state, statistics)?;
 
     altair::process_inactivity_updates(
         config,
@@ -424,7 +423,7 @@ fn pq_rewards<P: Preset>(
         participation.iter().copied(),
     )?;
 
-    let deltas = pq::epoch_deltas(
+    let deltas = izar::epoch_deltas(
         config,
         state,
         statistics,
@@ -447,8 +446,8 @@ fn pq_rewards<P: Preset>(
 
     let ideal = IdealRewardParameters::PostAltair {
         in_inactivity_leak: is_in_inactivity_leak(state)?,
-        source_weight: TIMELY_SOURCE_WEIGHT_PQ,
-        head_weight: TIMELY_HEAD_WEIGHT_PQ,
+        source_weight: TIMELY_SOURCE_WEIGHT_IZAR,
+        head_weight: TIMELY_HEAD_WEIGHT_IZAR,
         base_reward_per_increment: compute_base_reward_per_increment::<P>(total_active_stake(
             state,
         ))?,
@@ -512,9 +511,9 @@ mod spec_tests {
             TIMELY_HEAD_FLAG_INDEX, TIMELY_SOURCE_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX,
         },
         combined::SignedBeaconBlock,
+        izar::containers::SignedBeaconBlock as IzarSignedBeaconBlock,
         nonstandard::Phase,
         phase0::{consts::GENESIS_EPOCH, primitives::Slot},
-        pq::containers::SignedBeaconBlock as PqSignedBeaconBlock,
         preset::{Mainnet, Minimal},
         traits::SignedBeaconBlock as _,
     };
@@ -552,17 +551,22 @@ mod spec_tests {
 
     #[duplicate_item(
         glob                                                     function_name;
-        ["consensus-spec-tests/tests/minimal/pq/finality/*/*/*"] [pq_minimal_finality];
-        ["consensus-spec-tests/tests/minimal/pq/random/*/*/*"]   [pq_minimal_random];
+        ["consensus-spec-tests/tests/minimal/izar/finality/*/*/*"] [pq_minimal_finality];
+        ["consensus-spec-tests/tests/minimal/izar/random/*/*/*"]   [pq_minimal_random];
     )]
     #[test_resources(glob)]
     // These cases have no orbit. `http_api` tests the rewards of one.
     fn function_name(case: Case) {
-        let config = pq::spec_tests::config::<Minimal>(case);
-        let state = case.ssz_default::<Hc<PqBeaconState<Minimal>>>("pre").into();
+        let config = izar::spec_tests::config::<Minimal>(case);
+        let state = case
+            .ssz_default::<Hc<IzarBeaconState<Minimal>>>("pre")
+            .into();
         let blocks = case
-            .numbered_default::<PqSignedBeaconBlock<Minimal>>("blocks", 0..case.meta().blocks_count)
-            .map(SignedBeaconBlock::Pq);
+            .numbered_default::<IzarSignedBeaconBlock<Minimal>>(
+                "blocks",
+                0..case.meta().blocks_count,
+            )
+            .map(SignedBeaconBlock::Izar);
 
         check_blocks(&config, state, blocks).expect("attestation rewards should match balances");
     }
@@ -702,7 +706,7 @@ mod spec_tests {
         let epoch = get_previous_epoch(pre_state);
         let rewards = attestation_rewards(config, pubkey_cache, &mut pre_state.clone(), epoch)?;
 
-        if pre_state.post_altair().is_some() && !pre_state.is_post_pq() {
+        if pre_state.post_altair().is_some() && !pre_state.is_post_izar() {
             let from_columns = rewards_from_columns(config, pre_state, post_state, epoch)?;
 
             assert_eq!(rewards.validators().len(), from_columns.validators().len());

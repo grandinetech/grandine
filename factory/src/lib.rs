@@ -662,7 +662,7 @@ pub fn execution_payload<P: Preset>(
             ..CapellaExecutionPayload::default()
         }
         .into(),
-        Phase::Deneb | Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Pq => {
+        Phase::Deneb | Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Izar => {
             DenebExecutionPayload {
                 parent_hash,
                 prev_randao,
@@ -743,7 +743,7 @@ fn block_with_parent_payload<P: Preset>(
             Attestation::Single(_) => {
                 unreachable!("block should not contain SingleAttestation type attestations")
             }
-            Attestation::Pq(_) | Attestation::PqSingle(_) => {
+            Attestation::Izar(_) | Attestation::IzarSingle(_) => {
                 bail!("the factory cannot build PQ blocks yet")
             }
         }
@@ -916,7 +916,7 @@ fn block_with_parent_payload<P: Preset>(
         }))
         .with_signed_execution_payload_bid(signed_execution_payload_bid.map(Into::into)),
         // TODO(PQ): Build PQ blocks. They need XMSS signatures and VRF proofs.
-        Phase::Pq => bail!("the factory cannot build PQ blocks yet"),
+        Phase::Izar => bail!("the factory cannot build PQ blocks yet"),
     }
     .with_execution_payload(execution_payload)?;
 

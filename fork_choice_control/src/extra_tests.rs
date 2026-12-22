@@ -19,7 +19,7 @@ use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
 use eth2_libp2p::{GossipId, PeerId};
-use helper_functions::{accessors, misc, pq, signing::SignForSingleFork as _};
+use helper_functions::{accessors, izar, misc, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
@@ -29,10 +29,7 @@ use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{
-        Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock,
-        SignedExecutionPayloadEnvelope,
-    },
+    combined::{Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock},
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -48,9 +45,9 @@ use types::{
         containers::{
             DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
             PayloadAttestationMessage, PayloadEnvelopeIdentifier,
-            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
         },
     },
+    izar::containers::SingleAttestation,
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},
     phase0::{
         consts::{GENESIS_EPOCH, GENESIS_SLOT},
@@ -60,7 +57,6 @@ use types::{
         },
         primitives::{ExecutionBlockHash, H256, Slot},
     },
-    pq::containers::SingleAttestation,
     preset::{Minimal, Preset},
     traits::{BeaconState as _, SignedBeaconBlock as _},
 };
@@ -5118,7 +5114,7 @@ fn rejects_single_attestation_from_validator_outside_committee() {
 
 #[test]
 fn ignores_second_pq_attestation_from_validator_in_target_epoch() {
-    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Pq));
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Izar));
     let pubkey_cache = Arc::new(PubkeyCache::default());
 
     let keys = (0..64)
@@ -5164,11 +5160,11 @@ fn ignores_second_pq_attestation_from_validator_in_target_epoch() {
         },
     };
 
-    let message = pq::signing_root_message(data.signing_root(&config, &state));
+    let message = izar::signing_root_message(data.signing_root(&config, &state));
     let key = &keys[usize::try_from(attester_index).expect("there are 64 validators")];
 
     let attestation = |leaf_index| {
-        Attestation::PqSingle(SingleAttestation {
+        Attestation::IzarSingle(SingleAttestation {
             committee_index: 0,
             attester_index,
             data,

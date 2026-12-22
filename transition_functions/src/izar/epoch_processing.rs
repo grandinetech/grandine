@@ -9,11 +9,11 @@ use helper_functions::{
         get_activation_churn_limit, get_current_epoch, get_next_epoch, get_previous_epoch,
         index_of_public_key, ptc_for_epoch_processing, total_active_stake,
     },
-    misc::{self, vec_of_default},
-    pq::{
+    izar::{
         attesting_set_position, compute_attesting_set, compute_core_indices_and_update_churn,
         compute_validator_deposit_pubkey, get_attesting_set,
     },
+    misc::{self, vec_of_default},
     predicates::is_in_inactivity_leak,
 };
 use itertools::izip;
@@ -31,14 +31,14 @@ use types::{
     cache::PackedIndices,
     capella::containers::HistoricalSummary,
     config::Config,
-    nonstandard::{Participation, RelativeEpoch},
-    phase0::{consts::FAR_FUTURE_EPOCH, primitives::Gwei},
-    pq::{
-        beacon_state::{BeaconState, PtcWindowPq},
-        consts::{TIMELY_HEAD_WEIGHT_PQ, TIMELY_SOURCE_WEIGHT_PQ},
+    izar::{
+        beacon_state::{BeaconState, PtcWindowIzar},
+        consts::{TIMELY_HEAD_WEIGHT_IZAR, TIMELY_SOURCE_WEIGHT_IZAR},
         containers::AttestingSet,
         validator_list::padded_pubkey,
     },
+    nonstandard::{Participation, RelativeEpoch},
+    phase0::{consts::FAR_FUTURE_EPOCH, primitives::Gwei},
     preset::Preset,
     traits::SszValidatorList as _,
 };
@@ -46,7 +46,7 @@ use types::{
 use crate::{
     altair::{self, AltairEpochDeltas, EpochDeltasForTransition, EpochReport, ValidatorSummary},
     electra, fulu, gloas,
-    pq::execution_requests::{apply_pending_deposit, process_preregistration_expiry},
+    izar::execution_requests::{apply_pending_deposit, process_preregistration_expiry},
     unphased,
 };
 
@@ -472,10 +472,10 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
             if !slashed && participation.get_bit(TIMELY_SOURCE_FLAG_INDEX) {
                 if !in_inactivity_leak {
                     deltas
-                        .add_source_reward(reward(TIMELY_SOURCE_WEIGHT_PQ, source_increments)?)?;
+                        .add_source_reward(reward(TIMELY_SOURCE_WEIGHT_IZAR, source_increments)?)?;
                 }
             } else {
-                deltas.add_source_penalty(penalty(TIMELY_SOURCE_WEIGHT_PQ)?)?;
+                deltas.add_source_penalty(penalty(TIMELY_SOURCE_WEIGHT_IZAR)?)?;
             }
 
             if !slashed && participation.get_bit(TIMELY_TARGET_FLAG_INDEX) {
@@ -491,7 +491,7 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
             }
 
             if !slashed && participation.get_bit(TIMELY_HEAD_FLAG_INDEX) && !in_inactivity_leak {
-                deltas.add_head_reward(reward(TIMELY_HEAD_WEIGHT_PQ, head_increments)?)?;
+                deltas.add_head_reward(reward(TIMELY_HEAD_WEIGHT_IZAR, head_increments)?)?;
             }
 
             Ok(deltas)
@@ -528,7 +528,7 @@ pub fn process_ptc_window<P: Preset>(
     let target_epoch = get_current_epoch(state).try_add(P::MinSeedLookahead::U64.try_add(1)?)?;
 
     let (ptcs, ordered, shuffled) =
-        ptc_for_epoch_processing::<P, P::PtcSizePq>(state, target_epoch)?;
+        ptc_for_epoch_processing::<P, P::PtcSizeIzar>(state, target_epoch)?;
 
     // > Shift all epochs forward by one and fill in the last epoch
     let window = state
@@ -538,7 +538,7 @@ pub fn process_ptc_window<P: Preset>(
         .cloned()
         .chain(ptcs);
 
-    state.ptc_window = PtcWindowPq::<P>::try_from_iter(window)?;
+    state.ptc_window = PtcWindowIzar::<P>::try_from_iter(window)?;
 
     Ok((ordered, shuffled))
 }

@@ -131,7 +131,7 @@ impl<P: Preset> Slasher<P> {
 
     fn process_block(&self, block: &SignedBeaconBlock<P>) -> Result<()> {
         // TODO(PQ): Store XMSS signatures in block records and construct PQ proposer slashings.
-        if block.phase() >= Phase::Pq {
+        if block.phase() >= Phase::Izar {
             return Ok(());
         }
 
@@ -160,8 +160,8 @@ impl<P: Preset> Slasher<P> {
             Attestation::Electra(_)
             | Attestation::Gloas(_)
             | Attestation::Single(_)
-            | Attestation::Pq(_)
-            | Attestation::PqSingle(_) => {
+            | Attestation::Izar(_)
+            | Attestation::IzarSingle(_) => {
                 return Ok(());
             }
         };

@@ -116,7 +116,7 @@ fn eth_fast_aggregate_verify(case: Case) {
     }
 }
 
-#[test_resources("consensus-spec-tests/tests/general/pq/xmss/verify/*/*")]
+#[test_resources("consensus-spec-tests/tests/general/izar/xmss/verify/*/*")]
 fn xmss_verify(case: Case) {
     let XmssVerifyData { input, output } = case.yaml("data");
 

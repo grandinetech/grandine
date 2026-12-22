@@ -297,7 +297,7 @@ mod tests {
     use super::*;
 
     #[test_case(Phase::Gloas, 64)]
-    #[test_case(Phase::Pq, 1)]
+    #[test_case(Phase::Izar, 1)]
     fn all_subnets_are_those_of_the_phase(phase: Phase, expected_count: usize) {
         let config = Config::minimal().start_and_stay_in(phase);
         let mut subnets = AttestationSubnets::<Minimal>::new(NodeId::from_u64(0));

@@ -158,7 +158,7 @@ pub fn queue_excess_active_balance<P: Preset>(
             .withdrawal_credentials;
 
         // > [Modified in PQ:EIP8530]
-        let signature = if state.is_post_pq() {
+        let signature = if state.is_post_izar() {
             SignatureBytes::zero()
         } else {
             SignatureBytes::empty()

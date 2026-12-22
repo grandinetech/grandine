@@ -1378,7 +1378,7 @@ impl<P: Preset> From<PayloadAttributes<P>> for CombinedPayloadAttributesEventDat
                 Self::Fulu(payload_attributes_v3.into())
             }
             PayloadAttributes::Gloas(payload_attributes_v4)
-            | PayloadAttributes::Pq(payload_attributes_v4) => {
+            | PayloadAttributes::Izar(payload_attributes_v4) => {
                 Self::Gloas(payload_attributes_v4.into())
             }
         }

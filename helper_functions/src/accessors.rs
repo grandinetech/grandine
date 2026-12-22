@@ -54,7 +54,7 @@ use types::{
     },
 };
 
-use crate::{error::Error, misc, par_utils, pq, predicates};
+use crate::{error::Error, izar, misc, par_utils, predicates};
 
 #[cfg(feature = "metrics")]
 use prometheus_metrics::METRICS;
@@ -227,10 +227,10 @@ fn get_active_validator_indices_by_epoch<P: Preset>(
     epoch: Epoch,
 ) -> Result<impl Iterator<Item = ValidatorIndex> + '_> {
     // > [Modified in PQ:EIP8558] Return the attesting set (core and orbit) of ``epoch``
-    if state.is_post_pq() {
-        let attesting_set = pq::get_attesting_set(state, epoch)?;
+    if state.is_post_izar() {
+        let attesting_set = izar::get_attesting_set(state, epoch)?;
 
-        let mut indices = pq::attesting_set_indices(attesting_set).collect_vec();
+        let mut indices = izar::attesting_set_indices(attesting_set).collect_vec();
 
         indices.sort_unstable();
 
@@ -657,7 +657,7 @@ pub fn get_beacon_proposer_index_at_slot<P: Preset>(
             }
             RelativeEpoch::Previous => {
                 // The attesting set is not the set of proposer candidates.
-                if state.is_post_pq() {
+                if state.is_post_izar() {
                     return get_beacon_proposer_indices(config, state, epoch)?
                         .get(usize::try_from(slot % P::SlotsPerEpoch::non_zero())?)
                         .copied()
@@ -729,10 +729,10 @@ pub fn get_or_init_total_active_balance<P: Preset>(
                 }
             }
 
-            let balance = if state.is_post_pq() {
+            let balance = if state.is_post_izar() {
                 // > [Modified in PQ:EIP8558] The attesting set of the current epoch
-                pq::get_attesting_set(state, get_current_epoch(state))
-                    .and_then(|attesting_set| pq::attesting_set_balance(state, attesting_set))
+                izar::get_attesting_set(state, get_current_epoch(state))
+                    .and_then(|attesting_set| izar::attesting_set_balance(state, attesting_set))
                     .expect("PQ states hold the attesting set of the current epoch")
             } else {
                 compute_total_active_balance::<P>(
@@ -754,7 +754,7 @@ pub fn get_or_init_total_active_balance<P: Preset>(
 /// The stake of all active validators, including those outside the attesting set.
 /// Equal to [`total_active_balance`] before PQ.
 pub fn total_active_stake<P: Preset>(state: &impl BeaconState<P>) -> Gwei {
-    if !state.is_post_pq() {
+    if !state.is_post_izar() {
         return total_active_balance(state);
     }
 
@@ -1409,7 +1409,7 @@ pub fn ptc_window_index<P: Preset>(config: &Config, state_epoch: Epoch, slot: Sl
         .map_err(Into::into)
 }
 
-/// The PTC of `slot`, with `PTC_SIZE` members before PQ and `PTC_SIZE_PQ` from PQ on.
+/// The PTC of `slot`, with `PTC_SIZE` members before PQ and `PTC_SIZE_IZAR` from PQ on.
 pub fn get_ptc<'state, P: Preset>(
     config: &Config,
     state: &'state (impl BeaconState<P> + ?Sized),
@@ -1421,7 +1421,7 @@ pub fn get_ptc<'state, P: Preset>(
         error: anyhow!("get_ptc with pre-Gloas beacon state"),
     })?;
 
-    if let Some(ptc_window) = state.ptc_window_pq() {
+    if let Some(ptc_window) = state.ptc_window_izar() {
         return Ok(ptc_window.get(index)?);
     }
 
@@ -1439,7 +1439,7 @@ pub fn get_indexed_payload_attestation<P: Preset>(
 ) -> Result<IndexedPayloadAttestation<P>> {
     // PQ blocks have no payload attestations, and the PQ PTC has a different size.
     ensure!(
-        !state.is_post_pq(),
+        !state.is_post_izar(),
         Error::InvalidPhase {
             error: anyhow!("get_indexed_payload_attestation with PQ beacon state"),
         },

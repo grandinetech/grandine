@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Error as AnyhowError, Result, anyhow, bail};
 use bls::{SignatureBytes, traits::SignatureBytes as _};
-use helper_functions::{accessors, misc, pq, signing::SignForSingleFork as _};
+use helper_functions::{accessors, izar, misc, signing::SignForSingleFork as _};
 use hex_literal::hex;
 use http_api_utils::{
     ETH_BLOB_DATA_INCLUDED, ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED,
@@ -34,13 +34,7 @@ use types::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{ExecutionPayloadBid, PayloadAttestationData, ProposerPreferences},
     },
-    nonstandard::Phase,
-    phase0::{
-        consts::GENESIS_EPOCH,
-        containers::{AttestationData, BeaconBlockHeader, Checkpoint},
-        primitives::{Epoch, ExecutionAddress, ExecutionBlockHash, Slot, ValidatorIndex},
-    },
-    pq::{
+    izar::{
         containers::{
             AttesterSlashing, BeaconBlock, ExecutionPayloadEnvelope, IndexedAttestation,
             PayloadAttestationMessage, ProposerSlashing, SignedBeaconBlock,
@@ -48,6 +42,12 @@ use types::{
             SignedProposerPreferences, SingleAttestation,
         },
         primitives::VrfProof,
+    },
+    nonstandard::Phase,
+    phase0::{
+        consts::GENESIS_EPOCH,
+        containers::{AttestationData, BeaconBlockHeader, Checkpoint},
+        primitives::{Epoch, ExecutionAddress, ExecutionBlockHash, Slot, ValidatorIndex},
     },
     preset::{Minimal, Preset},
     traits::{self, BeaconState as _},
@@ -94,7 +94,7 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
 
             let response = produce(false, json).await?.json::<Value>().await?;
 
-            assert_eq!(response["version"], "pq");
+            assert_eq!(response["version"], "izar");
             assert_eq!(response["execution_payload_included"], false);
 
             let block = serde_json::from_value::<BeaconBlock<Minimal>>(response["data"].clone())?;
@@ -123,7 +123,7 @@ fn produce_block_v4_returns_self_built_blocks() -> Result<()> {
 
             let response = produce(true, json).await?.json::<Value>().await?;
 
-            assert_eq!(response["version"], "pq");
+            assert_eq!(response["version"], "izar");
             assert_eq!(response["execution_payload_included"], true);
             assert_eq!(
                 response["data"],
@@ -177,7 +177,7 @@ fn signed_messages_are_published() -> Result<()> {
             let response = client
                 .post(format!("http://{address}{path}"))
                 .header(CONTENT_TYPE, content_type.as_ref())
-                .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+                .header(ETH_CONSENSUS_VERSION, Phase::Izar.as_ref())
                 .header(ETH_BLOB_DATA_INCLUDED, blob_data_included.to_string())
                 .body(body)
                 .send()
@@ -452,18 +452,18 @@ fn slashings_are_pooled_published_and_proposed() -> Result<()> {
         // Slashings that are already in the pool are not published again.
         for _ in 0..2 {
             assert_eq!(
-                post(attester_path, Phase::Pq, json!(attester_slashing)).await?,
+                post(attester_path, Phase::Izar, json!(attester_slashing)).await?,
                 StatusCode::OK,
             );
 
             assert_eq!(
-                post(proposer_path, Phase::Pq, json!(proposer_slashing)).await?,
+                post(proposer_path, Phase::Izar, json!(proposer_slashing)).await?,
                 StatusCode::OK,
             );
         }
 
         assert_eq!(
-            post(attester_path, Phase::Pq, json!(invalid_attester_slashing)).await?,
+            post(attester_path, Phase::Izar, json!(invalid_attester_slashing)).await?,
             StatusCode::BAD_REQUEST,
         );
 
@@ -474,7 +474,7 @@ fn slashings_are_pooled_published_and_proposed() -> Result<()> {
 
         let response = get(attester_path).await?;
 
-        assert_eq!(response["version"], "pq");
+        assert_eq!(response["version"], "izar");
         assert_eq!(response["data"], json!([attester_slashing]));
         assert_eq!(
             get(proposer_path).await?["data"],
@@ -563,8 +563,8 @@ fn committees_are_drawn_from_attesting_sets() -> Result<()> {
 
             assert_eq!(response["data"], committees(state, epoch)?);
 
-            let attesting_set = pq::get_attesting_set(state, epoch)?;
-            let attester_count = pq::attesting_set_indices(attesting_set).count();
+            let attesting_set = izar::get_attesting_set(state, epoch)?;
+            let attester_count = izar::attesting_set_indices(attesting_set).count();
 
             assert_eq!(attester_count, 48);
 
@@ -592,7 +592,7 @@ fn committees_are_drawn_from_attesting_sets() -> Result<()> {
 
             assert_eq!(
                 attesters,
-                pq::attesting_set_indices(attesting_set).collect::<HashSet<_>>(),
+                izar::attesting_set_indices(attesting_set).collect::<HashSet<_>>(),
             );
         }
 
@@ -686,7 +686,7 @@ fn attestation_rewards_match_balance_changes() -> Result<()> {
 
         client
             .post(format!("http://{address}/eth/v2/beacon/pool/attestations"))
-            .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+            .header(ETH_CONSENSUS_VERSION, Phase::Izar.as_ref())
             .json(&attestations)
             .send()
             .await?
@@ -727,7 +727,7 @@ fn attestation_rewards_match_balance_changes() -> Result<()> {
 
         assert_eq!(total_rewards.len(), 48);
 
-        let attesting_set = pq::get_attesting_set(&*state, GENESIS_EPOCH)?;
+        let attesting_set = izar::get_attesting_set(&*state, GENESIS_EPOCH)?;
         let orbit_size = i64::try_from(attesting_set.orbit.len_u64())?;
         let orbit_candidate_count = i64::try_from(attesting_set.orbit_candidate_count)?;
 
@@ -816,7 +816,7 @@ fn statistics_include_proposals_of_validators_slashed_later() -> Result<()> {
             .post(format!(
                 "http://{address}/eth/v2/beacon/pool/attester_slashings",
             ))
-            .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+            .header(ETH_CONSENSUS_VERSION, Phase::Izar.as_ref())
             .json(&double_vote(&keys, &state, proposer_index)?)
             .send()
             .await?
@@ -967,7 +967,7 @@ fn sign(
     signing_root: H256,
 ) -> Result<XmssSignature> {
     keys[usize::try_from(validator_index)?]
-        .sign(&pq::signing_root_message(signing_root), leaf_index)
+        .sign(&izar::signing_root_message(signing_root), leaf_index)
         .map_err(Into::into)
 }
 
@@ -1030,7 +1030,7 @@ async fn produce_block(
              ?randao_reveal=0x{randao_reveal}&include_payload={include_payload}",
         ))
         .header(ACCEPT, accept)
-        .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+        .header(ETH_CONSENSUS_VERSION, Phase::Izar.as_ref())
         .json(&json!({
             "min_bid": "0",
             "builder_boost_factor": "100",
@@ -1093,7 +1093,7 @@ async fn publish_block(
         .post(format!(
             "http://{address}/eth/v2/beacon/blocks?broadcast_validation=consensus",
         ))
-        .header(ETH_CONSENSUS_VERSION, Phase::Pq.as_ref())
+        .header(ETH_CONSENSUS_VERSION, Phase::Izar.as_ref())
         .json(&block)
         .send()
         .await?
@@ -1119,7 +1119,7 @@ async fn execution_payload_envelope(
         .json::<Value>()
         .await?;
 
-    assert_eq!(response["version"], "pq");
+    assert_eq!(response["version"], "izar");
 
     serde_json::from_value(response["data"].clone()).map_err(Into::into)
 }

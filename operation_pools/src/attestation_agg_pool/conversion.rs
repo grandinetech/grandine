@@ -116,8 +116,8 @@ pub fn convert_attestation_for_pool<P: Preset, W: Wait>(
                 signature,
             }
         }
-        // PQ attestations are pooled separately. See `PqAttestations`.
-        Attestation::Pq(_) | Attestation::PqSingle(_) => {
+        // PQ attestations are pooled separately. See `IzarAttestations`.
+        Attestation::Izar(_) | Attestation::IzarSingle(_) => {
             bail!(AttestationConversionError::Irrelevant)
         }
     };

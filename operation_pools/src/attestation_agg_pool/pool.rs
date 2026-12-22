@@ -14,17 +14,17 @@ use std_ext::ArcExt as _;
 use tokio::sync::{Mutex, RwLock};
 use types::{
     config::Config as ChainConfig,
-    phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
-    pq::{
-        beacon_state::BeaconState as PqBeaconState,
-        containers::{Attestation as PqAttestation, SingleAttestation as PqSingleAttestation},
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState,
+        containers::{Attestation as IzarAttestation, SingleAttestation as IzarSingleAttestation},
     },
+    phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
     preset::Preset,
     traits::BeaconState,
 };
 
 use crate::attestation_agg_pool::{
-    pq::PqAttestations,
+    izar::IzarAttestations,
     types::{
         Aggregate, AggregateMap, AttestationKey, AttestationMap, AttestationSet, PoolAttestation,
     },
@@ -46,7 +46,7 @@ pub struct Pool<P: Preset> {
     committees_with_aggregators: RwLock<BTreeMap<Slot, BTreeSet<CommitteeIndex>>>,
     proposer_indices: RwLock<BTreeMap<Slot, ValidatorIndex>>,
     registered_validator_indices: RwLock<HashSet<ValidatorIndex>>,
-    pq_attestations: RwLock<PqAttestations>,
+    pq_attestations: RwLock<IzarAttestations>,
 }
 
 impl<P: Preset> Pool<P> {
@@ -353,7 +353,7 @@ impl<P: Preset> Pool<P> {
             .any(|(_, validator_index)| registered_indices.contains(validator_index))
     }
 
-    pub async fn insert_pq_attestation(&self, attestation: &PqSingleAttestation) {
+    pub async fn insert_pq_attestation(&self, attestation: &IzarSingleAttestation) {
         self.pq_attestations.write().await.insert(attestation);
     }
 
@@ -366,9 +366,9 @@ impl<P: Preset> Pool<P> {
 
     pub async fn pack_pq_attestations(
         &self,
-        state: &PqBeaconState<P>,
+        state: &IzarBeaconState<P>,
         reserved_signatures: u64,
-    ) -> Result<Vec<PqAttestation<P>>> {
+    ) -> Result<Vec<IzarAttestation<P>>> {
         let started = pq_telemetry::now();
         let pool = self.pq_attestations.read().await;
         let selection_cut = pq_telemetry::now();

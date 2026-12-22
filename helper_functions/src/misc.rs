@@ -792,7 +792,7 @@ pub fn construct_blob_sidecar<P: Preset>(
         SignedBeaconBlock::Fulu(block) => {
             electra_kzg_commitment_inclusion_proof(&block.message.body, index)?
         }
-        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Izar(_) => {
             let message = block.message();
 
             return Err(Error::BlobsForPostGloasBlock {
@@ -863,11 +863,11 @@ pub fn committee_index<P: Preset>(attestation: &Attestation<P>) -> CommitteeInde
         Attestation::Gloas(attestation) => get_committee_indices::<P>(attestation.committee_bits)
             .next()
             .unwrap_or_default(),
-        Attestation::Pq(attestation) => get_committee_indices::<P>(attestation.committee_bits)
+        Attestation::Izar(attestation) => get_committee_indices::<P>(attestation.committee_bits)
             .next()
             .unwrap_or_default(),
         Attestation::Single(attestation) => attestation.committee_index,
-        Attestation::PqSingle(attestation) => attestation.committee_index,
+        Attestation::IzarSingle(attestation) => attestation.committee_index,
     }
 }
 
@@ -1215,7 +1215,7 @@ mod tests {
     #[test]
     fn pq_uses_one_attestation_subnet() -> Result<()> {
         let node_id = NodeId::from_u64(123_456);
-        let config = Config::mainnet().start_and_stay_in(Phase::Pq);
+        let config = Config::mainnet().start_and_stay_in(Phase::Izar);
         let epoch = 100_000;
 
         assert_eq!(

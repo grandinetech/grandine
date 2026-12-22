@@ -242,7 +242,7 @@ impl<P: Preset> DerivedFieldsBuilder<P> {
             Phase::Fulu => SlotFieldsByPhase::Fulu(vec![]),
             Phase::Gloas => SlotFieldsByPhase::Gloas(vec![]),
             Phase::Heze => SlotFieldsByPhase::Heze(vec![]),
-            Phase::Pq => SlotFieldsByPhase::Pq(vec![]),
+            Phase::Izar => SlotFieldsByPhase::Izar(vec![]),
         };
 
         Self {
@@ -272,7 +272,7 @@ impl<P: Preset> DerivedFieldsBuilder<P> {
             }
             SlotFieldsByPhase::Gloas(slots)
             | SlotFieldsByPhase::Heze(slots)
-            | SlotFieldsByPhase::Pq(slots) => {
+            | SlotFieldsByPhase::Izar(slots) => {
                 slots.push(GloasSlotFields::new(base, changed, rewards)?);
             }
         }
@@ -331,7 +331,7 @@ impl<P: Preset> DerivedFieldsBuilder<P> {
                     block_rewards,
                     slots,
                 )?),
-                SlotFieldsByPhase::Pq(slots) => DerivedFieldsV1::Pq(GloasDerivedFields::new(
+                SlotFieldsByPhase::Izar(slots) => DerivedFieldsV1::Izar(GloasDerivedFields::new(
                     config,
                     &start,
                     &last,
@@ -354,7 +354,7 @@ enum SlotFieldsByPhase {
     Fulu(Vec<ElectraSlotFields>),
     Gloas(Vec<GloasSlotFields>),
     Heze(Vec<GloasSlotFields>),
-    Pq(Vec<GloasSlotFields>),
+    Izar(Vec<GloasSlotFields>),
 }
 
 #[derive(Clone, Debug)]
@@ -369,7 +369,7 @@ pub enum DerivedFieldsV1 {
     Gloas(GloasDerivedFields),
     Heze(GloasDerivedFields),
     // A PQ state has the fields of a Gloas state.
-    Pq(GloasDerivedFields),
+    Izar(GloasDerivedFields),
 }
 
 impl DerivedFieldsV1 {
@@ -382,7 +382,7 @@ impl DerivedFieldsV1 {
             | Self::Capella(fields)
             | Self::Deneb(fields) => fields.rewards(count),
             Self::Electra(fields) | Self::Fulu(fields) => fields.rewards(count),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => fields.rewards(count),
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => fields.rewards(count),
         }
     }
 
@@ -395,7 +395,9 @@ impl DerivedFieldsV1 {
             | Self::Capella(fields)
             | Self::Deneb(fields) => fields.randao_mix(count),
             Self::Electra(fields) | Self::Fulu(fields) => fields.randao_mix(count),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => fields.randao_mix(count),
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
+                fields.randao_mix(count)
+            }
         }
     }
 
@@ -408,7 +410,7 @@ impl DerivedFieldsV1 {
             | Self::Capella(fields)
             | Self::Deneb(fields) => fields.total_active_balance,
             Self::Electra(fields) | Self::Fulu(fields) => fields.total_active_balance,
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.total_active_balance
             }
         }
@@ -423,7 +425,7 @@ impl DerivedFieldsV1 {
             | Self::Capella(fields)
             | Self::Deneb(fields) => fields.validator_snapshot.as_ref(),
             Self::Electra(fields) | Self::Fulu(fields) => fields.validator_snapshot.as_ref(),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.validator_snapshot.as_ref()
             }
         }
@@ -437,7 +439,7 @@ impl DerivedFieldsV1 {
             | Self::Capella(fields)
             | Self::Deneb(fields) => fields.active_changes.as_ref(),
             Self::Electra(fields) | Self::Fulu(fields) => fields.active_changes.as_ref(),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.active_changes.as_ref()
             }
         }
@@ -447,7 +449,7 @@ impl DerivedFieldsV1 {
     pub fn reward_inputs(&self) -> Option<EpochRewardInputs> {
         match self {
             // TODO(pq): PQ rewards use the attesting set and `total_active_stake`.
-            Self::Phase0(_) | Self::Pq(_) => None,
+            Self::Phase0(_) | Self::Izar(_) => None,
             Self::Altair(fields)
             | Self::Bellatrix(fields)
             | Self::Capella(fields)
@@ -472,7 +474,7 @@ impl DerivedFieldsV1 {
                 fields.inactivity_score_positions.clone(),
                 fields.inactivity_scores.clone(),
             )),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => Some((
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => Some((
                 fields.inactivity_score_positions.clone(),
                 fields.inactivity_scores.clone(),
             )),
@@ -494,7 +496,7 @@ impl DerivedFieldsV1 {
             Self::Electra(fields) | Self::Fulu(fields) => fields
                 .slots(count)
                 .map(|slots| slots.iter().map(|slot| slot.validators.clone()).collect()),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => fields
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => fields
                 .slots(count)
                 .map(|slots| slots.iter().map(|slot| slot.validators.clone()).collect()),
         }
@@ -515,7 +517,7 @@ impl DerivedFieldsV1 {
             Self::Electra(fields) | Self::Fulu(fields) => fields
                 .slots(count)
                 .map(|slots| slots.iter().map(|slot| slot.balances.clone()).collect()),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => fields
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => fields
                 .slots(count)
                 .map(|slots| slots.iter().map(|slot| slot.balances.clone()).collect()),
         }
@@ -535,7 +537,7 @@ impl DerivedFieldsV1 {
                     .map(|slot| slot.pending_deposits.clone())
                     .collect()
             }),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.slots(count).map(|slots| {
                     slots
                         .iter()
@@ -563,7 +565,7 @@ impl DerivedFieldsV1 {
                     .map(|slot| slot.pending_partial_withdrawals.clone())
                     .collect()
             }),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.slots(count).map(|slots| {
                     slots
                         .iter()
@@ -591,7 +593,7 @@ impl DerivedFieldsV1 {
                     .map(|slot| slot.pending_consolidations.clone())
                     .collect()
             }),
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.slots(count).map(|slots| {
                     slots
                         .iter()
@@ -612,7 +614,7 @@ impl DerivedFieldsV1 {
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_) => None,
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => fields
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => fields
                 .slots(count)
                 .map(|slots| slots.iter().map(|slot| slot.builders.clone()).collect()),
         }
@@ -631,7 +633,7 @@ impl DerivedFieldsV1 {
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_) => None,
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.slots(count).map(|slots| {
                     slots
                         .iter()
@@ -655,7 +657,7 @@ impl DerivedFieldsV1 {
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_) => None,
-            Self::Gloas(fields) | Self::Heze(fields) | Self::Pq(fields) => {
+            Self::Gloas(fields) | Self::Heze(fields) | Self::Izar(fields) => {
                 fields.slots(count).map(|slots| {
                     slots
                         .iter()
@@ -683,7 +685,7 @@ impl SszWrite for DerivedFieldsV1 {
             Self::Fulu(fields) => (7, fields.to_ssz()?),
             Self::Gloas(fields) => (8, fields.to_ssz()?),
             Self::Heze(fields) => (9, fields.to_ssz()?),
-            Self::Pq(fields) => (10, fields.to_ssz()?),
+            Self::Izar(fields) => (10, fields.to_ssz()?),
         };
 
         bytes.push(phase);
@@ -709,7 +711,7 @@ impl<C> SszRead<C> for DerivedFieldsV1 {
             7 => SszRead::from_ssz(context, payload).map(Self::Fulu),
             8 => SszRead::from_ssz(context, payload).map(Self::Gloas),
             9 => SszRead::from_ssz(context, payload).map(Self::Heze),
-            10 => SszRead::from_ssz(context, payload).map(Self::Pq),
+            10 => SszRead::from_ssz(context, payload).map(Self::Izar),
             _ => Err(ReadError::Custom {
                 message: "unsupported derived fields phase",
             }),

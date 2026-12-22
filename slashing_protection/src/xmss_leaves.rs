@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Result, ensure};
 use bls::PublicKeyBytes;
 use fs_err::File;
-use helper_functions::pq::is_legacy_pubkey;
+use helper_functions::izar::is_legacy_pubkey;
 use rusqlite::{OptionalExtension as _, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -414,7 +414,7 @@ const fn sync_parent_directory(_file_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use types::{phase0::primitives::Slot, pq::validator_list::padded_pubkey};
+    use types::{izar::validator_list::padded_pubkey, phase0::primitives::Slot};
     use xmss::XmssPublicKey;
 
     use crate::{

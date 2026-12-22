@@ -20,7 +20,7 @@ use futures::{
 use helper_functions::{
     accessors, electra,
     error::SignatureKind,
-    gloas, phase0, pq, predicates,
+    gloas, izar, phase0, predicates,
     signing::SignForSingleFork,
     verifier::{MultiVerifier, Triple, Verifier},
 };
@@ -679,12 +679,12 @@ fn attestation_triple<P: Preset>(
             triple
         }
         // XMSS signatures cannot be batched with BLS ones.
-        Attestation::PqSingle(attestation) => {
-            pq::verify_single_attestation(config, state, attestation)?;
+        Attestation::IzarSingle(attestation) => {
+            izar::verify_single_attestation(config, state, attestation)?;
             return Ok(None);
         }
-        Attestation::Pq(attestation) => {
-            pq::validate_attestation(config, state, attestation, true)?;
+        Attestation::Izar(attestation) => {
+            izar::validate_attestation(config, state, attestation, true)?;
             return Ok(None);
         }
     };

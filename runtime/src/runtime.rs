@@ -97,9 +97,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use types::{
     config::Config as ChainConfig,
+    izar::validator_list::padded_pubkey,
     nonstandard::{Phase, PublishedDuty},
     phase0::{consts::GENESIS_SLOT, primitives::H256},
-    pq::validator_list::padded_pubkey,
     preset::{Preset, PresetName},
     redacting_url::RedactingUrl,
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -1073,7 +1073,7 @@ async fn run_services<P: Preset>(
         })
         .transpose()?
         .map(|keymanager| {
-            Arc::new(if chain_config.genesis_phase() == Phase::Pq {
+            Arc::new(if chain_config.genesis_phase() == Phase::Izar {
                 keymanager.require_pq_keystores()
             } else {
                 keymanager
@@ -1861,7 +1861,7 @@ fn load_validator_keys(
     let published_caches = PublishedKeyCaches::new(pq_key_cache_sources, client)?;
 
     // TODO(PQ): Load PQ keys before the PQ fork. Nothing that signs with BLS keys expects them yet.
-    let pq_options = (chain_config.genesis_phase() == Phase::Pq).then(|| PqKeyOptions {
+    let pq_options = (chain_config.genesis_phase() == Phase::Izar).then(|| PqKeyOptions {
         chain_id: chain_config.deposit_chain_id,
         ranges: pq_key_ranges.as_ref(),
         cache_directory: directories

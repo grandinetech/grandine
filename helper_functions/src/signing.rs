@@ -63,7 +63,7 @@ use xmss::{XmssPublicKey, XmssSignature};
 use crate::{
     accessors,
     error::SignatureKind,
-    misc, pq,
+    izar, misc,
     verifier::{SingleVerifier, Verifier as _},
 };
 
@@ -194,9 +194,9 @@ pub trait SignForSingleFork<P: Preset>: SszHash {
         signature: &XmssSignature,
         public_key: &XmssPublicKey,
     ) -> Result<()> {
-        pq::verify_signature(
+        izar::verify_signature(
             public_key,
-            &pq::signing_root_message(self.signing_root(config, beacon_state)),
+            &izar::signing_root_message(self.signing_root(config, beacon_state)),
             signature,
             Self::SIGNATURE_KIND,
         )

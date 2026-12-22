@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, ensure};
-use types::{phase0::primitives::ForkDigest, pq::containers::SingleAttestation};
+use types::{izar::containers::SingleAttestation, phase0::primitives::ForkDigest};
 
 use crate::{
     GOSSIP_ID_RULE, INSTRUMENTATION_REVISION, Point, Telemetry,

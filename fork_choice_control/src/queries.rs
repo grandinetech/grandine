@@ -494,7 +494,7 @@ where
         let requested_epoch = misc::compute_epoch_at_slot::<P>(slot);
 
         // TODO(PQ): Read PQ committees from storage too, instead of loading the whole state.
-        if self.chain_config().phase_at_slot::<P>(slot) < Phase::Pq
+        if self.chain_config().phase_at_slot::<P>(slot) < Phase::Izar
             && let Some(stored_slot) = self.slot_before_or_at(slot)?
             && misc::compute_epoch_at_slot::<P>(stored_slot.value) == requested_epoch
         {
@@ -803,7 +803,7 @@ where
     ) -> Result<Option<PackedIndices>> {
         // The active validators of PQ are its attesting sets, not those active in the registry.
         // TODO(PQ): Read them from stored fields instead of loading the state.
-        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Pq {
+        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Izar {
             let Some(WithStatus { value: state, .. }) =
                 self.state_at_slot_checked_blocking(slot)?
             else {
@@ -1402,7 +1402,7 @@ where
 
         // PQ committees are drawn from attesting sets and proposers from candidates.
         // Neither is the set of active validators.
-        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Pq {
+        if self.chain_config().phase_at_slot::<P>(slot) >= Phase::Izar {
             return Ok(None);
         }
 

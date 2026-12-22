@@ -250,10 +250,10 @@ impl<S: Sync, P: Preset> FromRequest<S, Body> for EthJson<Box<AttesterSlashing<P
                 .extract()
                 .await
                 .map(|Json(slashing)| Self(Box::new(AttesterSlashing::Gloas(slashing)))),
-            Phase::Pq => request
+            Phase::Izar => request
                 .extract()
                 .await
-                .map(|Json(slashing)| Self(Box::new(AttesterSlashing::Pq(slashing)))),
+                .map(|Json(slashing)| Self(Box::new(AttesterSlashing::Izar(slashing)))),
         }
         .map_err(Error::InvalidJsonBody)
     }

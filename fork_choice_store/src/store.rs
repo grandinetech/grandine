@@ -28,7 +28,7 @@ use hash_hasher::HashedMap;
 use helper_functions::{
     accessors, electra,
     error::SignatureKind,
-    gloas, misc, phase0, pq, predicates,
+    gloas, izar, misc, phase0, predicates,
     signing::SignForSingleFork as _,
     slot_report::NullSlotReport,
     verifier::{NullVerifier, SingleVerifier, Verifier, VerifierOption},
@@ -1373,14 +1373,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         self.payload_data_availability_vote.get(&block_root)
     }
 
-    // `PTC_SIZE_PQ` for PQ blocks, `PTC_SIZE` otherwise.
+    // `PTC_SIZE_IZAR` for PQ blocks, `PTC_SIZE` otherwise.
     #[must_use]
     pub fn ptc_size(&self, block_root: H256) -> u64 {
         if self
             .chain_link(block_root)
-            .is_some_and(|chain_link| chain_link.block.phase() >= Phase::Pq)
+            .is_some_and(|chain_link| chain_link.block.phase() >= Phase::Izar)
         {
-            P::PtcSizePq::U64
+            P::PtcSizeIzar::U64
         } else {
             P::PtcSize::U64
         }
@@ -1394,7 +1394,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     fn has_payload_vote_margins(&self, block_root: H256) -> bool {
         if self
             .chain_link(block_root)
-            .is_none_or(|chain_link| chain_link.block.phase() < Phase::Pq)
+            .is_none_or(|chain_link| chain_link.block.phase() < Phase::Izar)
         {
             return true;
         }
@@ -1402,7 +1402,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let voted = self.ptc_vote_count(block_root);
 
         // > score > len(votes) * PROPOSER_SCORE_BOOST // 100
-        let margin = P::PtcSizePq::U64.saturating_mul(self.chain_config.proposer_score_boost) / 100;
+        let margin =
+            P::PtcSizeIzar::U64.saturating_mul(self.chain_config.proposer_score_boost) / 100;
 
         [
             &self.payload_timeliness_vote,
@@ -1929,8 +1930,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 .collect_vec();
 
             // > voters = get_fork_choice_indices(justified_state)
-            let voters = (!equivocators.is_empty() && justified_state.is_post_pq())
-                .then(|| pq::get_fork_choice_indices(justified_state))
+            let voters = (!equivocators.is_empty() && justified_state.is_post_izar())
+                .then(|| izar::get_fork_choice_indices(justified_state))
                 .transpose()?;
 
             head_weight = head_weight.saturating_add(
@@ -2514,9 +2515,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
 
         // > [REJECT] The block's signature counts are within the limits
-        if let SignedBeaconBlock::Pq(pq_block) = block.item.as_ref() {
+        if let SignedBeaconBlock::Izar(izar_block) = block.item.as_ref() {
             ensure!(
-                pq::has_valid_signature_counts(&pq_block.message.body),
+                izar::has_valid_signature_counts(&izar_block.message.body),
                 Error::<P>::BlockWithInvalidSignatureCounts { block_root },
             );
         }
@@ -2538,13 +2539,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 Some(state.genesis_validators_root()),
             );
 
-            if let SignedBeaconBlock::Pq(pq_block) = block.item.as_ref() {
-                match pq::validator_pubkey(&*state, proposer_index) {
+            if let SignedBeaconBlock::Izar(izar_block) = block.item.as_ref() {
+                match izar::validator_pubkey(&*state, proposer_index) {
                     Ok(pubkey) => {
-                        pq::verify_signature(
+                        izar::verify_signature(
                             &pubkey,
-                            &pq::compute_signing_root(&pq_block.message, domain),
-                            &pq_block.signature,
+                            &izar::compute_signing_root(&izar_block.message, domain),
+                            &izar_block.signature,
                             SignatureKind::Block,
                         )
                         .context(Error::<P>::BlockWithoutValidProposerSignature { block_root })?;
@@ -3093,7 +3094,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // BLS verification would decompress the padded XMSS keys of a PQ state as BLS keys.
         ensure!(
-            (payload_bid.phase() == Phase::Pq) == state.is_post_pq(),
+            (payload_bid.phase() == Phase::Izar) == state.is_post_izar(),
             Error::<P>::InvalidExecutionPayloadBidSignature { payload_bid },
         );
 
@@ -3106,7 +3107,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     bid.verify(&self.chain_config, &state, signature, pubkey)
                 }
                 SignatureRef::Xmss(signature) => {
-                    pq::builder_pubkey(post_gloas_state, builder_index).and_then(|public_key| {
+                    izar::builder_pubkey(post_gloas_state, builder_index).and_then(|public_key| {
                         bid.verify_xmss(&self.chain_config, &state, signature, &public_key)
                     })
                 }
@@ -3171,7 +3172,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // > [New in PQ:EIP8558]
         // > [IGNORE] The proposal epoch is not the upgrade epoch, whose proposers the
         // > upgrade draws again from the state at its start
-        if proposal_epoch == self.chain_config.pq_fork_epoch && proposal_epoch != GENESIS_EPOCH {
+        if proposal_epoch == self.chain_config.izar_fork_epoch && proposal_epoch != GENESIS_EPOCH {
             return Ok(ProposerPreferencesAction::Ignore(false));
         }
 
@@ -3236,7 +3237,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // [REJECT] signed_proposer_preferences.signature is valid with respect to the validator's public key
         // BLS verification would decompress the padded XMSS keys of a PQ state as BLS keys.
         ensure!(
-            (signed_preferences.phase() == Phase::Pq) == state.is_post_pq(),
+            (signed_preferences.phase() == Phase::Izar) == state.is_post_izar(),
             Error::<P>::InvalidProposerPreferencesSignature { signed_preferences },
         );
 
@@ -3248,7 +3249,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                     preferences.verify(&self.chain_config, &state, signature, pubkey)
                 }
-                SignatureRef::Xmss(signature) => pq::validator_pubkey(&state, validator_index)
+                SignatureRef::Xmss(signature) => izar::validator_pubkey(&state, validator_index)
                     .and_then(|public_key| {
                         preferences.verify_xmss(&self.chain_config, &state, signature, &public_key)
                     }),
@@ -3526,7 +3527,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             // done after `attesting_indices` is resolved below.
             let attester_index = match attestation.item.as_ref() {
                 Attestation::Single(single) => Some(single.attester_index),
-                Attestation::PqSingle(single) => Some(single.attester_index),
+                Attestation::IzarSingle(single) => Some(single.attester_index),
                 _ => None,
             };
 
@@ -3699,7 +3700,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         } = attestation.data();
 
         // > Attestations with a target before the upgrade are not considered
-        if self.phase() >= Phase::Pq && target.epoch < self.chain_config.pq_fork_epoch {
+        if self.phase() >= Phase::Izar && target.epoch < self.chain_config.izar_fork_epoch {
             return Ok(PartialAttestationAction::Ignore);
         }
 
@@ -3977,14 +3978,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                 Ok(indexed_attestation.attesting_indices.into())
             }
-            Attestation::Pq(attestation) => Ok(pq::validate_attestation(
+            Attestation::Izar(attestation) => Ok(izar::validate_attestation(
                 &self.chain_config,
                 target_state,
                 attestation,
                 validate_indexed,
             )?
             .try_into()?),
-            Attestation::PqSingle(attestation) => {
+            Attestation::IzarSingle(attestation) => {
                 let committee = accessors::beacon_committee(
                     target_state,
                     attestation.data.slot,
@@ -4002,7 +4003,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 );
 
                 if validate_indexed {
-                    pq::verify_single_attestation(&self.chain_config, target_state, attestation)?;
+                    izar::verify_single_attestation(&self.chain_config, target_state, attestation)?;
                 }
 
                 Ok([attestation.attester_index].try_into()?)
@@ -4070,8 +4071,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     )
                 }
             }
-            AttesterSlashing::Pq(attester_slashing) => {
-                transition_functions::pq::validate_attester_slashing(
+            AttesterSlashing::Izar(attester_slashing) => {
+                transition_functions::izar::validate_attester_slashing(
                     &self.chain_config,
                     self.justified_state(),
                     attester_slashing,
@@ -5164,14 +5165,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 )?,
                 SignatureRef::Xmss(signature) => {
                     let public_key = if builder_index == BUILDER_INDEX_SELF_BUILD {
-                        pq::validator_pubkey(state, block.message().proposer_index())?
+                        izar::validator_pubkey(state, block.message().proposer_index())?
                     } else {
-                        pq::builder_pubkey(post_gloas_state, builder_index)?
+                        izar::builder_pubkey(post_gloas_state, builder_index)?
                     };
 
-                    pq::verify_signature(
+                    izar::verify_signature(
                         &public_key,
-                        &pq::signing_root_message(signing_root),
+                        &izar::signing_root_message(signing_root),
                         signature,
                         SignatureKind::ExecutionPayloadEnvelope,
                     )?;
@@ -5392,7 +5393,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
                 vec![validator_index]
             }
-            CombinedPayloadAttestation::PqMessage(payload_attestation) => {
+            CombinedPayloadAttestation::IzarMessage(payload_attestation) => {
                 let validator_index = payload_attestation.validator_index;
 
                 if validate_signature {
@@ -5400,7 +5401,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                         &self.chain_config,
                         state,
                         &payload_attestation.signature,
-                        &pq::validator_pubkey(state, validator_index)?,
+                        &izar::validator_pubkey(state, validator_index)?,
                     )?;
                 }
 
@@ -7374,7 +7375,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     pub(crate) fn active_balances(state: &BeaconState<P>) -> Arc<[Gwei]> {
         let epoch = accessors::get_current_epoch(state);
 
-        if state.is_post_pq() {
+        if state.is_post_izar() {
             return Self::core_balances(state, epoch);
         }
 
@@ -7398,7 +7399,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     // Anchor states are validated in `Controller::new`, and every later state holds the attesting
     // set of its own epoch.
     fn core_balances(state: &BeaconState<P>, epoch: Epoch) -> Arc<[Gwei]> {
-        let core = &pq::get_attesting_set(state, epoch)
+        let core = &izar::get_attesting_set(state, epoch)
             .expect("PQ states should hold the attesting set of their current epoch")
             .core;
 
@@ -8518,7 +8519,7 @@ fn is_builder_exiting<P: Preset>(
     builder: &Builder,
     execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> bool {
-    let is_pq = matches!(execution_requests, EnvelopeExecutionRequests::Pq(_));
+    let is_izar = matches!(execution_requests, EnvelopeExecutionRequests::Izar(_));
 
     execution_requests.builder_exits().iter().any(|request| {
         let BuilderExitRequest {
@@ -8526,8 +8527,8 @@ fn is_builder_exiting<P: Preset>(
             mut pubkey,
         } = *request;
 
-        if is_pq {
-            pubkey = pq::builder_exit_pubkey(&pubkey);
+        if is_izar {
+            pubkey = izar::builder_exit_pubkey(&pubkey);
         }
 
         pubkey == builder.pubkey && source_address == builder.execution_address

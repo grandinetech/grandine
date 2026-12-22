@@ -4,12 +4,12 @@ use helper_functions::{
     accessors::{get_current_epoch, get_pending_balance_to_withdraw, index_of_public_key},
     electra::initiate_validator_exit,
     gloas::{add_builder_to_registry, initiate_builder_exit},
-    misc::{compute_epoch_at_slot, get_max_effective_balance},
-    mutators::{balance, increase_balance},
-    pq::{
+    izar::{
         builder_exit_pubkey, compute_deposit_pubkey, compute_deposit_vrf_root,
         compute_validator_deposit_pubkey, is_legacy_pubkey, vrf_root_from_signature_field,
     },
+    misc::{compute_epoch_at_slot, get_max_effective_balance},
+    mutators::{balance, increase_balance},
     predicates::{is_active_validator, is_builder_withdrawal_credential},
 };
 use ssz::{PersistentProgressiveList, SszList as _, SszListMut as _};
@@ -23,12 +23,7 @@ use types::{
         consts::PAYLOAD_BUILDER_VERSION,
         containers::{BuilderDepositRequest, BuilderExitRequest},
     },
-    nonstandard::PartialValidator,
-    phase0::{
-        consts::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH},
-        primitives::{ExecutionAddress, Gwei, H256},
-    },
-    pq::{
+    izar::{
         beacon_state::BeaconState,
         containers::{
             BuilderPreregistration, BuilderPreregistrationRequest, ExecutionRequests, Validator,
@@ -36,6 +31,11 @@ use types::{
         },
         primitives::VrfRoot,
         validator_list::{padded_pubkey, unpadded_pubkey},
+    },
+    nonstandard::PartialValidator,
+    phase0::{
+        consts::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH},
+        primitives::{ExecutionAddress, Gwei, H256},
     },
     preset::Preset,
     traits::{PostGloasBeaconState as _, SszValidatorList as _},
@@ -501,7 +501,7 @@ pub fn add_validator_to_registry<P: Preset>(
         .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
         .min(get_max_effective_balance::<P>(&partial));
 
-    state.validators.push_pq(Validator {
+    state.validators.push_izar(Validator {
         pubkey,
         vrf_root,
         withdrawal_credentials,

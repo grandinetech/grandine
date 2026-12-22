@@ -132,10 +132,11 @@ fn requests_hash<P: Preset>(
     let requests = match execution_requests {
         EnvelopeExecutionRequests::Gloas(requests) => RawExecutionRequests::from(requests.clone()),
         EnvelopeExecutionRequests::Heze(requests) => RawExecutionRequests::from(requests.clone()),
-        EnvelopeExecutionRequests::Pq(requests) => RawExecutionRequests::try_from(requests.clone())
-            .map_err(|_| WriteError::Custom {
+        EnvelopeExecutionRequests::Izar(requests) => {
+            RawExecutionRequests::try_from(requests.clone()).map_err(|_| WriteError::Custom {
                 message: "PQ registration requests are not hashed yet",
-            })?,
+            })?
+        }
     };
 
     let mut hasher = Sha256::new();

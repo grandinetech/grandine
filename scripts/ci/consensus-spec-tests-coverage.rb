@@ -6,7 +6,7 @@
 
 CONSENSUS_SPEC_TESTS = 'consensus-spec-tests'
 
-# TODO(PQ): Stop ignoring the `pq` globs when the upgrade from Gloas to PQ is implemented.
+# TODO(Izar): Stop ignoring the upgrade globs when the upgrade from Heze to Izar is implemented.
 CONSENSUS_IGNORED_GLOBS = %w[
   .version
   **/*.md
@@ -23,10 +23,9 @@ CONSENSUS_IGNORED_GLOBS = %w[
   tests/*/*/ssz_static/PartialDataColumnHeader/*/*/*.{ssz_snappy,yaml}
   tests/*/*/ssz_static/PartialDataColumnPartsMetadata/*/*/*.{ssz_snappy,yaml}
   tests/*/*/ssz_static/PartialDataColumnSidecar/*/*/*.{ssz_snappy,yaml}
-  tests/*/izar/**/*
-  tests/*/pq/fork/*/*/*/*.{ssz_snappy,yaml}
-  tests/*/pq/fork_choice/upgrade/*/*/*.{ssz_snappy,yaml}
-  tests/*/pq/transition/*/*/*/*.{ssz_snappy,yaml}
+  tests/*/izar/fork/*/*/*/*.{ssz_snappy,yaml}
+  tests/*/izar/fork_choice/upgrade/*/*/*.{ssz_snappy,yaml}
+  tests/*/izar/transition/*/*/*/*.{ssz_snappy,yaml}
   tests/*/*/networking/*/pyspec_tests/*/*.{ssz_snappy,yaml}
 ].map! { |glob| File.join(CONSENSUS_SPEC_TESTS, glob) }
 

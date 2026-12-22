@@ -58,6 +58,13 @@ use types::{
         SignedProposerPreferences as GloasSignedProposerPreferences,
     },
     heze::containers::SignedBeaconBlock as HezeSignedBeaconBlock,
+    izar::containers::{
+        PayloadAttestationMessage as IzarPayloadAttestationMessage,
+        SignedBeaconBlock as IzarSignedBeaconBlock,
+        SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
+        SignedProposerPreferences as IzarSignedProposerPreferences,
+        SingleAttestation as IzarSingleAttestation,
+    },
     nonstandard::{KzgProofs, Phase, WithBlobsAndMev},
     phase0::{
         containers::{
@@ -66,13 +73,6 @@ use types::{
             SignedBeaconBlock as Phase0SignedBeaconBlock,
         },
         primitives::Slot,
-    },
-    pq::containers::{
-        PayloadAttestationMessage as PqPayloadAttestationMessage,
-        SignedBeaconBlock as PqSignedBeaconBlock,
-        SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
-        SignedProposerPreferences as PqSignedProposerPreferences,
-        SingleAttestation as PqSingleAttestation,
     },
     preset::{Preset, ProposerLookaheadLength},
 };
@@ -214,7 +214,7 @@ impl<P: Preset> From<WithBlobsAndMev<BeaconBlock<P>, P>> for APIBlock<BeaconBloc
             }),
             BeaconBlock::Gloas(block) => Self::Other(block.into()),
             BeaconBlock::Heze(block) => Self::Other(block.into()),
-            BeaconBlock::Pq(block) => Self::Other(block.into()),
+            BeaconBlock::Izar(block) => Self::Other(block.into()),
         }
     }
 }
@@ -269,7 +269,7 @@ impl<P: Preset> From<WithBlobsAndMev<ValidatorBlindedBlock<P>, P>>
                 BeaconBlock::Heze(block) => {
                     Self::Other(ValidatorBlindedBlock::BeaconBlock(block.into()))
                 }
-                BeaconBlock::Pq(block) => {
+                BeaconBlock::Izar(block) => {
                     Self::Other(ValidatorBlindedBlock::BeaconBlock(block.into()))
                 }
             },
@@ -325,7 +325,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedAggregateAndProofListFromPha
                 >::deserialize(deserializer)?
                 .map(Into::into)
                 .map(Arc::new),
-                Phase::Pq => return Err(D::Error::custom("there are no aggregators in PQ")),
+                Phase::Izar => return Err(D::Error::custom("there are no aggregators in PQ")),
             };
 
         Ok(result)
@@ -355,11 +355,11 @@ impl<'de, P: Preset> DeserializeSeed<'de>
     where
         D: serde::Deserializer<'de>,
     {
-        let list = if self.phase < Phase::Pq {
+        let list = if self.phase < Phase::Izar {
             ContiguousList::<GloasSignedProposerPreferences, _>::deserialize(deserializer)?
                 .map(Into::into)
         } else {
-            ContiguousList::<PqSignedProposerPreferences, _>::deserialize(deserializer)?
+            ContiguousList::<IzarSignedProposerPreferences, _>::deserialize(deserializer)?
                 .map(Into::into)
         };
 
@@ -396,9 +396,8 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SingleApiAttestationListPhaseDeser
             Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                 ContiguousList::<SingleAttestation, _>::deserialize(deserializer)?.map(Into::into)
             }
-            Phase::Pq => {
-                ContiguousList::<PqSingleAttestation, _>::deserialize(deserializer)?.map(Into::into)
-            }
+            Phase::Izar => ContiguousList::<IzarSingleAttestation, _>::deserialize(deserializer)?
+                .map(Into::into),
         };
 
         Ok(SingleApiAttestationList(list))
@@ -437,7 +436,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedExecutionPayloadBidPhaseDese
             Phase::Gloas | Phase::Heze => {
                 GloasSignedExecutionPayloadBid::deserialize(deserializer)?.into()
             }
-            Phase::Pq => PqSignedExecutionPayloadBid::deserialize(deserializer)?.into(),
+            Phase::Izar => IzarSignedExecutionPayloadBid::deserialize(deserializer)?.into(),
         };
 
         Ok(Arc::new(bid))
@@ -529,8 +528,8 @@ impl<P: Preset> SszRead<Phase> for SingleApiAttestationList<P> {
             Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                 ContiguousList::<SingleAttestation, _>::from_ssz_default(bytes)?.map(Into::into)
             }
-            Phase::Pq => {
-                ContiguousList::<PqSingleAttestation, _>::from_ssz_default(bytes)?.map(Into::into)
+            Phase::Izar => {
+                ContiguousList::<IzarSingleAttestation, _>::from_ssz_default(bytes)?.map(Into::into)
             }
         };
 
@@ -540,11 +539,11 @@ impl<P: Preset> SszRead<Phase> for SingleApiAttestationList<P> {
 
 impl<P: Preset> SszRead<Phase> for PayloadAttestationMessageList<P> {
     fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
-        let list = if *phase < Phase::Pq {
+        let list = if *phase < Phase::Izar {
             ContiguousList::<Arc<GloasPayloadAttestationMessage>, _>::from_ssz_default(bytes)?
                 .map(Into::into)
         } else {
-            ContiguousList::<Arc<PqPayloadAttestationMessage>, _>::from_ssz_default(bytes)?
+            ContiguousList::<Arc<IzarPayloadAttestationMessage>, _>::from_ssz_default(bytes)?
                 .map(Into::into)
         };
 
@@ -554,11 +553,11 @@ impl<P: Preset> SszRead<Phase> for PayloadAttestationMessageList<P> {
 
 impl<P: Preset> SszRead<Phase> for SignedProposerPreferencesList<P> {
     fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
-        let list = if *phase < Phase::Pq {
+        let list = if *phase < Phase::Izar {
             ContiguousList::<GloasSignedProposerPreferences, _>::from_ssz_default(bytes)?
                 .map(Into::into)
         } else {
-            ContiguousList::<PqSignedProposerPreferences, _>::from_ssz_default(bytes)?
+            ContiguousList::<IzarSignedProposerPreferences, _>::from_ssz_default(bytes)?
                 .map(Into::into)
         };
 
@@ -613,8 +612,8 @@ impl<'de, P: Preset> DeserializeSeed<'de> for PayloadAttestationMessageListPhase
                 ContiguousList::<Arc<GloasPayloadAttestationMessage>, _>::deserialize(deserializer)?
                     .map(Into::into)
             }
-            Phase::Pq => {
-                ContiguousList::<Arc<PqPayloadAttestationMessage>, _>::deserialize(deserializer)?
+            Phase::Izar => {
+                ContiguousList::<Arc<IzarPayloadAttestationMessage>, _>::deserialize(deserializer)?
                     .map(Into::into)
             }
         };
@@ -639,7 +638,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedBlindedBeaconPhaseDeserializ
             Phase::Deneb => DenebSignedBlindedBeaconBlock::deserialize(deserializer)?.into(),
             Phase::Electra => ElectraSignedBlindedBeaconBlock::deserialize(deserializer)?.into(),
             Phase::Fulu => FuluSignedBlindedBeaconBlock::deserialize(deserializer)?.into(),
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 return Err(D::Error::custom(
                     "there is no blinded block in Gloas or later",
                 ));
@@ -680,7 +679,7 @@ impl<'de, P: Preset> DeserializeSeed<'de> for SignedAPIBlockPhaseDeserializer<P>
             Phase::Fulu => SignedFuluBlockWithBlobs::deserialize(deserializer)?.into(),
             Phase::Gloas => GloasSignedBeaconBlock::deserialize(deserializer)?.into(),
             Phase::Heze => HezeSignedBeaconBlock::deserialize(deserializer)?.into(),
-            Phase::Pq => PqSignedBeaconBlock::deserialize(deserializer)?.into(),
+            Phase::Izar => IzarSignedBeaconBlock::deserialize(deserializer)?.into(),
         };
 
         Ok(Box::new(result))
@@ -702,7 +701,7 @@ pub enum SignedAPIBlock<P: Preset> {
     Fulu(SignedFuluBlockWithBlobs<P>),
     Gloas(GloasSignedBeaconBlock<P>),
     Heze(HezeSignedBeaconBlock<P>),
-    Pq(PqSignedBeaconBlock<P>),
+    Izar(IzarSignedBeaconBlock<P>),
 }
 
 impl<P: Preset> SignedAPIBlock<P> {
@@ -717,7 +716,7 @@ impl<P: Preset> SignedAPIBlock<P> {
             Self::Fulu(block) => block.signed_block.message.slot,
             Self::Gloas(block) => block.message.slot,
             Self::Heze(block) => block.message.slot,
-            Self::Pq(block) => block.message.slot,
+            Self::Izar(block) => block.message.slot,
         }
     }
 
@@ -768,7 +767,7 @@ impl<P: Preset> SignedAPIBlock<P> {
             }
             Self::Gloas(block) => (block.into(), None, None),
             Self::Heze(block) => (block.into(), None, None),
-            Self::Pq(block) => (block.into(), None, None),
+            Self::Izar(block) => (block.into(), None, None),
         }
     }
 }
@@ -786,7 +785,7 @@ impl<P: Preset> SszSize for SignedAPIBlock<P> {
         SignedFuluBlockWithBlobs::<P>::SIZE,
         GloasSignedBeaconBlock::<P>::SIZE,
         HezeSignedBeaconBlock::<P>::SIZE,
-        PqSignedBeaconBlock::<P>::SIZE,
+        IzarSignedBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -802,7 +801,7 @@ impl<P: Preset> SszRead<Phase> for SignedAPIBlock<P> {
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Izar => Self::Izar(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(api_block)

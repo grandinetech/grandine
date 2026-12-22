@@ -28,6 +28,16 @@ use crate::{
         containers::{BuilderPendingPayment, BuilderPendingWithdrawal, ExecutionPayloadBid},
         primitives::BuilderIndex,
     },
+    izar::{
+        beacon_state::{
+            AttestingSets, BeaconState, BuilderPreregistrations, PtcWindowIzar,
+            ValidatorPreregistrations,
+        },
+        builder_list::IzarBuilders,
+        containers::{BuilderPreregistration, ValidatorPreregistration},
+        primitives::VrfRoot,
+        validator_list::IzarValidatorList,
+    },
     nonstandard::PubkeyList,
     phase0::{
         balances_patch::BalancesPatch,
@@ -37,21 +47,11 @@ use crate::{
         stored_validators::StoredValidators,
         validator_list_patch::ValidatorListPatch,
     },
-    pq::{
-        beacon_state::{
-            AttestingSets, BeaconState, BuilderPreregistrations, PtcWindowPq,
-            ValidatorPreregistrations,
-        },
-        builder_list::PqBuilders,
-        containers::{BuilderPreregistration, ValidatorPreregistration},
-        primitives::VrfRoot,
-        validator_list::PqValidatorList,
-    },
     preset::{Preset, SlotsPerHistoricalRoot},
     traits::SszValidatorList as _,
 };
 
-/// The VRF roots of the validators appended to a [`PqValidatorList`].
+/// The VRF roots of the validators appended to a [`IzarValidatorList`].
 ///
 /// A validator's VRF root is set when it is added and never changes, so a patch only carries the
 /// roots of new validators. It is applied after the [`ValidatorListPatch`] that appends them.
@@ -62,11 +62,11 @@ pub struct VrfRootsPatch {
     appended: ContiguousList<VrfRoot, Unlimited>,
 }
 
-impl Patch<PqValidatorList> for VrfRootsPatch {
+impl Patch<IzarValidatorList> for VrfRootsPatch {
     fn diff(
         _config: PatchConfig,
-        base: &PqValidatorList,
-        changed: &PqValidatorList,
+        base: &IzarValidatorList,
+        changed: &IzarValidatorList,
     ) -> Result<Self, Error> {
         let base_len = base.vrf_roots.len();
 
@@ -89,7 +89,7 @@ impl Patch<PqValidatorList> for VrfRootsPatch {
     }
 
     /// Expects `base` to have the validators of the matching [`ValidatorListPatch`] appended.
-    fn apply(self, base: &mut PqValidatorList) -> Result<(), Error> {
+    fn apply(self, base: &mut IzarValidatorList) -> Result<(), Error> {
         let Self { base_len, appended } = self;
 
         let base_len = usize::try_from(base_len).map_err(|_| Error::InvalidPatchEncoding)?;
@@ -176,7 +176,7 @@ pub struct BeaconStatePatch<P: Preset> {
     payload_expected_withdrawals: Compressed<PositionalPatch<Withdrawal>>,
 
     // > Payload timeliness
-    ptc_window: ReplacePatch<Compressed<PtcWindowPq<P>>>,
+    ptc_window: ReplacePatch<Compressed<PtcWindowIzar<P>>>,
 
     // > Preregistrations
     validator_preregistrations: Compressed<QueuePatch<ValidatorPreregistration>>,
@@ -519,7 +519,7 @@ pub struct BeaconStateFrame<P: Preset> {
     pub payload_expected_withdrawals: Compressed<PayloadExpectedWithdrawals<P>>,
 
     // > Payload timeliness
-    pub ptc_window: Compressed<PtcWindowPq<P>>,
+    pub ptc_window: Compressed<PtcWindowIzar<P>>,
 
     // > Preregistrations
     pub validator_preregistrations: Compressed<ValidatorPreregistrations>,
@@ -701,7 +701,7 @@ impl<P: Preset> BeaconStateFrame<P> {
             pending_partial_withdrawals: pending_partial_withdrawals.into_inner(),
             pending_consolidations: pending_consolidations.into_inner(),
             proposer_lookahead: proposer_lookahead.into_inner(),
-            builders: PqBuilders(builders.into_inner()),
+            builders: IzarBuilders(builders.into_inner()),
             next_withdrawal_builder_index,
             execution_payload_availability,
             builder_pending_payments: builder_pending_payments.into_inner(),
@@ -729,8 +729,8 @@ fn stored_validator_list<N: typenum::Unsigned>(
     validators: StoredValidators<N>,
     vrf_roots: Compressed<ContiguousList<VrfRoot, Unlimited>>,
     finalized_pubkeys: &PubkeyList,
-) -> Result<PqValidatorList, ReadError> {
-    let validators = PqValidatorList {
+) -> Result<IzarValidatorList, ReadError> {
+    let validators = IzarValidatorList {
         list: validators.into_progressive_list(finalized_pubkeys)?,
         vrf_roots: vrf_roots.into_inner().into_iter().collect(),
     };
@@ -754,8 +754,8 @@ mod tests {
     use crate::{
         config::Config,
         gloas::containers::Builder,
+        izar::containers::Validator,
         nonstandard::Phase,
-        pq::containers::Validator,
         preset::Minimal,
         storage::{
             BeaconStateFrame as CombinedBeaconStateFrame,
@@ -780,7 +780,7 @@ mod tests {
         for byte in 0..4 {
             state
                 .validators
-                .push_pq(validator(byte))
+                .push_izar(validator(byte))
                 .expect("list is not full");
         }
 
@@ -793,7 +793,7 @@ mod tests {
         changed.slot = 42;
         changed
             .validators
-            .push_pq(validator(9))
+            .push_izar(validator(9))
             .expect("list is not full");
         *changed
             .validators
@@ -860,7 +860,7 @@ mod tests {
         let changed = BeaconState {
             validators: base
                 .validators
-                .iter_pq()
+                .iter_izar()
                 .map(|mut validator| {
                     validator.vrf_root = VrfRoot::from_array([0xff; xmss::MESSAGE_SIZE]);
                     validator
@@ -903,12 +903,12 @@ mod tests {
 
     #[test]
     fn combined_frame_and_patch_select_the_pq_phase() {
-        let base = Arc::new(crate::combined::BeaconState::Pq(base_state().into()));
-        let changed = Arc::new(crate::combined::BeaconState::Pq(
+        let base = Arc::new(crate::combined::BeaconState::Izar(base_state().into()));
+        let changed = Arc::new(crate::combined::BeaconState::Izar(
             changed_state(&base_state()).into(),
         ));
 
-        let config = Config::minimal().start_and_stay_in(Phase::Pq);
+        let config = Config::minimal().start_and_stay_in(Phase::Izar);
 
         let encoded = CombinedBeaconStateFrame::new(&changed, 0, zstd::DEFAULT_COMPRESSION_LEVEL)
             .to_ssz()
@@ -933,7 +933,7 @@ mod tests {
             .apply(&mut applied)
             .expect("patch should apply");
 
-        if let crate::combined::BeaconState::Pq(state) = Arc::make_mut(&mut applied) {
+        if let crate::combined::BeaconState::Izar(state) = Arc::make_mut(&mut applied) {
             state
                 .as_mut()
                 .validators

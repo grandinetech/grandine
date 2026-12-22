@@ -16,7 +16,7 @@ use futures::{
     stream::{self, TryStreamExt as _},
     try_join,
 };
-use helper_functions::{misc, pq};
+use helper_functions::{izar, misc};
 use itertools::Itertools as _;
 use logging::{info_with_peers, warn_with_peers};
 use prometheus_metrics::{METRICS, Metrics};
@@ -435,7 +435,7 @@ impl Snapshot {
 
                         let signature = pq_key
                             .xmss()
-                            .sign(&pq::signing_root_message(signing_root), leaf)?;
+                            .sign(&izar::signing_root_message(signing_root), leaf)?;
 
                         if let Some(metrics) = metrics {
                             metrics.pq_attestation_signatures.inc();

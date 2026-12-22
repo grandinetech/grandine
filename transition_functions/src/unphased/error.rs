@@ -149,11 +149,11 @@ pub enum Error<P: Preset> {
     #[error("PQ block carries too many attestation signatures of orbit validators")]
     PqBlockOrbitSignatureCountInvalid,
     #[error("a full parent from before the PQ upgrade cannot carry PQ execution requests")]
-    PqPreForkParentRequestsInvalid,
+    IzarPreForkParentRequestsInvalid,
     #[error("deposit data cannot be processed after PQ")]
-    PqDepositDataUnsupported,
+    IzarDepositDataUnsupported,
     #[error("the PQ fork transition is not supported")]
-    PqForkTransitionUnsupported,
+    IzarForkTransitionUnsupported,
     #[error("RANDAO reveal is not a valid VRF proof")]
     RandaoRevealInvalid,
     #[error("proposer (validator {index}) is slashed")]

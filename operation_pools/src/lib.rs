@@ -26,9 +26,9 @@ mod attestation_agg_pool {
 
     mod attestation_packer;
     mod conversion;
+    mod izar;
     mod manager;
     mod pool;
-    mod pq;
     mod tasks;
     mod types;
 }

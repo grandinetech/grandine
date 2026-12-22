@@ -7,7 +7,7 @@ use eth1_api::ApiController;
 use fork_choice_control::Wait;
 use fork_choice_store::StateCacheError;
 use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver, select};
-use helper_functions::{electra, gloas, misc, phase0, pq};
+use helper_functions::{electra, gloas, izar, misc, phase0};
 use itertools::Itertools as _;
 use logging::{debug_with_peers, warn_with_peers};
 use prometheus_metrics::Metrics;
@@ -174,12 +174,12 @@ impl<P: Preset, W: Wait> LivenessTracker<P, W> {
                         self.set(epoch, validator_index)?;
                     }
                 }
-                Attestation::Pq(attestation) => {
-                    for validator_index in pq::get_attesting_indices(state, attestation)? {
+                Attestation::Izar(attestation) => {
+                    for validator_index in izar::get_attesting_indices(state, attestation)? {
                         self.set(epoch, validator_index)?;
                     }
                 }
-                Attestation::PqSingle(attestation) => {
+                Attestation::IzarSingle(attestation) => {
                     self.set(epoch, attestation.attester_index)?;
                 }
             }

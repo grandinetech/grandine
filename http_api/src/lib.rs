@@ -22,7 +22,7 @@ mod validator_status;
 #[cfg(test)]
 mod context;
 #[cfg(test)]
-mod pq_tests;
+mod izar_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]

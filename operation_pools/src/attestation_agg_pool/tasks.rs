@@ -18,8 +18,10 @@ use types::{
     combined::{Attestation as CombinedAttestation, BeaconState},
     electra::error::AttestationConversionError,
     gloas::containers::Attestation as GloasAttestation,
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState, containers::Attestation as IzarAttestation,
+    },
     phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
-    pq::{beacon_state::BeaconState as PqBeaconState, containers::Attestation as PqAttestation},
     preset::Preset,
     traits::BeaconState as _,
 };
@@ -156,13 +158,13 @@ impl<P: Preset, W: Wait> PoolTask for GloasProposableAttestationsTask<P, W> {
 
 pub struct PqProposableAttestationsTask<P: Preset> {
     pub pool: Arc<Pool<P>>,
-    pub scoring_state: Hc<PqBeaconState<P>>,
+    pub scoring_state: Hc<IzarBeaconState<P>>,
     pub reserved_signatures: u64,
     pub metrics: Option<Arc<Metrics>>,
 }
 
 impl<P: Preset> PoolTask for PqProposableAttestationsTask<P> {
-    type Output = Vec<PqAttestation<P>>;
+    type Output = Vec<IzarAttestation<P>>;
 
     async fn run(self) -> Result<Self::Output> {
         let _timer = self.metrics.as_ref().map(|metrics| {
@@ -284,7 +286,7 @@ impl<P: Preset, W: Wait> PoolTask for InsertAttestationTask<P, W> {
             .as_ref()
             .map(|metrics| metrics.att_pool_insert_attestation_task_times.start_timer());
 
-        if let CombinedAttestation::PqSingle(attestation) = attestation.as_ref() {
+        if let CombinedAttestation::IzarSingle(attestation) = attestation.as_ref() {
             if let Some(validator_statistics) = validator_statistics.as_ref() {
                 validator_statistics
                     .track_attestation_vote::<P>(attestation.data, attestation.attester_index)

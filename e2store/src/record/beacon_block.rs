@@ -16,9 +16,9 @@ use types::{
     fulu::containers::SignedBlindedBeaconBlock as FuluSignedBlindedBeaconBlock,
     gloas::containers::SignedBeaconBlock as GloasSignedBeaconBlock,
     heze::containers::SignedBeaconBlock as HezeSignedBeaconBlock,
+    izar::containers::SignedBeaconBlock as IzarSignedBeaconBlock,
     nonstandard::Phase,
     phase0::{containers::SignedBeaconBlock as Phase0SignedBeaconBlock, primitives::Slot},
-    pq::containers::SignedBeaconBlock as PqSignedBeaconBlock,
     preset::{Mainnet, Preset},
 };
 use variant_count::VariantCount;
@@ -82,7 +82,7 @@ pub enum ErcBlock<P: Preset> {
     // Starting from Gloas, execution payloads are no longer stored in blocks
     Gloas(GloasSignedBeaconBlock<P>),
     Heze(HezeSignedBeaconBlock<P>),
-    Pq(PqSignedBeaconBlock<P>),
+    Izar(IzarSignedBeaconBlock<P>),
 }
 
 // This assertion will become incorrect if later phases don't modify `SignedBeaconBlock`.
@@ -100,7 +100,7 @@ impl<P: Preset> ErcBlock<P> {
             Self::Fulu(block) => block.message.slot,
             Self::Gloas(block) => block.message.slot,
             Self::Heze(block) => block.message.slot,
-            Self::Pq(block) => block.message.slot,
+            Self::Izar(block) => block.message.slot,
         }
     }
 }
@@ -118,7 +118,7 @@ impl<P: Preset> SszSize for ErcBlock<P> {
         FuluSignedBlindedBeaconBlock::<P>::SIZE,
         GloasSignedBeaconBlock::<P>::SIZE,
         HezeSignedBeaconBlock::<P>::SIZE,
-        PqSignedBeaconBlock::<P>::SIZE,
+        IzarSignedBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -146,7 +146,7 @@ impl<P: Preset> SszRead<Config> for ErcBlock<P> {
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Izar => Self::Izar(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         assert_eq!(slot, block.slot());
@@ -167,7 +167,7 @@ impl<P: Preset> SszWrite for ErcBlock<P> {
             Self::Fulu(block) => block.write_variable(bytes),
             Self::Gloas(block) => block.write_variable(bytes),
             Self::Heze(block) => block.write_variable(bytes),
-            Self::Pq(block) => block.write_variable(bytes),
+            Self::Izar(block) => block.write_variable(bytes),
         }
     }
 }

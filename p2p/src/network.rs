@@ -918,15 +918,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
         );
 
         match Arc::unwrap_or_clone(attestation) {
-            Attestation::PqSingle(single_attestation) => {
+            Attestation::IzarSingle(single_attestation) => {
                 pq_telemetry::attestation_handoff(&single_attestation, role);
 
-                self.publish(PubsubMessage::PqSingleAttestation(
+                self.publish(PubsubMessage::IzarSingleAttestation(
                     subnet_id,
                     single_attestation,
                 ));
             }
-            Attestation::Pq(_) => {
+            Attestation::Izar(_) => {
                 error_with_peers!("attempted to publish a PQ attestation that is not single");
             }
             Attestation::Phase0(phase0_attestation) => {
@@ -2646,7 +2646,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                 self.controller
                     .on_gossip_singular_attestation(attestation, subnet_id, gossip_id);
             }
-            PubsubMessage::PqSingleAttestation(subnet_id, single_attestation) => {
+            PubsubMessage::IzarSingleAttestation(subnet_id, single_attestation) => {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.register_gossip_object(&["attestation"]);
                 }
@@ -2663,7 +2663,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     subnet_id,
                 );
 
-                let attestation = Arc::new(Attestation::PqSingle(single_attestation));
+                let attestation = Arc::new(Attestation::IzarSingle(single_attestation));
                 let gossip_id = GossipId { source, message_id };
 
                 self.controller

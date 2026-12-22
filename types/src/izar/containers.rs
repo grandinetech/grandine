@@ -17,14 +17,14 @@ use crate::{
             BuilderIndex, ConsolidationRequests, DepositRequests, WithdrawalRequests,
         },
     },
-    phase0::{
-        containers::{AttestationData, BeaconBlockHeader},
-        primitives::{CommitteeIndex, Epoch, ExecutionAddress, Gwei, H256, Slot, ValidatorIndex},
-    },
-    pq::primitives::{
+    izar::primitives::{
         Attestations, AttesterSlashings, AttestingSetIndices, BuilderPqRegistrationRequests,
         BuilderPreregistrationRequests, ProposerSlashings, ValidatorPqRegistrationRequests,
         ValidatorPreregistrationRequests, VoluntaryExitRequests, VrfProof, VrfRoot, XmssSignatures,
+    },
+    phase0::{
+        containers::{AttestationData, BeaconBlockHeader},
+        primitives::{CommitteeIndex, Epoch, ExecutionAddress, Gwei, H256, Slot, ValidatorIndex},
     },
     preset::Preset,
 };

@@ -405,7 +405,7 @@ pub fn construct_data_column_sidecars<P: Preset>(
                 cells_and_kzg_proofs,
             )
         }
-        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Izar(_) => {
             get_data_column_sidecars_post_gloas(
                 signed_block.message().hash_tree_root(),
                 signed_block.message().slot(),

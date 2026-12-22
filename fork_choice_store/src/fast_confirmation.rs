@@ -25,7 +25,7 @@ use anyhow::{Result, anyhow, ensure};
 use arithmetic::U64Ext as _;
 use bitvec::vec::BitVec;
 use hash_hasher::HashedMap;
-use helper_functions::{accessors, misc, pq, predicates};
+use helper_functions::{accessors, izar, misc, predicates};
 use std_ext::ArcExt as _;
 use typenum::Unsigned as _;
 use types::{
@@ -784,7 +784,7 @@ impl<'store, P: Preset, S: Storage<P>> Context<'store, P, S> {
         // > If an entire epoch is covered by the range, return the total active balance
         //
         // PQ removes the shortcut, since the epoch's total includes the orbit.
-        if !balance_source.state.is_post_pq()
+        if !balance_source.state.is_post_izar()
             && is_full_validator_set_covered::<P>(start_slot, end_slot)?
         {
             return balance_source.total_active_balance();
@@ -1309,8 +1309,8 @@ impl<P: Preset> BalanceSource<P> {
     ///
     /// [`get_total_core_balance`]: https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-get_total_core_balance
     fn total_active_balance(&self) -> Result<Gwei> {
-        if self.state.is_post_pq() {
-            return pq::get_total_core_balance(self.state.as_ref());
+        if self.state.is_post_izar() {
+            return izar::get_total_core_balance(self.state.as_ref());
         }
 
         Ok(accessors::total_active_balance(&self.state))
@@ -1325,8 +1325,8 @@ impl<P: Preset> BalanceSource<P> {
 
         let voters = self
             .state
-            .is_post_pq()
-            .then(|| pq::get_fork_choice_indices(self.state.as_ref()))
+            .is_post_izar()
+            .then(|| izar::get_fork_choice_indices(self.state.as_ref()))
             .transpose()?;
 
         Ok(self.voters.get_or_init(|| voters).as_ref())

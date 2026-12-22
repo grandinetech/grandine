@@ -18,8 +18,10 @@ use types::{
     combined::{Attestation as CombinedAttestation, BeaconState},
     config::Config,
     gloas::containers::Attestation as GloasAttestation,
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState, containers::Attestation as IzarAttestation,
+    },
     phase0::primitives::{CommitteeIndex, Epoch, H256, Slot, ValidatorIndex},
-    pq::{beacon_state::BeaconState as PqBeaconState, containers::Attestation as PqAttestation},
     preset::Preset,
 };
 use validator_statistics::ValidatorStatistics;
@@ -201,9 +203,9 @@ impl<P: Preset, W: Wait> Manager<P, W> {
     /// `reserved_signatures` is the number of signatures in the attester slashings of the block.
     pub async fn pq_proposable_attestations(
         &self,
-        scoring_state: Hc<PqBeaconState<P>>,
+        scoring_state: Hc<IzarBeaconState<P>>,
         reserved_signatures: u64,
-    ) -> Result<Vec<PqAttestation<P>>> {
+    ) -> Result<Vec<IzarAttestation<P>>> {
         self.spawn_task(PqProposableAttestationsTask {
             pool: self.pool.clone_arc(),
             scoring_state,

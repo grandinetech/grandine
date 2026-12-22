@@ -12,7 +12,7 @@ use lean_vrf::VrfKey;
 use logging::{info_with_peers, warn_with_peers};
 use sha2::Sha256;
 use try_from_iterator::TryFromIterator as _;
-use types::{phase0::primitives::Slot, pq::primitives::VrfProof};
+use types::{izar::primitives::VrfProof, phase0::primitives::Slot};
 use xmss::{Bytes40, MESSAGE_SIZE, XmssPublicKey, XmssSecretKey};
 use zeroize::Zeroizing;
 
@@ -242,7 +242,7 @@ mod tests {
 
     use bls::PublicKeyBytes;
     use futures::{StreamExt as _, lock::Mutex};
-    use helper_functions::pq::{is_valid_vrf_proof, signing_root_message};
+    use helper_functions::izar::{is_valid_vrf_proof, signing_root_message};
     use hex_literal::hex;
     use reqwest::Client;
     use slashing_protection::{DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT, SlashingProtector};
@@ -250,11 +250,11 @@ mod tests {
     use tempfile::tempdir;
     use types::{
         gloas::containers::PayloadAttestationData,
+        izar::validator_list::padded_pubkey,
         phase0::{
             containers::{AttestationData, Checkpoint},
             primitives::H256,
         },
-        pq::validator_list::padded_pubkey,
         preset::Minimal,
     };
 

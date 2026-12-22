@@ -40,7 +40,7 @@ use types::{
     },
     preset::{
         AltairPreset, BellatrixPreset, CapellaPreset, DenebPreset, ElectraPreset, FuluPreset,
-        GloasPreset, HezePreset, Phase0Preset, PqPreset, Preset,
+        GloasPreset, HezePreset, IzarPreset, Phase0Preset, Preset,
     },
 };
 
@@ -67,7 +67,7 @@ pub struct FullConfig {
     #[serde(flatten)]
     heze_preset: HezePreset,
     #[serde(flatten)]
-    pq_preset: PqPreset,
+    izar_preset: IzarPreset,
     #[serde(flatten)]
     config: Arc<Config>,
 
@@ -222,7 +222,7 @@ impl FullConfig {
             fulu_preset: FuluPreset::new::<P>(),
             gloas_preset: GloasPreset::new::<P>(),
             heze_preset: HezePreset::new::<P>(),
-            pq_preset: PqPreset::new::<P>(),
+            izar_preset: IzarPreset::new::<P>(),
 
             // Phase 0 miscellaneous beacon chain constants
             base_rewards_per_epoch: BASE_REWARDS_PER_EPOCH,

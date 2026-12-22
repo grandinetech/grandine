@@ -75,7 +75,7 @@ impl<P: Preset> SszRead<Phase> for SignedBuilderBid<P> {
             Phase::Deneb => Self::Deneb(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 return Err(ReadError::Custom {
                     message: "signed builder bid is not available in Gloas or later",
                 });
@@ -210,7 +210,7 @@ impl<P: Preset> SszRead<Phase> for ExecutionPayloadAndBlobsBundle<P> {
             Phase::Deneb => Self::Deneb(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 return Err(ReadError::Custom {
                     message: "execution payload and blobs bundle is not available in Gloas or later",
                 });

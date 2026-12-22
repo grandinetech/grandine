@@ -3,12 +3,12 @@ use typenum::U33;
 use xmss::{Bytes40, XmssSignature};
 
 use crate::{
-    phase0::primitives::ValidatorIndex,
-    pq::containers::{
+    izar::containers::{
         Attestation, AttesterSlashing, BuilderPqRegistrationRequest, BuilderPreregistrationRequest,
         ProposerSlashing, ValidatorPqRegistrationRequest, ValidatorPreregistrationRequest,
         VoluntaryExitRequest,
     },
+    phase0::primitives::ValidatorIndex,
     preset::Preset,
 };
 
@@ -25,9 +25,9 @@ pub type XmssSignatures<P> = ProgressiveList<XmssSignature, <P as Preset>::MaxAt
 /// The validator indices of a core or an orbit.
 pub type AttestingSetIndices<P> = ProgressiveList<ValidatorIndex, <P as Preset>::AttestingSetLimit>;
 
-pub type Attestations<P> = ProgressiveList<Attestation<P>, <P as Preset>::MaxAttestationsPq>;
+pub type Attestations<P> = ProgressiveList<Attestation<P>, <P as Preset>::MaxAttestationsIzar>;
 pub type AttesterSlashings<P> =
-    ProgressiveList<AttesterSlashing<P>, <P as Preset>::MaxAttesterSlashingsPq>;
+    ProgressiveList<AttesterSlashing<P>, <P as Preset>::MaxAttesterSlashingsIzar>;
 pub type ProposerSlashings<P> =
     ProgressiveList<ProposerSlashing, <P as Preset>::MaxProposerSlashings>;
 pub type ValidatorPqRegistrationRequests<P> = ProgressiveList<

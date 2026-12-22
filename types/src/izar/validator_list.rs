@@ -17,9 +17,9 @@ use xmss::XmssPublicKey;
 
 use crate::{
     gloas::validator_list::ProgressiveValidatorList,
+    izar::{consts::XMSS_DEPOSIT_PREFIX, containers::Validator, primitives::VrfRoot},
     nonstandard::{EffectiveBalanceList, PartialValidator, PartialValidatorList, PubkeyList},
     phase0::{containers::Validator as Phase0Validator, primitives::Gwei},
-    pq::{consts::XMSS_DEPOSIT_PREFIX, containers::Validator, primitives::VrfRoot},
     traits::SszValidatorList,
 };
 
@@ -90,12 +90,12 @@ impl Validator {
 /// The fork-agnostic parts live in a [`ProgressiveValidatorList`] with padded public keys.
 /// VRF roots are kept alongside, and the list is serialized and hashed as PQ `Validator`s.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
-pub struct PqValidatorList {
+pub struct IzarValidatorList {
     pub(crate) list: ProgressiveValidatorList,
     pub(crate) vrf_roots: Vector<VrfRoot>,
 }
 
-impl PqValidatorList {
+impl IzarValidatorList {
     pub fn vrf_root(&self, index: u64) -> Result<VrfRoot, IndexError> {
         let index = usize::try_from(index).map_err(|_| IndexError::DoesNotFitInUsize { index })?;
 
@@ -108,14 +108,14 @@ impl PqValidatorList {
             })
     }
 
-    pub fn get_pq(&self, index: u64) -> Result<Validator, IndexError> {
+    pub fn get_izar(&self, index: u64) -> Result<Validator, IndexError> {
         Ok(Validator::from_parts(
             &self.list.get(index)?,
             self.vrf_root(index)?,
         ))
     }
 
-    pub fn push_pq(&mut self, validator: Validator) -> Result<(), PushError> {
+    pub fn push_izar(&mut self, validator: Validator) -> Result<(), PushError> {
         let (validator, vrf_root) = validator.into_parts();
         self.list.push(validator)?;
         push_back(&mut self.vrf_roots, vrf_root);
@@ -142,7 +142,7 @@ impl PqValidatorList {
         Ok(())
     }
 
-    pub fn iter_pq(&self) -> impl ExactSizeIterator<Item = Validator> + '_ {
+    pub fn iter_izar(&self) -> impl ExactSizeIterator<Item = Validator> + '_ {
         self.list
             .iter()
             .zip(self.vrf_roots.iter())
@@ -160,7 +160,7 @@ fn push_back(vector: &mut Vector<VrfRoot>, value: VrfRoot) {
     vector.push(value);
 }
 
-impl SszValidatorList for PqValidatorList {
+impl SszValidatorList for IzarValidatorList {
     fn get(&self, index: u64) -> Result<Phase0Validator, IndexError> {
         self.list.get(index)
     }
@@ -221,7 +221,7 @@ impl SszValidatorList for PqValidatorList {
     }
 
     /// Fork-agnostic callers have no VRF root to give. PQ code adds validators with
-    /// [`PqValidatorList::push_pq`].
+    /// [`IzarValidatorList::push_izar`].
     fn push(&mut self, validator: Phase0Validator) -> Result<(), PushError> {
         self.list.push(validator)?;
         push_back(&mut self.vrf_roots, VrfRoot::zero());
@@ -245,7 +245,7 @@ impl SszValidatorList for PqValidatorList {
     }
 }
 
-impl FromIterator<Validator> for PqValidatorList {
+impl FromIterator<Validator> for IzarValidatorList {
     fn from_iter<T: IntoIterator<Item = Validator>>(iter: T) -> Self {
         let (validators, vrf_roots): (Vec<_>, Vec<_>) =
             iter.into_iter().map(Validator::into_parts).unzip();
@@ -257,44 +257,44 @@ impl FromIterator<Validator> for PqValidatorList {
     }
 }
 
-impl Serialize for PqValidatorList {
+impl Serialize for IzarValidatorList {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter_pq())
+        serializer.collect_seq(self.iter_izar())
     }
 }
 
-impl<'de> Deserialize<'de> for PqValidatorList {
+impl<'de> Deserialize<'de> for IzarValidatorList {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Vec::<Validator>::deserialize(deserializer)
             .map(|validators| validators.into_iter().collect())
     }
 }
 
-impl SszSize for PqValidatorList {
+impl SszSize for IzarValidatorList {
     const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl SszWrite for PqValidatorList {
+impl SszWrite for IzarValidatorList {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
-        write_list(bytes, self.iter_pq())
+        write_list(bytes, self.iter_izar())
     }
 }
 
-impl<C> SszRead<C> for PqValidatorList {
+impl<C> SszRead<C> for IzarValidatorList {
     fn from_ssz_unchecked(context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
         let validators: Vec<Validator> = read_list(usize::MAX, context, bytes)?;
         Ok(validators.into_iter().collect())
     }
 }
 
-impl SszHash for PqValidatorList {
+impl SszHash for IzarValidatorList {
     type PackingFactor = U1;
 
     fn hash_tree_root(&self) -> H256 {
         self.list.hash_tree_root_with(&|index| {
             let index = u64::try_from(index).expect("index fits in u64");
 
-            self.get_pq(index)
+            self.get_izar(index)
                 .expect("validator list invariant violated: VRF roots out of sync")
                 .hash_tree_root()
         })
@@ -331,15 +331,15 @@ mod tests {
     #[test]
     fn hashes_and_serializes_as_pq_validators() -> Result<(), Box<dyn core::error::Error>> {
         let validators = (0..7).map(validator).collect::<Vec<_>>();
-        let mut list = validators.iter().copied().collect::<PqValidatorList>();
+        let mut list = validators.iter().copied().collect::<IzarValidatorList>();
         let expected =
             ssz::ProgressiveList::<Validator>::try_from_iter(validators.iter().copied())?;
 
         assert_eq!(list.hash_tree_root(), expected.hash_tree_root());
         assert_eq!(list.to_ssz()?, expected.to_ssz()?);
-        assert_eq!(PqValidatorList::from_ssz_default(list.to_ssz()?)?, list);
+        assert_eq!(IzarValidatorList::from_ssz_default(list.to_ssz()?)?, list);
 
-        list.push_pq(validator(9))?;
+        list.push_izar(validator(9))?;
         *list.effective_balance_mut(3)? = 1234;
 
         let mut validators = validators;

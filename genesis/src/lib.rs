@@ -9,7 +9,7 @@ use pubkey_cache::PubkeyCache;
 use ssz::{Hc, PersistentVector, SszHash as _, SszList as _, SszListMut as _};
 use std_ext::ArcExt as _;
 use thiserror::Error;
-use transition_functions::{combined, pq};
+use transition_functions::{combined, izar};
 use types::{
     altair::{
         beacon_state::BeaconState as AltairBeaconState,
@@ -59,6 +59,16 @@ use types::{
             ExecutionRequests as HezeExecutionRequests,
         },
     },
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState,
+        containers::{
+            BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
+            ExecutionRequests as IzarExecutionRequests,
+            SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
+        },
+        primitives::VrfRoot,
+        validator_list::padded_pubkey,
+    },
     nonstandard::{FinalizedCheckpoint, Phase, RelativeEpoch, WithOrigin},
     phase0::{
         beacon_state::BeaconState as Phase0BeaconState,
@@ -68,16 +78,6 @@ use types::{
             BeaconBlockHeader, DepositData, Fork,
         },
         primitives::{DepositIndex, ExecutionBlockHash, Gwei, H256, UnixSeconds},
-    },
-    pq::{
-        beacon_state::BeaconState as PqBeaconState,
-        containers::{
-            BeaconBlock as PqBeaconBlock, BeaconBlockBody as PqBeaconBlockBody,
-            ExecutionRequests as PqExecutionRequests,
-            SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
-        },
-        primitives::VrfRoot,
-        validator_list::padded_pubkey,
     },
     preset::Preset,
     traits::{BeaconState as _, PostGloasBeaconState, SszValidatorList as _},
@@ -115,8 +115,8 @@ impl<'config, P: Preset> Incremental<'config, P> {
             ..ExecutionPayloadBid::default()
         };
 
-        let pq_execution_payload_bid = ExecutionPayloadBid::<P> {
-            execution_requests_root: PqExecutionRequests::<P>::default().hash_tree_root(),
+        let izar_execution_payload_bid = ExecutionPayloadBid::<P> {
+            execution_requests_root: IzarExecutionRequests::<P>::default().hash_tree_root(),
             ..ExecutionPayloadBid::default()
         };
 
@@ -144,7 +144,9 @@ impl<'config, P: Preset> Incremental<'config, P> {
                 ..HezeBeaconBlockBody::default()
             }
             .hash_tree_root(),
-            Phase::Pq => pq_beacon_block_body(pq_execution_payload_bid.clone()).hash_tree_root(),
+            Phase::Izar => {
+                izar_beacon_block_body(izar_execution_payload_bid.clone()).hash_tree_root()
+            }
         };
 
         let latest_block_header = BeaconBlockHeader {
@@ -222,13 +224,13 @@ impl<'config, P: Preset> Incremental<'config, P> {
                 ..HezeBeaconState::default()
             }
             .into(),
-            Phase::Pq => PqBeaconState {
+            Phase::Izar => IzarBeaconState {
                 slot,
                 fork,
                 latest_block_header,
                 deposit_requests_start_index: UNSET_DEPOSIT_REQUESTS_START_INDEX,
-                latest_execution_payload_bid: pq_execution_payload_bid,
-                ..PqBeaconState::default()
+                latest_execution_payload_bid: izar_execution_payload_bid,
+                ..IzarBeaconState::default()
             }
             .into(),
         };
@@ -255,7 +257,10 @@ impl<'config, P: Preset> Incremental<'config, P> {
         data: DepositData,
         deposit_index: DepositIndex,
     ) -> Result<()> {
-        ensure!(!self.beacon_state.is_post_pq(), Error::DepositDataAfterPq,);
+        ensure!(
+            !self.beacon_state.is_post_izar(),
+            Error::DepositDataAfterIzar,
+        );
 
         let is_post_electra = self.beacon_state.is_post_electra();
         let eth1_data = self.beacon_state.eth1_data_mut();
@@ -347,11 +352,11 @@ impl<'config, P: Preset> Incremental<'config, P> {
         withdrawal_credentials: H256,
         amount: Gwei,
     ) -> Result<()> {
-        let BeaconState::Pq(state) = &mut self.beacon_state else {
-            bail!(Error::PqValidatorBeforePq);
+        let BeaconState::Izar(state) = &mut self.beacon_state else {
+            bail!(Error::PqValidatorBeforeIzar);
         };
 
-        let state: &mut PqBeaconState<P> = state;
+        let state: &mut IzarBeaconState<P> = state;
 
         let validator_index = match accessors::index_of_public_key(state, &padded_pubkey(pubkey)) {
             Some(validator_index) => {
@@ -359,7 +364,7 @@ impl<'config, P: Preset> Incremental<'config, P> {
                 validator_index
             }
             None => {
-                pq::add_validator_to_registry(
+                izar::add_validator_to_registry(
                     state,
                     pubkey,
                     vrf_root,
@@ -423,17 +428,17 @@ impl<'config, P: Preset> Incremental<'config, P> {
         *beacon_state.genesis_validators_root_mut() = beacon_state.validators().hash_tree_root();
 
         // PQ has attesting sets instead of sync committees.
-        if let BeaconState::Pq(state) = &mut beacon_state {
-            let state: &mut PqBeaconState<P> = state;
+        if let BeaconState::Izar(state) = &mut beacon_state {
+            let state: &mut IzarBeaconState<P> = state;
 
             // Blocks on the empty genesis block extend this payload.
             let bid = &mut state.latest_execution_payload_bid;
             bid.parent_block_hash = eth1_block_hash;
             state.latest_block_header.body_root =
-                pq_beacon_block_body(bid.clone()).hash_tree_root();
+                izar_beacon_block_body(bid.clone()).hash_tree_root();
 
-            helper_functions::pq::initialize_attesting_sets(self_config, state)?;
-            state.ptc_window = helper_functions::pq::initialize_ptc_window(state)?;
+            helper_functions::izar::initialize_attesting_sets(self_config, state)?;
+            state.ptc_window = helper_functions::izar::initialize_ptc_window(state)?;
             state.proposer_lookahead = fork::initialize_proposer_lookahead(self_config, state)?;
             state.cache = Cache::default();
         }
@@ -488,9 +493,9 @@ impl<P: Preset> AnchorCheckpointProvider<P> {
 #[derive(Debug, Error)]
 enum Error {
     #[error("PQ genesis states take validators, not deposit data")]
-    DepositDataAfterPq,
+    DepositDataAfterIzar,
     #[error("only PQ genesis states take PQ validators")]
-    PqValidatorBeforePq,
+    PqValidatorBeforeIzar,
 }
 
 #[derive(Debug, Error)]
@@ -559,8 +564,8 @@ fn beacon_block_internal<P: Preset>(
             },
             ..Default::default()
         })),
-        Phase::Pq => BeaconBlock::from(Hc::new(PqBeaconBlock {
-            body: pq_beacon_block_body(execution_payload_bid.unwrap_or_default()),
+        Phase::Izar => BeaconBlock::from(Hc::new(IzarBeaconBlock {
+            body: izar_beacon_block_body(execution_payload_bid.unwrap_or_default()),
             ..Default::default()
         })),
     }
@@ -568,15 +573,15 @@ fn beacon_block_internal<P: Preset>(
     .with_zero_signature()
 }
 
-fn pq_beacon_block_body<P: Preset>(
+fn izar_beacon_block_body<P: Preset>(
     execution_payload_bid: ExecutionPayloadBid<P>,
-) -> PqBeaconBlockBody<P> {
-    PqBeaconBlockBody {
-        signed_execution_payload_bid: PqSignedExecutionPayloadBid {
+) -> IzarBeaconBlockBody<P> {
+    IzarBeaconBlockBody {
+        signed_execution_payload_bid: IzarSignedExecutionPayloadBid {
             message: execution_payload_bid,
-            ..PqSignedExecutionPayloadBid::default()
+            ..IzarSignedExecutionPayloadBid::default()
         },
-        ..PqBeaconBlockBody::default()
+        ..IzarBeaconBlockBody::default()
     }
 }
 
@@ -597,8 +602,8 @@ fn validate_genesis_state<P: Preset>(config: &Config, state: &BeaconState<P>) ->
     // `helper_functions::accessors::active_validator_count_u64` cannot be used here.
     // Caching is not designed to work with candidate genesis states.
     // Candidate PQ genesis states have no attesting sets yet.
-    let actual_validator_count = if state.is_post_pq() {
-        helper_functions::pq::get_attesting_candidates(state, GENESIS_EPOCH).len()
+    let actual_validator_count = if state.is_post_izar() {
+        helper_functions::izar::get_attesting_candidates(state, GENESIS_EPOCH).len()
     } else {
         accessors::get_active_validator_indices(state, RelativeEpoch::Current)?.count()
     }
@@ -676,7 +681,7 @@ mod spec_tests {
         let expected_genesis_state = case.ssz::<_, BeaconState<Minimal>>(&config, "state");
 
         let execution_payload_header = match phase {
-            Phase::Phase0 | Phase::Altair | Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Phase0 | Phase::Altair | Phase::Gloas | Phase::Heze | Phase::Izar => {
                 assert!(!case.exists("execution_payload_header"));
                 None
             }
@@ -768,7 +773,7 @@ mod extra_tests {
 
     #[test]
     fn pq_genesis_state_survives_epoch_transitions() -> Result<()> {
-        let config = Config::minimal().start_and_stay_in(Phase::Pq);
+        let config = Config::minimal().start_and_stay_in(Phase::Izar);
         let pubkey_cache = PubkeyCache::default();
         let validator_count: u8 = 64;
 
@@ -796,33 +801,33 @@ mod extra_tests {
         let (genesis_state, _) =
             incremental.finish(&pubkey_cache, ExecutionBlockHash::repeat_byte(1), None)?;
 
-        let BeaconState::Pq(pq_state) = &genesis_state else {
+        let BeaconState::Izar(izar_state) = &genesis_state else {
             bail!("genesis state should be a PQ state");
         };
 
-        helper_functions::pq::validate_attesting_sets(pq_state)?;
+        helper_functions::izar::validate_attesting_sets(izar_state)?;
 
         for epoch in [0, 1] {
-            let attesting_set = helper_functions::pq::get_attesting_set(&**pq_state, epoch)?;
+            let attesting_set = helper_functions::izar::get_attesting_set(&**izar_state, epoch)?;
             assert_eq!(attesting_set.core.len_u64(), u64::from(validator_count));
             assert!(attesting_set.orbit.is_empty());
         }
 
-        let mut stale = pq_state.as_ref().clone();
+        let mut stale = izar_state.as_ref().clone();
         let mut attesting_sets = stale.attesting_sets.as_ref().as_ref().clone();
         attesting_sets[1].epoch = 4;
         stale.attesting_sets = Arc::new(Hc::from(attesting_sets));
-        helper_functions::pq::validate_attesting_sets(&stale)
+        helper_functions::izar::validate_attesting_sets(&stale)
             .expect_err("the attesting set of epoch 1 is missing");
 
-        let mut repeated = pq_state.as_ref().clone();
+        let mut repeated = izar_state.as_ref().clone();
         let mut attesting_sets = repeated.attesting_sets.as_ref().as_ref().clone();
         attesting_sets[1].orbit = attesting_sets[1].core.clone();
         repeated.attesting_sets = Arc::new(Hc::from(attesting_sets));
-        helper_functions::pq::validate_attesting_sets(&repeated)
+        helper_functions::izar::validate_attesting_sets(&repeated)
             .expect_err("the orbit of epoch 1 repeats its core");
 
-        let proposers = pq_state
+        let proposers = izar_state
             .proposer_lookahead
             .into_iter()
             .collect::<HashSet<_>>();
@@ -841,11 +846,11 @@ mod extra_tests {
 
         combined::process_slots(&config, &pubkey_cache, &mut advanced_state, slot)?;
 
-        let BeaconState::Pq(pq_state) = &advanced_state else {
+        let BeaconState::Izar(izar_state) = &advanced_state else {
             bail!("state should stay a PQ state");
         };
 
-        helper_functions::pq::validate_attesting_sets(pq_state)?;
+        helper_functions::izar::validate_attesting_sets(izar_state)?;
 
         Ok(())
     }
@@ -854,7 +859,7 @@ mod extra_tests {
     fn pq_genesis_puts_validators_beyond_core_size_in_orbit() -> Result<()> {
         let config = Config {
             core_size: 24,
-            ..Config::minimal().start_and_stay_in(Phase::Pq)
+            ..Config::minimal().start_and_stay_in(Phase::Izar)
         };
 
         let mut incremental = Incremental::<Minimal>::new(&config);
@@ -871,12 +876,12 @@ mod extra_tests {
         let (genesis_state, _) =
             incremental.finish(&PubkeyCache::default(), ExecutionBlockHash::default(), None)?;
 
-        let BeaconState::Pq(pq_state) = &genesis_state else {
+        let BeaconState::Izar(izar_state) = &genesis_state else {
             bail!("genesis state should be a PQ state");
         };
 
         for epoch in [0, 1] {
-            let attesting_set = helper_functions::pq::get_attesting_set(&**pq_state, epoch)?;
+            let attesting_set = helper_functions::izar::get_attesting_set(&**izar_state, epoch)?;
             assert_eq!(attesting_set.core.len_u64(), 24);
             assert_eq!(attesting_set.orbit.len_u64(), 40);
             assert_eq!(attesting_set.orbit_candidate_count, 40);

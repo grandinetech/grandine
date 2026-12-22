@@ -21,18 +21,18 @@ use crate::{
         Slashings,
     },
     gloas::{containers::ExecutionPayloadBid, primitives::BuilderIndex},
+    izar::{
+        builder_list::IzarBuilders,
+        containers::AttestingSet,
+        containers::{BuilderPreregistration, ValidatorPreregistration},
+        validator_list::IzarValidatorList,
+    },
     phase0::{
         consts::JustificationBitsLength,
         containers::{BeaconBlockHeader, Checkpoint, Eth1Data, Fork},
         primitives::{
             DepositIndex, Epoch, ExecutionBlockHash, Gwei, H256, Slot, UnixSeconds, ValidatorIndex,
         },
-    },
-    pq::{
-        builder_list::PqBuilders,
-        containers::AttestingSet,
-        containers::{BuilderPreregistration, ValidatorPreregistration},
-        validator_list::PqValidatorList,
     },
     preset::{Preset, PtcWindowLength, SlotsPerHistoricalRoot},
 };
@@ -44,10 +44,10 @@ pub type BuilderPreregistrations = PersistentProgressiveList<BuilderPreregistrat
 /// modulo `ATTESTING_SET_EPOCHS`.
 pub type AttestingSets<P> = ContiguousVector<AttestingSet<P>, U3>;
 
-pub type PtcPq<P> = ContiguousVector<ValidatorIndex, <P as Preset>::PtcSizePq>;
+pub type PtcIzar<P> = ContiguousVector<ValidatorIndex, <P as Preset>::PtcSizeIzar>;
 
-pub type PtcWindowPq<P> =
-    IncompletePersistentVector<PtcPq<P>, PtcWindowLength<P>, UnhashedBundleSize<PtcPq<P>>>;
+pub type PtcWindowIzar<P> =
+    IncompletePersistentVector<PtcIzar<P>, PtcWindowLength<P>, UnhashedBundleSize<PtcIzar<P>>>;
 
 #[derive(Clone, Debug, Default, Derivative, Deserialize, Serialize, Ssz)]
 #[derivative(PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub struct BeaconState<P: Preset> {
     pub historical_roots: HistoricalRoots<P>,
 
     // > Registry
-    pub validators: PqValidatorList,
+    pub validators: IzarValidatorList,
     #[serde(with = "serde_utils::string_or_native_sequence")]
     pub balances: ProgressiveBalances,
 
@@ -129,7 +129,7 @@ pub struct BeaconState<P: Preset> {
     pub proposer_lookahead: ProposerLookahead<P>,
 
     // > Builders
-    pub builders: PqBuilders,
+    pub builders: IzarBuilders,
     #[serde(with = "serde_utils::string_or_native")]
     pub next_withdrawal_builder_index: BuilderIndex,
 
@@ -144,7 +144,7 @@ pub struct BeaconState<P: Preset> {
 
     // > Payload timeliness
     #[serde(with = "serde_utils::string_or_native_nested_sequence")]
-    pub ptc_window: PtcWindowPq<P>,
+    pub ptc_window: PtcWindowIzar<P>,
 
     // > Preregistrations
     pub validator_preregistrations: ValidatorPreregistrations,

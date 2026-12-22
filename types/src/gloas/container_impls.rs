@@ -253,13 +253,13 @@ impl<P: Preset> CombinedPayloadAttestation<P> {
         match self {
             Self::Attestation(payload_attestation) => payload_attestation.data,
             Self::Message(payload_attestation) => payload_attestation.data,
-            Self::PqMessage(payload_attestation) => payload_attestation.data,
+            Self::IzarMessage(payload_attestation) => payload_attestation.data,
         }
     }
 
     pub const fn message(&self) -> Option<&Arc<PayloadAttestationMessage>> {
         match self {
-            Self::Attestation(_) | Self::PqMessage(_) => None,
+            Self::Attestation(_) | Self::IzarMessage(_) => None,
             Self::Message(message) => Some(message),
         }
     }
@@ -269,7 +269,7 @@ impl<P: Preset> CombinedPayloadAttestation<P> {
         match self {
             Self::Attestation(_) => None,
             Self::Message(message) => Some(message.validator_index),
-            Self::PqMessage(message) => Some(message.validator_index),
+            Self::IzarMessage(message) => Some(message.validator_index),
         }
     }
 }

@@ -436,7 +436,7 @@ impl Eth1Api {
                 .result
             }
             // Heze keeps the Gloas Engine API methods.
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 self.execute(
                     ENGINE_FORKCHOICE_UPDATED_V4,
                     params,
@@ -462,7 +462,7 @@ impl Eth1Api {
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
             Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
-            Phase::Pq => payload_id.map(PayloadId::Pq),
+            Phase::Izar => payload_id.map(PayloadId::Izar),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -558,7 +558,7 @@ impl Eth1Api {
                 .transpose()
                 .map_err(Into::into)
             }
-            PayloadId::Gloas(id) | PayloadId::Pq(id) => {
+            PayloadId::Gloas(id) | PayloadId::Izar(id) => {
                 let params = vec![serde_json::to_value(id)?];
 
                 self.execute::<EngineGetPayloadV6Response<P>>(
@@ -788,8 +788,8 @@ mod tests {
         combined::EnvelopeExecutionRequests,
         electra::containers::{DepositRequest, ExecutionRequests},
         gloas::containers::ExecutionPayload as GloasExecutionPayload,
+        izar::containers::{ExecutionRequests as IzarExecutionRequests, VoluntaryExitRequest},
         phase0::primitives::H256,
-        pq::containers::{ExecutionRequests as PqExecutionRequests, VoluntaryExitRequest},
         preset::Mainnet,
     };
 
@@ -1349,13 +1349,13 @@ mod tests {
             None,
         );
 
-        let execution_requests = PqExecutionRequests {
+        let execution_requests = IzarExecutionRequests {
             voluntary_exits: [VoluntaryExitRequest::default()].try_into()?,
-            ..PqExecutionRequests::default()
+            ..IzarExecutionRequests::default()
         };
 
-        let params =
-            EnvelopeExecutionRequests::Pq(&execution_requests).payload_params(vec![], H256::zero());
+        let params = EnvelopeExecutionRequests::Izar(&execution_requests)
+            .payload_params(vec![], H256::zero());
 
         let status = eth1_api
             .new_payload::<Mainnet>(GloasExecutionPayload::default().into(), Some(params))

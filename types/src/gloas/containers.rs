@@ -21,6 +21,7 @@ use crate::{
         PayloadAttestations, PayloadStatus, ProposerSlashings, Transactions, VoluntaryExits,
         WithdrawalRequests, Withdrawals,
     },
+    izar::containers::PayloadAttestationMessage as IzarPayloadAttestationMessage,
     phase0::{
         containers::{AttestationData, BeaconBlockHeader, Eth1Data},
         primitives::{
@@ -28,7 +29,6 @@ use crate::{
             Uint256, UnixSeconds, ValidatorIndex,
         },
     },
-    pq::containers::PayloadAttestationMessage as PqPayloadAttestationMessage,
     preset::Preset,
 };
 
@@ -445,7 +445,7 @@ pub struct SignedProposerPreferences {
 pub enum CombinedPayloadAttestation<P: Preset> {
     Attestation(PayloadAttestation<P>),
     Message(Arc<PayloadAttestationMessage>),
-    PqMessage(Arc<PqPayloadAttestationMessage>),
+    IzarMessage(Arc<IzarPayloadAttestationMessage>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Deserialize, Serialize, Ssz)]

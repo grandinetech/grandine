@@ -88,6 +88,11 @@ use types::{
             SignedProposerPreferences as GloasSignedProposerPreferences,
         },
     },
+    izar::containers::{
+        PayloadAttestationMessage as IzarPayloadAttestationMessage,
+        SignedProposerPreferences as IzarSignedProposerPreferences,
+        SingleAttestation as IzarSingleAttestation,
+    },
     nonstandard::{CustodyMode, ForkInfo, OwnAttestation, PayloadStatus, Phase},
     phase0::{
         consts::GENESIS_SLOT,
@@ -99,11 +104,6 @@ use types::{
         primitives::{
             Epoch, ExecutionAddress, ExecutionBlockHash, H256, Slot, Uint256, ValidatorIndex,
         },
-    },
-    pq::containers::{
-        PayloadAttestationMessage as PqPayloadAttestationMessage,
-        SignedProposerPreferences as PqSignedProposerPreferences,
-        SingleAttestation as PqSingleAttestation,
     },
     preset::Preset,
     traits::{BeaconBlock as _, BeaconState as _},
@@ -1619,7 +1619,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
     ) -> Option<RandaoReveal> {
         let slot_head = beacon_nodes.head();
 
-        if slot_head.phase() >= Phase::Pq {
+        if slot_head.phase() >= Phase::Izar {
             // <https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#randao-reveal>
             let slot = slot_head.slot();
 
@@ -1629,7 +1629,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             };
 
             // The number of VRF slots is part of the root, so a wrong one shows up here.
-            if let Some(BeaconState::Pq(state)) = beacon_nodes.state().map(Arc::as_ref)
+            if let Some(BeaconState::Izar(state)) = beacon_nodes.state().map(Arc::as_ref)
                 && state.validators.vrf_root(proposer_index).ok() != Some(pq_key.vrf_root())
             {
                 error_with_peers!(
@@ -1741,7 +1741,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .message()
             .signing_root_from_fork_info(&self.chain_source.chain_config, slot_head.fork_info);
 
-        if slot_head.phase() >= Phase::Pq {
+        if slot_head.phase() >= Phase::Izar {
             let signature = slot_head
                 .sign_pq_message(
                     signer_snapshot,
@@ -1985,8 +1985,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                                     })
                                 }
                                 Attestation::Single(_)
-                                | Attestation::Pq(_)
-                                | Attestation::PqSingle(_) => return None,
+                                | Attestation::Izar(_)
+                                | Attestation::IzarSingle(_) => return None,
                             };
 
                             let triple = SigningTriple {
@@ -2911,7 +2911,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 .unzip()
         });
 
-        if phase >= Phase::Pq {
+        if phase >= Phase::Izar {
             let members = other_data
                 .into_iter()
                 .map(|(data, member)| (data, *member))
@@ -3033,7 +3033,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
                 let own_attestation = OwnAttestation {
                     validator_index: member.validator_index,
-                    attestation: Attestation::PqSingle(PqSingleAttestation {
+                    attestation: Attestation::IzarSingle(IzarSingleAttestation {
                         committee_index: member.committee_index,
                         attester_index: member.validator_index,
                         data,
@@ -3227,7 +3227,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 .unzip()
         });
 
-        if slot_head.phase() >= Phase::Pq {
+        if slot_head.phase() >= Phase::Izar {
             let validator_indices = other_data
                 .into_iter()
                 .map(|(_, member)| member.validator_index)
@@ -3316,7 +3316,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
 
         tokio::spawn(async move {
             while let Some((index, signature)) = signatures.next().await {
-                let message = Arc::new(PqPayloadAttestationMessage {
+                let message = Arc::new(IzarPayloadAttestationMessage {
                     validator_index: validator_indices[index],
                     data,
                     signature,
@@ -3933,7 +3933,8 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .into_iter()
             .filter(|(_, proposal_slot, _, _)| {
                 // TODO(PQ): Include PQ proposals once request auths can be signed with XMSS.
-                (Phase::Gloas..Phase::Pq).contains(&chain_config.phase_at_slot::<P>(*proposal_slot))
+                (Phase::Gloas..Phase::Izar)
+                    .contains(&chain_config.phase_at_slot::<P>(*proposal_slot))
             })
             .filter(|(_, proposal_slot, validator_index, _)| {
                 !submitted.contains(&(*proposal_slot, *validator_index))
@@ -4094,7 +4095,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         }
 
         let genesis_validators_root = slot_head.fork_info.genesis_validators_root;
-        let is_post_pq = slot_head.phase() >= Phase::Pq;
+        let is_post_izar = slot_head.phase() >= Phase::Izar;
         let current_epoch = slot_head.current_epoch();
         let slashing_protector = self.slashing_protector.clone_arc();
         let beacon_nodes = beacon_nodes.clone();
@@ -4121,7 +4122,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                     })
                     .collect_vec();
 
-                let signed: Vec<SignedProposerPreferences> = if is_post_pq {
+                let signed: Vec<SignedProposerPreferences> = if is_post_izar {
                     match signer_snapshot
                         .sign_pq_triples(&triples, current_epoch, &slashing_protector)
                         .await
@@ -4130,7 +4131,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                             signatures
                                 .map(|(index, signature)| {
                                     let (_, message) = preferences[index];
-                                    PqSignedProposerPreferences { message, signature }.into()
+                                    IzarSignedProposerPreferences { message, signature }.into()
                                 })
                                 .collect()
                                 .await
@@ -4610,7 +4611,7 @@ fn aggregated_by<P: Preset>(
         Attestation::Phase0(aggregate) => aggregate.aggregation_bits.get(position_in_committee),
         Attestation::Electra(aggregate) => aggregate.aggregation_bits.get(position_in_committee),
         Attestation::Gloas(aggregate) => aggregate.aggregation_bits.get(position_in_committee),
-        Attestation::Single(_) | Attestation::Pq(_) | Attestation::PqSingle(_) => None,
+        Attestation::Single(_) | Attestation::Izar(_) | Attestation::IzarSingle(_) => None,
     }
     .map(|bit| *bit)
 }

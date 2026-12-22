@@ -17,7 +17,7 @@ use signer::{KeyOrigin, PqKey, PqKeyRanges, PublishedKeyCaches, Signer};
 use slashing_protection::SlashingProtector;
 use std_ext::ArcExt;
 use tap::{Pipe as _, TryConv as _};
-use types::{phase0::primitives::ChainId, pq::validator_list::padded_pubkey};
+use types::{izar::validator_list::padded_pubkey, phase0::primitives::ChainId};
 use validator_key_cache::ValidatorKeyCache;
 use xmss::XmssPublicKey;
 use zeroize::Zeroizing;

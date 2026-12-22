@@ -621,7 +621,7 @@ impl Eth1Api {
                 })
                 .await?
             }
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
                     prometheus_metrics::start_timer_vec(
                         &metrics.eth1_api_request_times,
@@ -631,7 +631,7 @@ impl Eth1Api {
 
                 let payload_attributes = payload_attributes
                     .map(|value| {
-                        if let PayloadAttributes::Gloas(value) | PayloadAttributes::Pq(value) =
+                        if let PayloadAttributes::Gloas(value) | PayloadAttributes::Izar(value) =
                             value
                         {
                             Ok(value)
@@ -662,7 +662,7 @@ impl Eth1Api {
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
             Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
-            Phase::Pq => payload_id.map(PayloadId::Pq),
+            Phase::Izar => payload_id.map(PayloadId::Izar),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -789,7 +789,7 @@ impl Eth1Api {
 
                 value.try_into()?
             }
-            PayloadId::Gloas(id) | PayloadId::Pq(id) => {
+            PayloadId::Gloas(id) | PayloadId::Izar(id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
                     prometheus_metrics::start_timer_vec(
                         &metrics.eth1_api_request_times,

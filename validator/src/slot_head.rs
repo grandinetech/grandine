@@ -85,7 +85,7 @@ impl<P: Preset> SlotHead<P> {
     /// Sync committees only exist from Altair until PQ.
     #[must_use]
     pub fn has_sync_committee(&self) -> bool {
-        (Phase::Altair..Phase::Pq).contains(&self.phase())
+        (Phase::Altair..Phase::Izar).contains(&self.phase())
     }
 
     /// <https://github.com/ethereum/consensus-specs/blob/dc14b79a521fb621f0d2b9da9410f6e7ffaa7df5/specs/altair/validator.md#prepare-sync-committee-message>
@@ -213,7 +213,7 @@ impl<P: Preset> SlotHead<P> {
         public_key: PublicKeyBytes,
         slashing_protector: Arc<Mutex<SlashingProtector>>,
     ) -> Option<SignedBeaconBlock<P>> {
-        if self.phase() >= Phase::Pq {
+        if self.phase() >= Phase::Izar {
             let triple = SigningTriple {
                 message: (&block).into(),
                 signing_root: block.signing_root_from_fork_info(&self.config, self.fork_info),

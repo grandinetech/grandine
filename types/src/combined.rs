@@ -133,6 +133,24 @@ use crate::{
             SignedExecutionPayloadEnvelope as HezeSignedExecutionPayloadEnvelope,
         },
     },
+    izar::{
+        beacon_state::BeaconState as IzarBeaconState,
+        containers::{
+            Attestation as IzarAttestation, AttesterSlashing as IzarAttesterSlashing,
+            BeaconBlock as IzarBeaconBlock,
+            ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
+            ExecutionRequests as IzarExecutionRequests,
+            PayloadAttestationMessage as IzarPayloadAttestationMessage,
+            ProposerSlashing as IzarProposerSlashing, SignedBeaconBlock as IzarSignedBeaconBlock,
+            SignedBeaconBlockHeader as IzarSignedBeaconBlockHeader,
+            SignedBlindedExecutionPayloadEnvelope as IzarSignedBlindedExecutionPayloadEnvelope,
+            SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
+            SignedExecutionPayloadEnvelope as IzarSignedExecutionPayloadEnvelope,
+            SignedProposerPreferences as IzarSignedProposerPreferences,
+            SingleAttestation as IzarSingleAttestation,
+        },
+        primitives::VrfProof,
+    },
     nonstandard::{ExecutionPayloadBody, Phase},
     phase0::{
         beacon_state::BeaconState as Phase0BeaconState,
@@ -149,23 +167,6 @@ use crate::{
             DepositIndex, ExecutionBlockHash, ExecutionBlockNumber, Slot, UnixSeconds,
             ValidatorIndex,
         },
-    },
-    pq::{
-        beacon_state::BeaconState as PqBeaconState,
-        containers::{
-            Attestation as PqAttestation, AttesterSlashing as PqAttesterSlashing,
-            BeaconBlock as PqBeaconBlock, ExecutionPayloadEnvelope as PqExecutionPayloadEnvelope,
-            ExecutionRequests as PqExecutionRequests,
-            PayloadAttestationMessage as PqPayloadAttestationMessage,
-            ProposerSlashing as PqProposerSlashing, SignedBeaconBlock as PqSignedBeaconBlock,
-            SignedBeaconBlockHeader as PqSignedBeaconBlockHeader,
-            SignedBlindedExecutionPayloadEnvelope as PqSignedBlindedExecutionPayloadEnvelope,
-            SignedExecutionPayloadBid as PqSignedExecutionPayloadBid,
-            SignedExecutionPayloadEnvelope as PqSignedExecutionPayloadEnvelope,
-            SignedProposerPreferences as PqSignedProposerPreferences,
-            SingleAttestation as PqSingleAttestation,
-        },
-        primitives::VrfProof,
     },
     preset::{Mainnet, Preset},
     traits::{
@@ -189,7 +190,7 @@ pub enum BeaconState<P: Preset> {
     Fulu(Hc<FuluBeaconState<P>>),
     Gloas(Hc<GloasBeaconState<P>>),
     Heze(Hc<HezeBeaconState<P>>),
-    Pq(Hc<PqBeaconState<P>>),
+    Izar(Hc<IzarBeaconState<P>>),
 }
 
 // This assertion will become incorrect if later phases don't modify `BeaconState`.
@@ -206,7 +207,7 @@ const_assert_eq!(BeaconState::<Mainnet>::VARIANT_COUNT, Phase::CARDINALITY);
     [FuluBeaconState];
     [GloasBeaconState];
     [HezeBeaconState];
-    [PqBeaconState];
+    [IzarBeaconState];
 )]
 impl<P: Preset> From<implementor<P>> for BeaconState<P> {
     fn from(state: implementor<P>) -> Self {
@@ -227,7 +228,7 @@ impl<P: Preset> SszSize for BeaconState<P> {
         FuluBeaconState::<P>::SIZE,
         GloasBeaconState::<P>::SIZE,
         HezeBeaconState::<P>::SIZE,
-        PqBeaconState::<P>::SIZE,
+        IzarBeaconState::<P>::SIZE,
     ]);
 }
 
@@ -256,7 +257,7 @@ impl<P: Preset> SszWrite for BeaconState<P> {
             Self::Fulu(state) => state.write_variable(bytes),
             Self::Gloas(state) => state.write_variable(bytes),
             Self::Heze(state) => state.write_variable(bytes),
-            Self::Pq(state) => state.write_variable(bytes),
+            Self::Izar(state) => state.write_variable(bytes),
         }
     }
 }
@@ -275,7 +276,7 @@ impl<P: Preset> SszHash for BeaconState<P> {
             Self::Fulu(state) => state.hash_tree_root(),
             Self::Gloas(state) => state.hash_tree_root(),
             Self::Heze(state) => state.hash_tree_root(),
-            Self::Pq(state) => state.hash_tree_root(),
+            Self::Izar(state) => state.hash_tree_root(),
         }
     }
 }
@@ -358,7 +359,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
             Self::Heze(_) => Phase::Heze,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 
@@ -379,7 +380,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -394,7 +395,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -408,7 +409,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -422,7 +423,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -435,7 +436,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -451,7 +452,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -466,7 +467,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -482,7 +483,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -497,7 +498,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -513,7 +514,7 @@ impl<P: Preset> BeaconState<P> {
             | Self::Fulu(_) => None,
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -528,7 +529,7 @@ impl<P: Preset> BeaconState<P> {
             | Self::Fulu(_) => None,
             Self::Gloas(state) => Some(state),
             Self::Heze(state) => Some(state),
-            Self::Pq(state) => Some(state),
+            Self::Izar(state) => Some(state),
         }
     }
 
@@ -551,7 +552,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => state.set_cached_root(root),
             Self::Gloas(state) => state.set_cached_root(root),
             Self::Heze(state) => state.set_cached_root(root),
-            Self::Pq(state) => state.set_cached_root(root),
+            Self::Izar(state) => state.set_cached_root(root),
         }
     }
 
@@ -566,7 +567,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Fulu(state) => Some(state.deposit_requests_start_index),
             Self::Gloas(state) => Some(state.deposit_requests_start_index),
             Self::Heze(state) => Some(state.deposit_requests_start_index),
-            Self::Pq(state) => Some(state.deposit_requests_start_index),
+            Self::Izar(state) => Some(state.deposit_requests_start_index),
         }
     }
 
@@ -592,7 +593,7 @@ impl<P: Preset> BeaconState<P> {
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Izar => Self::Izar(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(state)
@@ -611,7 +612,7 @@ pub enum SignedBeaconBlock<P: Preset> {
     Fulu(FuluSignedBeaconBlock<P>),
     Gloas(GloasSignedBeaconBlock<P>),
     Heze(HezeSignedBeaconBlock<P>),
-    Pq(PqSignedBeaconBlock<P>),
+    Izar(IzarSignedBeaconBlock<P>),
 }
 
 // This assertion will become incorrect if later phases don't modify `SignedBeaconBlock`.
@@ -633,7 +634,7 @@ impl<P: Preset> SszSize for SignedBeaconBlock<P> {
         FuluSignedBeaconBlock::<P>::SIZE,
         GloasSignedBeaconBlock::<P>::SIZE,
         HezeSignedBeaconBlock::<P>::SIZE,
-        PqSignedBeaconBlock::<P>::SIZE,
+        IzarSignedBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -654,7 +655,7 @@ impl<P: Preset> SszRead<Config> for SignedBeaconBlock<P> {
         let mut slot = slot_at(SignatureBytes::SIZE.get())?;
         let mut phase = config.phase_at_slot::<P>(slot);
 
-        if phase >= Phase::Pq {
+        if phase >= Phase::Izar {
             slot = slot_at(XmssSignature::SIZE.get())?;
             phase = config.phase_at_slot::<P>(slot);
         }
@@ -679,7 +680,7 @@ impl<P: Preset> SszWrite for SignedBeaconBlock<P> {
             Self::Fulu(block) => block.write_variable(bytes),
             Self::Gloas(block) => block.write_variable(bytes),
             Self::Heze(block) => block.write_variable(bytes),
-            Self::Pq(block) => block.write_variable(bytes),
+            Self::Izar(block) => block.write_variable(bytes),
         }
     }
 }
@@ -698,7 +699,7 @@ impl<P: Preset> SszHash for SignedBeaconBlock<P> {
             Self::Fulu(block) => block.hash_tree_root(),
             Self::Gloas(block) => block.hash_tree_root(),
             Self::Heze(block) => block.hash_tree_root(),
-            Self::Pq(block) => block.hash_tree_root(),
+            Self::Izar(block) => block.hash_tree_root(),
         }
     }
 }
@@ -801,13 +802,13 @@ impl<P: Preset> SignedBeaconBlock<P> {
                 let HezeSignedBeaconBlock { message, signature } = block;
                 (message.into(), signature)
             }
-            Self::Pq(block) => (block.message.into(), SignatureBytes::zero()),
+            Self::Izar(block) => (block.message.into(), SignatureBytes::zero()),
         }
     }
 
     pub fn execution_payload(self) -> Option<ExecutionPayload<P>> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Pq(_) => {
+            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Izar(_) => {
                 None
             }
             Self::Bellatrix(block) => Some(ExecutionPayload::Bellatrix(
@@ -843,7 +844,7 @@ impl<P: Preset> SignedBeaconBlock<P> {
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
             Self::Heze(_) => Phase::Heze,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 
@@ -876,7 +877,7 @@ impl<P: Preset> SignedBeaconBlock<P> {
     #[must_use]
     pub const fn xmss_signature(&self) -> Option<&XmssSignature> {
         match self {
-            Self::Pq(block) => Some(&block.signature),
+            Self::Izar(block) => Some(&block.signature),
             _ => None,
         }
     }
@@ -896,7 +897,7 @@ impl<P: Preset> SignedBeaconBlock<P> {
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Izar => Self::Izar(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(block)
@@ -920,7 +921,7 @@ pub enum BeaconBlock<P: Preset> {
     Fulu(Hc<FuluBeaconBlock<P>>),
     Gloas(Hc<GloasBeaconBlock<P>>),
     Heze(Hc<HezeBeaconBlock<P>>),
-    Pq(Hc<PqBeaconBlock<P>>),
+    Izar(Hc<IzarBeaconBlock<P>>),
 }
 
 // This assertion will become incorrect if later phases don't modify `BeaconBlock`.
@@ -939,7 +940,7 @@ impl<P: Preset> SszSize for BeaconBlock<P> {
         FuluBeaconBlock::<P>::SIZE,
         GloasBeaconBlock::<P>::SIZE,
         HezeBeaconBlock::<P>::SIZE,
-        PqBeaconBlock::<P>::SIZE,
+        IzarBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -962,7 +963,7 @@ impl<P: Preset> SszRead<Config> for BeaconBlock<P> {
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Izar => Self::Izar(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         assert_eq!(slot, block.slot());
@@ -983,7 +984,7 @@ impl<P: Preset> SszWrite for BeaconBlock<P> {
             Self::Fulu(block) => block.write_variable(bytes),
             Self::Gloas(block) => block.write_variable(bytes),
             Self::Heze(block) => block.write_variable(bytes),
-            Self::Pq(block) => block.write_variable(bytes),
+            Self::Izar(block) => block.write_variable(bytes),
         }
     }
 }
@@ -1002,7 +1003,7 @@ impl<P: Preset> SszHash for BeaconBlock<P> {
             Self::Fulu(block) => block.hash_tree_root(),
             Self::Gloas(block) => block.hash_tree_root(),
             Self::Heze(block) => block.hash_tree_root(),
-            Self::Pq(block) => block.hash_tree_root(),
+            Self::Izar(block) => block.hash_tree_root(),
         }
     }
 }
@@ -1037,7 +1038,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Heze(block) => {
                 block.body.graffiti = graffiti;
             }
-            Self::Pq(block) => {
+            Self::Izar(block) => {
                 block.body.graffiti = graffiti;
             }
         }
@@ -1051,7 +1052,7 @@ impl<P: Preset> BeaconBlock<P> {
     #[must_use]
     pub fn with_xmss_signature(self, signature: XmssSignature) -> Option<SignedBeaconBlock<P>> {
         match self {
-            Self::Pq(message) => Some(PqSignedBeaconBlock { message, signature }.into()),
+            Self::Izar(message) => Some(IzarSignedBeaconBlock { message, signature }.into()),
             _ => None,
         }
     }
@@ -1068,7 +1069,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Gloas(message) => GloasSignedBeaconBlock { message, signature }.into(),
             Self::Heze(message) => HezeSignedBeaconBlock { message, signature }.into(),
             // PQ blocks carry XMSS signatures. See `BeaconBlock::with_xmss_signature`.
-            Self::Pq(message) => PqSignedBeaconBlock {
+            Self::Izar(message) => IzarSignedBeaconBlock {
                 message,
                 signature: XmssSignature::empty(),
             }
@@ -1088,7 +1089,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Fulu(block) => block.state_root = state_root,
             Self::Gloas(block) => block.state_root = state_root,
             Self::Heze(block) => block.state_root = state_root,
-            Self::Pq(block) => block.state_root = state_root,
+            Self::Izar(block) => block.state_root = state_root,
         }
 
         self
@@ -1194,7 +1195,7 @@ impl<P: Preset> BeaconBlock<P> {
             (Self::Heze(block), SignedExecutionPayloadBid::Gloas(payload_bid)) => {
                 block.body.signed_execution_payload_bid = payload_bid;
             }
-            (Self::Pq(block), SignedExecutionPayloadBid::Pq(payload_bid)) => {
+            (Self::Izar(block), SignedExecutionPayloadBid::Izar(payload_bid)) => {
                 block.body.signed_execution_payload_bid = payload_bid;
             }
             _ => {
@@ -1257,7 +1258,7 @@ impl<P: Preset> BeaconBlock<P> {
 
     pub fn execution_payload(self) -> Option<ExecutionPayload<P>> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Pq(_) => {
+            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Izar(_) => {
                 None
             }
             Self::Bellatrix(block) => Some(ExecutionPayload::Bellatrix(
@@ -1289,7 +1290,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
             Self::Heze(_) => Phase::Heze,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 }
@@ -1392,7 +1393,7 @@ impl<P: Preset> From<BeaconBlock<P>> for SignedBeaconBlock<P> {
                 signature: SignatureBytes::default(),
             }
             .into(),
-            BeaconBlock::Pq(message) => PqSignedBeaconBlock {
+            BeaconBlock::Izar(message) => IzarSignedBeaconBlock {
                 message,
                 signature: XmssSignature::empty(),
             }
@@ -1473,7 +1474,7 @@ impl<P: Preset> SszRead<Phase> for SignedBlindedBeaconBlock<P> {
             Phase::Deneb => Self::Deneb(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 return Err(ReadError::Custom {
                     message: "blinded block has slot in Gloas or later",
                 });
@@ -1670,7 +1671,7 @@ impl<P: Preset> SszRead<Phase> for BlindedBeaconBlock<P> {
             Phase::Deneb => Self::Deneb(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 return Err(ReadError::Custom {
                     message: "blinded block has slot in Gloas or later",
                 });
@@ -1865,7 +1866,7 @@ impl<P: Preset> SszRead<Phase> for ExecutionPayload<P> {
             Phase::Deneb | Phase::Electra | Phase::Fulu => {
                 Self::Deneb(SszReadDefault::from_ssz_default(bytes)?)
             }
-            Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Gloas | Phase::Heze | Phase::Izar => {
                 Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)
             }
         };
@@ -2001,7 +2002,7 @@ pub enum ExecutionRequests<P: Preset> {
     Electra(ElectraExecutionRequests<P>),
     Gloas(GloasExecutionRequests<P>),
     Heze(HezeExecutionRequests<P>),
-    Pq(PqExecutionRequests<P>),
+    Izar(IzarExecutionRequests<P>),
 }
 
 impl<P: Preset> ExecutionRequests<P> {
@@ -2024,7 +2025,7 @@ impl<P: Preset> SszSize for ExecutionRequests<P> {
         ElectraExecutionRequests::<P>::SIZE,
         GloasExecutionRequests::<P>::SIZE,
         HezeExecutionRequests::<P>::SIZE,
-        PqExecutionRequests::<P>::SIZE,
+        IzarExecutionRequests::<P>::SIZE,
     ]);
 }
 
@@ -2034,7 +2035,7 @@ impl<P: Preset> SszWrite for ExecutionRequests<P> {
             Self::Electra(execution_requests) => execution_requests.write_variable(bytes),
             Self::Gloas(execution_requests) => execution_requests.write_variable(bytes),
             Self::Heze(execution_requests) => execution_requests.write_variable(bytes),
-            Self::Pq(execution_requests) => execution_requests.write_variable(bytes),
+            Self::Izar(execution_requests) => execution_requests.write_variable(bytes),
         }
     }
 }
@@ -2047,7 +2048,7 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
             Self::Electra(execution_requests) => execution_requests.hash_tree_root(),
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
             Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
-            Self::Pq(execution_requests) => execution_requests.hash_tree_root(),
+            Self::Izar(execution_requests) => execution_requests.hash_tree_root(),
         }
     }
 }
@@ -2057,7 +2058,7 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
 pub enum EnvelopeExecutionRequests<'requests, P: Preset> {
     Gloas(&'requests GloasExecutionRequests<P>),
     Heze(&'requests HezeExecutionRequests<P>),
-    Pq(&'requests PqExecutionRequests<P>),
+    Izar(&'requests IzarExecutionRequests<P>),
 }
 
 impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
@@ -2066,7 +2067,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
             Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
-            Self::Pq(execution_requests) => execution_requests.hash_tree_root(),
+            Self::Izar(execution_requests) => execution_requests.hash_tree_root(),
         }
     }
 
@@ -2079,7 +2080,9 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
             Self::Heze(execution_requests) => {
                 *execution_requests == HezeExecutionRequests::default()
             }
-            Self::Pq(execution_requests) => *execution_requests == PqExecutionRequests::default(),
+            Self::Izar(execution_requests) => {
+                *execution_requests == IzarExecutionRequests::default()
+            }
         }
     }
 
@@ -2088,7 +2091,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(_) => Phase::Gloas,
             Self::Heze(_) => Phase::Heze,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 
@@ -2097,7 +2100,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => &execution_requests.deposits,
             Self::Heze(execution_requests) => &execution_requests.deposits,
-            Self::Pq(execution_requests) => &execution_requests.deposits,
+            Self::Izar(execution_requests) => &execution_requests.deposits,
         }
     }
 
@@ -2106,7 +2109,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => &execution_requests.builder_exits,
             Self::Heze(execution_requests) => &execution_requests.builder_exits,
-            Self::Pq(execution_requests) => &execution_requests.builder_exits,
+            Self::Izar(execution_requests) => &execution_requests.builder_exits,
         }
     }
 
@@ -2114,7 +2117,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
     pub const fn gloas(self) -> Option<&'requests GloasExecutionRequests<P>> {
         match self {
             Self::Gloas(execution_requests) => Some(execution_requests),
-            Self::Heze(_) | Self::Pq(_) => None,
+            Self::Heze(_) | Self::Izar(_) => None,
         }
     }
 
@@ -2123,7 +2126,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => execution_requests.clone().into(),
             Self::Heze(execution_requests) => execution_requests.clone().into(),
-            Self::Pq(execution_requests) => execution_requests.clone().into(),
+            Self::Izar(execution_requests) => execution_requests.clone().into(),
         }
     }
 
@@ -2133,15 +2136,15 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => Some(execution_requests.clone().into()),
             Self::Heze(execution_requests) => Some(execution_requests.clone()),
-            Self::Pq(_) => None,
+            Self::Izar(_) => None,
         }
     }
 
     #[must_use]
-    pub const fn pq(self) -> Option<&'requests PqExecutionRequests<P>> {
+    pub const fn izar(self) -> Option<&'requests IzarExecutionRequests<P>> {
         match self {
             Self::Gloas(_) | Self::Heze(_) => None,
-            Self::Pq(execution_requests) => Some(execution_requests),
+            Self::Izar(execution_requests) => Some(execution_requests),
         }
     }
 
@@ -2175,7 +2178,7 @@ pub enum SignatureRef<'signature> {
 pub enum SignedExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasSignedExecutionPayloadEnvelope<P>),
     Heze(HezeSignedExecutionPayloadEnvelope<P>),
-    Pq(PqSignedExecutionPayloadEnvelope<P>),
+    Izar(IzarSignedExecutionPayloadEnvelope<P>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
@@ -2183,21 +2186,21 @@ pub enum SignedExecutionPayloadEnvelope<P: Preset> {
 pub enum ExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasExecutionPayloadEnvelope<P>),
     Heze(HezeExecutionPayloadEnvelope<P>),
-    Pq(PqExecutionPayloadEnvelope<P>),
+    Izar(IzarExecutionPayloadEnvelope<P>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, From)]
 pub enum SignedBlindedExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasSignedBlindedExecutionPayloadEnvelope<P>),
     Heze(HezeSignedBlindedExecutionPayloadEnvelope<P>),
-    Pq(PqSignedBlindedExecutionPayloadEnvelope<P>),
+    Izar(IzarSignedBlindedExecutionPayloadEnvelope<P>),
 }
 
 const BLS_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + SignatureBytes::SIZE.get();
 const XMSS_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + XmssSignature::SIZE.get();
 const GLOAS_EXECUTION_REQUESTS_FIXED_SIZE: usize = 5 * Offset::SIZE.get();
 const HEZE_EXECUTION_REQUESTS_FIXED_SIZE: usize = 7 * Offset::SIZE.get();
-const PQ_EXECUTION_REQUESTS_FIXED_SIZE: usize = 10 * Offset::SIZE.get();
+const IZAR_EXECUTION_REQUESTS_FIXED_SIZE: usize = 10 * Offset::SIZE.get();
 
 fn read_offset(bytes: &[u8], start: usize) -> Result<usize, ReadError> {
     let end = start.saturating_add(Offset::SIZE.get());
@@ -2217,7 +2220,7 @@ fn envelope_message_phase(message: &[u8]) -> Result<Phase, ReadError> {
     match read_offset(requests, 0)? {
         GLOAS_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Gloas),
         HEZE_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Heze),
-        PQ_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Pq),
+        IZAR_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Izar),
         _ => Err(ReadError::Custom {
             message: "payload envelope has an unknown layout",
         }),
@@ -2226,7 +2229,7 @@ fn envelope_message_phase(message: &[u8]) -> Result<Phase, ReadError> {
 
 fn signed_envelope_phase(bytes: &[u8]) -> Result<Phase, ReadError> {
     match read_offset(bytes, 0)? {
-        XMSS_ENVELOPE_MESSAGE_OFFSET => Ok(Phase::Pq),
+        XMSS_ENVELOPE_MESSAGE_OFFSET => Ok(Phase::Izar),
         BLS_ENVELOPE_MESSAGE_OFFSET => envelope_message_phase(ssz::subslice(
             bytes,
             BLS_ENVELOPE_MESSAGE_OFFSET..bytes.len(),
@@ -2241,7 +2244,7 @@ impl<P: Preset> SszSize for ExecutionPayloadEnvelope<P> {
     const SIZE: Size = Size::for_untagged_union([
         GloasExecutionPayloadEnvelope::<P>::SIZE,
         HezeExecutionPayloadEnvelope::<P>::SIZE,
-        PqExecutionPayloadEnvelope::<P>::SIZE,
+        IzarExecutionPayloadEnvelope::<P>::SIZE,
     ]);
 }
 
@@ -2249,7 +2252,7 @@ impl<P: Preset, C> SszRead<C> for ExecutionPayloadEnvelope<P> {
     fn from_ssz_unchecked(_context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
         match envelope_message_phase(bytes)? {
             Phase::Heze => Ok(Self::Heze(SszReadDefault::from_ssz_default(bytes)?)),
-            Phase::Pq => Ok(Self::Pq(SszReadDefault::from_ssz_default(bytes)?)),
+            Phase::Izar => Ok(Self::Izar(SszReadDefault::from_ssz_default(bytes)?)),
             _ => Ok(Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)),
         }
     }
@@ -2260,7 +2263,7 @@ impl<P: Preset> SszWrite for ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope.write_variable(bytes),
             Self::Heze(envelope) => envelope.write_variable(bytes),
-            Self::Pq(envelope) => envelope.write_variable(bytes),
+            Self::Izar(envelope) => envelope.write_variable(bytes),
         }
     }
 }
@@ -2272,7 +2275,7 @@ impl<P: Preset> SszHash for ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope.hash_tree_root(),
             Self::Heze(envelope) => envelope.hash_tree_root(),
-            Self::Pq(envelope) => envelope.hash_tree_root(),
+            Self::Izar(envelope) => envelope.hash_tree_root(),
         }
     }
 }
@@ -2283,7 +2286,7 @@ impl<P: Preset> ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope,
             Self::Heze(envelope) => envelope,
-            Self::Pq(envelope) => envelope,
+            Self::Izar(envelope) => envelope,
         }
     }
 
@@ -2300,7 +2303,7 @@ impl<P: Preset> ExecutionPayloadEnvelope<P> {
             Self::Heze(message) => {
                 Some(HezeSignedExecutionPayloadEnvelope { message, signature }.into())
             }
-            Self::Pq(_) => None,
+            Self::Izar(_) => None,
         }
     }
 
@@ -2312,8 +2315,8 @@ impl<P: Preset> ExecutionPayloadEnvelope<P> {
     ) -> Option<SignedExecutionPayloadEnvelope<P>> {
         match self {
             Self::Gloas(_) | Self::Heze(_) => None,
-            Self::Pq(message) => {
-                Some(PqSignedExecutionPayloadEnvelope { message, signature }.into())
+            Self::Izar(message) => {
+                Some(IzarSignedExecutionPayloadEnvelope { message, signature }.into())
             }
         }
     }
@@ -2322,28 +2325,28 @@ impl<P: Preset> ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(_) => Phase::Gloas,
             Self::Heze(_) => Phase::Heze,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 }
 
 duplicate::duplicate! {
     [
-        implementor                                  gloas_type                                     heze_type                                     pq_type;
-        [SignedExecutionPayloadEnvelope<P>]          [GloasSignedExecutionPayloadEnvelope<P>]        [HezeSignedExecutionPayloadEnvelope<P>]        [PqSignedExecutionPayloadEnvelope<P>];
-        [SignedBlindedExecutionPayloadEnvelope<P>]   [GloasSignedBlindedExecutionPayloadEnvelope<P>] [HezeSignedBlindedExecutionPayloadEnvelope<P>] [PqSignedBlindedExecutionPayloadEnvelope<P>];
+        implementor                                  gloas_type                                     heze_type                                     izar_type;
+        [SignedExecutionPayloadEnvelope<P>]          [GloasSignedExecutionPayloadEnvelope<P>]        [HezeSignedExecutionPayloadEnvelope<P>]        [IzarSignedExecutionPayloadEnvelope<P>];
+        [SignedBlindedExecutionPayloadEnvelope<P>]   [GloasSignedBlindedExecutionPayloadEnvelope<P>] [HezeSignedBlindedExecutionPayloadEnvelope<P>] [IzarSignedBlindedExecutionPayloadEnvelope<P>];
     ]
 
     impl<P: Preset> SszSize for implementor {
         const SIZE: Size =
-            Size::for_untagged_union([<gloas_type>::SIZE, <heze_type>::SIZE, <pq_type>::SIZE]);
+            Size::for_untagged_union([<gloas_type>::SIZE, <heze_type>::SIZE, <izar_type>::SIZE]);
     }
 
     impl<P: Preset, C> SszRead<C> for implementor {
         fn from_ssz_unchecked(_context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
             match signed_envelope_phase(bytes)? {
                 Phase::Heze => Ok(Self::Heze(SszReadDefault::from_ssz_default(bytes)?)),
-                Phase::Pq => Ok(Self::Pq(SszReadDefault::from_ssz_default(bytes)?)),
+                Phase::Izar => Ok(Self::Izar(SszReadDefault::from_ssz_default(bytes)?)),
                 _ => Ok(Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)),
             }
         }
@@ -2354,7 +2357,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => envelope.write_variable(bytes),
                 Self::Heze(envelope) => envelope.write_variable(bytes),
-                Self::Pq(envelope) => envelope.write_variable(bytes),
+                Self::Izar(envelope) => envelope.write_variable(bytes),
             }
         }
     }
@@ -2366,7 +2369,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => envelope.hash_tree_root(),
                 Self::Heze(envelope) => envelope.hash_tree_root(),
-                Self::Pq(envelope) => envelope.hash_tree_root(),
+                Self::Izar(envelope) => envelope.hash_tree_root(),
             }
         }
     }
@@ -2378,7 +2381,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => &envelope.message,
                 Self::Heze(envelope) => &envelope.message,
-                Self::Pq(envelope) => &envelope.message,
+                Self::Izar(envelope) => &envelope.message,
             }
         }
 
@@ -2388,7 +2391,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(envelope) => SignatureRef::Bls(envelope.signature),
                 Self::Heze(envelope) => SignatureRef::Bls(envelope.signature),
-                Self::Pq(envelope) => SignatureRef::Xmss(&envelope.signature),
+                Self::Izar(envelope) => SignatureRef::Xmss(&envelope.signature),
             }
         }
 
@@ -2411,7 +2414,7 @@ duplicate::duplicate! {
             match self {
                 Self::Gloas(_) => Phase::Gloas,
                 Self::Heze(_) => Phase::Heze,
-                Self::Pq(_) => Phase::Pq,
+                Self::Izar(_) => Phase::Izar,
             }
         }
     }
@@ -2427,7 +2430,7 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => &envelope.message.payload,
             Self::Heze(envelope) => &envelope.message.payload,
-            Self::Pq(envelope) => &envelope.message.payload,
+            Self::Izar(envelope) => &envelope.message.payload,
         }
     }
 
@@ -2440,7 +2443,7 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
     pub const fn gloas(&self) -> Option<&GloasSignedExecutionPayloadEnvelope<P>> {
         match self {
             Self::Gloas(envelope) => Some(envelope),
-            Self::Heze(_) | Self::Pq(_) => None,
+            Self::Heze(_) | Self::Izar(_) => None,
         }
     }
 
@@ -2450,7 +2453,7 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => Some((envelope.message.into(), envelope.signature)),
             Self::Heze(envelope) => Some((envelope.message.into(), envelope.signature)),
-            Self::Pq(_) => None,
+            Self::Izar(_) => None,
         }
     }
 }
@@ -2476,7 +2479,7 @@ impl<P: Preset> SignedBlindedExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope.unblind(payload_body).map(Into::into),
             Self::Heze(envelope) => envelope.unblind(payload_body).map(Into::into),
-            Self::Pq(envelope) => envelope.unblind(payload_body).map(Into::into),
+            Self::Izar(envelope) => envelope.unblind(payload_body).map(Into::into),
         }
     }
 }
@@ -2488,7 +2491,7 @@ impl<P: Preset> From<SignedExecutionPayloadEnvelope<P>>
         match envelope {
             SignedExecutionPayloadEnvelope::Gloas(envelope) => Self::Gloas(envelope.into()),
             SignedExecutionPayloadEnvelope::Heze(envelope) => Self::Heze(envelope.into()),
-            SignedExecutionPayloadEnvelope::Pq(envelope) => Self::Pq(envelope.into()),
+            SignedExecutionPayloadEnvelope::Izar(envelope) => Self::Izar(envelope.into()),
         }
     }
 }
@@ -2867,7 +2870,7 @@ impl<P: Preset> SszRead<Phase> for SignedAggregateAndProof<P> {
             }
             Phase::Electra | Phase::Fulu => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas | Phase::Heze => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => {
+            Phase::Izar => {
                 return Err(ReadError::Custom {
                     message: "PQ aggregates are not supported yet",
                 });
@@ -2956,8 +2959,8 @@ pub enum Attestation<P: Preset> {
     Electra(ElectraAttestation<P>),
     Gloas(GloasAttestation<P>),
     Single(SingleAttestation),
-    Pq(PqAttestation<P>),
-    PqSingle(PqSingleAttestation),
+    Izar(IzarAttestation<P>),
+    IzarSingle(IzarSingleAttestation),
 }
 
 impl<P: Preset> SszSize for Attestation<P> {
@@ -2967,7 +2970,7 @@ impl<P: Preset> SszSize for Attestation<P> {
         Phase0Attestation::<P>::SIZE,
         ElectraAttestation::<P>::SIZE,
         GloasAttestation::<P>::SIZE,
-        PqAttestation::<P>::SIZE,
+        IzarAttestation::<P>::SIZE,
     ]);
 }
 
@@ -2987,7 +2990,7 @@ impl<P: Preset> SszRead<Config> for Attestation<P> {
             }
             Phase::Electra | Phase::Fulu => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas | Phase::Heze => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Pq => Self::Pq(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Izar => Self::Izar(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         assert_eq!(slot, attestation.data().slot);
@@ -3003,8 +3006,8 @@ impl<P: Preset> SszWrite for Attestation<P> {
             Self::Electra(attestation) => attestation.write_variable(bytes),
             Self::Gloas(attestation) => attestation.write_variable(bytes),
             Self::Single(attestation) => attestation.write_variable(bytes),
-            Self::Pq(attestation) => attestation.write_variable(bytes),
-            Self::PqSingle(attestation) => attestation.write_variable(bytes),
+            Self::Izar(attestation) => attestation.write_variable(bytes),
+            Self::IzarSingle(attestation) => attestation.write_variable(bytes),
         }
     }
 }
@@ -3018,8 +3021,8 @@ impl<P: Preset> SszHash for Attestation<P> {
             Self::Electra(attestation) => attestation.hash_tree_root(),
             Self::Gloas(attestation) => attestation.hash_tree_root(),
             Self::Single(attestation) => attestation.hash_tree_root(),
-            Self::Pq(attestation) => attestation.hash_tree_root(),
-            Self::PqSingle(attestation) => attestation.hash_tree_root(),
+            Self::Izar(attestation) => attestation.hash_tree_root(),
+            Self::IzarSingle(attestation) => attestation.hash_tree_root(),
         }
     }
 }
@@ -3031,8 +3034,8 @@ impl<P: Preset> Attestation<P> {
             Self::Electra(attestation) => attestation.data,
             Self::Gloas(attestation) => attestation.data,
             Self::Single(attestation) => attestation.data,
-            Self::Pq(attestation) => attestation.data,
-            Self::PqSingle(attestation) => attestation.data,
+            Self::Izar(attestation) => attestation.data,
+            Self::IzarSingle(attestation) => attestation.data,
         }
     }
 
@@ -3041,8 +3044,8 @@ impl<P: Preset> Attestation<P> {
             Self::Phase0(_) => None,
             Self::Electra(attestation) => Some(attestation.committee_bits),
             Self::Gloas(attestation) => Some(attestation.committee_bits),
-            Self::Pq(attestation) => Some(attestation.committee_bits),
-            Self::PqSingle(PqSingleAttestation {
+            Self::Izar(attestation) => Some(attestation.committee_bits),
+            Self::IzarSingle(IzarSingleAttestation {
                 committee_index, ..
             })
             | Self::Single(SingleAttestation {
@@ -3063,8 +3066,8 @@ impl<P: Preset> Attestation<P> {
             Self::Phase0(attestation) => attestation.aggregation_bits.count_ones(),
             Self::Electra(attestation) => attestation.aggregation_bits.count_ones(),
             Self::Gloas(attestation) => attestation.aggregation_bits.count_ones(),
-            Self::Pq(attestation) => attestation.aggregation_bits.count_ones(),
-            Self::Single(_) | Self::PqSingle(_) => 1,
+            Self::Izar(attestation) => attestation.aggregation_bits.count_ones(),
+            Self::Single(_) | Self::IzarSingle(_) => 1,
         }
     }
 
@@ -3074,7 +3077,7 @@ impl<P: Preset> Attestation<P> {
             Self::Phase0(_) => Phase::Phase0,
             Self::Electra(_) | Self::Single(_) => Phase::Electra,
             Self::Gloas(_) => Phase::Gloas,
-            Self::Pq(_) | Self::PqSingle(_) => Phase::Pq,
+            Self::Izar(_) | Self::IzarSingle(_) => Phase::Izar,
         }
     }
 }
@@ -3083,13 +3086,13 @@ impl<P: Preset> Attestation<P> {
 #[serde(untagged)]
 pub enum SignedBeaconBlockHeader {
     Phase0(Phase0SignedBeaconBlockHeader),
-    Pq(PqSignedBeaconBlockHeader),
+    Izar(IzarSignedBeaconBlockHeader),
 }
 
 impl<P: Preset> From<&SignedBeaconBlock<P>> for SignedBeaconBlockHeader {
     fn from(block: &SignedBeaconBlock<P>) -> Self {
         match block.xmss_signature() {
-            Some(signature) => Self::Pq(PqSignedBeaconBlockHeader {
+            Some(signature) => Self::Izar(IzarSignedBeaconBlockHeader {
                 message: block.message().to_header(),
                 signature: signature.clone(),
             }),
@@ -3103,7 +3106,7 @@ impl SignedBeaconBlockHeader {
     pub const fn message(&self) -> &BeaconBlockHeader {
         match self {
             Self::Phase0(header) => &header.message,
-            Self::Pq(header) => &header.message,
+            Self::Izar(header) => &header.message,
         }
     }
 }
@@ -3114,7 +3117,7 @@ pub enum AttesterSlashing<P: Preset> {
     Phase0(Phase0AttesterSlashing<P>),
     Electra(ElectraAttesterSlashing<P>),
     Gloas(GloasAttesterSlashing<P>),
-    Pq(PqAttesterSlashing<P>),
+    Izar(IzarAttesterSlashing<P>),
 }
 
 // It appears to be impossible to implement `SszRead` for the combined `AttesterSlashing`.
@@ -3129,7 +3132,7 @@ impl<P: Preset> SszSize for AttesterSlashing<P> {
         Phase0AttesterSlashing::<P>::SIZE,
         ElectraAttesterSlashing::<P>::SIZE,
         GloasAttesterSlashing::<P>::SIZE,
-        PqAttesterSlashing::<P>::SIZE,
+        IzarAttesterSlashing::<P>::SIZE,
     ]);
 }
 
@@ -3139,7 +3142,7 @@ impl<P: Preset> SszWrite for AttesterSlashing<P> {
             Self::Phase0(attester_slashing) => attester_slashing.write_variable(bytes),
             Self::Electra(attester_slashing) => attester_slashing.write_variable(bytes),
             Self::Gloas(attester_slashing) => attester_slashing.write_variable(bytes),
-            Self::Pq(attester_slashing) => attester_slashing.write_variable(bytes),
+            Self::Izar(attester_slashing) => attester_slashing.write_variable(bytes),
         }
     }
 }
@@ -3149,14 +3152,14 @@ impl<P: Preset> AttesterSlashing<P> {
     pub fn pre_electra(self) -> Option<Phase0AttesterSlashing<P>> {
         match self {
             Self::Phase0(attester_slashing) => Some(attester_slashing),
-            Self::Electra(_) | Self::Gloas(_) | Self::Pq(_) => None,
+            Self::Electra(_) | Self::Gloas(_) | Self::Izar(_) => None,
         }
     }
 
     #[must_use]
     pub fn post_electra(self) -> Option<ElectraAttesterSlashing<P>> {
         match self {
-            Self::Phase0(_) | Self::Gloas(_) | Self::Pq(_) => None,
+            Self::Phase0(_) | Self::Gloas(_) | Self::Izar(_) => None,
             Self::Electra(attester_slashing) => Some(attester_slashing),
         }
     }
@@ -3164,7 +3167,7 @@ impl<P: Preset> AttesterSlashing<P> {
     #[must_use]
     pub fn post_gloas(self) -> Option<GloasAttesterSlashing<P>> {
         match self {
-            Self::Phase0(_) | Self::Pq(_) => None,
+            Self::Phase0(_) | Self::Izar(_) => None,
             Self::Electra(attester_slashing) => Some(attester_slashing.into()),
             Self::Gloas(attester_slashing) => Some(attester_slashing),
         }
@@ -3175,13 +3178,13 @@ impl<P: Preset> AttesterSlashing<P> {
 #[serde(untagged)]
 pub enum ProposerSlashing {
     Phase0(Phase0ProposerSlashing),
-    Pq(PqProposerSlashing),
+    Izar(IzarProposerSlashing),
 }
 
 impl SszSize for ProposerSlashing {
     const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
         Phase0ProposerSlashing::SIZE,
-        PqProposerSlashing::SIZE,
+        IzarProposerSlashing::SIZE,
     ]);
 }
 
@@ -3189,7 +3192,7 @@ impl SszWrite for ProposerSlashing {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
         match self {
             Self::Phase0(proposer_slashing) => proposer_slashing.write_variable(bytes),
-            Self::Pq(proposer_slashing) => proposer_slashing.write_variable(bytes),
+            Self::Izar(proposer_slashing) => proposer_slashing.write_variable(bytes),
         }
     }
 }
@@ -3201,7 +3204,9 @@ impl ProposerSlashing {
             Self::Phase0(proposer_slashing) => {
                 proposer_slashing.signed_header_1.message.proposer_index
             }
-            Self::Pq(proposer_slashing) => proposer_slashing.signed_header_1.message.proposer_index,
+            Self::Izar(proposer_slashing) => {
+                proposer_slashing.signed_header_1.message.proposer_index
+            }
         }
     }
 
@@ -3209,15 +3214,15 @@ impl ProposerSlashing {
     pub const fn phase0(&self) -> Option<&Phase0ProposerSlashing> {
         match self {
             Self::Phase0(proposer_slashing) => Some(proposer_slashing),
-            Self::Pq(_) => None,
+            Self::Izar(_) => None,
         }
     }
 
     #[must_use]
-    pub const fn pq(&self) -> Option<&PqProposerSlashing> {
+    pub const fn izar(&self) -> Option<&IzarProposerSlashing> {
         match self {
             Self::Phase0(_) => None,
-            Self::Pq(proposer_slashing) => Some(proposer_slashing),
+            Self::Izar(proposer_slashing) => Some(proposer_slashing),
         }
     }
 }
@@ -3226,22 +3231,22 @@ impl ProposerSlashing {
 #[serde(bound = "", untagged)]
 pub enum SignedExecutionPayloadBid<P: Preset> {
     Gloas(GloasSignedExecutionPayloadBid<P>),
-    Pq(PqSignedExecutionPayloadBid<P>),
+    Izar(IzarSignedExecutionPayloadBid<P>),
 }
 
 impl<P: Preset> SszSize for SignedExecutionPayloadBid<P> {
     const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
         GloasSignedExecutionPayloadBid::<P>::SIZE,
-        PqSignedExecutionPayloadBid::<P>::SIZE,
+        IzarSignedExecutionPayloadBid::<P>::SIZE,
     ]);
 }
 
 impl<P: Preset> SszRead<Phase> for SignedExecutionPayloadBid<P> {
     fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
-        if *phase < Phase::Pq {
+        if *phase < Phase::Izar {
             SszReadDefault::from_ssz_default(bytes).map(Self::Gloas)
         } else {
-            SszReadDefault::from_ssz_default(bytes).map(Self::Pq)
+            SszReadDefault::from_ssz_default(bytes).map(Self::Izar)
         }
     }
 }
@@ -3250,7 +3255,7 @@ impl<P: Preset> SszWrite for SignedExecutionPayloadBid<P> {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
         match self {
             Self::Gloas(bid) => bid.write_variable(bytes),
-            Self::Pq(bid) => bid.write_variable(bytes),
+            Self::Izar(bid) => bid.write_variable(bytes),
         }
     }
 }
@@ -3260,7 +3265,7 @@ impl<P: Preset> SignedExecutionPayloadBid<P> {
     pub const fn phase(&self) -> Phase {
         match self {
             Self::Gloas(_) => Phase::Gloas,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 
@@ -3268,7 +3273,7 @@ impl<P: Preset> SignedExecutionPayloadBid<P> {
     pub const fn message(&self) -> &ExecutionPayloadBid<P> {
         match self {
             Self::Gloas(bid) => &bid.message,
-            Self::Pq(bid) => &bid.message,
+            Self::Izar(bid) => &bid.message,
         }
     }
 
@@ -3276,7 +3281,7 @@ impl<P: Preset> SignedExecutionPayloadBid<P> {
     pub const fn signature(&self) -> SignatureRef<'_> {
         match self {
             Self::Gloas(bid) => SignatureRef::Bls(bid.signature),
-            Self::Pq(bid) => SignatureRef::Xmss(&bid.signature),
+            Self::Izar(bid) => SignatureRef::Xmss(&bid.signature),
         }
     }
 }
@@ -3327,13 +3332,13 @@ impl RandaoReveal {
 #[serde(untagged)]
 pub enum PayloadAttestationMessage {
     Gloas(Arc<GloasPayloadAttestationMessage>),
-    Pq(Arc<PqPayloadAttestationMessage>),
+    Izar(Arc<IzarPayloadAttestationMessage>),
 }
 
 impl SszSize for PayloadAttestationMessage {
     const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
         GloasPayloadAttestationMessage::SIZE,
-        PqPayloadAttestationMessage::SIZE,
+        IzarPayloadAttestationMessage::SIZE,
     ]);
 }
 
@@ -3341,7 +3346,7 @@ impl SszWrite for PayloadAttestationMessage {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
         match self {
             Self::Gloas(message) => message.write_variable(bytes),
-            Self::Pq(message) => message.write_variable(bytes),
+            Self::Izar(message) => message.write_variable(bytes),
         }
     }
 }
@@ -3351,7 +3356,7 @@ impl PayloadAttestationMessage {
     pub fn gloas(&self) -> Option<&GloasPayloadAttestationMessage> {
         match self {
             Self::Gloas(message) => Some(message),
-            Self::Pq(_) => None,
+            Self::Izar(_) => None,
         }
     }
 
@@ -3359,7 +3364,7 @@ impl PayloadAttestationMessage {
     pub fn validator_index(&self) -> ValidatorIndex {
         match self {
             Self::Gloas(message) => message.validator_index,
-            Self::Pq(message) => message.validator_index,
+            Self::Izar(message) => message.validator_index,
         }
     }
 
@@ -3367,7 +3372,7 @@ impl PayloadAttestationMessage {
     pub fn data(&self) -> PayloadAttestationData {
         match self {
             Self::Gloas(message) => message.data,
-            Self::Pq(message) => message.data,
+            Self::Izar(message) => message.data,
         }
     }
 }
@@ -3376,7 +3381,7 @@ impl<P: Preset> From<PayloadAttestationMessage> for CombinedPayloadAttestation<P
     fn from(message: PayloadAttestationMessage) -> Self {
         match message {
             PayloadAttestationMessage::Gloas(message) => message.into(),
-            PayloadAttestationMessage::Pq(message) => message.into(),
+            PayloadAttestationMessage::Izar(message) => message.into(),
         }
     }
 }
@@ -3385,13 +3390,13 @@ impl<P: Preset> From<PayloadAttestationMessage> for CombinedPayloadAttestation<P
 #[serde(untagged)]
 pub enum SignedProposerPreferences {
     Gloas(GloasSignedProposerPreferences),
-    Pq(PqSignedProposerPreferences),
+    Izar(IzarSignedProposerPreferences),
 }
 
 impl SszSize for SignedProposerPreferences {
     const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 8 }>([
         GloasSignedProposerPreferences::SIZE,
-        PqSignedProposerPreferences::SIZE,
+        IzarSignedProposerPreferences::SIZE,
     ]);
 }
 
@@ -3399,7 +3404,7 @@ impl SszWrite for SignedProposerPreferences {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
         match self {
             Self::Gloas(preferences) => preferences.write_variable(bytes),
-            Self::Pq(preferences) => preferences.write_variable(bytes),
+            Self::Izar(preferences) => preferences.write_variable(bytes),
         }
     }
 }
@@ -3409,7 +3414,7 @@ impl SignedProposerPreferences {
     pub const fn phase(&self) -> Phase {
         match self {
             Self::Gloas(_) => Phase::Gloas,
-            Self::Pq(_) => Phase::Pq,
+            Self::Izar(_) => Phase::Izar,
         }
     }
 
@@ -3417,15 +3422,15 @@ impl SignedProposerPreferences {
     pub const fn gloas(&self) -> Option<&GloasSignedProposerPreferences> {
         match self {
             Self::Gloas(preferences) => Some(preferences),
-            Self::Pq(_) => None,
+            Self::Izar(_) => None,
         }
     }
 
     #[must_use]
-    pub const fn pq(&self) -> Option<&PqSignedProposerPreferences> {
+    pub const fn izar(&self) -> Option<&IzarSignedProposerPreferences> {
         match self {
             Self::Gloas(_) => None,
-            Self::Pq(preferences) => Some(preferences),
+            Self::Izar(preferences) => Some(preferences),
         }
     }
 
@@ -3433,7 +3438,7 @@ impl SignedProposerPreferences {
     pub const fn message(&self) -> &ProposerPreferences {
         match self {
             Self::Gloas(preferences) => &preferences.message,
-            Self::Pq(preferences) => &preferences.message,
+            Self::Izar(preferences) => &preferences.message,
         }
     }
 
@@ -3441,7 +3446,7 @@ impl SignedProposerPreferences {
     pub const fn signature(&self) -> SignatureRef<'_> {
         match self {
             Self::Gloas(preferences) => SignatureRef::Bls(preferences.signature),
-            Self::Pq(preferences) => SignatureRef::Xmss(&preferences.signature),
+            Self::Izar(preferences) => SignatureRef::Xmss(&preferences.signature),
         }
     }
 }
@@ -3902,14 +3907,14 @@ mod extra_tests {
 
     #[test]
     fn pq_block_header_has_xmss_signature() -> Result<()> {
-        let block = BeaconBlock::<Mainnet>::Pq(Hc::default()).with_zero_signature();
+        let block = BeaconBlock::<Mainnet>::Izar(Hc::default()).with_zero_signature();
         let header = SignedBeaconBlockHeader::from(&block);
 
         assert_eq!(
             header,
-            SignedBeaconBlockHeader::Pq(PqSignedBeaconBlockHeader {
+            SignedBeaconBlockHeader::Izar(IzarSignedBeaconBlockHeader {
                 message: block.message().to_header(),
-                ..PqSignedBeaconBlockHeader::default()
+                ..IzarSignedBeaconBlockHeader::default()
             }),
         );
 

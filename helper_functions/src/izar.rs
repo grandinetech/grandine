@@ -20,13 +20,8 @@ use types::{
     config::Config,
     electra::containers::PendingDeposit,
     gloas::primitives::BuilderIndex,
-    phase0::{
-        consts::{DOMAIN_BEACON_ATTESTER, FAR_FUTURE_EPOCH, GENESIS_EPOCH},
-        containers::AttestationData,
-        primitives::{Domain, Epoch, Gwei, Slot, ValidatorIndex},
-    },
-    pq::{
-        beacon_state::{BeaconState as PqBeaconState, PtcPq, PtcWindowPq},
+    izar::{
+        beacon_state::{BeaconState as IzarBeaconState, PtcIzar, PtcWindowIzar},
         consts::{
             ATTESTING_SET_EPOCHS, DOMAIN_ORBIT, LEGACY_DEPOSIT_PUBKEY_DOMAIN,
             LEGACY_VRF_ROOT_DOMAIN, LEGACY_XMSS_PUBKEY_DOMAIN, VRF_LEAF_DOMAIN,
@@ -37,6 +32,11 @@ use types::{
         },
         primitives::{AttestingSetIndices, VrfProof, VrfRoot, XmssSignatures},
         validator_list::{padded_pubkey, truncated_pubkey, unpadded_pubkey},
+    },
+    phase0::{
+        consts::{DOMAIN_BEACON_ATTESTER, FAR_FUTURE_EPOCH, GENESIS_EPOCH},
+        containers::AttestationData,
+        primitives::{Domain, Epoch, Gwei, Slot, ValidatorIndex},
     },
     preset::Preset,
     traits::{BeaconState, PostGloasBeaconState, SszValidatorList as _},
@@ -563,7 +563,7 @@ fn is_exiting<P: Preset>(
 /// [`compute_core_indices_and_update_churn`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-compute_core_indices_and_update_churn)
 pub fn compute_core_indices_and_update_churn<P: Preset>(
     config: &Config,
-    state: &mut PqBeaconState<P>,
+    state: &mut IzarBeaconState<P>,
     epoch: Epoch,
 ) -> Result<Vec<ValidatorIndex>> {
     let core_size = usize::try_from(config.core_size)?;
@@ -706,7 +706,7 @@ pub fn compute_attesting_set<P: Preset>(
 /// [`initialize_attesting_sets`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/fork.md#new-initialize_attesting_sets)
 pub fn initialize_attesting_sets<P: Preset>(
     config: &Config,
-    state: &mut PqBeaconState<P>,
+    state: &mut IzarBeaconState<P>,
 ) -> Result<()> {
     let epoch = accessors::get_current_epoch(state);
     let mut attesting_sets = state.attesting_sets.as_ref().as_ref().clone();
@@ -742,23 +742,23 @@ pub fn initialize_attesting_sets<P: Preset>(
 
 /// [`initialize_ptc_window`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/gloas/fork.md#new-initialize_ptc_window)
 /// with the PQ `compute_ptc`.
-pub fn initialize_ptc_window<P: Preset>(state: &PqBeaconState<P>) -> Result<PtcWindowPq<P>> {
+pub fn initialize_ptc_window<P: Preset>(state: &IzarBeaconState<P>) -> Result<PtcWindowIzar<P>> {
     let current_epoch = accessors::get_current_epoch(state);
-    let mut window = vec![PtcPq::<P>::default(); P::SlotsPerEpoch::USIZE];
+    let mut window = vec![PtcIzar::<P>::default(); P::SlotsPerEpoch::USIZE];
 
     for epoch in current_epoch..=current_epoch.try_add(P::MinSeedLookahead::U64)? {
-        let (ptcs, _, _) = accessors::ptc_for_epoch_processing::<P, P::PtcSizePq>(state, epoch)?;
+        let (ptcs, _, _) = accessors::ptc_for_epoch_processing::<P, P::PtcSizeIzar>(state, epoch)?;
         window.extend(ptcs);
     }
 
-    PtcWindowPq::<P>::try_from_iter(window).map_err(Into::into)
+    PtcWindowIzar::<P>::try_from_iter(window).map_err(Into::into)
 }
 
 /// Checks what the accessors assume of a PQ state that did not come from a state transition.
 ///
 /// The state must hold the attesting sets of the previous, current and next epochs, their
 /// indices must be in range and unique, and their orbits must be sorted.
-pub fn validate_attesting_sets<P: Preset>(state: &PqBeaconState<P>) -> Result<()> {
+pub fn validate_attesting_sets<P: Preset>(state: &IzarBeaconState<P>) -> Result<()> {
     let current_epoch = accessors::get_current_epoch(state);
     let previous_epoch = accessors::get_previous_epoch(state);
     let validator_count = state.validators.len_u64();

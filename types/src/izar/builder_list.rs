@@ -10,7 +10,7 @@ use try_from_iterator::TryFromIterator as _;
 use crate::{
     collections::Builders,
     gloas::containers::Builder as GloasBuilder,
-    pq::{
+    izar::{
         containers::Builder,
         validator_list::{padded_pubkey, truncated_pubkey},
     },
@@ -47,9 +47,9 @@ impl From<Builder> for GloasBuilder {
 /// Builders are kept as Gloas `Builder`s with padded public keys so that code shared with Gloas
 /// works unchanged. The list is serialized and hashed as PQ `Builder`s, without caching.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
-pub struct PqBuilders(pub(crate) Builders);
+pub struct IzarBuilders(pub(crate) Builders);
 
-impl Deref for PqBuilders {
+impl Deref for IzarBuilders {
     type Target = Builders;
 
     fn deref(&self) -> &Self::Target {
@@ -57,18 +57,18 @@ impl Deref for PqBuilders {
     }
 }
 
-impl DerefMut for PqBuilders {
+impl DerefMut for IzarBuilders {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
-impl PqBuilders {
-    fn to_pq(&self) -> Vec<Builder> {
+impl IzarBuilders {
+    fn to_izar(&self) -> Vec<Builder> {
         self.0.into_iter().map(Builder::from).collect()
     }
 
-    fn from_pq(builders: impl IntoIterator<Item = Builder>) -> Self {
+    fn from_izar(builders: impl IntoIterator<Item = Builder>) -> Self {
         Self(
             Builders::try_from_iter(builders.into_iter().map(GloasBuilder::from))
                 .expect("progressive lists are unbounded in practice"),
@@ -76,40 +76,40 @@ impl PqBuilders {
     }
 }
 
-impl Serialize for PqBuilders {
+impl Serialize for IzarBuilders {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_pq().serialize(serializer)
+        self.to_izar().serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for PqBuilders {
+impl<'de> Deserialize<'de> for IzarBuilders {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<Builder>::deserialize(deserializer).map(Self::from_pq)
+        Vec::<Builder>::deserialize(deserializer).map(Self::from_izar)
     }
 }
 
-impl SszSize for PqBuilders {
+impl SszSize for IzarBuilders {
     const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl SszWrite for PqBuilders {
+impl SszWrite for IzarBuilders {
     fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
-        write_list(bytes, self.to_pq())
+        write_list(bytes, self.to_izar())
     }
 }
 
-impl<C> SszRead<C> for PqBuilders {
+impl<C> SszRead<C> for IzarBuilders {
     fn from_ssz_unchecked(context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
         let builders: Vec<Builder> = read_list(usize::MAX, context, bytes)?;
-        Ok(Self::from_pq(builders))
+        Ok(Self::from_izar(builders))
     }
 }
 
-impl SszHash for PqBuilders {
+impl SszHash for IzarBuilders {
     type PackingFactor = U1;
 
     fn hash_tree_root(&self) -> H256 {
-        ProgressiveList::<Builder>::try_from_iter(self.to_pq())
+        ProgressiveList::<Builder>::try_from_iter(self.to_izar())
             .expect("progressive lists are unbounded in practice")
             .hash_tree_root()
     }

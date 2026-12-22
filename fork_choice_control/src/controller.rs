@@ -137,8 +137,8 @@ where
         thread_pool_size: Option<usize>,
     ) -> Result<(Arc<Self>, MutatorHandle<P, W>)> {
         // Accessors assume what PQ state transitions maintain. An anchor did not come from one.
-        if let BeaconState::Pq(state) = &*anchor_state {
-            helper_functions::pq::validate_attesting_sets(state)
+        if let BeaconState::Izar(state) = &*anchor_state {
+            helper_functions::izar::validate_attesting_sets(state)
                 .context("PQ anchor state has invalid attesting sets")?;
         }
 

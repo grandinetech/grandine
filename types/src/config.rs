@@ -91,8 +91,8 @@ pub struct Config {
     pub heze_fork_epoch: Epoch,
     pub heze_fork_version: Version,
     #[serde(with = "serde_utils::string_or_native")]
-    pub pq_fork_epoch: Epoch,
-    pub pq_fork_version: Version,
+    pub izar_fork_epoch: Epoch,
+    pub izar_fork_version: Version,
 
     // Time parameters
     #[serde(with = "serde_utils::string_or_native")]
@@ -187,7 +187,7 @@ pub struct Config {
 
     // Networking
     #[serde(with = "serde_utils::string_or_native")]
-    pub attestation_subnet_count_pq: NonZeroU64,
+    pub attestation_subnet_count_izar: NonZeroU64,
     #[serde(with = "serde_utils::string_or_native")]
     pub attestation_subnet_extra_bits: u8,
     #[serde(with = "serde_utils::string_or_native")]
@@ -201,7 +201,7 @@ pub struct Config {
     #[serde(with = "serde_utils::string_or_native")]
     pub subnets_per_node: u64,
     #[serde(with = "serde_utils::string_or_native")]
-    pub subnets_per_node_pq: u64,
+    pub subnets_per_node_izar: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub max_blobs_per_block: usize,
     #[serde(with = "serde_utils::string_or_native")]
@@ -303,8 +303,8 @@ impl Default for Config {
             gloas_fork_version: H32(hex!("07000000")),
             heze_fork_epoch: FAR_FUTURE_EPOCH,
             heze_fork_version: H32(hex!("08000000")),
-            pq_fork_epoch: FAR_FUTURE_EPOCH,
-            pq_fork_version: H32(hex!("ef000000")),
+            izar_fork_epoch: FAR_FUTURE_EPOCH,
+            izar_fork_version: H32(hex!("09000000")),
 
             // Time parameters
             eth1_follow_distance: 2048,
@@ -360,7 +360,7 @@ impl Default for Config {
             deposit_network_id: 0,
 
             // Networking
-            attestation_subnet_count_pq: NonZeroU64::MIN,
+            attestation_subnet_count_izar: NonZeroU64::MIN,
             attestation_subnet_extra_bits: 0,
             epochs_per_subnet_subscription: nonzero!(256_u64),
             max_payload_size: 10_485_760,
@@ -368,7 +368,7 @@ impl Default for Config {
             message_domain_invalid_snappy: H32::zero(),
             message_domain_valid_snappy: H32(hex!("01000000")),
             subnets_per_node: 2,
-            subnets_per_node_pq: 1,
+            subnets_per_node_izar: 1,
             max_blobs_per_block: 6,
             max_blobs_per_block_electra: 9,
             max_request_blocks: 1024,
@@ -496,7 +496,7 @@ impl Config {
             fulu_fork_version: H32(hex!("06000001")),
             gloas_fork_version: H32(hex!("07000001")),
             heze_fork_version: H32(hex!("08000001")),
-            pq_fork_version: H32(hex!("ef000001")),
+            izar_fork_version: H32(hex!("09000001")),
 
             // Time parameters
             eth1_follow_distance: 16,
@@ -973,7 +973,7 @@ impl Config {
         // There is no upgrade to PQ. PQ networks start at PQ.
         let upgrades = self
             .fork_epochs_mut()
-            .filter(|(phase, _)| *phase != Phase::Pq);
+            .filter(|(phase, _)| *phase != Phase::Izar);
 
         for ((_, field), epoch) in upgrades.zip(1..) {
             *field = epoch;
@@ -1075,8 +1075,8 @@ impl Config {
 
     #[must_use]
     pub fn attestation_subnet_count_at(&self, phase: Phase) -> NonZeroU64 {
-        if phase >= Phase::Pq {
-            self.attestation_subnet_count_pq
+        if phase >= Phase::Izar {
+            self.attestation_subnet_count_izar
         } else {
             AttestationSubnetCount::non_zero()
         }
@@ -1084,8 +1084,8 @@ impl Config {
 
     #[must_use]
     pub const fn subnets_per_node_at(&self, phase: Phase) -> u64 {
-        if phase as u8 >= Phase::Pq as u8 {
-            self.subnets_per_node_pq
+        if phase as u8 >= Phase::Izar as u8 {
+            self.subnets_per_node_izar
         } else {
             self.subnets_per_node
         }
@@ -1104,7 +1104,7 @@ impl Config {
             Phase::Fulu => self.fulu_fork_version,
             Phase::Gloas => self.gloas_fork_version,
             Phase::Heze => self.heze_fork_version,
-            Phase::Pq => self.pq_fork_version,
+            Phase::Izar => self.izar_fork_version,
         }
     }
 
@@ -1190,7 +1190,7 @@ impl Config {
             Phase::Fulu => self.fulu_fork_epoch,
             Phase::Gloas => self.gloas_fork_epoch,
             Phase::Heze => self.heze_fork_epoch,
-            Phase::Pq => self.pq_fork_epoch,
+            Phase::Izar => self.izar_fork_epoch,
         }
     }
 
@@ -1247,7 +1247,7 @@ impl Config {
             | Phase::Fulu
             | Phase::Gloas
             | Phase::Heze
-            | Phase::Pq => self.max_request_blocks_deneb,
+            | Phase::Izar => self.max_request_blocks_deneb,
         }
     }
 
@@ -1263,7 +1263,7 @@ impl Config {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
                 self.blob_sidecar_subnet_count
             }
-            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Izar => {
                 self.blob_sidecar_subnet_count_electra
             }
         }
@@ -1275,7 +1275,7 @@ impl Config {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
                 self.max_blobs_per_block
             }
-            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Izar => {
                 self.max_blobs_per_block_electra
             }
         };
@@ -1412,7 +1412,7 @@ impl Config {
                 self.max_blobs_per_block
             }
             Phase::Electra => self.max_blobs_per_block_electra,
-            Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Pq => {
+            Phase::Fulu | Phase::Gloas | Phase::Heze | Phase::Izar => {
                 self.get_blob_schedule_entry(epoch).max_blobs_per_block
             }
         };
@@ -1484,7 +1484,7 @@ impl Config {
             self.fulu_fork_epoch,
             self.gloas_fork_epoch,
             self.heze_fork_epoch,
-            self.pq_fork_epoch,
+            self.izar_fork_epoch,
         ];
 
         enum_iterator::all().skip(1).zip(fields)
@@ -1502,7 +1502,7 @@ impl Config {
             &mut self.fulu_fork_epoch,
             &mut self.gloas_fork_epoch,
             &mut self.heze_fork_epoch,
-            &mut self.pq_fork_epoch,
+            &mut self.izar_fork_epoch,
         ];
 
         enum_iterator::all().skip(1).zip(fields)
