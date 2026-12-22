@@ -495,6 +495,21 @@ impl Eth1Api {
                 let payload_v4 = ExecutionPayloadV4::try_from(payload)
                     .context("Gloas execution payload exceeds engine API limits")?;
 
+                // The embedded execution client does not support the Heze requests.
+                let execution_requests = match execution_requests {
+                    types::combined::ExecutionRequests::Gloas(execution_requests) => {
+                        execution_requests
+                    }
+                    types::combined::ExecutionRequests::Heze(execution_requests) => {
+                        execution_requests
+                            .to_gloas()
+                            .ok_or(Error::InvalidParameters)?
+                    }
+                    types::combined::ExecutionRequests::Electra(_) => {
+                        bail!(Error::InvalidParameters)
+                    }
+                };
+
                 self.exec(move |adapter| {
                     adapter.engine_new_payload_v5(
                         payload_v4,
@@ -622,7 +637,7 @@ impl Eth1Api {
                 })
                 .await?
             }
-            Phase::Gloas => {
+            Phase::Gloas | Phase::Heze => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
                     prometheus_metrics::start_timer_vec(
                         &metrics.eth1_api_request_times,
@@ -648,7 +663,7 @@ impl Eth1Api {
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 bail!(Error::PhasePreBellatrix)
             }
@@ -660,11 +675,11 @@ impl Eth1Api {
             Phase::Deneb => payload_id.map(PayloadId::Deneb),
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
-            Phase::Gloas => payload_id.map(PayloadId::Gloas),
+            Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 bail!(Error::PhasePreBellatrix)
             }

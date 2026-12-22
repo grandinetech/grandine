@@ -100,7 +100,8 @@ use types::{
     capella::containers::{SignedBlsToExecutionChange, Withdrawal},
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
-        SignedBeaconBlock, SignedBlindedBeaconBlock,
+        ExecutionPayloadEnvelope, SignedBeaconBlock, SignedBlindedBeaconBlock,
+        SignedExecutionPayloadEnvelope,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -114,9 +115,8 @@ use types::{
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
-            Builder, ExecutionPayloadEnvelope, PayloadAttestation, PayloadAttestationData,
-            PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-            SignedExecutionPayloadEnvelopeContents, SignedProposerPreferences,
+            Builder, PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
+            SignedExecutionPayloadBid, SignedProposerPreferences,
         },
         primitives::BuilderIndex,
     },
@@ -159,7 +159,7 @@ use crate::{
         PayloadAttestationMessageListPhaseDeserializer, SignedAPIBlock,
         SignedAPIBlockPhaseDeserializer, SignedAggregateAndProofListFromPhaseDeserializer,
         SignedAggregateAndProofs, SignedBlindedBeaconPhaseDeserializer,
-        SignedExecutionPayloadBidPhaseDeserializer,
+        SignedExecutionPayloadBidPhaseDeserializer, SignedExecutionPayloadEnvelopeContents,
         SignedProposerPreferencesListFromPhaseDeserializer, SingleApiAttestation,
         SingleApiAttestationListPhaseDeserializer, SyncedStatus,
     },
@@ -2735,8 +2735,8 @@ pub async fn publish_execution_payload_envelope<P: Preset, W: Wait>(
     let signed_envelope = Arc::new(signed_execution_payload_envelope);
 
     if !blobs.is_empty() {
-        let beacon_block_root = signed_envelope.message.beacon_block_root;
-        let slot = signed_envelope.message.payload.slot_number;
+        let beacon_block_root = signed_envelope.block_root();
+        let slot = signed_envelope.slot();
 
         publish_gloas_data_column_sidecars(
             &controller,
@@ -3435,7 +3435,7 @@ pub async fn pool_attester_slashings_v2<P: Preset, W: Wait>(
             .filter_map(AttesterSlashing::post_electra)
             .map(|slashing| AttesterSlashing::Electra(slashing))
             .collect(),
-        Phase::Gloas => slashings
+        Phase::Gloas | Phase::Heze => slashings
             .into_iter()
             .filter_map(AttesterSlashing::post_gloas)
             .map(|slashing| AttesterSlashing::Gloas(slashing))
@@ -5397,7 +5397,7 @@ pub async fn validator_execution_payload_envelope<P: Preset, W: Wait>(
         return Err(Error::ExecutionPayloadEnvelopeNotFound);
     };
 
-    let envelope_slot = envelope.payload.slot_number;
+    let envelope_slot = envelope.message().slot();
     if envelope_slot != slot {
         return Err(Error::ExecutionPayloadEnvelopeSlotMismatch {
             requested_slot: slot,
@@ -7104,7 +7104,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
     let signed_execution_payload_envelope =
         deserialize_json_or_ssz::<SignedExecutionPayloadEnvelope<P>>(headers, body)?;
 
-    let beacon_block_root = signed_execution_payload_envelope.message.beacon_block_root;
+    let beacon_block_root = signed_execution_payload_envelope.block_root();
     let (cached_envelope, blobs, kzg_proofs) = block_producer
         .cached_execution_payload_envelope_contents(beacon_block_root)
         .await
@@ -7114,7 +7114,7 @@ async fn resolve_execution_payload_envelope_contents<P: Preset, W: Wait>(
             ))
         })?;
 
-    if signed_execution_payload_envelope.message.hash_tree_root()
+    if signed_execution_payload_envelope.message().hash_tree_root()
         != cached_envelope.hash_tree_root()
     {
         return Err(Error::InvalidPayloadEnvelope(anyhow!(

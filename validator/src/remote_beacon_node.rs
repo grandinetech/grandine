@@ -53,7 +53,7 @@ use types::{
     },
     combined::{
         Attestation, BeaconBlock, BlindedBeaconBlock, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
+        SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -63,9 +63,12 @@ use types::{
     electra::containers::{Attestation as ElectraAttestation, BeaconBlock as ElectraBeaconBlock},
     fulu::containers::BeaconBlock as FuluBeaconBlock,
     gloas::containers::{
-        Attestation as GloasAttestation, BeaconBlock as GloasBeaconBlock, ExecutionPayloadEnvelope,
-        PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        Attestation as GloasAttestation, BeaconBlock as GloasBeaconBlock,
+        ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope, PayloadAttestationData,
+        PayloadAttestationMessage, SignedProposerPreferences,
+    },
+    heze::containers::{
+        BeaconBlock as HezeBeaconBlock, ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
     },
     nonstandard::{ForkInfo, KzgProofs, OwnAttestation, Phase},
     phase0::containers::Attestation as Phase0Attestation,
@@ -274,7 +277,17 @@ type FuluBlockContents<P> =
 #[ssz(derive_hash = false)]
 struct GloasBlockContents<P: Preset> {
     block: GloasBeaconBlock<P>,
-    execution_payload_envelope: ExecutionPayloadEnvelope<P>,
+    execution_payload_envelope: GloasExecutionPayloadEnvelope<P>,
+    kzg_proofs: ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
+    blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
+}
+
+/// [`GloasBlockContents`] for a Heze block.
+#[derive(Ssz)]
+#[ssz(derive_hash = false)]
+struct HezeBlockContents<P: Preset> {
+    block: HezeBeaconBlock<P>,
+    execution_payload_envelope: HezeExecutionPayloadEnvelope<P>,
     kzg_proofs: ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
     blobs: ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
 }
@@ -1133,19 +1146,42 @@ impl RemoteBeaconNode {
         let bytes = response.bytes().await?;
 
         let block = if payload_included {
-            let GloasBlockContents {
-                block,
-                execution_payload_envelope,
-                kzg_proofs,
-                blobs,
-            } = GloasBlockContents::from_ssz_default(bytes)?;
+            let (block, envelope, kzg_proofs, blobs) = if phase >= Phase::Heze {
+                let HezeBlockContents {
+                    block,
+                    execution_payload_envelope,
+                    kzg_proofs,
+                    blobs,
+                } = HezeBlockContents::from_ssz_default(bytes)?;
+
+                (
+                    BeaconBlock::Heze(Hc::from(block)),
+                    execution_payload_envelope.into(),
+                    kzg_proofs,
+                    blobs,
+                )
+            } else {
+                let GloasBlockContents {
+                    block,
+                    execution_payload_envelope,
+                    kzg_proofs,
+                    blobs,
+                } = GloasBlockContents::from_ssz_default(bytes)?;
+
+                (
+                    BeaconBlock::Gloas(Hc::from(block)),
+                    execution_payload_envelope.into(),
+                    kzg_proofs,
+                    blobs,
+                )
+            };
 
             ProducedBlock {
-                block: ValidatorBlindedBlock::BeaconBlock(BeaconBlock::Gloas(Hc::from(block))),
+                block: ValidatorBlindedBlock::BeaconBlock(block),
                 kzg_proofs: None,
                 blobs: None,
                 envelope_contents: Some(EnvelopeContents {
-                    envelope: execution_payload_envelope,
+                    envelope,
                     kzg_proofs,
                     blobs,
                 }),
@@ -1705,10 +1741,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
         kzg_proofs: &ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
         blobs: &ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
     ) -> Result<()> {
-        let envelope = &signed_envelope.message;
-        let phase = self
-            .chain_config
-            .phase_at_slot::<P>(envelope.payload.slot_number);
+        let phase = self.chain_config.phase_at_slot::<P>(signed_envelope.slot());
 
         let body = SignedEnvelopeContents {
             signed_execution_payload_envelope: signed_envelope.as_ref(),
@@ -1727,7 +1760,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
 
         debug_with_peers!(
             "published execution payload envelope for block {:?} to {}",
-            envelope.beacon_block_root,
+            signed_envelope.block_root(),
             self.url,
         );
 
@@ -2851,7 +2884,7 @@ mod tests {
     fn gloas_block_contents_put_the_block_before_the_envelope() -> Result<()> {
         let contents = GloasBlockContents::<Mainnet> {
             block: GloasBeaconBlock::default(),
-            execution_payload_envelope: ExecutionPayloadEnvelope::default(),
+            execution_payload_envelope: GloasExecutionPayloadEnvelope::default(),
             kzg_proofs: ContiguousList::default(),
             blobs: ContiguousList::default(),
         };

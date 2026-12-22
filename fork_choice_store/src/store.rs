@@ -53,7 +53,7 @@ use types::{
     bellatrix::primitives::Gas,
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, ExecutionPayloadParams,
-        SignedAggregateAndProof, SignedBeaconBlock,
+        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -73,10 +73,9 @@ use types::{
         },
         containers::{
             Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayloadBid,
-            ExecutionRequests, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-            SignedProposerPreferences,
+            SignedExecutionPayloadBid, SignedProposerPreferences,
         },
-        primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
+        primitives::{BuilderExitRequests, BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{
         BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode, WithStatus,
@@ -569,7 +568,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             == state.latest_execution_payload_bid().block_hash)
             .then(|| self.cached_execution_payload_envelope_by_root(parent_block_root))
             .flatten()
-            .map(|envelope| &envelope.message.execution_requests);
+            .map(|envelope| envelope.message().execution_requests().builder_exits());
 
         self.builder_bids_for_parent(slot, parent_block_hash, parent_block_root)
             .map(|builder_bids| builder_bids.best.as_ref())
@@ -577,11 +576,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 // filtering out those bids whose builder is exiting or has exited, those bids may have
                 // been accepted if the bid arrived before its parent payload envelope was accepted in
                 // the store.
-                parent_execution_requests.is_none_or(|execution_requests| {
+                parent_execution_requests.is_none_or(|builder_exits| {
                     state
                         .builders()
                         .get(bid.message.builder_index)
-                        .is_ok_and(|builder| !is_builder_exiting(builder, execution_requests))
+                        .is_ok_and(|builder| !is_builder_exiting::<P>(builder, builder_exits))
                 })
             })
     }
@@ -2995,7 +2994,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             let parent_payload_exits_builder = self
                 .cached_execution_payload_envelope_by_root(bid.parent_block_root)
                 .is_some_and(|envelope| {
-                    is_builder_exiting(builder, &envelope.message.execution_requests)
+                    is_builder_exiting::<P>(
+                        builder,
+                        envelope.message().execution_requests().builder_exits(),
+                    )
                 });
 
             if parent_payload_exits_builder {
@@ -4620,7 +4622,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             let params = Some(ExecutionPayloadParams::Gloas {
                 versioned_hashes,
                 parent_beacon_block_root,
-                execution_requests: envelope.message().execution_requests().clone(),
+                execution_requests: envelope.message().execution_requests().to_owned(),
             });
 
             // TODO(Gloas): review envelope validation for HTTP API
@@ -4654,8 +4656,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 let identical = self
                     .cached_execution_payload_envelope_by_root(beacon_block_root)
                     .is_some_and(|accepted| {
-                        accepted.signature == envelope.signature()
-                            && accepted.message.hash_tree_root()
+                        accepted.signature() == envelope.signature()
+                            && accepted.message().hash_tree_root()
                                 == envelope.message().hash_tree_root()
                     });
 
@@ -4775,6 +4777,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             Error::<P>::ExecutionPayloadEnvelopeBlockSlotMismatch {
                 block_slot: block.message().slot(),
                 envelope_slot: slot,
+            },
+        );
+
+        // The spec decodes an envelope as the type of its fork. Grandine decodes by layout.
+        let envelope_phase = envelope.message().execution_requests().phase();
+
+        ensure!(
+            envelope_phase == block.phase(),
+            Error::<P>::ExecutionPayloadEnvelopePhaseMismatch {
+                block_phase: block.phase(),
+                envelope_phase,
             },
         );
 
@@ -8258,9 +8271,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
 fn is_builder_exiting<P: Preset>(
     builder: &Builder,
-    execution_requests: &ExecutionRequests<P>,
+    builder_exits: &BuilderExitRequests<P>,
 ) -> bool {
-    execution_requests.builder_exits.iter().any(|request| {
+    builder_exits.iter().any(|request| {
         let BuilderExitRequest {
             source_address,
             pubkey,
@@ -8469,5 +8482,115 @@ mod payload_bid_tests {
             apply_payload_bid(&mut bids, bid(1, 0), 1),
             ExecutionPayloadBidOutcome::Accepted,
         );
+    }
+}
+
+#[cfg(test)]
+mod envelope_phase_tests {
+    use ssz::Hc;
+    use types::{
+        combined::BeaconBlock,
+        gloas::containers::{
+            BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
+            ExecutionRequests as GloasExecutionRequests,
+            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
+        },
+        heze::containers::{
+            BeaconBlock as HezeBeaconBlock, BeaconBlockBody as HezeBeaconBlockBody,
+            ExecutionRequests as HezeExecutionRequests,
+            SignedExecutionPayloadEnvelope as HezeSignedExecutionPayloadEnvelope,
+        },
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    // The checks under test read no storage.
+    struct NoStorage;
+
+    impl Storage<Minimal> for NoStorage {
+        fn storage_mode(&self) -> StorageMode {
+            StorageMode::default()
+        }
+
+        fn stored_state_by_block_root(
+            &self,
+            _block_root: H256,
+            _finalized_validators: Option<&dyn SszValidatorList>,
+        ) -> Result<Option<Arc<BeaconState<Minimal>>>> {
+            Ok(None)
+        }
+    }
+
+    // The bid commits to the root of the envelope's own layout, so only the phase check can fail.
+    fn signed_execution_payload_bid(
+        execution_requests_root: H256,
+    ) -> SignedExecutionPayloadBid<Minimal> {
+        SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid {
+                execution_requests_root,
+                ..ExecutionPayloadBid::default()
+            },
+            ..SignedExecutionPayloadBid::default()
+        }
+    }
+
+    fn phase_mismatch(result: Result<&ExecutionPayloadBid<Minimal>>) -> Option<(Phase, Phase)> {
+        match result
+            .expect_err("an envelope of another phase should be rejected")
+            .downcast()
+        {
+            Ok(Error::<Minimal>::ExecutionPayloadEnvelopePhaseMismatch {
+                block_phase,
+                envelope_phase,
+            }) => Some((block_phase, envelope_phase)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn heze_envelope_for_gloas_block_is_rejected() {
+        let block = BeaconBlock::from(Hc::new(GloasBeaconBlock {
+            body: GloasBeaconBlockBody {
+                signed_execution_payload_bid: signed_execution_payload_bid(
+                    HezeExecutionRequests::<Minimal>::default().hash_tree_root(),
+                ),
+                ..GloasBeaconBlockBody::default()
+            },
+            ..GloasBeaconBlock::default()
+        }))
+        .with_zero_signature();
+
+        let envelope =
+            SignedExecutionPayloadEnvelope::from(HezeSignedExecutionPayloadEnvelope::default());
+
+        let result = Store::<Minimal, NoStorage>::validate_execution_payload_envelope_against_bid(
+            &envelope, &block,
+        );
+
+        assert_eq!(phase_mismatch(result), Some((Phase::Gloas, Phase::Heze)));
+    }
+
+    #[test]
+    fn gloas_envelope_for_heze_block_is_rejected() {
+        let block = BeaconBlock::from(Hc::new(HezeBeaconBlock {
+            body: HezeBeaconBlockBody {
+                signed_execution_payload_bid: signed_execution_payload_bid(
+                    GloasExecutionRequests::<Minimal>::default().hash_tree_root(),
+                ),
+                ..HezeBeaconBlockBody::default()
+            },
+            ..HezeBeaconBlock::default()
+        }))
+        .with_zero_signature();
+
+        let envelope =
+            SignedExecutionPayloadEnvelope::from(GloasSignedExecutionPayloadEnvelope::default());
+
+        let result = Store::<Minimal, NoStorage>::validate_execution_payload_envelope_against_bid(
+            &envelope, &block,
+        );
+
+        assert_eq!(phase_mismatch(result), Some((Phase::Heze, Phase::Gloas)));
     }
 }

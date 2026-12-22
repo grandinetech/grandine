@@ -954,7 +954,9 @@ mod gloas_payload_context_tests {
                     .signed_execution_payload_bid
                     .message
                     .parent_block_hash,
-                &block.body.parent_execution_requests,
+                types::combined::EnvelopeExecutionRequests::Gloas(
+                    &block.body.parent_execution_requests,
+                ),
             )?;
             let packer = packer(scoring_state)?;
             if builder {
@@ -1193,7 +1195,7 @@ mod gloas_payload_context_tests {
             &Config::minimal(),
             &PubkeyCache::default(),
             &mut full_state,
-            &requests,
+            types::combined::EnvelopeExecutionRequests::Gloas(&requests),
         )?;
         let availability_index = 100 % SlotsPerHistoricalRoot::<Minimal>::USIZE;
         assert!(

@@ -14,6 +14,7 @@ use types::{
     combined::{
         AggregateAndProof, BeaconBlock as CombinedBeaconBlock,
         BlindedBeaconBlock as CombinedBlindedBeaconBlock,
+        ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope,
     },
     deneb::containers::{
         BeaconBlock as DenebBeaconBlock, BlindedBeaconBlock as DenebBlindedBeaconBlock,
@@ -28,6 +29,7 @@ use types::{
         BeaconBlock as GloasBeaconBlock, ExecutionPayloadEnvelope, PayloadAttestationData,
         ProposerPreferences,
     },
+    heze::containers::ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
     phase0::{
         containers::{
             AttestationData, BeaconBlock as Phase0BeaconBlock, BeaconBlockHeader, VoluntaryExit,
@@ -87,9 +89,20 @@ pub enum VersionedBuilderRequestAuth {
     Gloas(BuilderRequestAuth),
 }
 
-impl<'block, P: Preset> From<&'block ExecutionPayloadEnvelope<P>> for SigningMessage<'block, P> {
-    fn from(envelope: &'block ExecutionPayloadEnvelope<P>) -> Self {
-        Self::ExecutionPayloadEnvelope(VersionedExecutionPayloadEnvelope::Gloas(envelope))
+impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
+    for SigningMessage<'block, P>
+{
+    fn from(envelope: &'block CombinedExecutionPayloadEnvelope<P>) -> Self {
+        let envelope = match envelope {
+            CombinedExecutionPayloadEnvelope::Gloas(envelope) => {
+                VersionedExecutionPayloadEnvelope::Gloas(envelope)
+            }
+            CombinedExecutionPayloadEnvelope::Heze(envelope) => {
+                VersionedExecutionPayloadEnvelope::Heze(envelope)
+            }
+        };
+
+        Self::ExecutionPayloadEnvelope(envelope)
     }
 }
 
@@ -103,6 +116,7 @@ impl<'block, P: Preset> From<&'block ExecutionPayloadEnvelope<P>> for SigningMes
 )]
 pub enum VersionedExecutionPayloadEnvelope<'block, P: Preset> {
     Gloas(&'block ExecutionPayloadEnvelope<P>),
+    Heze(&'block HezeExecutionPayloadEnvelope<P>),
 }
 
 impl<P: Preset> From<PayloadAttestationData> for SigningMessage<'_, P> {
@@ -217,6 +231,10 @@ impl<'block, P: Preset> From<&'block CombinedBeaconBlock<P>> for SigningMessage<
             CombinedBeaconBlock::Electra(block) => block.into(),
             CombinedBeaconBlock::Fulu(block) => block.into(),
             CombinedBeaconBlock::Gloas(block) => block.into(),
+            CombinedBeaconBlock::Heze(block) => {
+                let block_header = block.to_header();
+                Self::BeaconBlock(SigningBlock::Heze { block_header })
+            }
         }
     }
 }
@@ -264,6 +282,7 @@ pub enum SigningBlock<'block, P: Preset> {
     Electra { block_header: BeaconBlockHeader },
     Fulu { block_header: BeaconBlockHeader },
     Gloas { block_header: BeaconBlockHeader },
+    Heze { block_header: BeaconBlockHeader },
 }
 
 impl<P: Preset> SigningBlock<'_, P> {
@@ -276,7 +295,8 @@ impl<P: Preset> SigningBlock<'_, P> {
             | SigningBlock::Deneb { block_header }
             | SigningBlock::Electra { block_header }
             | SigningBlock::Fulu { block_header }
-            | SigningBlock::Gloas { block_header } => block_header.slot,
+            | SigningBlock::Gloas { block_header }
+            | SigningBlock::Heze { block_header } => block_header.slot,
         }
     }
 }

@@ -69,7 +69,8 @@ use types::{
         primitives::SubcommitteeIndex,
     },
     combined::{
-        AggregateAndProof, Attestation, AttesterSlashing, BeaconState, SignedAggregateAndProof,
+        AggregateAndProof, Attestation, AttesterSlashing, BeaconState, ExecutionPayloadEnvelope,
+        SignedAggregateAndProof, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     electra::containers::{
@@ -79,10 +80,9 @@ use types::{
     gloas::{
         consts::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_STATUS_FULL},
         containers::{
-            AggregateAndProof as GloasAggregateAndProof, ExecutionPayloadEnvelope,
-            PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences,
-            SignedAggregateAndProof as GloasSignedAggregateAndProof,
-            SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+            AggregateAndProof as GloasAggregateAndProof, PayloadAttestationData,
+            PayloadAttestationMessage, ProposerPreferences,
+            SignedAggregateAndProof as GloasSignedAggregateAndProof, SignedProposerPreferences,
         },
     },
     nonstandard::{CustodyMode, ForkInfo, OwnAttestation, PayloadStatus, Phase},
@@ -1568,12 +1568,12 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             debug_with_peers!(
                 "validator {proposer_index} publishing execution payload envelope for block {:?} \
                  in slot {}",
-                signed_envelope.message.beacon_block_root,
+                signed_envelope.block_root(),
                 slot_head.slot(),
             );
 
             if let Err(error) = beacon_nodes
-                .publish_execution_payload_envelope(&Arc::new(signed_envelope), &kzg_proofs, &blobs)
+                .publish_execution_payload_envelope(&signed_envelope, &kzg_proofs, &blobs)
                 .await
             {
                 warn_with_peers!("failed to publish execution payload envelope: {error:?}");
@@ -1680,7 +1680,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         slot_head: &SlotHead<P>,
         envelope: ExecutionPayloadEnvelope<P>,
         public_key: PublicKeyBytes,
-    ) -> Option<SignedExecutionPayloadEnvelope<P>> {
+    ) -> Option<Arc<SignedExecutionPayloadEnvelope<P>>> {
         let result = signer_snapshot
             .sign_without_slashing_protection(
                 SigningMessage::from(&envelope),
@@ -1694,10 +1694,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .await;
 
         match result {
-            Ok(signature) => Some(SignedExecutionPayloadEnvelope {
-                message: envelope,
-                signature: signature.into(),
-            }),
+            Ok(signature) => Some(Arc::new(envelope.with_signature(signature.into()))),
             Err(error) => {
                 warn_with_peers!(
                     "failed to sign execution payload envelope (slot: {}, public_key: {public_key}): \

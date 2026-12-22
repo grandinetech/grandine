@@ -43,6 +43,10 @@ use types::{
         },
         primitives::{BlockAccessList, Transaction as GloasTransaction},
     },
+    heze::containers::{
+        BuilderPqRegistrationRequest, ExecutionRequests as HezeExecutionRequests,
+        ValidatorPqRegistrationRequest,
+    },
     nonstandard::{
         BlockOrDataColumnSidecar, ExecutionPayloadBody, KzgProofs, Phase, WithBlobsAndMev,
     },
@@ -55,12 +59,14 @@ use types::{
 
 pub const MAX_PAYLOAD_BODIES_PER_REQUEST: usize = 32;
 
-const SUPPORTED_REQUEST_TYPES: &[&str; 5] = &[
+const SUPPORTED_REQUEST_TYPES: &[&str; 7] = &[
     RequestType::Deposits.request_type(),
     RequestType::Withdrawals.request_type(),
     RequestType::Consolidations.request_type(),
     RequestType::BuilderDeposits.request_type(),
     RequestType::BuilderExits.request_type(),
+    RequestType::ValidatorPqRegistrations.request_type(),
+    RequestType::BuilderPqRegistrations.request_type(),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,6 +76,8 @@ pub enum RequestType {
     Consolidations,
     BuilderDeposits,
     BuilderExits,
+    ValidatorPqRegistrations,
+    BuilderPqRegistrations,
 }
 
 impl RequestType {
@@ -81,6 +89,8 @@ impl RequestType {
             Self::Consolidations => "0x02",
             Self::BuilderDeposits => "0x03",
             Self::BuilderExits => "0x04",
+            Self::ValidatorPqRegistrations => "0x05",
+            Self::BuilderPqRegistrations => "0x06",
         }
     }
 
@@ -92,6 +102,8 @@ impl RequestType {
             Self::Consolidations => 0x02,
             Self::BuilderDeposits => 0x03,
             Self::BuilderExits => 0x04,
+            Self::ValidatorPqRegistrations => 0x05,
+            Self::BuilderPqRegistrations => 0x06,
         }
     }
 
@@ -103,6 +115,8 @@ impl RequestType {
             Self::Consolidations => "consolidation",
             Self::BuilderDeposits => "builder_deposit",
             Self::BuilderExits => "builder_exit",
+            Self::ValidatorPqRegistrations => "validator_pq_registration",
+            Self::BuilderPqRegistrations => "builder_pq_registration",
         }
     }
 }
@@ -117,6 +131,8 @@ impl TryFrom<u8> for RequestType {
             0x02 => Ok(Self::Consolidations),
             0x03 => Ok(Self::BuilderDeposits),
             0x04 => Ok(Self::BuilderExits),
+            0x05 => Ok(Self::ValidatorPqRegistrations),
+            0x06 => Ok(Self::BuilderPqRegistrations),
             v => Err(v),
         }
     }
@@ -926,8 +942,23 @@ impl<P: Preset> From<EngineGetPayloadV6Response<P>> for WithBlobsAndMev<Executio
             Some(KzgProofs::Fulu(proofs)),
             Some(blobs),
             Some(block_value),
-            Some(ExecutionRequests::Gloas(execution_requests.into())),
+            Some(execution_requests.into()),
         )
+    }
+}
+
+// Heze keeps the Gloas Engine API methods, so the phase of the requests is not known here.
+// Requests with PQ registrations can only be Heze. Consumers convert the rest to their phase.
+impl<P: Preset> From<RawExecutionRequests<P>> for ExecutionRequests<P> {
+    fn from(raw_execution_requests: RawExecutionRequests<P>) -> Self {
+        let RawExecutionRequests(.., validator_pq_registrations, builder_pq_registrations) =
+            &raw_execution_requests;
+
+        if validator_pq_registrations.is_empty() && builder_pq_registrations.is_empty() {
+            Self::Gloas(raw_execution_requests.into())
+        } else {
+            Self::Heze(raw_execution_requests.into())
+        }
     }
 }
 
@@ -1101,6 +1132,8 @@ pub struct RawExecutionRequests<P: Preset>(
     ContiguousList<ConsolidationRequest, P::MaxConsolidationRequestsPerPayload>,
     ContiguousList<BuilderDepositRequest, P::MaxBuilderDepositRequestsPerPayload>,
     ContiguousList<BuilderExitRequest, P::MaxBuilderExitRequestsPerPayload>,
+    ContiguousList<ValidatorPqRegistrationRequest, P::MaxValidatorPqRegistrationRequestsPerPayload>,
+    ContiguousList<BuilderPqRegistrationRequest, P::MaxBuilderPqRegistrationRequestsPerPayload>,
 );
 
 impl<P: Preset> Serialize for RawExecutionRequests<P> {
@@ -1114,6 +1147,8 @@ impl<P: Preset> Serialize for RawExecutionRequests<P> {
             consolidation_requests,
             builder_deposits,
             builder_exits,
+            validator_pq_registrations,
+            builder_pq_registrations,
         ) = self;
         let mut seq = serializer.serialize_seq(None)?;
 
@@ -1161,6 +1196,30 @@ impl<P: Preset> Serialize for RawExecutionRequests<P> {
             seq.serialize_element(&format_args!(
                 "{}{}",
                 RequestType::BuilderExits.request_type(),
+                const_hex::encode(bytes).as_str(),
+            ))?;
+        }
+
+        if !validator_pq_registrations.is_empty() {
+            let bytes = validator_pq_registrations
+                .to_ssz()
+                .map_err(S::Error::custom)?;
+
+            seq.serialize_element(&format_args!(
+                "{}{}",
+                RequestType::ValidatorPqRegistrations.request_type(),
+                const_hex::encode(bytes).as_str(),
+            ))?;
+        }
+
+        if !builder_pq_registrations.is_empty() {
+            let bytes = builder_pq_registrations
+                .to_ssz()
+                .map_err(S::Error::custom)?;
+
+            seq.serialize_element(&format_args!(
+                "{}{}",
+                RequestType::BuilderPqRegistrations.request_type(),
                 const_hex::encode(bytes).as_str(),
             ))?;
         }
@@ -1238,6 +1297,8 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                 let mut consolidation_requests = ContiguousList::default();
                 let mut builder_deposits = ContiguousList::default();
                 let mut builder_exits = ContiguousList::default();
+                let mut validator_pq_registrations = ContiguousList::default();
+                let mut builder_pq_registrations = ContiguousList::default();
 
                 while let Some(next_element) = seq.next_element::<String>()? {
                     if let Some(digits) =
@@ -1297,6 +1358,30 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                         continue;
                     }
 
+                    if let Some(digits) = next_element
+                        .strip_prefix(RequestType::ValidatorPqRegistrations.request_type())
+                    {
+                        validator_pq_registrations = decode_requests(
+                            digits,
+                            RequestType::ValidatorPqRegistrations,
+                            &mut prev_request_type,
+                        )?;
+
+                        continue;
+                    }
+
+                    if let Some(digits) = next_element
+                        .strip_prefix(RequestType::BuilderPqRegistrations.request_type())
+                    {
+                        builder_pq_registrations = decode_requests(
+                            digits,
+                            RequestType::BuilderPqRegistrations,
+                            &mut prev_request_type,
+                        )?;
+
+                        continue;
+                    }
+
                     return Err(serde::de::Error::unknown_variant(
                         &next_element,
                         SUPPORTED_REQUEST_TYPES,
@@ -1309,6 +1394,8 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                     consolidation_requests,
                     builder_deposits,
                     builder_exits,
+                    validator_pq_registrations,
+                    builder_pq_registrations,
                 ))
             }
         }
@@ -1333,6 +1420,8 @@ impl<P: Preset> From<ElectraExecutionRequests<P>> for RawExecutionRequests<P> {
             deposits,
             withdrawals,
             consolidations,
+            ContiguousList::default(),
+            ContiguousList::default(),
             ContiguousList::default(),
             ContiguousList::default(),
         )
@@ -1373,7 +1462,59 @@ impl<P: Preset> TryFrom<GloasExecutionRequests<P>> for RawExecutionRequests<P> {
             consolidations.try_into()?,
             builder_deposits.try_into()?,
             builder_exits.try_into()?,
+            ContiguousList::default(),
+            ContiguousList::default(),
         ))
+    }
+}
+
+impl<P: Preset> TryFrom<HezeExecutionRequests<P>> for RawExecutionRequests<P> {
+    type Error = ReadError;
+
+    fn try_from(execution_requests: HezeExecutionRequests<P>) -> Result<Self, Self::Error> {
+        let HezeExecutionRequests {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations,
+            builder_pq_registrations,
+        } = execution_requests;
+
+        Ok(Self(
+            deposits.try_into()?,
+            withdrawals.try_into()?,
+            consolidations.try_into()?,
+            builder_deposits.try_into()?,
+            builder_exits.try_into()?,
+            validator_pq_registrations.try_into()?,
+            builder_pq_registrations.try_into()?,
+        ))
+    }
+}
+
+impl<P: Preset> From<RawExecutionRequests<P>> for HezeExecutionRequests<P> {
+    fn from(raw_execution_requests: RawExecutionRequests<P>) -> Self {
+        let RawExecutionRequests(
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations,
+            builder_pq_registrations,
+        ) = raw_execution_requests;
+
+        Self {
+            deposits: deposits.into(),
+            withdrawals: withdrawals.into(),
+            consolidations: consolidations.into(),
+            builder_deposits: builder_deposits.into(),
+            builder_exits: builder_exits.into(),
+            validator_pq_registrations: validator_pq_registrations.into(),
+            builder_pq_registrations: builder_pq_registrations.into(),
+        }
     }
 }
 
@@ -1385,6 +1526,7 @@ impl<P: Preset> From<RawExecutionRequests<P>> for GloasExecutionRequests<P> {
             consolidations,
             builder_deposits,
             builder_exits,
+            ..,
         ) = raw_execution_requests;
 
         Self {
@@ -1404,6 +1546,7 @@ impl<P: Preset> TryFrom<ExecutionRequests<P>> for RawExecutionRequests<P> {
         match execution_requests {
             ExecutionRequests::Electra(requests) => Ok(requests.into()),
             ExecutionRequests::Gloas(requests) => requests.try_into(),
+            ExecutionRequests::Heze(requests) => requests.try_into(),
         }
     }
 }

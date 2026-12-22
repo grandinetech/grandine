@@ -8,6 +8,7 @@ use types::{
     combined::{Attestation, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock},
     deneb::containers::BlobSidecar,
     gloas::containers::{SignedExecutionPayloadBid, SignedProposerPreferences},
+    nonstandard::Phase,
     phase0::primitives::{
         Epoch, ExecutionBlockHash, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
     },
@@ -273,6 +274,14 @@ pub enum Error<P: Preset> {
     ExecutionPayloadEnvelopeBlockSlotMismatch {
         block_slot: Slot,
         envelope_slot: Slot,
+    },
+    #[error(
+        "execution payload envelope type does not match the phase of its block: \
+         block phase {block_phase}, envelope phase {envelope_phase}"
+    )]
+    ExecutionPayloadEnvelopePhaseMismatch {
+        block_phase: Phase,
+        envelope_phase: Phase,
     },
     #[error("execution payload timestamp mismatch (expected: {expected}, actual: {actual})")]
     ExecutionPayloadTimestampMismatch {

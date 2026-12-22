@@ -103,13 +103,28 @@ use crate::{
             AggregateAndProof as GloasAggregateAndProof, Attestation as GloasAttestation,
             AttesterSlashing as GloasAttesterSlashing, BeaconBlock as GloasBeaconBlock,
             DataColumnSidecar as GloasDataColumnSidecar, ExecutionPayload as GloasExecutionPayload,
-            ExecutionPayloadBid, ExecutionRequests as GloasExecutionRequests,
+            ExecutionPayloadBid, ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
+            ExecutionRequests as GloasExecutionRequests,
             LightClientBootstrap as GloasLightClientBootstrap,
             LightClientFinalityUpdate as GloasLightClientFinalityUpdate,
             LightClientOptimisticUpdate as GloasLightClientOptimisticUpdate,
-            LightClientUpdate as GloasLightClientUpdate,
+            LightClientUpdate as GloasLightClientUpdate, PayloadEnvelopeIdentifier,
             SignedAggregateAndProof as GloasSignedAggregateAndProof,
-            SignedBeaconBlock as GloasSignedBeaconBlock, SignedExecutionPayloadBid,
+            SignedBeaconBlock as GloasSignedBeaconBlock,
+            SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
+            SignedExecutionPayloadBid,
+            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
+        },
+        primitives::{BuilderExitRequests, BuilderIndex, DepositRequests as GloasDepositRequests},
+    },
+    heze::{
+        beacon_state::BeaconState as HezeBeaconState,
+        containers::{
+            BeaconBlock as HezeBeaconBlock,
+            ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
+            ExecutionRequests as HezeExecutionRequests, SignedBeaconBlock as HezeSignedBeaconBlock,
+            SignedBlindedExecutionPayloadEnvelope as HezeSignedBlindedExecutionPayloadEnvelope,
+            SignedExecutionPayloadEnvelope as HezeSignedExecutionPayloadEnvelope,
         },
     },
     nonstandard::{ExecutionPayloadBody, Phase},
@@ -130,9 +145,10 @@ use crate::{
     preset::{Mainnet, Preset},
     traits::{
         BeaconBlock as _, BeaconState as _, BlockBodyWithExecutionRequests,
-        ExecutionPayload as ExecutionPayloadTrait, PostAltairBeaconState, PostBellatrixBeaconState,
-        PostCapellaBeaconState, PostElectraBeaconState, PostFuluBeaconState, PostGloasBeaconState,
-        SignedBeaconBlock as _,
+        ExecutionPayload as ExecutionPayloadTrait,
+        ExecutionPayloadEnvelope as ExecutionPayloadEnvelopeTrait, PostAltairBeaconState,
+        PostBellatrixBeaconState, PostCapellaBeaconState, PostElectraBeaconState,
+        PostFuluBeaconState, PostGloasBeaconState, PostHezeBeaconState, SignedBeaconBlock as _,
     },
 };
 
@@ -147,6 +163,7 @@ pub enum BeaconState<P: Preset> {
     Electra(Hc<ElectraBeaconState<P>>),
     Fulu(Hc<FuluBeaconState<P>>),
     Gloas(Hc<GloasBeaconState<P>>),
+    Heze(Hc<HezeBeaconState<P>>),
 }
 
 // This assertion will become incorrect if later phases don't modify `BeaconState`.
@@ -162,6 +179,7 @@ const_assert_eq!(BeaconState::<Mainnet>::VARIANT_COUNT, Phase::CARDINALITY);
     [ElectraBeaconState];
     [FuluBeaconState];
     [GloasBeaconState];
+    [HezeBeaconState];
 )]
 impl<P: Preset> From<implementor<P>> for BeaconState<P> {
     fn from(state: implementor<P>) -> Self {
@@ -181,6 +199,7 @@ impl<P: Preset> SszSize for BeaconState<P> {
         ElectraBeaconState::<P>::SIZE,
         FuluBeaconState::<P>::SIZE,
         GloasBeaconState::<P>::SIZE,
+        HezeBeaconState::<P>::SIZE,
     ]);
 }
 
@@ -208,6 +227,7 @@ impl<P: Preset> SszWrite for BeaconState<P> {
             Self::Electra(state) => state.write_variable(bytes),
             Self::Fulu(state) => state.write_variable(bytes),
             Self::Gloas(state) => state.write_variable(bytes),
+            Self::Heze(state) => state.write_variable(bytes),
         }
     }
 }
@@ -225,6 +245,7 @@ impl<P: Preset> SszHash for BeaconState<P> {
             Self::Electra(state) => state.hash_tree_root(),
             Self::Fulu(state) => state.hash_tree_root(),
             Self::Gloas(state) => state.hash_tree_root(),
+            Self::Heze(state) => state.hash_tree_root(),
         }
     }
 }
@@ -257,7 +278,7 @@ impl<P: Preset> BeaconState<P> {
             (_, header) => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 return Err(StatePhaseError {
                     state_phase: self.phase(),
@@ -284,7 +305,7 @@ impl<P: Preset> BeaconState<P> {
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 return Err(StatePhaseError {
                     state_phase: self.phase(),
@@ -306,6 +327,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(_) => Phase::Electra,
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
+            Self::Heze(_) => Phase::Heze,
         }
     }
 
@@ -325,6 +347,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -338,6 +361,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -350,6 +374,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -362,6 +387,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -373,6 +399,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -387,6 +414,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -400,6 +428,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state),
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -414,6 +443,7 @@ impl<P: Preset> BeaconState<P> {
             | Self::Electra(_) => None,
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -427,6 +457,7 @@ impl<P: Preset> BeaconState<P> {
             | Self::Electra(_) => None,
             Self::Fulu(state) => Some(state),
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -441,6 +472,7 @@ impl<P: Preset> BeaconState<P> {
             | Self::Electra(_)
             | Self::Fulu(_) => None,
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
         }
     }
 
@@ -454,6 +486,15 @@ impl<P: Preset> BeaconState<P> {
             | Self::Electra(_)
             | Self::Fulu(_) => None,
             Self::Gloas(state) => Some(state),
+            Self::Heze(state) => Some(state),
+        }
+    }
+
+    #[expect(clippy::same_name_method)]
+    pub fn post_heze_mut(&mut self) -> Option<&mut dyn PostHezeBeaconState<P>> {
+        match self {
+            Self::Heze(state) => Some(state),
+            _ => None,
         }
     }
 
@@ -467,6 +508,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => state.set_cached_root(root),
             Self::Fulu(state) => state.set_cached_root(root),
             Self::Gloas(state) => state.set_cached_root(root),
+            Self::Heze(state) => state.set_cached_root(root),
         }
     }
 
@@ -480,6 +522,7 @@ impl<P: Preset> BeaconState<P> {
             Self::Electra(state) => Some(state.deposit_requests_start_index),
             Self::Fulu(state) => Some(state.deposit_requests_start_index),
             Self::Gloas(state) => Some(state.deposit_requests_start_index),
+            Self::Heze(state) => Some(state.deposit_requests_start_index),
         }
     }
 
@@ -504,6 +547,7 @@ impl<P: Preset> BeaconState<P> {
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(state)
@@ -521,6 +565,7 @@ pub enum SignedBeaconBlock<P: Preset> {
     Electra(ElectraSignedBeaconBlock<P>),
     Fulu(FuluSignedBeaconBlock<P>),
     Gloas(GloasSignedBeaconBlock<P>),
+    Heze(HezeSignedBeaconBlock<P>),
 }
 
 // This assertion will become incorrect if later phases don't modify `SignedBeaconBlock`.
@@ -541,6 +586,7 @@ impl<P: Preset> SszSize for SignedBeaconBlock<P> {
         ElectraSignedBeaconBlock::<P>::SIZE,
         FuluSignedBeaconBlock::<P>::SIZE,
         GloasSignedBeaconBlock::<P>::SIZE,
+        HezeSignedBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -576,6 +622,7 @@ impl<P: Preset> SszWrite for SignedBeaconBlock<P> {
             Self::Electra(block) => block.write_variable(bytes),
             Self::Fulu(block) => block.write_variable(bytes),
             Self::Gloas(block) => block.write_variable(bytes),
+            Self::Heze(block) => block.write_variable(bytes),
         }
     }
 }
@@ -593,6 +640,7 @@ impl<P: Preset> SszHash for SignedBeaconBlock<P> {
             Self::Electra(block) => block.hash_tree_root(),
             Self::Fulu(block) => block.hash_tree_root(),
             Self::Gloas(block) => block.hash_tree_root(),
+            Self::Heze(block) => block.hash_tree_root(),
         }
     }
 }
@@ -691,12 +739,16 @@ impl<P: Preset> SignedBeaconBlock<P> {
                 let GloasSignedBeaconBlock { message, signature } = block;
                 (message.into(), signature)
             }
+            Self::Heze(block) => {
+                let HezeSignedBeaconBlock { message, signature } = block;
+                (message.into(), signature)
+            }
         }
     }
 
     pub fn execution_payload(self) -> Option<ExecutionPayload<P>> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) => None,
+            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) => None,
             Self::Bellatrix(block) => Some(ExecutionPayload::Bellatrix(
                 block.message.into_inner().body.execution_payload,
             )),
@@ -729,6 +781,7 @@ impl<P: Preset> SignedBeaconBlock<P> {
             Self::Electra(_) => Phase::Electra,
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
+            Self::Heze(_) => Phase::Heze,
         }
     }
 
@@ -772,6 +825,7 @@ impl<P: Preset> SignedBeaconBlock<P> {
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(block)
@@ -794,6 +848,7 @@ pub enum BeaconBlock<P: Preset> {
     Electra(Hc<ElectraBeaconBlock<P>>),
     Fulu(Hc<FuluBeaconBlock<P>>),
     Gloas(Hc<GloasBeaconBlock<P>>),
+    Heze(Hc<HezeBeaconBlock<P>>),
 }
 
 // This assertion will become incorrect if later phases don't modify `BeaconBlock`.
@@ -811,6 +866,7 @@ impl<P: Preset> SszSize for BeaconBlock<P> {
         ElectraBeaconBlock::<P>::SIZE,
         FuluBeaconBlock::<P>::SIZE,
         GloasBeaconBlock::<P>::SIZE,
+        HezeBeaconBlock::<P>::SIZE,
     ]);
 }
 
@@ -832,6 +888,7 @@ impl<P: Preset> SszRead<Config> for BeaconBlock<P> {
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Heze => Self::Heze(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         assert_eq!(slot, block.slot());
@@ -851,6 +908,7 @@ impl<P: Preset> SszWrite for BeaconBlock<P> {
             Self::Electra(block) => block.write_variable(bytes),
             Self::Fulu(block) => block.write_variable(bytes),
             Self::Gloas(block) => block.write_variable(bytes),
+            Self::Heze(block) => block.write_variable(bytes),
         }
     }
 }
@@ -868,6 +926,7 @@ impl<P: Preset> SszHash for BeaconBlock<P> {
             Self::Electra(block) => block.hash_tree_root(),
             Self::Fulu(block) => block.hash_tree_root(),
             Self::Gloas(block) => block.hash_tree_root(),
+            Self::Heze(block) => block.hash_tree_root(),
         }
     }
 }
@@ -899,6 +958,9 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Gloas(block) => {
                 block.body.graffiti = graffiti;
             }
+            Self::Heze(block) => {
+                block.body.graffiti = graffiti;
+            }
         }
     }
 
@@ -916,6 +978,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Electra(message) => ElectraSignedBeaconBlock { message, signature }.into(),
             Self::Fulu(message) => FuluSignedBeaconBlock { message, signature }.into(),
             Self::Gloas(message) => GloasSignedBeaconBlock { message, signature }.into(),
+            Self::Heze(message) => HezeSignedBeaconBlock { message, signature }.into(),
         }
     }
 
@@ -930,6 +993,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Electra(block) => block.state_root = state_root,
             Self::Fulu(block) => block.state_root = state_root,
             Self::Gloas(block) => block.state_root = state_root,
+            Self::Heze(block) => block.state_root = state_root,
         }
 
         self
@@ -962,7 +1026,7 @@ impl<P: Preset> BeaconBlock<P> {
             (_, payload) => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 return Err(BlockPhaseError {
                     block_phase: self.phase(),
@@ -990,7 +1054,7 @@ impl<P: Preset> BeaconBlock<P> {
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
             }
         }
 
@@ -1012,7 +1076,7 @@ impl<P: Preset> BeaconBlock<P> {
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
             }
         }
 
@@ -1030,10 +1094,11 @@ impl<P: Preset> BeaconBlock<P> {
 
         match &mut self {
             Self::Gloas(block) => block.body.signed_execution_payload_bid = payload_bid,
+            Self::Heze(block) => block.body.signed_execution_payload_bid = payload_bid,
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
             }
         }
 
@@ -1078,7 +1143,7 @@ impl<P: Preset> BeaconBlock<P> {
             (block, header) => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 Err(BlockPhaseError {
                     block_phase: block.phase(),
@@ -1090,7 +1155,7 @@ impl<P: Preset> BeaconBlock<P> {
 
     pub fn execution_payload(self) -> Option<ExecutionPayload<P>> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) => None,
+            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) => None,
             Self::Bellatrix(block) => Some(ExecutionPayload::Bellatrix(
                 block.into_inner().body.execution_payload,
             )),
@@ -1119,6 +1184,7 @@ impl<P: Preset> BeaconBlock<P> {
             Self::Electra(_) => Phase::Electra,
             Self::Fulu(_) => Phase::Fulu,
             Self::Gloas(_) => Phase::Gloas,
+            Self::Heze(_) => Phase::Heze,
         }
     }
 }
@@ -1216,6 +1282,11 @@ impl<P: Preset> From<BeaconBlock<P>> for SignedBeaconBlock<P> {
                 signature: SignatureBytes::default(),
             }
             .into(),
+            BeaconBlock::Heze(message) => HezeSignedBeaconBlock {
+                message,
+                signature: SignatureBytes::default(),
+            }
+            .into(),
         }
     }
 }
@@ -1244,7 +1315,7 @@ pub enum SignedBlindedBeaconBlock<P: Preset> {
 impl<P: Preset> SszSize for SignedBlindedBeaconBlock<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 3 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 4 }>([
         BellatrixSignedBlindedBeaconBlock::<P>::SIZE,
         CapellaSignedBlindedBeaconBlock::<P>::SIZE,
         DenebSignedBlindedBeaconBlock::<P>::SIZE,
@@ -1292,9 +1363,9 @@ impl<P: Preset> SszRead<Phase> for SignedBlindedBeaconBlock<P> {
             Phase::Deneb => Self::Deneb(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas => {
+            Phase::Gloas | Phase::Heze => {
                 return Err(ReadError::Custom {
-                    message: "blinded block has slot in Gloas",
+                    message: "blinded block has slot in Gloas or later",
                 });
             }
         };
@@ -1462,7 +1533,7 @@ pub enum BlindedBeaconBlock<P: Preset> {
 impl<P: Preset> SszSize for BlindedBeaconBlock<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 3 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 4 }>([
         BellatrixBlindedBeaconBlock::<P>::SIZE,
         CapellaBlindedBeaconBlock::<P>::SIZE,
         DenebSignedBlindedBeaconBlock::<P>::SIZE,
@@ -1489,9 +1560,9 @@ impl<P: Preset> SszRead<Phase> for BlindedBeaconBlock<P> {
             Phase::Deneb => Self::Deneb(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Electra => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
             Phase::Fulu => Self::Fulu(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas => {
+            Phase::Gloas | Phase::Heze => {
                 return Err(ReadError::Custom {
-                    message: "blinded block has slot in Gloas",
+                    message: "blinded block has slot in Gloas or later",
                 });
             }
         };
@@ -1595,7 +1666,7 @@ impl<P: Preset> BlindedBeaconBlock<P> {
             (block, payload) => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
-                const_assert_eq!(Phase::CARDINALITY, 8);
+                const_assert_eq!(Phase::CARDINALITY, 9);
 
                 Err(BlockPhaseError {
                     block_phase: block.phase(),
@@ -1647,7 +1718,7 @@ impl<P: Preset> SszHash for ExecutionPayload<P> {
 impl<P: Preset> SszSize for ExecutionPayload<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 4 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 5 }>([
         BellatrixExecutionPayload::<P>::SIZE,
         CapellaExecutionPayload::<P>::SIZE,
         DenebExecutionPayload::<P>::SIZE,
@@ -1684,7 +1755,7 @@ impl<P: Preset> SszRead<Phase> for ExecutionPayload<P> {
             Phase::Deneb | Phase::Electra | Phase::Fulu => {
                 Self::Deneb(SszReadDefault::from_ssz_default(bytes)?)
             }
-            Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Gloas | Phase::Heze => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(block)
@@ -1698,7 +1769,7 @@ impl<P: Preset> ExecutionPayload<P> {
             (Self::Bellatrix(_), Phase::Bellatrix)
                 | (Self::Capella(_), Phase::Capella)
                 | (Self::Deneb(_), Phase::Deneb | Phase::Electra | Phase::Fulu)
-                | (Self::Gloas(_), Phase::Gloas)
+                | (Self::Gloas(_), Phase::Gloas | Phase::Heze)
         )
     }
 
@@ -1808,7 +1879,7 @@ pub enum ExecutionPayloadParams<P: Preset> {
     Gloas {
         versioned_hashes: Vec<VersionedHash>,
         parent_beacon_block_root: H256,
-        execution_requests: GloasExecutionRequests<P>,
+        execution_requests: ExecutionRequests<P>,
     },
 }
 
@@ -1817,6 +1888,20 @@ pub enum ExecutionPayloadParams<P: Preset> {
 pub enum ExecutionRequests<P: Preset> {
     Electra(ElectraExecutionRequests<P>),
     Gloas(GloasExecutionRequests<P>),
+    Heze(HezeExecutionRequests<P>),
+}
+
+impl<P: Preset> ExecutionRequests<P> {
+    /// The requests in the layout of `phase`.
+    /// Heze keeps the Gloas Engine API methods, so their responses do not say which one it is.
+    #[must_use]
+    pub fn at_phase(self, phase: Phase) -> Option<Self> {
+        match (self, phase) {
+            (Self::Gloas(requests), Phase::Heze) => Some(Self::Heze(requests.into())),
+            (Self::Heze(requests), Phase::Gloas) => requests.to_gloas().map(Self::Gloas),
+            (requests, _) => Some(requests),
+        }
+    }
 }
 
 impl<P: Preset> SszSize for ExecutionRequests<P> {
@@ -1825,6 +1910,7 @@ impl<P: Preset> SszSize for ExecutionRequests<P> {
     const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         ElectraExecutionRequests::<P>::SIZE,
         GloasExecutionRequests::<P>::SIZE,
+        HezeExecutionRequests::<P>::SIZE,
     ]);
 }
 
@@ -1833,6 +1919,7 @@ impl<P: Preset> SszWrite for ExecutionRequests<P> {
         match self {
             Self::Electra(execution_requests) => execution_requests.write_variable(bytes),
             Self::Gloas(execution_requests) => execution_requests.write_variable(bytes),
+            Self::Heze(execution_requests) => execution_requests.write_variable(bytes),
         }
     }
 }
@@ -1844,6 +1931,365 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
         match self {
             Self::Electra(execution_requests) => execution_requests.hash_tree_root(),
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
+            Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
+        }
+    }
+}
+
+/// The execution requests of a payload envelope.
+#[derive(Clone, Copy, Debug)]
+pub enum EnvelopeExecutionRequests<'requests, P: Preset> {
+    Gloas(&'requests GloasExecutionRequests<P>),
+    Heze(&'requests HezeExecutionRequests<P>),
+}
+
+impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
+    #[must_use]
+    pub fn hash_tree_root(self) -> H256 {
+        match self {
+            Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
+            Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        match self {
+            Self::Gloas(execution_requests) => {
+                *execution_requests == GloasExecutionRequests::default()
+            }
+            Self::Heze(execution_requests) => {
+                *execution_requests == HezeExecutionRequests::default()
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn phase(self) -> Phase {
+        match self {
+            Self::Gloas(_) => Phase::Gloas,
+            Self::Heze(_) => Phase::Heze,
+        }
+    }
+
+    #[must_use]
+    pub const fn deposits(self) -> &'requests GloasDepositRequests {
+        match self {
+            Self::Gloas(execution_requests) => &execution_requests.deposits,
+            Self::Heze(execution_requests) => &execution_requests.deposits,
+        }
+    }
+
+    #[must_use]
+    pub const fn builder_exits(self) -> &'requests BuilderExitRequests<P> {
+        match self {
+            Self::Gloas(execution_requests) => &execution_requests.builder_exits,
+            Self::Heze(execution_requests) => &execution_requests.builder_exits,
+        }
+    }
+
+    #[must_use]
+    pub const fn gloas(self) -> Option<&'requests GloasExecutionRequests<P>> {
+        match self {
+            Self::Gloas(execution_requests) => Some(execution_requests),
+            Self::Heze(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_owned(self) -> ExecutionRequests<P> {
+        match self {
+            Self::Gloas(execution_requests) => execution_requests.clone().into(),
+            Self::Heze(execution_requests) => execution_requests.clone().into(),
+        }
+    }
+
+    /// The requests in the Heze layout, which is a superset of the Gloas one.
+    #[must_use]
+    pub fn to_heze(self) -> HezeExecutionRequests<P> {
+        match self {
+            Self::Gloas(execution_requests) => execution_requests.clone().into(),
+            Self::Heze(execution_requests) => execution_requests.clone(),
+        }
+    }
+}
+
+// Gloas and Heze envelopes cannot be told apart by their slot alone without a `Config`.
+// Their layouts differ in the number of fields in `execution_requests`, which the first offset
+// inside it encodes.
+#[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
+#[serde(bound = "", untagged)]
+pub enum SignedExecutionPayloadEnvelope<P: Preset> {
+    Gloas(GloasSignedExecutionPayloadEnvelope<P>),
+    Heze(HezeSignedExecutionPayloadEnvelope<P>),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, From, Deserialize, Serialize)]
+#[serde(bound = "", untagged)]
+pub enum ExecutionPayloadEnvelope<P: Preset> {
+    Gloas(GloasExecutionPayloadEnvelope<P>),
+    Heze(HezeExecutionPayloadEnvelope<P>),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, From)]
+pub enum SignedBlindedExecutionPayloadEnvelope<P: Preset> {
+    Gloas(GloasSignedBlindedExecutionPayloadEnvelope<P>),
+    Heze(HezeSignedBlindedExecutionPayloadEnvelope<P>),
+}
+
+const SIGNED_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + SignatureBytes::SIZE.get();
+const GLOAS_EXECUTION_REQUESTS_FIXED_SIZE: usize = 5 * Offset::SIZE.get();
+const HEZE_EXECUTION_REQUESTS_FIXED_SIZE: usize = 7 * Offset::SIZE.get();
+
+fn read_offset(bytes: &[u8], start: usize) -> Result<usize, ReadError> {
+    let end = start.saturating_add(Offset::SIZE.get());
+    let offset = u32::from_ssz_default(ssz::subslice(bytes, start..end)?)?;
+
+    Ok(usize::try_from(offset).expect("u32 fits in usize on every supported platform"))
+}
+
+/// The phase of an unsigned envelope (full or blinded), from the layout of its requests.
+fn envelope_message_phase(message: &[u8]) -> Result<Phase, ReadError> {
+    // `execution_requests` is the second field. Its offset follows the offset of the payload.
+    let requests_start = read_offset(message, Offset::SIZE.get())?;
+    let requests = message.get(requests_start..).ok_or(ReadError::Custom {
+        message: "payload envelope execution requests offset is out of bounds",
+    })?;
+
+    match read_offset(requests, 0)? {
+        GLOAS_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Gloas),
+        HEZE_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Heze),
+        _ => Err(ReadError::Custom {
+            message: "payload envelope has an unknown layout",
+        }),
+    }
+}
+
+fn signed_envelope_phase(bytes: &[u8]) -> Result<Phase, ReadError> {
+    let message_start = read_offset(bytes, 0)?;
+
+    if message_start != SIGNED_ENVELOPE_MESSAGE_OFFSET {
+        return Err(ReadError::Custom {
+            message: "signed payload envelope has an unexpected message offset",
+        });
+    }
+
+    envelope_message_phase(ssz::subslice(bytes, message_start..bytes.len())?)
+}
+
+impl<P: Preset> SszSize for ExecutionPayloadEnvelope<P> {
+    const SIZE: Size = Size::for_untagged_union([
+        GloasExecutionPayloadEnvelope::<P>::SIZE,
+        HezeExecutionPayloadEnvelope::<P>::SIZE,
+    ]);
+}
+
+impl<P: Preset, C> SszRead<C> for ExecutionPayloadEnvelope<P> {
+    fn from_ssz_unchecked(_context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
+        match envelope_message_phase(bytes)? {
+            Phase::Heze => Ok(Self::Heze(SszReadDefault::from_ssz_default(bytes)?)),
+            _ => Ok(Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)),
+        }
+    }
+}
+
+impl<P: Preset> SszWrite for ExecutionPayloadEnvelope<P> {
+    fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::Gloas(envelope) => envelope.write_variable(bytes),
+            Self::Heze(envelope) => envelope.write_variable(bytes),
+        }
+    }
+}
+
+impl<P: Preset> SszHash for ExecutionPayloadEnvelope<P> {
+    type PackingFactor = U1;
+
+    fn hash_tree_root(&self) -> H256 {
+        match self {
+            Self::Gloas(envelope) => envelope.hash_tree_root(),
+            Self::Heze(envelope) => envelope.hash_tree_root(),
+        }
+    }
+}
+
+impl<P: Preset> ExecutionPayloadEnvelope<P> {
+    #[must_use]
+    pub fn message(&self) -> &dyn ExecutionPayloadEnvelopeTrait<P> {
+        match self {
+            Self::Gloas(envelope) => envelope,
+            Self::Heze(envelope) => envelope,
+        }
+    }
+
+    #[must_use]
+    pub fn with_signature(self, signature: SignatureBytes) -> SignedExecutionPayloadEnvelope<P> {
+        match self {
+            Self::Gloas(message) => {
+                GloasSignedExecutionPayloadEnvelope { message, signature }.into()
+            }
+            Self::Heze(message) => HezeSignedExecutionPayloadEnvelope { message, signature }.into(),
+        }
+    }
+
+    pub const fn phase(&self) -> Phase {
+        match self {
+            Self::Gloas(_) => Phase::Gloas,
+            Self::Heze(_) => Phase::Heze,
+        }
+    }
+}
+
+duplicate::duplicate! {
+    [
+        implementor                                  gloas_type                                     heze_type;
+        [SignedExecutionPayloadEnvelope<P>]          [GloasSignedExecutionPayloadEnvelope<P>]        [HezeSignedExecutionPayloadEnvelope<P>];
+        [SignedBlindedExecutionPayloadEnvelope<P>]   [GloasSignedBlindedExecutionPayloadEnvelope<P>] [HezeSignedBlindedExecutionPayloadEnvelope<P>];
+    ]
+
+    impl<P: Preset> SszSize for implementor {
+        const SIZE: Size = Size::for_untagged_union([<gloas_type>::SIZE, <heze_type>::SIZE]);
+    }
+
+    impl<P: Preset, C> SszRead<C> for implementor {
+        fn from_ssz_unchecked(_context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
+            match signed_envelope_phase(bytes)? {
+                Phase::Heze => Ok(Self::Heze(SszReadDefault::from_ssz_default(bytes)?)),
+                _ => Ok(Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)),
+            }
+        }
+    }
+
+    impl<P: Preset> SszWrite for implementor {
+        fn write_variable(&self, bytes: &mut Vec<u8>) -> Result<(), WriteError> {
+            match self {
+                Self::Gloas(envelope) => envelope.write_variable(bytes),
+                Self::Heze(envelope) => envelope.write_variable(bytes),
+            }
+        }
+    }
+
+    impl<P: Preset> SszHash for implementor {
+        type PackingFactor = U1;
+
+        fn hash_tree_root(&self) -> H256 {
+            match self {
+                Self::Gloas(envelope) => envelope.hash_tree_root(),
+                Self::Heze(envelope) => envelope.hash_tree_root(),
+            }
+        }
+    }
+
+    impl<P: Preset> implementor {
+        #[expect(clippy::same_name_method)]
+        #[must_use]
+        pub fn message(&self) -> &dyn ExecutionPayloadEnvelopeTrait<P> {
+            match self {
+                Self::Gloas(envelope) => &envelope.message,
+                Self::Heze(envelope) => &envelope.message,
+            }
+        }
+
+        #[expect(clippy::same_name_method)]
+        #[must_use]
+        pub const fn signature(&self) -> SignatureBytes {
+            match self {
+                Self::Gloas(envelope) => envelope.signature,
+                Self::Heze(envelope) => envelope.signature,
+            }
+        }
+
+        #[must_use]
+        pub fn slot(&self) -> Slot {
+            self.message().slot()
+        }
+
+        #[must_use]
+        pub fn block_root(&self) -> H256 {
+            self.message().block_root()
+        }
+
+        #[must_use]
+        pub fn builder_index(&self) -> BuilderIndex {
+            self.message().builder_index()
+        }
+
+        pub const fn phase(&self) -> Phase {
+            match self {
+                Self::Gloas(_) => Phase::Gloas,
+                Self::Heze(_) => Phase::Heze,
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the methods shared with the blinded envelope are generated by `duplicate!`"
+)]
+impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
+    #[must_use]
+    pub const fn execution_payload(&self) -> &GloasExecutionPayload<P> {
+        match self {
+            Self::Gloas(envelope) => &envelope.message.payload,
+            Self::Heze(envelope) => &envelope.message.payload,
+        }
+    }
+
+    #[must_use]
+    pub fn execution_payload_body(&self) -> ExecutionPayloadBody<P> {
+        self.execution_payload().into()
+    }
+
+    #[must_use]
+    pub const fn gloas(&self) -> Option<&GloasSignedExecutionPayloadEnvelope<P>> {
+        match self {
+            Self::Gloas(envelope) => Some(envelope),
+            Self::Heze(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn split(self) -> (ExecutionPayloadEnvelope<P>, SignatureBytes) {
+        match self {
+            Self::Gloas(envelope) => (envelope.message.into(), envelope.signature),
+            Self::Heze(envelope) => (envelope.message.into(), envelope.signature),
+        }
+    }
+}
+
+impl<P: Preset> From<&SignedExecutionPayloadEnvelope<P>> for PayloadEnvelopeIdentifier {
+    fn from(envelope: &SignedExecutionPayloadEnvelope<P>) -> Self {
+        Self {
+            beacon_block_root: envelope.block_root(),
+            builder_index: envelope.builder_index(),
+        }
+    }
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the methods shared with the full envelope are generated by `duplicate!`"
+)]
+impl<P: Preset> SignedBlindedExecutionPayloadEnvelope<P> {
+    pub fn unblind(
+        self,
+        payload_body: ExecutionPayloadBody<P>,
+    ) -> Result<SignedExecutionPayloadEnvelope<P>, UnblindError> {
+        match self {
+            Self::Gloas(envelope) => envelope.unblind(payload_body).map(Into::into),
+            Self::Heze(envelope) => envelope.unblind(payload_body).map(Into::into),
+        }
+    }
+}
+
+impl<P: Preset> From<SignedExecutionPayloadEnvelope<P>>
+    for SignedBlindedExecutionPayloadEnvelope<P>
+{
+    fn from(envelope: SignedExecutionPayloadEnvelope<P>) -> Self {
+        match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => Self::Gloas(envelope.into()),
+            SignedExecutionPayloadEnvelope::Heze(envelope) => Self::Heze(envelope.into()),
         }
     }
 }
@@ -1887,7 +2333,7 @@ impl<P: Preset> LightClientBootstrap<P> {
 impl<P: Preset> SszSize for LightClientBootstrap<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 2 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 3 }>([
         AltairLightClientBootstrap::<P>::SIZE,
         CapellaLightClientBootstrap::<P>::SIZE,
         DenebLightClientBootstrap::<P>::SIZE,
@@ -1939,7 +2385,7 @@ assert_not_impl_any!(LightClientFinalityUpdate<Mainnet>: SszRead<Config>);
 impl<P: Preset> SszSize for LightClientFinalityUpdate<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 2 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 3 }>([
         AltairLightClientFinalityUpdate::<P>::SIZE,
         CapellaLightClientFinalityUpdate::<P>::SIZE,
         DenebLightClientFinalityUpdate::<P>::SIZE,
@@ -2017,7 +2463,7 @@ assert_not_impl_any!(LightClientOptimisticUpdate<Mainnet>: SszRead<Config>);
 impl<P: Preset> SszSize for LightClientOptimisticUpdate<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 2 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 3 }>([
         AltairLightClientOptimisticUpdate::<P>::SIZE,
         CapellaLightClientOptimisticUpdate::<P>::SIZE,
         DenebLightClientOptimisticUpdate::<P>::SIZE,
@@ -2095,7 +2541,7 @@ assert_not_impl_any!(LightClientUpdate<Mainnet>: SszRead<Config>);
 impl<P: Preset> SszSize for LightClientUpdate<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 2 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 3 }>([
         AltairLightClientUpdate::<P>::SIZE,
         CapellaLightClientUpdate::<P>::SIZE,
         DenebLightClientUpdate::<P>::SIZE,
@@ -2207,7 +2653,7 @@ pub enum SignedAggregateAndProof<P: Preset> {
 impl<P: Preset> SszSize for SignedAggregateAndProof<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 5 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         Phase0SignedAggregateAndProof::<P>::SIZE,
         ElectraSignedAggregateAndProof::<P>::SIZE,
         GloasSignedAggregateAndProof::<P>::SIZE,
@@ -2221,7 +2667,7 @@ impl<P: Preset> SszRead<Phase> for SignedAggregateAndProof<P> {
                 Self::Phase0(SszReadDefault::from_ssz_default(bytes)?)
             }
             Phase::Electra | Phase::Fulu => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Gloas | Phase::Heze => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         Ok(signed_aggregate_and_proof)
@@ -2311,7 +2757,7 @@ pub enum Attestation<P: Preset> {
 impl<P: Preset> SszSize for Attestation<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 5 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         Phase0Attestation::<P>::SIZE,
         ElectraAttestation::<P>::SIZE,
         GloasAttestation::<P>::SIZE,
@@ -2333,7 +2779,7 @@ impl<P: Preset> SszRead<Config> for Attestation<P> {
                 Self::Phase0(SszReadDefault::from_ssz_default(bytes)?)
             }
             Phase::Electra | Phase::Fulu => Self::Electra(SszReadDefault::from_ssz_default(bytes)?),
-            Phase::Gloas => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
+            Phase::Gloas | Phase::Heze => Self::Gloas(SszReadDefault::from_ssz_default(bytes)?),
         };
 
         assert_eq!(slot, attestation.data().slot);
@@ -2428,7 +2874,7 @@ assert_not_impl_any!(AttesterSlashing<Mainnet>: SszRead<Config>);
 impl<P: Preset> SszSize for AttesterSlashing<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 5 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
         Phase0AttesterSlashing::<P>::SIZE,
         ElectraAttesterSlashing::<P>::SIZE,
         GloasAttesterSlashing::<P>::SIZE,
@@ -2480,7 +2926,7 @@ pub enum DataColumnSidecar<P: Preset> {
 }
 
 impl<P: Preset> SszSize for DataColumnSidecar<P> {
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
         FuluDataColumnSidecar::<P>::SIZE,
         GloasDataColumnSidecar::<P>::SIZE,
     ]);
@@ -2678,11 +3124,17 @@ mod spec_tests {
         ["consensus-spec-tests/tests/mainnet/fulu/ssz_static/Attestation/*/*"]            [fulu_mainnet_attestation]              [Attestation]       [Mainnet] [Electra];
         ["consensus-spec-tests/tests/minimal/fulu/ssz_static/Attestation/*/*"]            [fulu_minimal_attestation]              [Attestation]       [Minimal] [Electra];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/BeaconState/*/*"]           [gloas_mainnet_beacon_state]            [BeaconState]       [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/BeaconState/*/*"]           [heze_mainnet_beacon_state]            [BeaconState]       [Mainnet] [Heze];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/BeaconState/*/*"]           [gloas_minimal_beacon_state]            [BeaconState]       [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/BeaconState/*/*"]           [heze_minimal_beacon_state]            [BeaconState]       [Minimal] [Heze];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/SignedBeaconBlock/*/*"]     [gloas_mainnet_signed_beacon_block]     [SignedBeaconBlock] [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/SignedBeaconBlock/*/*"]     [heze_mainnet_signed_beacon_block]     [SignedBeaconBlock] [Mainnet] [Heze];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/SignedBeaconBlock/*/*"]     [gloas_minimal_signed_beacon_block]     [SignedBeaconBlock] [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/SignedBeaconBlock/*/*"]     [heze_minimal_signed_beacon_block]     [SignedBeaconBlock] [Minimal] [Heze];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/Attestation/*/*"]           [gloas_mainnet_attestation]             [Attestation]       [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/Attestation/*/*"]           [heze_mainnet_attestation]             [Attestation]       [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/Attestation/*/*"]           [gloas_minimal_attestation]             [Attestation]       [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/Attestation/*/*"]           [heze_minimal_attestation]             [Attestation]       [Minimal] [Gloas];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
@@ -2723,7 +3175,9 @@ mod spec_tests {
         ["consensus-spec-tests/tests/mainnet/fulu/ssz_static/BeaconState/*/*"]      [fulu_mainnet_beacon_state_frame]      [Mainnet] [Fulu];
         ["consensus-spec-tests/tests/minimal/fulu/ssz_static/BeaconState/*/*"]      [fulu_minimal_beacon_state_frame]      [Minimal] [Fulu];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/BeaconState/*/*"]     [gloas_mainnet_beacon_state_frame]     [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/BeaconState/*/*"]     [heze_mainnet_beacon_state_frame]     [Mainnet] [Heze];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/BeaconState/*/*"]     [gloas_minimal_beacon_state_frame]     [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/BeaconState/*/*"]     [heze_minimal_beacon_state_frame]     [Minimal] [Heze];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
@@ -2774,7 +3228,9 @@ mod spec_tests {
         ["consensus-spec-tests/tests/mainnet/fulu/ssz_static/ExecutionPayload/*/*"]      [fulu_mainnet_execution_payload]      [ExecutionPayload] [Mainnet] [Fulu];
         ["consensus-spec-tests/tests/minimal/fulu/ssz_static/ExecutionPayload/*/*"]      [fulu_minimal_execution_payload]      [ExecutionPayload] [Minimal] [Fulu];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/ExecutionPayload/*/*"]     [gloas_mainnet_execution_payload]     [ExecutionPayload] [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/ExecutionPayload/*/*"]     [heze_mainnet_execution_payload]     [ExecutionPayload] [Mainnet] [Heze];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/ExecutionPayload/*/*"]     [gloas_minimal_execution_payload]     [ExecutionPayload] [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/ExecutionPayload/*/*"]     [heze_minimal_execution_payload]     [ExecutionPayload] [Minimal] [Heze];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
@@ -2841,13 +3297,21 @@ mod spec_tests {
         ["consensus-spec-tests/tests/mainnet/fulu/ssz_static/LightClientUpdate/*/*"]                [fulu_mainnet_update]                 [LightClientUpdate]           [Mainnet] [Fulu];
         ["consensus-spec-tests/tests/minimal/fulu/ssz_static/LightClientUpdate/*/*"]                [fulu_minimal_update]                 [LightClientUpdate]           [Minimal] [Fulu];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/LightClientBootstrap/*/*"]            [gloas_mainnet_bootstrap]             [LightClientBootstrap]        [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/LightClientBootstrap/*/*"]            [heze_mainnet_bootstrap]             [LightClientBootstrap]        [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/LightClientBootstrap/*/*"]            [gloas_minimal_bootstrap]             [LightClientBootstrap]        [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/LightClientBootstrap/*/*"]            [heze_minimal_bootstrap]             [LightClientBootstrap]        [Minimal] [Gloas];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/LightClientFinalityUpdate/*/*"]       [gloas_mainnet_finality_update]       [LightClientFinalityUpdate]   [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/LightClientFinalityUpdate/*/*"]       [heze_mainnet_finality_update]       [LightClientFinalityUpdate]   [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/LightClientFinalityUpdate/*/*"]       [gloas_minimal_finality_update]       [LightClientFinalityUpdate]   [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/LightClientFinalityUpdate/*/*"]       [heze_minimal_finality_update]       [LightClientFinalityUpdate]   [Minimal] [Gloas];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/LightClientOptimisticUpdate/*/*"]     [gloas_mainnet_optimistic_update]     [LightClientOptimisticUpdate] [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/LightClientOptimisticUpdate/*/*"]     [heze_mainnet_optimistic_update]     [LightClientOptimisticUpdate] [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/LightClientOptimisticUpdate/*/*"]     [gloas_minimal_optimistic_update]     [LightClientOptimisticUpdate] [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/LightClientOptimisticUpdate/*/*"]     [heze_minimal_optimistic_update]     [LightClientOptimisticUpdate] [Minimal] [Gloas];
         ["consensus-spec-tests/tests/mainnet/gloas/ssz_static/LightClientUpdate/*/*"]               [gloas_mainnet_update]                [LightClientUpdate]           [Mainnet] [Gloas];
+        ["consensus-spec-tests/tests/mainnet/heze/ssz_static/LightClientUpdate/*/*"]               [heze_mainnet_update]                [LightClientUpdate]           [Mainnet] [Gloas];
         ["consensus-spec-tests/tests/minimal/gloas/ssz_static/LightClientUpdate/*/*"]               [gloas_minimal_update]                [LightClientUpdate]           [Minimal] [Gloas];
+        ["consensus-spec-tests/tests/minimal/heze/ssz_static/LightClientUpdate/*/*"]               [heze_minimal_update]                [LightClientUpdate]           [Minimal] [Gloas];
 
     )]
     #[test_resources(glob)]

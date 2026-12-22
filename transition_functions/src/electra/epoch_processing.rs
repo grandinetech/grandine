@@ -23,7 +23,7 @@ use types::{
     config::Config,
     electra::{beacon_state::BeaconState as ElectraBeaconState, containers::PendingDeposit},
     phase0::{
-        consts::{FAR_FUTURE_EPOCH, GENESIS_SLOT},
+        consts::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH, GENESIS_SLOT},
         primitives::Gwei,
     },
     preset::Preset,
@@ -343,6 +343,12 @@ pub fn apply_pending_deposit<P: Preset>(
 
     if let Some(validator_index) = accessors::index_of_public_key(state, &deposit.pubkey) {
         increase_balance(balance(state, validator_index)?, *amount)?;
+    } else if state.is_post_heze()
+        && withdrawal_credentials
+            .as_bytes()
+            .starts_with(BLS_WITHDRAWAL_PREFIX)
+    {
+        // > [New in Heze:EIP8365]
     } else if is_valid_deposit_signature(config, pubkey_cache, deposit) {
         block_processing::add_validator_to_registry::<P>(
             state,

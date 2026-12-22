@@ -3365,7 +3365,7 @@ fn gloas_forkchoice_updated_after_invalid_head_payload_sends_payload_under_empty
         .expect("Gloas blocks have payload bids")
         .parent_block_hash;
 
-    let payload_1_hash = envelope_1.message.payload.block_hash;
+    let payload_1_hash = envelope_1.message().block_hash();
 
     context.on_slot(block_1.message().slot());
 
@@ -3413,7 +3413,7 @@ fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload() 
     let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
-    let payload_1_hash = envelope_1.message.payload.block_hash;
+    let payload_1_hash = envelope_1.message().block_hash();
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
@@ -3450,7 +3450,7 @@ fn gloas_forkchoice_updated_for_empty_node_carries_root_of_block_with_payload_pa
     let (block_3, _) = context.empty_block(&state_2, 3, H256::default());
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
-    let payload_1_hash = envelope_1.message.payload.block_hash;
+    let payload_1_hash = envelope_1.message().block_hash();
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
@@ -4164,14 +4164,14 @@ async fn gloas_invalid_envelopes_do_not_replace_envelope_delayed_until_data() {
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
 
-    let mut unsigned_envelope = envelope_1.as_ref().clone();
+    let mut unsigned_envelope = envelope_1.gloas().expect("Gloas envelope").clone();
     unsigned_envelope.signature = block_1.signature();
 
-    let mut forged_envelope = envelope_1.as_ref().clone();
+    let mut forged_envelope = envelope_1.gloas().expect("Gloas envelope").clone();
     forged_envelope.message.payload.gas_used += 1;
 
-    let unsigned_envelope = Arc::new(unsigned_envelope);
-    let forged_envelope = Arc::new(forged_envelope);
+    let unsigned_envelope = Arc::new(unsigned_envelope.into());
+    let forged_envelope = Arc::new(forged_envelope.into());
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
@@ -4270,10 +4270,10 @@ fn gloas_verified_envelope_is_not_verified_again() {
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
 
-    let mut unsigned_envelope = envelope_1.as_ref().clone();
+    let mut unsigned_envelope = envelope_1.gloas().expect("Gloas envelope").clone();
     unsigned_envelope.signature = block_1.signature();
 
-    let unsigned_envelope = Arc::new(unsigned_envelope);
+    let unsigned_envelope = Arc::new(unsigned_envelope.into());
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);
@@ -4394,10 +4394,10 @@ fn gloas_envelope_delayed_until_block_is_verified_when_retried() {
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
 
-    let mut unsigned_envelope = envelope_1.as_ref().clone();
+    let mut unsigned_envelope = envelope_1.gloas().expect("Gloas envelope").clone();
     unsigned_envelope.signature = block_1.signature();
 
-    let unsigned_envelope = Arc::new(unsigned_envelope);
+    let unsigned_envelope = Arc::new(unsigned_envelope.into());
 
     context.on_slot(block_1.message().slot());
 
@@ -4741,13 +4741,13 @@ fn gloas_api_envelope_seen_before_is_publishable_only_if_identical() {
 
     let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
 
-    let mut envelope_with_other_signature = envelope_1.as_ref().clone();
+    let mut envelope_with_other_signature = envelope_1.gloas().expect("Gloas envelope").clone();
     envelope_with_other_signature.signature = SignatureBytes::default();
-    let envelope_with_other_signature = Arc::new(envelope_with_other_signature);
+    let envelope_with_other_signature = Arc::new(envelope_with_other_signature.into());
 
-    let mut envelope_with_other_message = envelope_1.as_ref().clone();
+    let mut envelope_with_other_message = envelope_1.gloas().expect("Gloas envelope").clone();
     envelope_with_other_message.message.parent_beacon_block_root = H256::repeat_byte(1);
-    let envelope_with_other_message = Arc::new(envelope_with_other_message);
+    let envelope_with_other_message = Arc::new(envelope_with_other_message.into());
 
     context.on_slot(block_1.message().slot());
     context.on_acceptable_block(&block_1);

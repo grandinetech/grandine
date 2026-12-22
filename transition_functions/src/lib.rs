@@ -240,14 +240,46 @@ pub mod gloas {
         process_withdrawals, validate_execution_payload_bid,
     };
 
-    pub(crate) use block_processing::{process_block, process_block_for_gossip};
-    pub(crate) use epoch_processing::process_epoch;
-    pub(crate) use slot_processing::process_slots;
+    #[cfg(test)]
+    pub(crate) use block_processing::{
+        apply_attestation, process_attester_slashing, process_payload_attestation,
+        process_proposer_slashing, validate_attestation_with_verifier,
+    };
+    pub(crate) use block_processing::{
+        process_block, process_block_for_gossip, process_execution_payload_bid, process_operations,
+    };
+    pub(crate) use epoch_processing::{
+        process_builder_pending_payments, process_epoch, process_pending_deposits,
+        process_ptc_window,
+    };
+    #[cfg(test)]
+    pub(crate) use execution_payload_processing::{
+        process_builder_deposit_request, process_builder_exit_request,
+    };
+    pub(crate) use slot_processing::{process_slot, process_slots};
     pub(crate) use state_transition::{state_transition, verify_signatures};
 
     mod block_processing;
     mod epoch_processing;
     mod execution_payload_processing;
+    mod slot_processing;
+    mod state_transition;
+}
+
+pub mod heze {
+    pub use execution_requests::{
+        process_builder_pq_registration_request, process_validator_pq_registration_request,
+    };
+
+    pub(crate) use block_processing::{process_block, process_block_for_gossip};
+    pub(crate) use epoch_processing::process_epoch;
+    pub(crate) use execution_requests::process_pq_registration_requests;
+    pub(crate) use slot_processing::process_slots;
+    pub(crate) use state_transition::{state_transition, verify_signatures};
+
+    mod block_processing;
+    mod epoch_processing;
+    mod execution_requests;
     mod slot_processing;
     mod state_transition;
 }

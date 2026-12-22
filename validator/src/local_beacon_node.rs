@@ -50,15 +50,14 @@ use types::{
     cache::PackedIndices,
     combined::{
         Attestation, BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
+        SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::primitives::{Blob, KzgProof},
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
-            PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
-            SignedProposerPreferences,
+            PayloadAttestationData, PayloadAttestationMessage, SignedProposerPreferences,
         },
     },
     nonstandard::{
@@ -906,11 +905,12 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
         kzg_proofs: &ContiguousList<KzgProof, P::MaxCellProofsPerBlock>,
         blobs: &ContiguousList<Blob<P>, P::MaxBlobCommitmentsPerBlock>,
     ) -> Result<()> {
-        let envelope = &signed_envelope.message;
+        let block_root = signed_envelope.block_root();
+        let slot = signed_envelope.slot();
 
         if !blobs.is_empty() {
             let data_column_sidecars = eip_7594::construct_data_column_sidecars_from_blobs(
-                (envelope.beacon_block_root, envelope.payload.slot_number).into(),
+                (block_root, slot).into(),
                 blobs.clone().into_iter(),
                 kzg_proofs.iter().copied().collect_vec(),
                 self.context.chain.controller.store_config().kzg_backend,

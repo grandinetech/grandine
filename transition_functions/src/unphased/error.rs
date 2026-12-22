@@ -93,6 +93,10 @@ pub enum Error<P: Preset> {
     ExecutionRequestsNotEmpty,
     #[error("execution requests root ({computed:?}) does not match expected ({expected:?})")]
     ExecutionRequestsRootMismatch { computed: H256, expected: H256 },
+    #[error("execution requests are in the Heze layout before Heze")]
+    ExecutionRequestsTooNew,
+    #[error("PQ registration requests are for a parent from before Heze")]
+    PqRegistrationsBeforeHeze,
     #[error(
         "parent hash in execution payload ({in_block:?}) \
          does not match latest execution payload header ({in_state:?})"

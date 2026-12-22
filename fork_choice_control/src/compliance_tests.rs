@@ -18,14 +18,12 @@ use typenum::Unsigned as _;
 use types::{
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
-        SignedBeaconBlock,
+        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::primitives::{Blob, KzgProof},
     gloas::{
-        containers::{
-            CombinedPayloadAttestation, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
-        },
+        containers::{CombinedPayloadAttestation, PayloadAttestationMessage},
         primitives::PayloadStatus,
     },
     nonstandard::{Phase, TimedPowBlock},
@@ -390,7 +388,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     | Phase::Bellatrix
                     | Phase::Capella
                     | Phase::Deneb => AttesterSlashing::Phase0(case.ssz(config, file_name)),
-                    Phase::Electra | Phase::Fulu | Phase::Gloas => {
+                    Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                         AttesterSlashing::Electra(case.ssz(config, file_name))
                     }
                 };

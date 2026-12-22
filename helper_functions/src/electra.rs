@@ -19,6 +19,7 @@ use types::{
 use crate::{
     accessors::{beacon_committee, get_beacon_proposer_index, get_current_epoch},
     error::Error,
+    heze,
     misc::{get_committee_indices, get_max_effective_balance},
     mutators::{balance, compute_exit_epoch_and_update_churn, decrease_balance, increase_balance},
     predicates::has_execution_withdrawal_credential,
@@ -158,7 +159,8 @@ pub fn initiate_validator_exit<P: Preset>(
         .checked_add(config.min_validator_withdrawability_delay)
         .ok_or(Error::EpochOverflow)?;
 
-    Ok(())
+    // > [New in Heze:EIP8483]
+    heze::remove_validator_pq_registration_if_post_heze(state, validator_index)
 }
 
 // > Slash the validator with index ``slashed_index``.

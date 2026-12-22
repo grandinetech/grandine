@@ -21,7 +21,7 @@ use types::{
     },
     combined::{
         AggregateAndProof as CombinedAggregateAndProof, BeaconBlock as CombinedBeaconBlock,
-        BlindedBeaconBlock,
+        BlindedBeaconBlock, ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::containers::BeaconBlock as DenebBeaconBlock,
@@ -39,6 +39,9 @@ use types::{
             BuilderDepositMessage, ExecutionPayloadBid, ExecutionPayloadEnvelope,
             PayloadAttestationData, ProposerPreferences,
         },
+    },
+    heze::containers::{
+        BeaconBlock as HezeBeaconBlock, ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
     },
     nonstandard::ForkInfo,
     phase0::{
@@ -376,6 +379,15 @@ impl<P: Preset> SignForSingleFork<P> for GloasBeaconBlock<P> {
     }
 }
 
+impl<P: Preset> SignForSingleFork<P> for HezeBeaconBlock<P> {
+    const DOMAIN_TYPE: DomainType = DOMAIN_BEACON_PROPOSER;
+    const SIGNATURE_KIND: SignatureKind = SignatureKind::Block;
+
+    fn epoch(&self) -> Epoch {
+        misc::compute_epoch_at_slot::<P>(self.slot)
+    }
+}
+
 impl<P: Preset> SignForSingleFork<P> for CombinedBeaconBlock<P> {
     const DOMAIN_TYPE: DomainType = DOMAIN_BEACON_PROPOSER;
     const SIGNATURE_KIND: SignatureKind = SignatureKind::Block;
@@ -481,6 +493,7 @@ impl<P: Preset> SignForSingleFork<P> for VoluntaryExit {
             || current_fork_version == config.electra_fork_version
             || current_fork_version == config.fulu_fork_version
             || current_fork_version == config.gloas_fork_version
+            || current_fork_version == config.heze_fork_version
         {
             let fork_version = Some(config.capella_fork_version);
             let genesis_validators_root = Some(fork_info.genesis_validators_root);
@@ -527,6 +540,24 @@ impl<P: Preset> SignForSingleFork<P> for ExecutionPayloadEnvelope<P> {
 
     fn epoch(&self) -> Epoch {
         misc::compute_epoch_at_slot::<P>(self.payload.slot_number)
+    }
+}
+
+impl<P: Preset> SignForSingleFork<P> for HezeExecutionPayloadEnvelope<P> {
+    const DOMAIN_TYPE: DomainType = DOMAIN_BEACON_BUILDER;
+    const SIGNATURE_KIND: SignatureKind = SignatureKind::ExecutionPayloadEnvelope;
+
+    fn epoch(&self) -> Epoch {
+        misc::compute_epoch_at_slot::<P>(self.payload.slot_number)
+    }
+}
+
+impl<P: Preset> SignForSingleFork<P> for CombinedExecutionPayloadEnvelope<P> {
+    const DOMAIN_TYPE: DomainType = DOMAIN_BEACON_BUILDER;
+    const SIGNATURE_KIND: SignatureKind = SignatureKind::ExecutionPayloadEnvelope;
+
+    fn epoch(&self) -> Epoch {
+        misc::compute_epoch_at_slot::<P>(self.message().slot())
     }
 }
 

@@ -9,42 +9,65 @@ use helper_functions::{
 use pubkey_cache::PubkeyCache;
 use ssz::{SszList as _, SszListMut as _};
 use types::{
+    combined::EnvelopeExecutionRequests,
     config::Config,
     gloas::{
         consts::PAYLOAD_BUILDER_VERSION,
-        containers::{BuilderDepositRequest, BuilderExitRequest, ExecutionRequests},
+        containers::{BuilderDepositRequest, BuilderExitRequest},
     },
     phase0::{consts::FAR_FUTURE_EPOCH, primitives::ExecutionAddress},
     preset::Preset,
     traits::PostGloasBeaconState,
 };
 
-use crate::{electra, fulu};
+use crate::{electra, fulu, heze};
 
 pub fn process_execution_requests<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
     state: &mut impl PostGloasBeaconState<P>,
-    execution_requests: &ExecutionRequests<P>,
+    execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> Result<()> {
-    for deposit_request in &execution_requests.deposits {
+    let (deposits, withdrawals, consolidations, builder_deposits, builder_exits) =
+        match execution_requests {
+            EnvelopeExecutionRequests::Gloas(requests) => (
+                &requests.deposits,
+                &requests.withdrawals,
+                &requests.consolidations,
+                &requests.builder_deposits,
+                &requests.builder_exits,
+            ),
+            EnvelopeExecutionRequests::Heze(requests) => (
+                &requests.deposits,
+                &requests.withdrawals,
+                &requests.consolidations,
+                &requests.builder_deposits,
+                &requests.builder_exits,
+            ),
+        };
+
+    for deposit_request in deposits {
         fulu::process_deposit_request(state, *deposit_request)?;
     }
 
-    for withdrawal_request in &execution_requests.withdrawals {
+    for withdrawal_request in withdrawals {
         electra::process_withdrawal_request(config, state, *withdrawal_request)?;
     }
 
-    for consolidation_request in &execution_requests.consolidations {
+    for consolidation_request in consolidations {
         electra::process_consolidation_request(config, state, *consolidation_request)?;
     }
 
-    for deposit_request in &execution_requests.builder_deposits {
+    for deposit_request in builder_deposits {
         process_builder_deposit_request(config, pubkey_cache, state, *deposit_request)?;
     }
 
-    for exit_request in &execution_requests.builder_exits {
+    for exit_request in builder_exits {
         process_builder_exit_request(config, state, *exit_request)?;
+    }
+
+    if let EnvelopeExecutionRequests::Heze(requests) = execution_requests {
+        heze::process_pq_registration_requests(state, requests)?;
     }
 
     Ok(())

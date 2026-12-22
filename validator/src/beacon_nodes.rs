@@ -26,12 +26,11 @@ use types::{
     },
     combined::{
         Attestation, BeaconState, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
+        SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     deneb::primitives::{Blob, KzgProof},
     gloas::containers::{
-        PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        PayloadAttestationData, PayloadAttestationMessage, SignedProposerPreferences,
     },
     nonstandard::{KzgProofs, OwnAttestation, PublishedDuty},
     phase0::{

@@ -61,10 +61,11 @@ use typenum::Unsigned as _;
 use types::{
     combined::{
         Attestation, BeaconState, DataColumnSidecar, ExecutionPayloadParams, SignedBeaconBlock,
+        SignedExecutionPayloadEnvelope,
     },
     deneb::containers::{BlobIdentifier, BlobSidecar},
     fulu::{containers::DataColumnIdentifier, primitives::ColumnIndex},
-    gloas::containers::{PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope},
+    gloas::containers::PayloadEnvelopeIdentifier,
     nonstandard::{
         PayloadStatus, Phase, RelativeEpoch, ValidationOutcome, ValidationOutcomeWithReason,
     },
@@ -658,10 +659,13 @@ where
                                 params = Some(ExecutionPayloadParams::Gloas {
                                     versioned_hashes,
                                     parent_beacon_block_root: head.block.message().parent_root(),
-                                    execution_requests: envelope.message.execution_requests.clone(),
+                                    execution_requests: envelope
+                                        .message()
+                                        .execution_requests()
+                                        .to_owned(),
                                 });
 
-                                envelope.message.payload.clone().into()
+                                envelope.execution_payload().clone().into()
                             })
                     } else {
                         head.block
@@ -5918,12 +5922,7 @@ where
             gossip_ids.extend(
                 execution_payload_envelopes
                     .extract_if(.., |pending| {
-                        pending
-                            .execution_payload_envelope
-                            .message
-                            .payload
-                            .slot_number
-                            .saturating_sub(1)
+                        pending.execution_payload_envelope.slot().saturating_sub(1)
                             <= finalized_slot
                     })
                     .filter(|pending| !pending.gossip_outcome_reported)
@@ -7387,7 +7386,7 @@ mod tests {
         envelope.message.payload.slot_number = slot;
 
         PendingExecutionPayloadEnvelope {
-            execution_payload_envelope: Arc::new(envelope),
+            execution_payload_envelope: Arc::new(envelope.into()),
             origin,
             verification_status: ExecutionPayloadEnvelopeVerificationStatus::Unverified,
             gossip_outcome_reported: false,

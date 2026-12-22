@@ -109,7 +109,7 @@ pub fn process_epoch<P: Preset>(
     clippy::useless_let_if_seq,
     reason = "assignments with multiple variables are more readable with conditional affectation"
 )]
-fn process_pending_deposits<P: Preset>(
+pub fn process_pending_deposits<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
     state: &mut impl PostElectraBeaconState<P>,
@@ -188,7 +188,7 @@ fn process_pending_deposits<P: Preset>(
     Ok(())
 }
 
-fn process_ptc_window<P: Preset>(
+pub fn process_ptc_window<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
 ) -> Result<(PackedIndices, PackedIndices)> {
     let mut ptc_window = state.ptc_window().into_iter().collect::<Vec<_>>();
@@ -208,7 +208,7 @@ fn process_ptc_window<P: Preset>(
     Ok((ordered, shuffled))
 }
 
-fn process_builder_pending_payments<P: Preset>(
+pub fn process_builder_pending_payments<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
 ) -> Result<()> {
     let quorum = get_builder_payment_quorum_threshold(state)?;

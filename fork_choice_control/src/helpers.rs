@@ -30,7 +30,7 @@ use typenum::Unsigned as _;
 use types::{
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedAggregateAndProof,
-        SignedBeaconBlock,
+        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::containers::{BlobIdentifier, BlobSidecar},
@@ -38,7 +38,7 @@ use types::{
     gloas::{
         containers::{
             CombinedPayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
-            PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope,
+            PayloadEnvelopeIdentifier,
         },
         primitives::{BlobKzgCommitments, PayloadStatus as ExecutionPayloadStatus},
     },
@@ -989,7 +989,7 @@ impl<P: Preset> Context<P> {
         bls_setting: BlsSetting,
         seen_before_deadline: bool,
     ) {
-        let expected_block_root = envelope.message.beacon_block_root;
+        let expected_block_root = envelope.block_root();
 
         assert!(matches!(
             self.on_execution_payload(envelope, bls_setting, seen_before_deadline),
@@ -1053,7 +1053,7 @@ impl<P: Preset> Context<P> {
 
         self.controller().wait_for_tasks();
 
-        let expected_block_root = envelope.message.beacon_block_root;
+        let expected_block_root = envelope.block_root();
 
         assert!(matches!(
             self.next_p2p_message(),
@@ -1152,7 +1152,7 @@ impl<P: Preset> Context<P> {
         envelope: &Arc<SignedExecutionPayloadEnvelope<P>>,
         bls_setting: BlsSetting,
     ) {
-        let expected_block_root = envelope.message.beacon_block_root;
+        let expected_block_root = envelope.block_root();
         let next_message = self.on_execution_payload(envelope, bls_setting, false);
 
         match next_message {

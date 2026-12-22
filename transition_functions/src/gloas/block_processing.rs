@@ -40,14 +40,14 @@ use typenum::Unsigned as _;
 use types::{
     altair::consts::{PARTICIPATION_FLAG_WEIGHTS, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR},
     capella::{containers::Withdrawal, primitives::WithdrawalIndex},
+    combined::EnvelopeExecutionRequests,
     config::Config,
     gloas::{
         beacon_state::BeaconState as GloasBeaconState,
         consts::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
         containers::{
             Attestation, BeaconBlock, BuilderPendingPayment, BuilderPendingWithdrawal,
-            ExecutionPayloadBid, ExecutionRequests, PayloadAttestation, SignedBeaconBlock,
-            SignedExecutionPayloadBid,
+            ExecutionPayloadBid, PayloadAttestation, SignedBeaconBlock, SignedExecutionPayloadBid,
         },
     },
     nonstandard::{AttestationEpoch, SlashingKind},
@@ -163,7 +163,7 @@ pub fn custom_process_block<P: Preset>(
             .signed_execution_payload_bid
             .message
             .parent_block_hash,
-        &block.body.parent_execution_requests,
+        EnvelopeExecutionRequests::Gloas(&block.body.parent_execution_requests),
     )?;
 
     unphased::process_block_header(config, state, block)?;
@@ -730,20 +730,32 @@ pub fn process_parent_execution_payload<P: Preset>(
     pubkey_cache: &PubkeyCache,
     state: &mut impl PostGloasBeaconState<P>,
     parent_block_hash: ExecutionBlockHash,
-    parent_execution_requests: &ExecutionRequests<P>,
+    parent_execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> Result<()> {
     let parent_bid = state.latest_execution_payload_bid();
 
     if parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
         ensure!(
-            *parent_execution_requests == ExecutionRequests::<P>::default(),
+            parent_execution_requests.is_empty(),
             Error::<P>::ExecutionRequestsNotEmpty
         );
         return Ok(());
     }
 
-    let computed = parent_execution_requests.hash_tree_root();
+    let computed = match parent_execution_requests {
+        EnvelopeExecutionRequests::Gloas(execution_requests) => execution_requests.hash_tree_root(),
+        // > [New in Heze:EIP8483]
+        EnvelopeExecutionRequests::Heze(execution_requests)
+            if compute_epoch_at_slot::<P>(parent_bid.slot) < config.heze_fork_epoch =>
+        {
+            execution_requests
+                .to_gloas()
+                .ok_or(Error::<P>::PqRegistrationsBeforeHeze)?
+                .hash_tree_root()
+        }
+        EnvelopeExecutionRequests::Heze(execution_requests) => execution_requests.hash_tree_root(),
+    };
 
     ensure!(
         computed == parent_bid.execution_requests_root,
@@ -760,7 +772,7 @@ pub fn apply_parent_execution_payload<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
     state: &mut impl PostGloasBeaconState<P>,
-    execution_requests: &ExecutionRequests<P>,
+    execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> Result<()> {
     let parent_bid = state.latest_execution_payload_bid().clone();
     let parent_slot = state.latest_block_header().slot;
@@ -1488,7 +1500,7 @@ mod spec_tests {
             pubkey_cache,
             state,
             block.body.signed_execution_payload_bid.message.parent_block_hash,
-            &block.body.parent_execution_requests,
+            EnvelopeExecutionRequests::Gloas(&block.body.parent_execution_requests),
         ),
         "block",
         "consensus-spec-tests/tests/mainnet/gloas/operations/parent_execution_payload/*/*",

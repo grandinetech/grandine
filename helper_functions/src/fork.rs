@@ -41,10 +41,11 @@ use types::{
         containers::{ExecutionPayloadBid, ExecutionRequests},
         primitives::BuilderIndex,
     },
+    heze::beacon_state::BeaconState as HezeBeaconState,
     phase0::{
         beacon_state::BeaconState as Phase0BeaconState,
         consts::{FAR_FUTURE_EPOCH, GENESIS_SLOT},
-        containers::{Fork, PendingAttestation},
+        containers::{Eth1Data, Fork, PendingAttestation},
         primitives::{ExecutionAddress, H256},
     },
     preset::{Preset, SlotsPerHistoricalRoot},
@@ -956,6 +957,120 @@ pub fn upgrade_to_gloas<P: Preset>(
     Ok(post_state)
 }
 
+/// [`upgrade_to_heze`](https://github.com/ethereum/consensus-specs/blob/v1.7.0/specs/heze/fork.md#upgrading-the-state)
+#[expect(clippy::too_many_lines)]
+pub fn upgrade_to_heze<P: Preset>(config: &Config, pre: GloasBeaconState<P>) -> HezeBeaconState<P> {
+    let epoch = accessors::get_current_epoch(&pre);
+
+    let GloasBeaconState {
+        genesis_time,
+        genesis_validators_root,
+        slot,
+        fork,
+        latest_block_header,
+        block_roots,
+        state_roots,
+        historical_roots,
+        eth1_data: _,
+        eth1_data_votes: _,
+        eth1_deposit_index: _,
+        validators,
+        balances,
+        randao_mixes,
+        slashings,
+        previous_epoch_participation,
+        current_epoch_participation,
+        justification_bits,
+        previous_justified_checkpoint,
+        current_justified_checkpoint,
+        finalized_checkpoint,
+        inactivity_scores,
+        current_sync_committee,
+        next_sync_committee,
+        latest_block_hash,
+        next_withdrawal_index,
+        next_withdrawal_validator_index,
+        historical_summaries,
+        deposit_requests_start_index: _,
+        deposit_balance_to_consume,
+        exit_balance_to_consume,
+        earliest_exit_epoch,
+        consolidation_balance_to_consume,
+        earliest_consolidation_epoch,
+        pending_deposits,
+        pending_partial_withdrawals,
+        pending_consolidations,
+        proposer_lookahead,
+        builders,
+        next_withdrawal_builder_index,
+        execution_payload_availability,
+        builder_pending_payments,
+        builder_pending_withdrawals,
+        latest_execution_payload_bid,
+        payload_expected_withdrawals,
+        ptc_window,
+        cache,
+    } = pre;
+
+    let fork = Fork {
+        previous_version: fork.current_version,
+        current_version: config.heze_fork_version,
+        epoch,
+    };
+
+    HezeBeaconState {
+        fork,
+        genesis_time,
+        genesis_validators_root,
+        slot,
+        latest_block_header,
+        block_roots,
+        state_roots,
+        historical_roots,
+        validators,
+        balances,
+        randao_mixes,
+        slashings,
+        previous_epoch_participation,
+        current_epoch_participation,
+        justification_bits,
+        previous_justified_checkpoint,
+        current_justified_checkpoint,
+        finalized_checkpoint,
+        inactivity_scores,
+        current_sync_committee,
+        next_sync_committee,
+        latest_block_hash,
+        next_withdrawal_index,
+        next_withdrawal_validator_index,
+        historical_summaries,
+        deposit_balance_to_consume,
+        exit_balance_to_consume,
+        earliest_exit_epoch,
+        consolidation_balance_to_consume,
+        earliest_consolidation_epoch,
+        pending_deposits,
+        pending_partial_withdrawals,
+        pending_consolidations,
+        proposer_lookahead,
+        builders,
+        next_withdrawal_builder_index,
+        execution_payload_availability,
+        builder_pending_payments,
+        builder_pending_withdrawals,
+        latest_execution_payload_bid,
+        payload_expected_withdrawals,
+        ptc_window,
+        validator_pq_registrations: PersistentProgressiveList::default(),
+        builder_pq_registrations: PersistentProgressiveList::default(),
+        eth1_data: Eth1Data::default(),
+        eth1_data_votes: PersistentList::default(),
+        eth1_deposit_index: 0,
+        deposit_requests_start_index: 0,
+        cache,
+    }
+}
+
 fn initialize_proposer_lookahead<P: Preset>(
     config: &Config,
     state: &ElectraBeaconState<P>,
@@ -1181,6 +1296,16 @@ mod spec_tests {
         run_gloas_case::<Minimal>(case);
     }
 
+    #[test_resources("consensus-spec-tests/tests/mainnet/heze/fork/*/*/*")]
+    fn heze_mainnet(case: Case) {
+        run_heze_case::<Mainnet>(case);
+    }
+
+    #[test_resources("consensus-spec-tests/tests/minimal/heze/fork/*/*/*")]
+    fn heze_minimal(case: Case) {
+        run_heze_case::<Minimal>(case);
+    }
+
     fn run_altair_case<P: Preset>(case: Case) {
         let pre = case.ssz_default("pre");
         let expected_post = case.ssz_default("post");
@@ -1246,6 +1371,15 @@ mod spec_tests {
 
         let actual_post = upgrade_to_gloas::<P>(&P::default_config(), &pubkey_cache, pre)
             .expect("upgrade from Fulu to Gloas should succeed");
+
+        assert_eq!(actual_post, expected_post);
+    }
+
+    fn run_heze_case<P: Preset>(case: Case) {
+        let pre = case.ssz_default("pre");
+        let expected_post = case.ssz_default("post");
+
+        let actual_post = upgrade_to_heze::<P>(&P::default_config(), pre);
 
         assert_eq!(actual_post, expected_post);
     }
