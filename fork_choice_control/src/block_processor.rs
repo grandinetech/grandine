@@ -13,7 +13,6 @@ use helper_functions::{
     verifier::{Verifier, VerifierOption},
 };
 use logging::debug_with_peers;
-use once_cell::unsync::OnceCell;
 use pubkey_cache::PubkeyCache;
 use ssz::SszHash;
 use state_cache::StateWithRewards;
@@ -196,32 +195,24 @@ impl<P: Preset> BlockProcessor<P> {
     ) -> Result<Option<BlockAction<P>>> {
         let block_slot = block.message().slot();
         let parent_root = block.message().parent_root();
-        let cached = OnceCell::new();
-
         let state_fn = || {
-            cached
-                .get_or_try_init(|| self.fetch_state_for_block(store, parent_root, block_slot))
+            self.fetch_state_for_block(store, parent_root, block_slot)
                 .ok()
-                .cloned()
         };
 
-        store.validate_block_for_gossip(
-            BlockItem::unverified(block.clone_arc()),
-            state_fn,
-            |parent| {
-                // > Make a copy of the state to avoid mutability issues
-                let state = state_fn().unwrap_or_else(|| parent.state(store));
+        store.validate_block_for_gossip(BlockItem::unverified(block.clone_arc()), |parent| {
+            // > Make a copy of the state to avoid mutability issues
+            let state = state_fn().unwrap_or_else(|| parent.state(store));
 
-                combined::process_block_for_gossip(
-                    &self.chain_config,
-                    &self.pubkey_cache,
-                    &state,
-                    block,
-                )?;
+            combined::process_block_for_gossip(
+                &self.chain_config,
+                &self.pubkey_cache,
+                &state,
+                block,
+            )?;
 
-                Ok(None)
-            },
-        )
+            Ok(None)
+        })
     }
 
     #[instrument(ret(level = "debug"), level = "debug", skip_all)]
@@ -236,19 +227,14 @@ impl<P: Preset> BlockProcessor<P> {
     ) -> Result<BlockAction<P>> {
         let parent_root = block.item.message().parent_root();
         let block_slot = block.item.message().slot();
-        let cached = OnceCell::new();
-
         let state_fn = || {
-            cached
-                .get_or_try_init(|| self.fetch_state_for_block(store, parent_root, block_slot))
+            self.fetch_state_for_block(store, parent_root, block_slot)
                 .ok()
-                .cloned()
         };
 
         store.validate_block_with_custom_state_transition(
             block,
             data_availability_policy,
-            state_fn,
             |block, parent| {
                 // > Make a copy of the state to avoid mutability issues
                 let state = state_fn().unwrap_or_else(|| parent.state(store));

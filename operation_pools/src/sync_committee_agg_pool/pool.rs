@@ -28,6 +28,7 @@ pub struct Pool<P: Preset> {
     aggregates: RwLock<AggregateMap<P>>,
     aggregator_contributions: RwLock<HashSet<(ValidatorIndex, Slot, SubcommitteeIndex)>>,
     sync_committee_messages: RwLock<SyncCommitteeMessageMap>,
+    sync_committee_message_validators: RwLock<HashSet<(ValidatorIndex, Slot, SubcommitteeIndex)>>,
     validator_statistics: Option<Arc<ValidatorStatistics>>,
 }
 
@@ -38,6 +39,7 @@ impl<P: Preset> Pool<P> {
             aggregates: RwLock::new(AggregateMap::new()),
             aggregator_contributions: RwLock::new(HashSet::new()),
             sync_committee_messages: RwLock::new(SyncCommitteeMessageMap::new()),
+            sync_committee_message_validators: RwLock::new(HashSet::new()),
             validator_statistics,
         }
     }
@@ -68,6 +70,13 @@ impl<P: Preset> Pool<P> {
                 "sync_committee_messages",
                 self.sync_committee_messages.read().await.len(),
             );
+
+            metrics.set_collection_length(
+                module_path!(),
+                &type_name,
+                "sync_committee_message_validators",
+                self.sync_committee_message_validators.read().await.len(),
+            );
         }
 
         if let Some(previous_slot) = slot.checked_sub(1) {
@@ -85,15 +94,25 @@ impl<P: Preset> Pool<P> {
                 .write()
                 .await
                 .retain(|data, _| data.slot >= previous_slot);
+
+            self.sync_committee_message_validators
+                .write()
+                .await
+                .retain(|(_, slot, _)| *slot >= previous_slot);
         }
     }
 
+    /// Returns `false` without adding the contribution if another one from the same aggregator,
+    /// slot and subcommittee was added first.
+    ///
+    /// [`Self::contribution_and_proof_exists`] runs before the signature checks, so two
+    /// contributions checked at the same time may both pass it. Only one of them is added.
     pub async fn add_sync_committee_contribution(
         &self,
         aggregator_index: ValidatorIndex,
         contribution: SyncCommitteeContribution<P>,
         beacon_state: &BeaconState<P>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let contribution_data = ContributionData::from(contribution);
 
         let SyncCommitteeContribution {
@@ -103,11 +122,15 @@ impl<P: Preset> Pool<P> {
             ..
         } = contribution;
 
-        self.aggregator_contributions.write().await.insert((
+        let claimed = self.aggregator_contributions.write().await.insert((
             aggregator_index,
             contribution.slot,
             contribution.subcommittee_index,
         ));
+
+        if !claimed {
+            return Ok(false);
+        }
 
         let state = beacon_state
             .post_altair()
@@ -158,7 +181,7 @@ impl<P: Preset> Pool<P> {
             .await
             .push(aggregate);
 
-        Ok(())
+        Ok(true)
     }
 
     pub async fn add_sync_committee_messages(
@@ -320,16 +343,39 @@ impl<P: Preset> Pool<P> {
         false
     }
 
+    // <https://github.com/ethereum/consensus-specs/blob/v1.6.1/specs/altair/p2p-interface.md#sync_committee_subnet_id>
+    //
+    // > [IGNORE] There has been no other valid sync committee message for the declared `slot` for
+    // > the validator referenced by `sync_committee_message.validator_index` [...].
+    // > Note this validation is _per topic_ so that for a given `slot`, multiple messages could be
+    // > forwarded with the same `validator_index` as long as the `subnet_id`s are distinct.
+    //
+    // The block root is not part of the key, so a message with another root is a duplicate too.
     pub async fn sync_committee_message_exists(
         &self,
-        data: ContributionData,
         message: SyncCommitteeMessage,
+        subcommittee_index: SubcommitteeIndex,
     ) -> bool {
-        if let Some(messages) = self.sync_committee_messages.read().await.get(&data) {
-            return messages.read().await.contains(&message);
-        }
+        self.sync_committee_message_validators
+            .read()
+            .await
+            .contains(&(message.validator_index, message.slot, subcommittee_index))
+    }
 
-        false
+    /// Records the validator, slot and subcommittee of a valid message, before it is added with
+    /// [`Self::add_sync_committee_messages`]. Returns `false` if another message already took them.
+    ///
+    /// [`Self::sync_committee_message_exists`] runs before the signature check, so two messages
+    /// checked at the same time may both pass it. Only one of them can claim the key.
+    pub async fn claim_sync_committee_message(
+        &self,
+        message: SyncCommitteeMessage,
+        subcommittee_index: SubcommitteeIndex,
+    ) -> bool {
+        self.sync_committee_message_validators
+            .write()
+            .await
+            .insert((message.validator_index, message.slot, subcommittee_index))
     }
 
     async fn aggregates(&self, data: ContributionData) -> Arc<RwLock<Vec<Aggregate<P>>>> {
@@ -356,6 +402,7 @@ impl<P: Preset> Pool<P> {
 
 #[cfg(test)]
 mod tests {
+    use bls::SignatureBytes;
     use types::preset::Minimal;
 
     use super::*;
@@ -380,5 +427,100 @@ mod tests {
         .await;
 
         assert!(pool.aggregates.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_one_message_claims_a_validator_slot_and_subcommittee() {
+        let pool = Pool::<Minimal>::new(None);
+
+        let message = |beacon_block_root| SyncCommitteeMessage {
+            slot: 3,
+            beacon_block_root,
+            validator_index: 7,
+            signature: SignatureBytes::default(),
+        };
+
+        assert!(
+            pool.claim_sync_committee_message(message(H256::repeat_byte(1)), 1)
+                .await
+        );
+        assert!(
+            !pool
+                .claim_sync_committee_message(message(H256::repeat_byte(2)), 1)
+                .await
+        );
+        assert!(
+            pool.claim_sync_committee_message(message(H256::repeat_byte(2)), 2)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_committee_message_exists_is_keyed_by_validator_slot_and_subcommittee() {
+        let pool = Pool::<Minimal>::new(None);
+        let slot = 3;
+        let subcommittee_index = 1;
+
+        let message = |beacon_block_root| SyncCommitteeMessage {
+            slot,
+            beacon_block_root,
+            validator_index: 7,
+            signature: SignatureBytes::default(),
+        };
+
+        let first = message(H256::repeat_byte(1));
+        let other_root = message(H256::repeat_byte(2));
+
+        assert!(
+            pool.claim_sync_committee_message(first, subcommittee_index)
+                .await
+        );
+
+        assert!(
+            pool.sync_committee_message_exists(first, subcommittee_index)
+                .await
+        );
+
+        // A second message from the same validator for the same slot and subnet is ignored,
+        // whatever block root it signs.
+        assert!(
+            pool.sync_committee_message_exists(other_root, subcommittee_index)
+                .await
+        );
+
+        // The same validator may hold seats on several subnets.
+        assert!(
+            !pool
+                .sync_committee_message_exists(first, subcommittee_index + 1)
+                .await
+        );
+
+        assert!(
+            !pool
+                .sync_committee_message_exists(
+                    SyncCommitteeMessage {
+                        slot: slot + 1,
+                        ..first
+                    },
+                    subcommittee_index,
+                )
+                .await
+        );
+
+        // Messages are kept for the previous slot and discarded after that.
+        pool.on_slot(slot + 1, None).await;
+
+        assert!(
+            pool.sync_committee_message_exists(first, subcommittee_index)
+                .await
+        );
+
+        pool.on_slot(slot + 2, None).await;
+
+        assert!(
+            !pool
+                .sync_committee_message_exists(first, subcommittee_index)
+                .await
+        );
     }
 }

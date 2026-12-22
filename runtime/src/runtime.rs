@@ -402,6 +402,14 @@ async fn build_local_node<P: Preset>(
 
     let is_anchor_genesis = anchor_block.message().slot() == GENESIS_SLOT;
     let current_tick = Tick::current::<P>(chain_config, genesis_time)?;
+
+    // Loading the trusted setup takes seconds. Do it now, off the path of the first block with
+    // blobs or data columns.
+    let kzg_backend = store_config.kzg_backend;
+
+    std::thread::Builder::new()
+        .name("kzg-setup".to_owned())
+        .spawn(move || kzg_utils::initialize_settings(kzg_backend))?;
     let event_channels = Arc::new(EventChannels::new(max_events));
     let sidecars_construction_started = Arc::new(SccHashMap::new());
 
@@ -518,6 +526,10 @@ async fn build_local_node<P: Preset>(
             } else {
                 let db_size = ByteSize::gib(128);
 
+                // The vote, attestation and block `_v2_` databases use big-endian keys,
+                // so that pruning by key range works.
+                // Records in the older ones cannot be read with the new keys and are not used.
+                // The target spans move too: they point at votes, so they must start over with them.
                 Databases {
                     votes_db: Database::persistent(
                         "SLASHER_ATTESTATION_VOTES",
@@ -525,7 +537,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_attestation_votes_{fork_version:?}_db")),
+                            .join(format!("slasher_attestation_votes_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -536,7 +548,9 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_indexed_attestations_{fork_version:?}_db")),
+                            .join(format!(
+                                "slasher_indexed_attestations_v2_{fork_version:?}_db"
+                            )),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -547,7 +561,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_min_targets_{fork_version:?}_db")),
+                            .join(format!("slasher_min_targets_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -558,7 +572,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_max_targets_{fork_version:?}_db")),
+                            .join(format!("slasher_max_targets_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,
@@ -569,7 +583,7 @@ async fn build_local_node<P: Preset>(
                             .store_directory
                             .clone()
                             .unwrap_or_default()
-                            .join(format!("slasher_blocks_{fork_version:?}_db")),
+                            .join(format!("slasher_blocks_v2_{fork_version:?}_db")),
                         db_size,
                         DatabaseMode::ReadWrite,
                         None,

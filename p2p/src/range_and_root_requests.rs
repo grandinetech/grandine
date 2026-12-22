@@ -1,11 +1,11 @@
-use core::{hash::Hash, time::Duration};
+use core::{hash::Hash, ops::Range, time::Duration};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use cached::{Cached as _, SizedCache, TimedSizedCache};
 use eth2_libp2p::{PeerId, service::api_types::AppRequestId};
 use itertools::Itertools as _;
 use prometheus_metrics::Metrics;
-use types::preset::Preset;
+use types::{phase0::primitives::Slot, preset::Preset};
 
 use crate::{block_sync_service::SyncDirection, sync_manager::SyncBatch};
 
@@ -134,6 +134,12 @@ impl<K: Hash + Eq + Clone, P: Preset> RangeAndRootRequests<K, P> {
             .into_iter()
             .filter_map(|key| self.requests_by_range.cache_remove(&key))
             .map(|(batch, _)| batch)
+    }
+
+    pub fn requested_slots(&mut self, app_request_id: AppRequestId) -> Option<Range<Slot>> {
+        self.requests_by_range
+            .cache_get(&app_request_id)
+            .map(|(batch, _)| batch.start_slot..batch.start_slot.saturating_add(batch.count))
     }
 
     pub fn request_direction(&mut self, app_request_id: AppRequestId) -> Option<SyncDirection> {

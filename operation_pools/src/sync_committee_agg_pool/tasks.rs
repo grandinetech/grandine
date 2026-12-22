@@ -111,6 +111,11 @@ impl<P: Preset, W: Send + 'static> PoolTask for AggregateOwnMessagesTask<P, W> {
             );
         }
 
+        for message in &messages {
+            pool.claim_sync_committee_message(*message, contribution_data.subcommittee_index)
+                .await;
+        }
+
         pool.add_sync_committee_messages(contribution_data, messages)
             .await;
 
@@ -214,12 +219,18 @@ impl<P: Preset, W: Wait> HandleExternalContributionTask<P, W> {
         )?;
 
         if is_valid {
-            pool.add_sync_committee_contribution(
-                contribution_and_proof.aggregator_index,
-                contribution_and_proof.contribution,
-                &beacon_state,
-            )
-            .await?;
+            let added = pool
+                .add_sync_committee_contribution(
+                    contribution_and_proof.aggregator_index,
+                    contribution_and_proof.contribution,
+                    &beacon_state,
+                )
+                .await?;
+
+            if !added {
+                return Ok(ValidationOutcome::Ignore(false));
+            }
+
             Ok(ValidationOutcome::Accept)
         } else {
             Ok(ValidationOutcome::Ignore(false))
@@ -292,9 +303,7 @@ impl<P: Preset, W: Wait> HandleExternalMessageTask<P, W> {
 
         let contribution_data = ContributionData::from_message(message, subnet_id);
 
-        let already_exists = pool
-            .sync_committee_message_exists(contribution_data, message)
-            .await;
+        let already_exists = pool.sync_committee_message_exists(message, subnet_id).await;
 
         if already_exists {
             return Ok(ValidationOutcome::Ignore(false));
@@ -317,6 +326,10 @@ impl<P: Preset, W: Wait> HandleExternalMessageTask<P, W> {
         )?;
 
         if is_valid {
+            if !pool.claim_sync_committee_message(message, subnet_id).await {
+                return Ok(ValidationOutcome::Ignore(false));
+            }
+
             pool.add_sync_committee_messages(contribution_data, vec![message])
                 .await;
             pool.aggregate_messages(contribution_data, vec![message], &beacon_state)

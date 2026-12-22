@@ -1,14 +1,15 @@
-use core::sync::atomic::AtomicBool;
+use core::{ops::Range, sync::atomic::AtomicBool};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     thread::Builder,
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Error as AnyhowError, Result, bail, ensure};
 use database::{Database, PrefixableKey};
 use derive_more::Display;
 use eth1_api::RealController;
+use eth2_libp2p::PeerId;
 use execution_engine::NullExecutionEngine;
 use fork_choice_control::StoredBlock;
 use fork_choice_store::{
@@ -150,14 +151,32 @@ impl<P: Preset> BackSync<P> {
         }
     }
 
-    pub fn push_block(&mut self, controller: &RealController<P>, block: Arc<SignedBeaconBlock<P>>) {
+    /// `requested_slots` are the slots requested from `peer_id`, if the request is still known.
+    pub fn push_block(
+        &mut self,
+        controller: &RealController<P>,
+        block: Arc<SignedBeaconBlock<P>>,
+        peer_id: PeerId,
+        requested_slots: Option<Range<Slot>>,
+    ) {
         let slot = block.message().slot();
 
         if slot <= self.high_slot() && !self.is_finished(controller) {
-            self.batch.push_block(block);
+            self.batch.push_block(
+                block,
+                BlockSource {
+                    peer_id,
+                    requested_slots,
+                },
+            );
         } else {
             debug_with_peers!("ignoring block: {slot}");
         }
+    }
+
+    /// The sender proven at fault for `error`, if any. See `Batch::faulty_peer`.
+    pub fn faulty_peer(&self, error: &AnyhowError) -> Option<PeerId> {
+        self.batch.faulty_peer(error)
     }
 
     pub fn push_data_column_sidecar(
@@ -306,9 +325,16 @@ impl<P: Preset> BackSync<P> {
     }
 }
 
+#[derive(Debug)]
+struct BlockSource {
+    peer_id: PeerId,
+    requested_slots: Option<Range<Slot>>,
+}
+
 #[derive(Default, Debug)]
 struct Batch<P: Preset> {
     blocks: BTreeMap<Slot, Arc<SignedBeaconBlock<P>>>,
+    block_sources: HashMap<Slot, BlockSource>,
     blob_sidecars: HashMap<BlobIdentifier, Arc<BlobSidecar<P>>>,
     data_column_sidecars: HashMap<DataColumnIdentifier, Arc<DataColumnSidecar<P>>>,
     execution_payload_envelopes: HashMap<H256, Arc<SignedExecutionPayloadEnvelope<P>>>,
@@ -320,8 +346,36 @@ impl<P: Preset> Batch<P> {
             .insert(blob_sidecar.as_ref().into(), blob_sidecar);
     }
 
-    fn push_block(&mut self, block: Arc<SignedBeaconBlock<P>>) {
-        self.blocks.insert(block.message().slot(), block);
+    fn push_block(&mut self, block: Arc<SignedBeaconBlock<P>>, source: BlockSource) {
+        let slot = block.message().slot();
+
+        self.blocks.insert(slot, block);
+        self.block_sources.insert(slot, source);
+    }
+
+    // Verification starts from a trusted checkpoint, so every block above a failure is trusted.
+    //
+    // A block whose signature does not verify links to them, so its sender forged it.
+    //
+    // A block whose root is not the parent root expected from above is wrong, or the parent was
+    // left out between them. If its sender was asked for every slot from the block up to the one
+    // above, that sender is at fault either way. Otherwise the parent may belong to another
+    // peer's range, and nobody is blamed. An honest peer that cut its response short may be
+    // blamed too, which needs a short response to a request of at most an epoch.
+    fn faulty_peer(&self, error: &AnyhowError) -> Option<PeerId> {
+        let source = match error.downcast_ref::<Error<P>>() {
+            Some(Error::BlockSignatureInvalid { slot, .. }) => self.block_sources.get(slot),
+            Some(Error::BlockRootMismatch {
+                slot, slot_above, ..
+            }) => self.block_sources.get(slot).filter(|source| {
+                source.requested_slots.as_ref().is_some_and(|requested| {
+                    requested.start <= *slot && *slot_above <= requested.end
+                })
+            }),
+            _ => None,
+        };
+
+        source.map(|source| source.peer_id)
     }
 
     fn push_data_column_sidecar(&mut self, data_column_sidecar: Arc<DataColumnSidecar<P>>) {
@@ -538,6 +592,7 @@ impl<P: Preset> Batch<P> {
         debug_with_peers!("verify back-sync batch from: {checkpoint:?}");
 
         let mut next_parent_root = checkpoint.parent_root;
+        let mut slot_above = checkpoint.slot;
         let mut verified_blob_sidecars = vec![];
         let mut verified_blocks = vec![];
         let mut verified_data_column_sidecars = vec![];
@@ -566,6 +621,7 @@ impl<P: Preset> Batch<P> {
                         actual,
                         expected: next_parent_root,
                         slot: message.slot(),
+                        slot_above,
                     },
                 );
 
@@ -579,6 +635,7 @@ impl<P: Preset> Batch<P> {
                         actual,
                         expected: next_parent_root,
                         slot: message.slot(),
+                        slot_above,
                     },
                 );
 
@@ -621,11 +678,16 @@ impl<P: Preset> Batch<P> {
                     controller.pubkey_cache(),
                     &head_state,
                     block,
-                )?;
+                )
+                .map_err(|error| Error::BlockSignatureInvalid::<P> {
+                    slot: message.slot(),
+                    error,
+                })?;
 
                 verified_blocks.push(block.clone_arc());
 
                 next_parent_root = message.parent_root();
+                slot_above = message.slot();
             }
         }
 
@@ -924,7 +986,11 @@ pub enum Error<P: Preset> {
         actual: H256,
         expected: H256,
         slot: Slot,
+        /// The slot of the trusted block or checkpoint the expected root came from.
+        slot_above: Slot,
     },
+    #[error("invalid block batch: block in slot {slot} has an invalid signature: {error}")]
+    BlockSignatureInvalid { slot: Slot, error: AnyhowError },
     #[error("data column {index} for block {block_root:?} in slot {slot} not accepted: {action:?}")]
     DataColumnNotAccepted {
         action: DataColumnSidecarAction<P>,
@@ -956,8 +1022,108 @@ pub enum Error<P: Preset> {
 #[cfg(test)]
 mod tests {
     use database::Database;
+    use types::{
+        phase0::containers::{
+            BeaconBlock as Phase0BeaconBlock, SignedBeaconBlock as Phase0SignedBeaconBlock,
+        },
+        preset::Minimal,
+    };
 
     use super::*;
+
+    fn batch_with_blocks(sources: &[(Slot, PeerId, Option<Range<Slot>>)]) -> Batch<Minimal> {
+        let mut batch = Batch::default();
+
+        for (slot, peer_id, requested_slots) in sources.iter().cloned() {
+            let block = SignedBeaconBlock::Phase0(Phase0SignedBeaconBlock {
+                message: Phase0BeaconBlock {
+                    slot,
+                    ..Phase0BeaconBlock::default()
+                }
+                .into(),
+                ..Phase0SignedBeaconBlock::default()
+            });
+
+            batch.push_block(
+                Arc::new(block),
+                BlockSource {
+                    peer_id,
+                    requested_slots,
+                },
+            );
+        }
+
+        batch
+    }
+
+    fn mismatch(slot: Slot, slot_above: Slot) -> AnyhowError {
+        Error::<Minimal>::BlockRootMismatch {
+            actual: H256::zero(),
+            expected: H256::repeat_byte(1),
+            slot,
+            slot_above,
+        }
+        .into()
+    }
+
+    // The block with the forged signature links to trusted blocks, so its sender forged it.
+    #[test]
+    fn invalid_signature_blames_the_sender() {
+        let (honest, attacker) = (PeerId::random(), PeerId::random());
+
+        let batch = batch_with_blocks(&[
+            (1, honest, Some(0..2)),
+            (2, attacker, Some(2..4)),
+            (3, attacker, Some(2..4)),
+        ]);
+
+        let error = Error::<Minimal>::BlockSignatureInvalid {
+            slot: 2,
+            error: anyhow::anyhow!("invalid signature"),
+        };
+
+        assert_eq!(batch.faulty_peer(&error.into()), Some(attacker));
+    }
+
+    // The sender was asked for every slot from the bad block up to the trusted one above it.
+    #[test]
+    fn root_mismatch_within_one_request_blames_its_sender() {
+        let (attacker, honest) = (PeerId::random(), PeerId::random());
+
+        let batch = batch_with_blocks(&[(2, attacker, Some(0..8)), (8, honest, Some(8..16))]);
+
+        assert_eq!(batch.faulty_peer(&mismatch(2, 8)), Some(attacker));
+    }
+
+    // The parent may belong to a slot asked of another peer, so nobody can be blamed.
+    #[test]
+    fn root_mismatch_across_requests_blames_nobody() {
+        let (first, second) = (PeerId::random(), PeerId::random());
+
+        let batch = batch_with_blocks(&[(2, first, Some(0..4)), (9, second, Some(8..16))]);
+
+        assert!(batch.faulty_peer(&mismatch(2, 9)).is_none());
+    }
+
+    // Without the request, the range the sender was asked for is unknown.
+    #[test]
+    fn root_mismatch_of_an_unknown_request_blames_nobody() {
+        let batch = batch_with_blocks(&[(2, PeerId::random(), None)]);
+
+        assert!(batch.faulty_peer(&mismatch(2, 3)).is_none());
+    }
+
+    // Missing sidecars may come from other peers. They are not blamed on block senders.
+    #[test]
+    fn other_errors_blame_nobody() {
+        let batch = batch_with_blocks(&[(1, PeerId::random(), Some(0..2))]);
+
+        assert!(
+            batch
+                .faulty_peer(&anyhow::anyhow!("something else"))
+                .is_none()
+        );
+    }
 
     #[test]
     fn test_back_sync_data_find() -> Result<()> {

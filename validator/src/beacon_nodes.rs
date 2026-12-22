@@ -43,6 +43,7 @@ use types::{
 
 use crate::{
     beacon_node_api::{AttesterDuties, BeaconNodeApi, ProducedBlock, ProposerDuties, PtcDuties},
+    chain_events::HeadStatus,
     local_beacon_node::LocalBeaconNode,
     misc,
     remote_beacon_node::RemoteBeaconNode,
@@ -73,6 +74,32 @@ pub struct RemoteNodes {
 }
 
 impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
+    /// Whether `dependent_root` is a current dependent root of `epoch`.
+    ///
+    /// With remote nodes it is if any of them reports it: in a head event while synced with a
+    /// current head, or when asked. One node cannot make duties another node served look stale.
+    /// Nodes that are behind, syncing or down count only when no usable node reports a root.
+    pub async fn is_current_dependent_root(
+        &self,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+        dependent_root: H256,
+    ) -> Result<bool> {
+        match self {
+            Self::Local(node) => {
+                Ok(
+                    BeaconNodeApi::<P>::dependent_root(node, epoch, validator_index).await?
+                        == dependent_root,
+                )
+            }
+            Self::Remote { nodes: remotes, .. } => {
+                remotes
+                    .is_current_dependent_root::<P>(epoch, validator_index, dependent_root)
+                    .await
+            }
+        }
+    }
+
     #[must_use]
     pub const fn has_local_node(&self) -> bool {
         matches!(self, Self::Local(_))
@@ -136,6 +163,84 @@ impl<P: Preset, W: Wait + Sync> BeaconNodes<P, W> {
 }
 
 impl RemoteNodes {
+    // Whether any node reports `dependent_root` as the dependent root of `epoch`.
+    // Duties may come from a failover node, so another node's root must not make them look stale.
+    //
+    // Roots from head events go first, sparing requests. A node that is down keeps the roots of
+    // its last head event, so they count only from synced nodes with a current head.
+    //
+    // Usable nodes without a head event are asked next. The others may be stuck on an old branch,
+    // so they are asked only if no usable node reported a root.
+    async fn is_current_dependent_root<P: Preset>(
+        &self,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+        dependent_root: H256,
+    ) -> Result<bool> {
+        let (usable, unusable): (Vec<_>, Vec<_>) = self.nodes.iter().partition(|node| {
+            node.health().is_synced()
+                && matches!(
+                    node.chain_head()
+                        .status(self.current_slot, self.max_empty_slots),
+                    HeadStatus::Usable(_) | HeadStatus::Future { .. },
+                )
+        });
+
+        let mut any_reported = false;
+        let mut to_ask = vec![];
+
+        for node in usable {
+            match node.chain_head().dependent_root_for(epoch) {
+                Some(reported) if reported == dependent_root => return Ok(true),
+                Some(_) => any_reported = true,
+                None => to_ask.push(node),
+            }
+        }
+
+        for node in to_ask {
+            match Self::ask_dependent_root::<P>(node, epoch, validator_index).await {
+                Some(reported) if reported == dependent_root => return Ok(true),
+                Some(_) => any_reported = true,
+                None => {}
+            }
+        }
+
+        if any_reported {
+            return Ok(false);
+        }
+
+        for node in unusable {
+            match Self::ask_dependent_root::<P>(node, epoch, validator_index).await {
+                Some(reported) if reported == dependent_root => return Ok(true),
+                Some(_) => any_reported = true,
+                None => {}
+            }
+        }
+
+        ensure!(
+            any_reported,
+            "no beacon node was able to produce the dependent root of epoch {epoch}",
+        );
+
+        Ok(false)
+    }
+
+    async fn ask_dependent_root<P: Preset>(
+        node: &Arc<RemoteBeaconNode>,
+        epoch: Epoch,
+        validator_index: ValidatorIndex,
+    ) -> Option<H256> {
+        BeaconNodeApi::<P>::dependent_root(node.as_ref(), epoch, validator_index)
+            .await
+            .inspect_err(|error| {
+                debug_with_peers!(
+                    "{node} beacon node failed to produce the dependent root of epoch \
+                     {epoch}: {error:?}",
+                );
+            })
+            .ok()
+    }
+
     pub fn new(remotes: &RemoteBeaconNodes, current_slot: Slot, max_empty_slots: u64) -> Self {
         Self {
             nodes: remotes.serving().map(ArcExt::clone_arc).collect(),
@@ -620,9 +725,12 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
         Ok(duties)
     }
 
+    // A block for another slot or proposer cannot be signed.
+    // Treating it as a failure lets the next node produce one.
     async fn produce_block(
         &self,
         slot: Slot,
+        proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
@@ -631,16 +739,31 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteNodes {
     ) -> Result<ProducedBlock<P>> {
         let (producer, block) = self
             .first_success("produce a block", |node| async move {
-                BeaconNodeApi::<P>::produce_block(
+                let produced = BeaconNodeApi::<P>::produce_block(
                     node,
                     slot,
+                    proposer_index,
                     randao_reveal,
                     graffiti,
                     builder_boost_factor,
                     min_bid,
                     builders,
                 )
-                .await
+                .await?;
+
+                let (block_slot, block_proposer_index) = produced.block.slot_and_proposer();
+
+                if (block_slot, block_proposer_index) != (slot, proposer_index) {
+                    warn_with_peers!(
+                        "{node} beacon node produced a block for slot {block_slot} and proposer \
+                         {block_proposer_index} where slot {slot} and proposer {proposer_index} \
+                         were requested",
+                    );
+
+                    bail!("block for another slot or proposer");
+                }
+
+                Ok(produced)
             })
             .await?;
 
@@ -1064,6 +1187,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
     async fn produce_block(
         &self,
         slot: Slot,
+        proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
@@ -1074,6 +1198,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
             Self::Local(node) => {
                 node.produce_block(
                     slot,
+                    proposer_index,
                     randao_reveal,
                     graffiti,
                     builder_boost_factor,
@@ -1086,6 +1211,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for BeaconNodes<P, W> {
                 remotes
                     .produce_block(
                         slot,
+                        proposer_index,
                         randao_reveal,
                         graffiti,
                         builder_boost_factor,
@@ -1304,7 +1430,7 @@ fn publish_error(operation: &str, failures: &[(Arc<RemoteBeaconNode>, Error)]) -
     anyhow!("no remote beacon node was able to {operation} ({reasons})")
 }
 
-pub async fn first_success<N: Display, T, F: Future<Output = Result<T>>>(
+async fn first_success<N: Display, T, F: Future<Output = Result<T>>>(
     operation: &str,
     attempts: impl IntoIterator<Item = (N, F)>,
 ) -> Result<(N, T)> {
@@ -1338,11 +1464,267 @@ mod tests {
     use axum::{Json, Router};
     use reqwest::Client;
     use serde_json::json;
+    use test_case::test_case;
     use tokio::{net::TcpListener, time::sleep};
     use types::{config::Config as ChainConfig, preset::Mainnet};
 
     use super::*;
     use crate::health::Health;
+
+    // A block for another slot or proposer cannot be signed, so the next node is asked for one.
+    #[test_case(1, 0; "another slot")]
+    #[test_case(0, 1; "another proposer")]
+    #[tokio::test]
+    async fn a_mismatched_block_makes_the_next_node_produce(
+        slot_offset: Slot,
+        proposer_offset: ValidatorIndex,
+    ) -> Result<()> {
+        use http_api_utils::{ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED};
+        use httpmock::{Method, MockServer};
+        use mime::APPLICATION_OCTET_STREAM;
+        use reqwest::header::CONTENT_TYPE;
+        use ssz::SszWrite as _;
+        use types::gloas::containers::BeaconBlock as GloasBeaconBlock;
+
+        let chain_config = Arc::new(ChainConfig::mainnet().rapid_upgrade());
+        let slot = helper_functions::misc::compute_start_slot_at_epoch::<Mainnet>(
+            chain_config.gloas_fork_epoch,
+        );
+        let proposer_index: ValidatorIndex = 5;
+
+        let mock_block = |server: &MockServer, block_slot, block_proposer_index| {
+            let block = GloasBeaconBlock::<Mainnet> {
+                slot: block_slot,
+                proposer_index: block_proposer_index,
+                ..GloasBeaconBlock::default()
+            };
+
+            server.mock(|when, then| {
+                when.method(Method::POST)
+                    .path(format!("/eth/v4/validator/blocks/{slot}"));
+
+                then.status(200)
+                    .header(CONTENT_TYPE.as_str(), APPLICATION_OCTET_STREAM.as_ref())
+                    .header(ETH_CONSENSUS_VERSION, "gloas")
+                    .header(ETH_EXECUTION_PAYLOAD_INCLUDED, "false")
+                    .body(block.to_ssz().expect("a block can be serialized"));
+            });
+        };
+
+        let wrong = MockServer::start_async().await;
+        let right = MockServer::start_async().await;
+
+        mock_block(
+            &wrong,
+            slot.saturating_add(slot_offset),
+            proposer_index.saturating_add(proposer_offset),
+        );
+        mock_block(&right, slot, proposer_index);
+
+        let node = |url: String| -> Result<_> {
+            Ok(Arc::new(RemoteBeaconNode::new(
+                chain_config.clone_arc(),
+                Client::new(),
+                url.parse()?,
+                32,
+            )))
+        };
+
+        let remotes = RemoteBeaconNodes::new(
+            vec![node(wrong.base_url())?, node(right.base_url())?],
+            vec![],
+            false,
+        );
+
+        let produced = BeaconNodeApi::<Mainnet>::produce_block(
+            &RemoteNodes::new(&remotes, slot, 32),
+            slot,
+            proposer_index,
+            SignatureBytes::default(),
+            None,
+            Uint256::from_u64(100),
+            0,
+            &ContiguousList::default(),
+        )
+        .await?;
+
+        assert_eq!(produced.block.slot_and_proposer(), (slot, proposer_index));
+
+        Ok(())
+    }
+
+    // Duties may come from a failover node. Another node's head event must not make them stale.
+    #[tokio::test]
+    async fn a_dependent_root_reported_by_any_node_is_current() -> Result<()> {
+        use crate::chain_events::DependentRoots;
+
+        let slot = 3 * 32;
+
+        let node = |url: &str, root| -> Result<_> {
+            let node = Arc::new(RemoteBeaconNode::new(
+                Arc::new(ChainConfig::mainnet()),
+                Client::new(),
+                url.parse()?,
+                32,
+            ));
+
+            node.set_health(Health::Ready);
+            node.chain_head().update(slot, H256::repeat_byte(9));
+            node.chain_head().record_dependent_roots(DependentRoots {
+                epoch: 3,
+                current: root,
+                next: root,
+            });
+
+            Ok(node)
+        };
+
+        let remotes = RemoteBeaconNodes::new(
+            vec![
+                node("http://primary", H256::repeat_byte(1))?,
+                node("http://failover", H256::repeat_byte(2))?,
+            ],
+            vec![],
+            false,
+        );
+
+        let nodes = RemoteNodes::new(&remotes, slot, 32);
+
+        for root in [H256::repeat_byte(1), H256::repeat_byte(2)] {
+            assert!(
+                nodes
+                    .is_current_dependent_root::<Mainnet>(3, 0, root)
+                    .await?
+            );
+        }
+
+        assert!(
+            !nodes
+                .is_current_dependent_root::<Mainnet>(3, 0, H256::repeat_byte(3))
+                .await?
+        );
+
+        Ok(())
+    }
+
+    // A node that went down keeps the roots of its last head event. They must not count.
+    #[tokio::test]
+    async fn a_dependent_root_reported_by_a_node_that_is_down_is_not_current() -> Result<()> {
+        use crate::chain_events::DependentRoots;
+
+        let slot = 3 * 32;
+
+        let node = |url: &str, root, health| -> Result<_> {
+            let node = Arc::new(RemoteBeaconNode::new(
+                Arc::new(ChainConfig::mainnet()),
+                Client::new(),
+                url.parse()?,
+                32,
+            ));
+
+            node.set_health(health);
+            node.chain_head().update(slot, H256::repeat_byte(9));
+            node.chain_head().record_dependent_roots(DependentRoots {
+                epoch: 3,
+                current: root,
+                next: root,
+            });
+
+            Ok(node)
+        };
+
+        let remotes = RemoteBeaconNodes::new(
+            vec![
+                node("http://up", H256::repeat_byte(2), Health::Ready)?,
+                node("http://down", H256::repeat_byte(1), Health::Unreachable)?,
+            ],
+            vec![],
+            false,
+        );
+
+        let nodes = RemoteNodes::new(&remotes, slot, 32);
+
+        assert!(
+            !nodes
+                .is_current_dependent_root::<Mainnet>(3, 0, H256::repeat_byte(1))
+                .await?
+        );
+
+        Ok(())
+    }
+
+    // A node stuck on an old branch still answers with the old root.
+    // It counts only when no usable node reports a root.
+    #[tokio::test]
+    async fn a_stale_node_is_asked_only_when_no_usable_node_reports_a_root() -> Result<()> {
+        use httpmock::{Method, MockServer};
+
+        use crate::chain_events::DependentRoots;
+
+        let slot = 3 * 32;
+        let old_root = H256::repeat_byte(1);
+
+        let stale = MockServer::start_async().await;
+
+        let duties = stale.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/eth/v1/validator/duties/attester/3");
+
+            then.status(200).json_body(serde_json::json!({
+                "dependent_root": old_root,
+                "execution_optimistic": false,
+                "data": [],
+            }));
+        });
+
+        let node = |url: String, head_slot| -> Result<_> {
+            let node = Arc::new(RemoteBeaconNode::new(
+                Arc::new(ChainConfig::mainnet()),
+                Client::new(),
+                url.parse()?,
+                32,
+            ));
+
+            node.set_health(Health::Ready);
+            node.chain_head().update(head_slot, H256::repeat_byte(9));
+
+            Ok(node)
+        };
+
+        let stale_node = node(stale.base_url(), 0)?;
+        let usable_node = node("http://usable".to_owned(), slot)?;
+
+        usable_node
+            .chain_head()
+            .record_dependent_roots(DependentRoots {
+                epoch: 3,
+                current: H256::repeat_byte(2),
+                next: H256::repeat_byte(2),
+            });
+
+        let remotes =
+            RemoteBeaconNodes::new(vec![usable_node, stale_node.clone_arc()], vec![], false);
+
+        assert!(
+            !RemoteNodes::new(&remotes, slot, 32)
+                .is_current_dependent_root::<Mainnet>(3, 0, old_root)
+                .await?
+        );
+
+        duties.assert_calls(0);
+
+        let remotes = RemoteBeaconNodes::new(vec![stale_node], vec![], false);
+
+        assert!(
+            RemoteNodes::new(&remotes, slot, 32)
+                .is_current_dependent_root::<Mainnet>(3, 0, old_root)
+                .await?
+        );
+
+        duties.assert_calls(1);
+
+        Ok(())
+    }
 
     // A head streamed by a node that cannot serve duties is not acted on.
     #[tokio::test]

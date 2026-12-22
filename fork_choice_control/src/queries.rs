@@ -17,7 +17,7 @@ use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, BlobSidecarAction, BlobSidecarOrigin, ChainLink,
     DataColumnSidecarAction, DataColumnSidecarOrigin, ExecutionPayloadEnvelopeAction,
     ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
-    StateCacheProcessor, Store,
+    StateCacheError, StateCacheProcessor, Store,
 };
 use futures::{Future, StreamExt, channel::oneshot};
 use helper_functions::{accessors, misc};
@@ -29,7 +29,7 @@ use std_ext::ArcExt;
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
 use tracing::instrument;
-use transition_functions::altair::EpochRewardScalars;
+use transition_functions::{altair::EpochRewardScalars, combined};
 use typenum::Unsigned as _;
 use types::{
     BuilderPendingPayments, BuilderPendingWithdrawals, Builders, ProposerLookahead, Ptc,
@@ -147,6 +147,11 @@ where
     #[must_use]
     pub fn finalized_epoch(&self) -> Epoch {
         self.store_snapshot().finalized_epoch()
+    }
+
+    #[must_use]
+    pub fn is_gossip_block_slot_in_range(&self, slot: Slot) -> bool {
+        self.store_snapshot().is_gossip_block_slot_in_range(slot)
     }
 
     #[must_use]
@@ -2619,6 +2624,56 @@ where
         }
 
         bail!(Error::StateNotFound { block_root })
+    }
+
+    /// Whether advancing a state from `state_slot` to `slot` is past the usual limit.
+    #[must_use]
+    pub fn is_past_usual_slot_processing(&self, state_slot: Slot, slot: Slot) -> bool {
+        let store = self.store_snapshot();
+
+        state_slot.saturating_add(StateCacheProcessor::allowed_empty_slots(&store)) < slot
+    }
+
+    /// The state of `head` advanced to `slot`, for duties on a stalled chain.
+    ///
+    /// For a head past the usual limit (see [`Self::is_past_usual_slot_processing`]).
+    /// Only the next block moves a stalled chain on, so the limit is the one of block production.
+    /// The result is not cached: nothing is pruned during a stall, so a state per slot would pile
+    /// up. The caller keeps it and passes it back as `previous`, so each slot costs one slot.
+    pub fn stalled_head_state_blocking(
+        &self,
+        head: &ChainLink<P>,
+        slot: Slot,
+        previous: Option<Arc<BeaconState<P>>>,
+    ) -> Result<Arc<BeaconState<P>>> {
+        let store = self.store_snapshot();
+        let max_empty_slots = StateCacheProcessor::allowed_empty_slots_for_block_sync(&store);
+
+        ensure!(
+            head.slot().saturating_add(max_empty_slots) >= slot,
+            StateCacheError::StateFarBehind {
+                state_slot: head.slot(),
+                max_empty_slots,
+                slot,
+            },
+        );
+
+        let mut state = previous
+            .filter(|state| {
+                state.slot() <= slot && accessors::latest_block_root(state) == head.block_root
+            })
+            .unwrap_or_else(|| self.state_by_chain_link(head));
+
+        if state.slot() < slot {
+            combined::process_slots(
+                self.chain_config(),
+                self.pubkey_cache(),
+                state.make_mut(),
+                slot,
+            )?;
+        }
+
+        Ok(state)
     }
 
     // Modified `preprocessed_state_post_block` method to be used for block production.

@@ -450,6 +450,9 @@ impl<P: Preset> BlockSyncService<P> {
 
                                 self.controller
                                     .on_gossip_block(beacon_block, gossip_id);
+                            } else {
+                                // Report it so gossipsub and the network task's limit let it go.
+                                SyncToP2p::Ignore(gossip_id).send(&self.sync_to_p2p_tx);
                             }
                         }
                         P2pToSync::RequestedBlock(block, peer_id, request_id, request_type) => {
@@ -474,8 +477,23 @@ impl<P: Preset> BlockSyncService<P> {
                                     }
                                 }
                                 SyncDirection::Back => {
-                                    if let Some(back_sync) = self.back_sync.as_mut() {
-                                        back_sync.push_block(&self.controller, block);
+                                    // Back-sync only requests blocks by range.
+                                    let requested_slots = self.sync_manager.block_request_slots(request_id);
+
+                                    // A block outside the requested range breaks the protocol.
+                                    // Keeping it would also let a peer fill slots asked of others.
+                                    if let Some(requested) = &requested_slots
+                                        && !requested.contains(&block.message().slot())
+                                    {
+                                        SyncToP2p::ReportPeer(
+                                            peer_id,
+                                            PeerAction::LowToleranceError,
+                                            ReportSource::SyncService,
+                                            PeerReportReason::InvalidBackSyncBatch,
+                                        )
+                                        .send(&self.sync_to_p2p_tx);
+                                    } else if let Some(back_sync) = self.back_sync.as_mut() {
+                                        back_sync.push_block(&self.controller, block, peer_id, requested_slots);
                                     }
                                 }
                             }
@@ -758,6 +776,7 @@ impl<P: Preset> BlockSyncService<P> {
         };
 
         let self_tx = self.self_tx.clone();
+        let sync_to_p2p_tx = self.sync_to_p2p_tx.clone();
         let config = self.config.clone_arc();
         let database = self.database.clone_arc();
         let controller = self.controller.clone_arc();
@@ -767,6 +786,17 @@ impl<P: Preset> BlockSyncService<P> {
             .spawn(async move {
                 if let Err(error) = back_sync.verify_blocks(&config, &database, &controller) {
                     warn_with_peers!("error occurred while verifying back-sync data: {error:?}");
+
+                    // Without a penalty the batch is requested again from the same peers.
+                    if let Some(peer_id) = back_sync.faulty_peer(&error) {
+                        SyncToP2p::ReportPeer(
+                            peer_id,
+                            PeerAction::LowToleranceError,
+                            ReportSource::SyncService,
+                            PeerReportReason::InvalidBackSyncBatch,
+                        )
+                        .send(&sync_to_p2p_tx);
+                    }
 
                     if let Some(BackSyncError::FinalCheckpointMismatch::<P> { .. }) =
                         error.downcast_ref()

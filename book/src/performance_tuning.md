@@ -101,8 +101,10 @@ computes the state itself. Default: `1500`. You should not need to change it.
 
 How many empty slots Grandine is willing to process on top of a state. Default: `32`. If the chain
 has a longer run of slots without blocks, for example after a network outage, building a state
-fails with `too many empty slots after state`, and validators stop performing duties on a head that
-far behind. Raise it only in such an exceptional situation.
+fails with `too many empty slots after state`. Block sync and block production allow 100 times as
+many. The built-in validator keeps performing duties on a head that far behind only when no peer has
+a later head: the chain has stalled, and only the next block moves it on. Raise the value only in
+such an exceptional situation.
 
 ### `--database-size`
 

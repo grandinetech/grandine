@@ -23,13 +23,16 @@ use helper_functions::{accessors, misc, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::{BitVector, ContiguousList, ProgressiveList};
+use ssz::{BitVector, ContiguousList, ProgressiveList, SszHash};
 use std_ext::ArcExt as _;
 use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock},
+    combined::{
+        Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
+        SignedBeaconBlock,
+    },
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -43,33 +46,39 @@ use types::{
     gloas::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::{
-            DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
-            PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+            AttesterSlashing as GloasAttesterSlashing, DataColumnSidecar as GloasDataColumnSidecar,
+            IndexedAttestation as GloasIndexedAttestation, PayloadAttestationData,
+            PayloadAttestationMessage, PayloadEnvelopeIdentifier, ProposerPreferences,
+            SignedProposerPreferences,
         },
     },
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},
     phase0::{
         consts::{GENESIS_EPOCH, GENESIS_SLOT},
         containers::{
-            AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
-            IndexedAttestation,
+            AttestationData, AttesterSlashing as Phase0AttesterSlashing,
+            BeaconBlock as Phase0BeaconBlock, Checkpoint, IndexedAttestation,
         },
-        primitives::{H256, Slot},
+        primitives::{H256, Slot, SubnetId, ValidatorIndex},
     },
     preset::{Minimal, Preset},
     traits::{BeaconState as _, SignedBeaconBlock as _},
 };
 
 use fork_choice_store::{
-    Error as StoreError, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence, StoreConfig,
+    AttestationAction, Error as StoreError, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
+    StateCacheError, StoreConfig,
 };
 
 use crate::{
     helpers::{Context, Status, epoch_at_slot, is_at_start_of_epoch, start_of_epoch},
     messages::P2pMessage,
     misc::{MutatorIgnoreReason, MutatorRejectionReason},
-    mutator::MAX_DELAYED_BLOCKS_UNTIL_BLOCK,
+    mutator::{
+        MAX_DELAYED_BLOCKS_UNTIL_BLOCK, MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK,
+        MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER,
+    },
     storage::StoredBlock,
 };
 
@@ -375,6 +384,28 @@ fn best_child_is_updated_when_it_falls_behind_the_2nd_best_one() {
         finalized_block_count: 1,
         unfinalized_block_count_in_fork: 1,
         unfinalized_block_count_total: 2,
+    });
+}
+
+// A block is validated against a snapshot. If an epoch starts before it is applied,
+// it becomes a block from a prior epoch, and its unrealized justified checkpoint becomes the
+// justified one. That checkpoint's state was never requested. Applying the block must wait for it.
+#[test]
+fn block_waits_for_justified_state_if_epoch_starts_during_validation() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, start_of_epoch(2), H256::default());
+    let (block_2, _) = context.block_justifying_current_epoch(&state_1, 2, H256::default());
+
+    context.on_slot(block_2.message().slot());
+    context.on_acceptable_block(&block_1);
+
+    context.on_acceptable_block_during_slot_change(&block_2, start_of_epoch(3));
+
+    context.assert_justified_checkpoint(Checkpoint {
+        epoch: 2,
+        root: block_1.message().hash_tree_root(),
     });
 }
 
@@ -1141,16 +1172,19 @@ fn handles_attestations_for_previously_known_blocks() {
 // This is a deviation from the Fork Choice specification.
 // Other implementations appear to do something similar.
 // See <https://medium.com/offchainlabs/post-mortem-report-ethereum-mainnet-finality-05-11-2023-95e271dfd8b2>.
+//
+// The limit is twice `max_empty_slots`, the same as for other states needed to validate attestations.
+// Block 1 is 71 slots behind the start of epoch 9.
 #[test]
 fn ignores_attestations_that_vote_for_old_blocks() {
-    let attestation_epoch = 5;
+    let attestation_epoch = 9;
     let head_slot = misc::compute_start_slot_at_epoch::<Minimal>(attestation_epoch + 1);
 
     let mut context = Context::minimal();
 
     let (_, state_0) = context.genesis();
     let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
-    let (block_2, _) = context.empty_block(&state_0, head_slot, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, head_slot, H256::default());
 
     context.on_slot(start_of_epoch(attestation_epoch + 1));
 
@@ -1165,6 +1199,67 @@ fn ignores_attestations_that_vote_for_old_blocks() {
     context.assert_forward_synced(true);
 
     context.on_ignorable_singular_attestation(&state_1, attestation_epoch, 0);
+}
+
+// The target state is the state of the target block advanced to the start of the target epoch.
+// Block 1 is in epoch 0, so the target state for epoch 2 is 2 epochs ahead of the state of block 1.
+// See <https://github.com/ethereum/consensus-specs/blob/v1.6.1/specs/phase0/fork-choice.md#store_target_checkpoint_state>.
+#[test]
+fn accepts_attestations_with_target_block_2_epochs_before_target_epoch() {
+    let attestation_epoch = 2;
+
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_slot(start_of_epoch(attestation_epoch + 1));
+
+    context.on_acceptable_block(&block_1);
+
+    context.on_acceptable_singular_attestation(&state_1, attestation_epoch, 0);
+}
+
+// The target state is built before signatures are checked, so anyone can ask for it.
+// Only the canonical target checkpoint is advanced. A vote for an old block off the canonical chain
+// would cost a state transition and a cached state per block, so it is ignored.
+#[test]
+fn ignores_attestations_with_old_non_canonical_target() {
+    let attestation_epoch = 2;
+
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block(&state_1, 2, H256::default());
+    let (block_1a, state_1a) = context.empty_block(&state_0, 1, H256::repeat_byte(1));
+
+    context.on_slot(start_of_epoch(attestation_epoch + 1));
+
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_requested_block(&block_1a);
+
+    context.assert_head(2, block_2.message().hash_tree_root());
+
+    context.on_ignorable_singular_attestation(&state_1a, attestation_epoch, 0);
+}
+
+// Same as `accepts_attestations_with_target_block_2_epochs_before_target_epoch`, for aggregates.
+#[test]
+fn accepts_aggregates_with_target_block_2_epochs_before_target_epoch() {
+    let attestation_epoch = 2;
+
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_slot(start_of_epoch(attestation_epoch + 1));
+
+    context.on_acceptable_block(&block_1);
+
+    context.on_acceptable_aggregate_and_proof(&state_1, attestation_epoch, 0);
 }
 
 // 0
@@ -3163,6 +3258,341 @@ fn gossip_ignores_second_block_of_proposer_in_slot() {
     context.assert_head(1, block_1a.message().hash_tree_root());
 }
 
+// Advancing the parent state to the block's slot costs slot and epoch processing,
+// and the result is cached. Anyone can send unsigned blocks for many slots.
+// They must be rejected before the state is advanced.
+#[test]
+fn unsigned_block_is_rejected_before_parent_state_is_advanced() {
+    let mut context = Context::minimal();
+
+    let (genesis, state_0) = context.genesis();
+    let genesis_root = genesis.message().hash_tree_root();
+    let slot = start_of_epoch(2) + 1;
+    let (block, _) = context.empty_block(&state_0, slot, H256::default());
+
+    let with_proposer_index = |proposer_index| {
+        let (message, _) = block.as_ref().clone().split();
+
+        let BeaconBlock::Phase0(mut message) = message else {
+            panic!("the minimal configuration starts in Phase 0");
+        };
+
+        message.proposer_index = proposer_index;
+
+        Arc::new(BeaconBlock::Phase0(message).with_zero_signature())
+    };
+
+    context.on_slot(slot);
+
+    // No such validator: rejected for good.
+    context.on_rejected_block(&with_proposer_index(ValidatorIndex::MAX));
+    context.assert_no_state_cached_at(genesis_root, slot);
+
+    // A real validator without its signature: this copy is rejected.
+    context.on_block_with_invalid_signature(&with_proposer_index(0));
+    context.assert_no_state_cached_at(genesis_root, slot);
+
+    context.on_acceptable_block(&block);
+}
+
+// A chain without blocks for longer than the usual slot processing limit is moved on only by its
+// next block. The built-in validator finds the proposer in the head state at the current slot.
+// Past the usual limit it advances the head state itself, as far as block production may.
+// It keeps the result and passes it back, so each slot costs one slot of processing.
+#[test]
+fn stalled_head_state_is_advanced_past_the_usual_limit() -> anyhow::Result<()> {
+    let mut context = Context::minimal();
+
+    let (genesis, state_0) = context.genesis();
+    let genesis_root = genesis.message().hash_tree_root();
+    let slot = start_of_epoch(12);
+
+    context.on_slot(slot + 1);
+
+    let error = context
+        .state_post_block(genesis_root, slot)
+        .expect_err("the usual limit is 64 slots");
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StateCacheError::StateFarBehind { .. }),
+    ));
+
+    let state = context.stalled_head_state(slot, None)?;
+    assert_eq!(state.slot(), slot);
+
+    // The kept state is used: at its own slot it comes back as is.
+    let again = context.stalled_head_state(slot, Some(state.clone_arc()))?;
+    assert!(Arc::ptr_eq(&again, &state));
+
+    // Continuing from the kept state gives the same state as starting over.
+    let continued = context.stalled_head_state(slot + 1, Some(state))?;
+    let from_scratch = context.stalled_head_state(slot + 1, None)?;
+    assert_eq!(continued.slot(), slot + 1);
+    assert_eq!(
+        SszHash::hash_tree_root(&*continued),
+        SszHash::hash_tree_root(&*from_scratch),
+    );
+
+    // A kept state of another head is not continued.
+    let (other_block, other_state) = context.empty_block(&state_0, 1, H256::default());
+    assert_ne!(other_block.message().hash_tree_root(), genesis_root);
+    let not_continued = context.stalled_head_state(slot + 1, Some(other_state))?;
+    assert_eq!(
+        not_continued.hash_tree_root(),
+        from_scratch.hash_tree_root()
+    );
+
+    // Block production may not go further either.
+    let error = context
+        .stalled_head_state(slot + 100 * 32 * 2, None)
+        .expect_err("block production allows 100 times `max_empty_slots`");
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StateCacheError::StateFarBehind { .. }),
+    ));
+
+    Ok(())
+}
+
+// A vote cast in the slot of its block, or before Gloas, counts only toward the block's pending
+// node. A later Gloas vote for the same block and payload counts toward its empty or full node too.
+// Without that weight, voting elsewhere later would take away weight that was never added.
+#[test]
+fn post_gloas_vote_for_the_same_pre_gloas_block_counts_toward_its_empty_node() {
+    let mut context = Context::gloas_at_epoch_1_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let block_root = block_1.message().hash_tree_root();
+
+    assert_eq!(block_1.phase(), Phase::Fulu);
+
+    context.on_slot(start_of_epoch(1) - 1);
+    context.on_acceptable_block(&block_1);
+
+    // A validator whose epoch 0 vote comes after the block's slot.
+    let (validator_index, pre_gloas_vote, pre_gloas_subnet) = (0..64)
+        .map(|validator_index| {
+            let (vote, subnet_id) =
+                context.single_attestation_signed_by(&state_1, 0, validator_index, validator_index);
+            (validator_index, vote, subnet_id)
+        })
+        .find(|(_, vote, _)| vote.data().slot > 1)
+        .expect("some validator should attest after slot 1 in epoch 0");
+
+    assert!(matches!(
+        context.on_gossip_attestation(pre_gloas_vote, pre_gloas_subnet),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    let (pending, empty, _) = context
+        .stored_attesting_balances(block_root)
+        .expect("block 1 should be unfinalized");
+
+    assert!(pending > 0);
+    assert_eq!(empty, 0);
+
+    // The same validator in epoch 1, again for block 1 and without its payload.
+    context.on_slot(start_of_epoch(2) - 1);
+    context.on_acceptable_singular_attestation(&state_1, 1, validator_index);
+    context.on_slot(start_of_epoch(2));
+
+    assert_eq!(
+        context.stored_attesting_balances(block_root),
+        Some((pending, pending, 0)),
+    );
+}
+
+// A rejected root is remembered so its descendants are rejected too.
+// Anyone can add roots by sending invalid blocks, so they are forgotten once finalized.
+#[test]
+fn rejected_block_roots_are_forgotten_after_finalization() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, 1, H256::default());
+    let (block_4, state_4) = context.empty_block(&state_0, start_of_epoch(2), H256::default());
+    let (block_5, state_5) = context.block_justifying_current_epoch(&state_4, 2, H256::default());
+    let (block_6, _) = context.block_justifying_current_epoch(&state_5, 3, H256::default());
+
+    let config = Config::minimal();
+
+    let resigned = |block: &Arc<SignedBeaconBlock<Minimal>>,
+                    edit: &dyn Fn(&mut Phase0BeaconBlock<Minimal>)| {
+        let (message, _) = block.as_ref().clone().split();
+
+        let BeaconBlock::Phase0(mut message) = message else {
+            panic!("the minimal configuration starts in Phase 0");
+        };
+
+        edit(&mut message);
+
+        let secret_key = interop::secret_key(message.proposer_index);
+        let message = BeaconBlock::Phase0(message);
+        let signature = message.sign(&config, &state_0, &secret_key).into();
+
+        Arc::new(message.with_signature(signature))
+    };
+
+    // Not the expected proposer: the block is invalid and its root is remembered.
+    let invalid_block = resigned(&block_1, &|message| {
+        message.proposer_index = (message.proposer_index + 1) % state_0.validators().len_u64();
+    });
+    let invalid_root = invalid_block.message().hash_tree_root();
+
+    let child_of_invalid = |slot| {
+        let (block, _) = context.empty_block(&state_0, slot, H256::default());
+        resigned(&block, &|message| message.parent_root = invalid_root)
+    };
+
+    let early_child = child_of_invalid(2);
+    let late_child = child_of_invalid(start_of_epoch(6));
+
+    context.on_slot(2);
+    context.on_rejected_block(&invalid_block);
+    context.on_rejected_block(&early_child);
+
+    context.on_slot(start_of_epoch(6));
+    context.on_acceptable_block(&block_4);
+    context.on_acceptable_block(&block_5);
+    context.on_acceptable_block(&block_6);
+
+    context.assert_finalized_checkpoint(Checkpoint {
+        epoch: 2,
+        root: block_4.message().hash_tree_root(),
+    });
+
+    // The root was rejected before the finalized slot. A child is now merely waiting for it.
+    context.on_block_with_unknown_parent(&late_child);
+}
+
+// From Fulu the parent state names the proposers of its epoch and the next one.
+// A block signed by another validator is rejected before the parent state is advanced.
+// Anyone with one validator key could otherwise make the node advance and cache many states.
+#[test]
+fn block_from_unexpected_proposer_is_rejected_before_parent_state_is_advanced() {
+    let mut context = Context::fulu_minimal();
+
+    let (genesis, state_0) = context.genesis();
+    let genesis_root = genesis.message().hash_tree_root();
+    let slot = start_of_epoch(1) + 1;
+    let (block, _) = context.empty_block(&state_0, slot, H256::default());
+
+    let (message, _) = block.as_ref().clone().split();
+
+    let BeaconBlock::Fulu(mut message) = message else {
+        panic!("the configuration starts in Fulu");
+    };
+
+    let other_validator = (message.proposer_index + 1) % state_0.validators().len_u64();
+
+    message.proposer_index = other_validator;
+
+    let message = BeaconBlock::Fulu(message);
+    let signature = message
+        .sign(
+            &Config::minimal().start_and_stay_in(Phase::Fulu),
+            &state_0,
+            &interop::secret_key(other_validator),
+        )
+        .into();
+    let block_from_other_validator = Arc::new(message.with_signature(signature));
+
+    context.on_slot(slot);
+
+    context.on_rejected_block(&block_from_other_validator);
+    context.assert_no_state_cached_at(genesis_root, slot);
+
+    context.on_acceptable_block(&block);
+}
+
+// ```text
+// 0 - 1 - 2 - 3
+// ```
+//
+// The execution engine finds the payload of 1 invalid before 1 is imported.
+// 1 and its descendants are ignored, not rejected: the peers that sent or served them are not at
+// fault.
+#[test]
+fn gossip_ignores_block_with_invalid_payload_and_its_child() {
+    let mut context = Context::bellatrix_minimal();
+
+    let (block_0, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let (block_2, state_2) =
+        context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+    let (block_3, _) =
+        context.block_with_payload(&state_2, 3, H256::default(), H256::repeat_byte(3));
+
+    context.on_slot(block_3.message().slot());
+
+    context.on_notified_invalid_payload(&block_1, None);
+
+    context.on_ignorable_block(&block_1);
+    context.on_ignorable_block(&block_2);
+
+    // Descendants are ignored too, rather than waiting for a parent that will never be imported.
+    context.on_ignorable_block(&block_3);
+
+    // A peer serving them by request is not penalized either.
+    context.on_unimportable_requested_block_without_penalty(&block_2);
+    context.on_unimportable_requested_block_without_penalty(&block_3);
+
+    context.assert_head(0, block_0.message().hash_tree_root());
+}
+
+// A child of an invalid-payload block is remembered so its own children are ignored.
+// One whose signature could not be checked is ignored without being remembered.
+// Otherwise anyone could add roots without a penalty.
+#[test]
+fn unsigned_child_of_block_with_invalid_payload_is_not_remembered() {
+    let mut context = Context::bellatrix_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) =
+        context.block_with_payload(&state_0, 1, H256::default(), H256::repeat_byte(1));
+    let (block_2, _) =
+        context.block_with_payload(&state_1, 2, H256::default(), H256::repeat_byte(2));
+
+    // No such validator, so the signature cannot be checked.
+    let (message, _) = block_2.as_ref().clone().split();
+    let BeaconBlock::Bellatrix(mut message) = message else {
+        panic!("the configuration starts in Bellatrix");
+    };
+    message.proposer_index = ValidatorIndex::MAX;
+    let unsigned_child = Arc::new(BeaconBlock::Bellatrix(message).with_zero_signature());
+    let unsigned_child_root = unsigned_child.message().hash_tree_root();
+
+    let (grandchild_message, _) = block_2.as_ref().clone().split();
+    let BeaconBlock::Bellatrix(mut grandchild_message) = grandchild_message else {
+        panic!("the configuration starts in Bellatrix");
+    };
+    grandchild_message.slot = 3;
+    grandchild_message.parent_root = unsigned_child_root;
+    let proposer_index = grandchild_message.proposer_index;
+    let grandchild_message = BeaconBlock::Bellatrix(grandchild_message);
+    let signature = grandchild_message
+        .sign(
+            &Config::minimal().start_and_stay_in(Phase::Bellatrix),
+            &state_1,
+            &interop::secret_key(proposer_index),
+        )
+        .into();
+    let grandchild = Arc::new(grandchild_message.with_signature(signature));
+
+    context.on_slot(3);
+    context.on_notified_invalid_payload(&block_1, None);
+    context.on_ignorable_block(&block_1);
+    context.on_ignorable_block(&unsigned_child);
+
+    // The unsigned child was not remembered, so its child waits for it like any orphan.
+    context.on_block_with_unknown_parent(&grandchild);
+}
+
 // ```text
 // 0 - 1 - 2
 // ```
@@ -4448,6 +4878,210 @@ fn zero_blob_kzg_commitment() -> KzgCommitment {
     point_at_infinity
 }
 
+// The anchor's payload is verified and no vote prefers either node.
+// `get_payload_status_tiebreaker` then prefers the full node, which has no children.
+// A child of the empty node must not become the head.
+#[test]
+fn gloas_child_of_empty_anchor_node_is_not_head_when_full_node_wins() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)
+        .expect("minimal configuration modified to start in Gloas is valid");
+
+    let (anchor_block, anchor_state) = factory::empty_block(
+        &config,
+        &pubkey_cache,
+        genesis_state,
+        start_of_epoch(1),
+        H256::default(),
+    )
+    .expect("block should be constructed successfully");
+
+    let anchor_root = anchor_block.message().hash_tree_root();
+
+    let mut context = Context::new(
+        config,
+        pubkey_cache,
+        anchor_block.clone_arc(),
+        anchor_state.clone_arc(),
+        true,
+        None,
+    );
+
+    let envelope = context.execution_payload_envelope(&anchor_block, &anchor_state);
+    let (child, _) = context.empty_block(&anchor_state, start_of_epoch(1) + 1, H256::default());
+
+    context.on_valid_execution_payload(&envelope, BlsSetting::Required, true);
+
+    // The child arrives late, so it gets no proposer boost.
+    context.on_slot(start_of_epoch(1) + 2);
+    context.on_acceptable_block(&child);
+
+    context.assert_head(start_of_epoch(1), anchor_root);
+}
+
+// With a child on each payload node of the anchor and no votes, the full node wins the tie.
+// A higher block root on the empty side must not override that.
+#[test]
+fn gloas_block_root_does_not_break_tie_between_anchor_payload_nodes() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)
+        .expect("minimal configuration modified to start in Gloas is valid");
+
+    let (anchor_block, anchor_state) = factory::empty_block(
+        &config,
+        &pubkey_cache,
+        genesis_state,
+        start_of_epoch(1),
+        H256::default(),
+    )
+    .expect("block should be constructed successfully");
+
+    let mut context = Context::new(
+        config,
+        pubkey_cache,
+        anchor_block.clone_arc(),
+        anchor_state.clone_arc(),
+        true,
+        None,
+    );
+
+    let envelope = context.execution_payload_envelope(&anchor_block, &anchor_state);
+    let child_slot = start_of_epoch(1) + 1;
+
+    let (full_child, _) =
+        context.empty_block_extending_parent_payload(&anchor_state, child_slot, H256::default());
+
+    let full_root = full_child.message().hash_tree_root();
+
+    let empty_child = (0..=u8::MAX)
+        .map(|byte| {
+            context
+                .empty_block(&anchor_state, child_slot, H256::repeat_byte(byte))
+                .0
+        })
+        .find(|block| block.message().hash_tree_root() > full_root)
+        .expect("some graffiti gives the empty child a higher root");
+
+    context.on_valid_execution_payload(&envelope, BlsSetting::Required, true);
+
+    // Both children arrive late, so neither gets proposer boost.
+    context.on_slot(child_slot + 1);
+    context.on_acceptable_block(&full_child);
+    context.on_acceptable_requested_block(&empty_child);
+
+    context.assert_head(child_slot, full_root);
+}
+
+// Like `gloas_child_of_empty_anchor_node_is_not_head_when_full_node_wins`, but a vote for the
+// anchor's empty node makes it win. Its child is then the head.
+#[test]
+fn gloas_child_of_empty_anchor_node_is_head_when_empty_node_wins() {
+    let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Gloas));
+    let pubkey_cache = Arc::new(PubkeyCache::default());
+
+    let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)
+        .expect("minimal configuration modified to start in Gloas is valid");
+
+    let (anchor_block, anchor_state) = factory::empty_block(
+        &config,
+        &pubkey_cache,
+        genesis_state,
+        start_of_epoch(1),
+        H256::default(),
+    )
+    .expect("block should be constructed successfully");
+
+    let mut context = Context::new(
+        config.clone_arc(),
+        pubkey_cache.clone_arc(),
+        anchor_block.clone_arc(),
+        anchor_state.clone_arc(),
+        true,
+        None,
+    );
+
+    let envelope = context.execution_payload_envelope(&anchor_block, &anchor_state);
+    let (child, _) = context.empty_block(&anchor_state, start_of_epoch(1) + 1, H256::default());
+
+    context.on_valid_execution_payload(&envelope, BlsSetting::Required, true);
+
+    context.on_slot(start_of_epoch(1) + 2);
+    context.on_acceptable_block(&child);
+
+    let voter = accessors::beacon_committee(&anchor_state, start_of_epoch(1) + 1, 0)
+        .expect("the slot has a committee")
+        .into_iter()
+        .next()
+        .expect("the committee is not empty");
+
+    let (attestation, subnet_id) =
+        factory::singular_attestation(&config, &pubkey_cache, anchor_state, 1, voter, false)
+            .expect("attestation should be constructed successfully");
+
+    assert_eq!(
+        attestation.data().beacon_block_root,
+        anchor_block.message().hash_tree_root(),
+    );
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    context.assert_head(start_of_epoch(1) + 1, child.message().hash_tree_root());
+}
+
+// Proposer preferences for an unknown dependent block are queued before their signatures are checked.
+// The queue is capped, and preferences for slots that have started are dropped every slot.
+#[test]
+fn gloas_proposer_preferences_delayed_until_block_are_capped() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, _) = context.genesis();
+
+    context.on_slot(1);
+
+    let preferences = |proposal_slot, dependent_root_byte| {
+        Arc::new(SignedProposerPreferences {
+            message: ProposerPreferences {
+                dependent_root: H256::repeat_byte(dependent_root_byte),
+                proposal_slot,
+                ..ProposerPreferences::default()
+            },
+            ..SignedProposerPreferences::default()
+        })
+    };
+
+    let limit = 2 * 2 * <Minimal as Preset>::SlotsPerEpoch::USIZE;
+
+    for byte in 1..=limit {
+        let byte = u8::try_from(byte).expect("limit fits in u8");
+
+        assert!(matches!(
+            context.on_gossip_proposer_preferences(preferences(2, byte)),
+            Some(P2pMessage::BlockNeeded(..)),
+        ));
+    }
+
+    assert!(matches!(
+        context.on_gossip_proposer_preferences(preferences(2, u8::MAX)),
+        Some(P2pMessage::Ignore(_)),
+    ));
+
+    // Slot 2 has started, so the queued preferences are dropped.
+    context.on_slot(2);
+    context.drain_p2p_messages();
+
+    assert!(matches!(
+        context.on_gossip_proposer_preferences(preferences(3, u8::MAX)),
+        Some(P2pMessage::BlockNeeded(..)),
+    ));
+}
+
 // Payload attestation messages for an unknown block are queued before their signatures are checked.
 // The queue is capped, and messages from earlier slots are dropped every slot.
 #[test]
@@ -5110,6 +5744,495 @@ fn rejects_single_attestation_from_validator_outside_committee() {
     ));
 }
 
+// A validator can sign blocks with made-up parents for its own index.
+// Only a few of them may wait for their parent.
+// A newer block takes the place of the proposer's oldest one. An older block is ignored.
+#[test]
+fn verified_gossip_blocks_delayed_until_parent_are_capped_per_proposer() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 200;
+
+    let blocks = (2..=last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()).0)
+        .into_group_map_by(|block| block.message().proposer_index())
+        .into_values()
+        .find(|blocks| blocks.len() >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER + 2)
+        .expect("some validator proposes at least 4 times in these slots");
+
+    let [oldest, parked @ .., newest] =
+        &blocks[..MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER + 2]
+    else {
+        unreachable!("the slice has at least 3 elements");
+    };
+
+    context.on_slot(last_slot);
+
+    for block in parked {
+        context.on_block_with_unknown_parent(block);
+    }
+
+    context.on_block_with_unknown_parent_over_limit(oldest);
+    context.on_block_with_unknown_parent_evicting(newest, &parked[0]);
+}
+
+// Importing a parked block still imports the blocks waiting for it.
+// So it is not evicted while other parked blocks wait for it.
+#[test]
+fn verified_gossip_block_with_parked_children_is_not_evicted() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 200;
+
+    let blocks = (2..last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()))
+        .into_group_map_by(|(block, _)| block.message().proposer_index())
+        .into_values()
+        .find(|blocks| blocks.len() > MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
+        .expect("some validator proposes more than twice in these slots");
+
+    let [(oldest, oldest_state), (middle, _), (newest, _), ..] = blocks.as_slice() else {
+        unreachable!("the group has at least 3 blocks");
+    };
+
+    let (child, _) = context.empty_block(oldest_state, last_slot, H256::default());
+
+    context.on_slot(last_slot);
+    context.on_block_with_unknown_parent(oldest);
+    context.on_block_with_unknown_parent(middle);
+    context.on_block_with_unknown_parent(&child);
+    context.on_block_with_unknown_parent_evicting(newest, middle);
+}
+
+// Only waiting blocks protect a parked block from eviction.
+// Anyone can delay an attestation until any root.
+#[test]
+fn verified_gossip_block_with_delayed_attestation_is_evicted() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 200;
+
+    let blocks = (2..last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()))
+        .into_group_map_by(|(block, _)| block.message().proposer_index())
+        .into_values()
+        .find(|blocks| blocks.len() > MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
+        .expect("some validator proposes more than twice in these slots");
+
+    let [(oldest, oldest_state), (middle, _), (newest, _), ..] = blocks.as_slice() else {
+        unreachable!("the group has at least 3 blocks");
+    };
+
+    context.on_slot(last_slot);
+    context.on_block_with_unknown_parent(oldest);
+    context.on_block_with_unknown_parent(middle);
+
+    // The attestation votes for the oldest block, which is unknown, so it waits for it.
+    let (attestation, subnet_id) = factory::singular_attestation(
+        &config,
+        &pubkey_cache,
+        oldest_state.clone_arc(),
+        epoch_at_slot(last_slot) - 1,
+        0,
+        false,
+    )
+    .expect("attestation should be constructed successfully");
+
+    let oldest_root = oldest.message().hash_tree_root();
+
+    assert_eq!(attestation.data().beacon_block_root, oldest_root);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == oldest_root,
+    ));
+
+    context.on_block_with_unknown_parent_evicting(newest, oldest);
+}
+
+// Many validators together cannot park more than the total either.
+// A full queue makes room by evicting its lowest slot, so stale blocks cannot hold it.
+// A block older than everything parked is ignored instead.
+#[test]
+fn verified_gossip_blocks_delayed_until_parent_are_capped_in_total() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // Block 1 is never delivered, so its children wait for it.
+    let (_, state_1) = context.empty_block(&state_0, 1, H256::default());
+
+    let last_slot = 300;
+
+    let blocks = (2..=last_slot)
+        .map(|slot| context.empty_block(&state_1, slot, H256::default()).0)
+        .into_group_map_by(|block| block.message().proposer_index())
+        .into_values()
+        .flat_map(|blocks| {
+            blocks
+                .into_iter()
+                .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER)
+        })
+        .take(MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 2)
+        .sorted_by_key(|block| block.message().slot())
+        .collect_vec();
+
+    assert_eq!(blocks.len(), MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK + 2);
+
+    let (oldest, rest) = blocks.split_first().expect("blocks are not empty");
+    let (newest, parked) = rest.split_last().expect("blocks are not empty");
+
+    context.on_slot(last_slot);
+
+    for block in parked {
+        context.on_block_with_unknown_parent(block);
+    }
+
+    context.on_block_with_unknown_parent_over_limit(oldest);
+    context.on_block_with_unknown_parent_evicting(newest, &parked[0]);
+}
+
+// Blocks from a future slot wait in their own capped queue.
+// Holding gossip limit places until their slot would let them crowd out current blocks.
+#[test]
+fn gossip_block_from_future_slot_stops_counting_against_gossip_limit() {
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, 1, H256::default());
+
+    context.on_block_delayed_until_slot(&block_1);
+
+    // The block is retried at its slot and accepted then.
+    context.on_slot(1);
+    context.drain_p2p_messages();
+    context.assert_head(1, block_1.message().hash_tree_root());
+}
+
+// A block attestation whose target block is two epochs older than the target epoch is checked
+// against the state of the block that includes it, as in its state transition. The target need not
+// be on the canonical chain: the block's state transition already verified the signature.
+#[test]
+fn block_attestation_with_old_target_off_the_canonical_chain_is_accepted() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    let (block_a_1, state_a_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_a_2, _) = context.empty_block(&state_a_1, start_of_epoch(2) + 1, H256::default());
+    let (block_b_1, state_b_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 2, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_block(&block_a_2);
+    context.on_acceptable_requested_block(&block_b_1);
+    context.on_acceptable_requested_block(&block_b_2);
+
+    // Use the branch that did not become the head.
+    let head_root = context.head_root();
+
+    let (target, target_state, including_block) =
+        if head_root == block_a_2.message().hash_tree_root() {
+            (block_b_1, state_b_1, block_b_2)
+        } else {
+            (block_a_1, state_a_1, block_a_2)
+        };
+
+    let (attestation, _) = factory::singular_attestation(
+        &config,
+        &pubkey_cache,
+        target_state.clone_arc(),
+        2,
+        0,
+        false,
+    )
+    .expect("attestation should be constructed successfully");
+
+    assert_eq!(
+        attestation.data().target.root,
+        target.message().hash_tree_root(),
+    );
+
+    // The block's own post-state, from epoch 0, is too old for the committees of epoch 2.
+    context.cache_only_post_state(target.message().hash_tree_root(), &target_state);
+
+    assert!(matches!(
+        context.validate_block_attestation(
+            Arc::new(attestation),
+            including_block.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Accept { .. }),
+    ));
+}
+
+// A block attestation was checked against the committees of the block's branch.
+// Under the shuffling of another branch its bits name validators that did not sign it.
+#[test]
+fn block_attestation_under_another_shuffling_is_ignored() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // The branches split before the shuffling of epoch 2 is decided at the end of epoch 0.
+    let (block_a_1, state_a_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_b_1, state_b_1) = context.empty_block(&state_0, 2, H256::default());
+
+    // The target of the attestation, and blocks that could include it.
+    let (target, target_state) =
+        context.empty_block(&state_a_1, start_of_epoch(2), H256::default());
+    let (block_a_2, _) = context.empty_block(&target_state, start_of_epoch(2) + 1, H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 1, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_block(&block_b_1);
+    context.on_acceptable_block(&target);
+    context.on_acceptable_block(&block_a_2);
+    context.on_acceptable_requested_block(&block_b_2);
+
+    let (attestation, _) =
+        factory::singular_attestation(&config, &pubkey_cache, target_state, 2, 0, false)
+            .expect("attestation should be constructed successfully");
+
+    assert_eq!(
+        attestation.data().target.root,
+        target.message().hash_tree_root(),
+    );
+
+    let attestation = Arc::new(attestation);
+
+    assert!(matches!(
+        context.validate_block_attestation(
+            attestation.clone_arc(),
+            block_b_2.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Ignore(_)),
+    ));
+
+    assert!(matches!(
+        context.validate_block_attestation(
+            attestation.clone_arc(),
+            block_a_2.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Accept { .. }),
+    ));
+
+    // Without a cached target state, the state of the including block must not stand in for it.
+    // Its committees would credit the signer with a vote for the other branch.
+    context.evict_cached_states(target.message().hash_tree_root());
+
+    assert!(matches!(
+        context.validate_block_attestation(attestation, block_b_2.message().hash_tree_root()),
+        Ok(AttestationAction::Ignore(_)),
+    ));
+}
+
+// A block can include votes for an old target on another branch.
+// Its state is advanced to check them, but only canonical target states are kept.
+#[test]
+fn old_target_state_off_the_canonical_chain_is_not_cached() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    // The branches split before the shuffling of epoch 2 is decided at the end of epoch 0.
+    let (block_a_1, state_a_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_a_2, _) = context.empty_block(&state_a_1, start_of_epoch(2) + 1, H256::default());
+    let (block_b_1, state_b_1) = context.empty_block(&state_0, 2, H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 2, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_block(&block_a_2);
+    context.on_acceptable_requested_block(&block_b_1);
+    context.on_acceptable_requested_block(&block_b_2);
+
+    // The target is on the branch that did not become the head.
+    // The including block is on the head branch, with another shuffling.
+    let head_root = context.head_root();
+
+    let (target, target_state, including_block) =
+        if head_root == block_a_2.message().hash_tree_root() {
+            (block_b_1, state_b_1, block_a_2)
+        } else {
+            (block_a_1, state_a_1, block_b_2)
+        };
+
+    let (attestation, _) = factory::singular_attestation(
+        &config,
+        &pubkey_cache,
+        target_state.clone_arc(),
+        2,
+        0,
+        false,
+    )
+    .expect("attestation should be constructed successfully");
+
+    let target_root = target.message().hash_tree_root();
+
+    assert_eq!(attestation.data().target.root, target_root);
+
+    // The block's own post-state, from epoch 0, is too old for the committees of epoch 2.
+    context.cache_only_post_state(target_root, &target_state);
+
+    // The committees of the including block's branch name other validators.
+    assert!(matches!(
+        context.validate_block_attestation(
+            Arc::new(attestation),
+            including_block.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Ignore(_)),
+    ));
+
+    context.assert_no_state_cached_at(target_root, start_of_epoch(2));
+}
+
+// Two blocks of one proposer at the dependent slot have the same RANDAO reveal.
+// Their branches have different dependent roots but the same committees, so the vote counts.
+#[test]
+fn block_attestation_under_the_same_shuffling_counts_across_branches() {
+    let config = Config::minimal();
+    let pubkey_cache = PubkeyCache::default();
+    let mut context = Context::minimal();
+
+    let (_, state_0) = context.genesis();
+
+    let dependent_slot = start_of_epoch(1) - 1;
+
+    let (block_a_1, state_a_1) =
+        context.empty_block(&state_0, dependent_slot, H256::repeat_byte(1));
+    let (block_b_1, state_b_1) =
+        context.empty_block(&state_0, dependent_slot, H256::repeat_byte(2));
+
+    let (target, target_state) =
+        context.empty_block(&state_a_1, start_of_epoch(2), H256::default());
+    let (block_b_2, _) = context.empty_block(&state_b_1, start_of_epoch(2) + 1, H256::default());
+
+    context.on_slot(start_of_epoch(3) - 1);
+    context.on_acceptable_block(&block_a_1);
+    context.on_acceptable_requested_block(&block_b_1);
+    context.on_acceptable_block(&target);
+    context.on_acceptable_block(&block_b_2);
+
+    let (attestation, _) =
+        factory::singular_attestation(&config, &pubkey_cache, target_state, 2, 0, false)
+            .expect("attestation should be constructed successfully");
+
+    assert!(matches!(
+        context.validate_block_attestation(
+            Arc::new(attestation),
+            block_b_2.message().hash_tree_root(),
+        ),
+        Ok(AttestationAction::Accept { .. }),
+    ));
+}
+
+// A vote in slot 1 for the block of slot 2 passes every gossip rule.
+// It is accepted and forwarded, but fork choice does not count it.
+#[test]
+fn accepts_gossip_attestation_for_block_newer_than_its_slot_without_counting_it() {
+    let mut context = Context::electra_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_2, _) = context.empty_block(&state_0, 2, H256::default());
+    let block_root = block_2.message().hash_tree_root();
+
+    context.on_slot(2);
+    context.on_acceptable_block(&block_2);
+
+    let (attestation, subnet_id) = future_block_vote(&context, &state_0, block_root, true);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::Accept(_)),
+    ));
+
+    context.on_slot(3);
+
+    assert_eq!(context.stored_attestation_score(block_root), Some(0));
+}
+
+// The fork choice rule must not hide gossip rules: a bad signature is still rejected.
+#[test]
+fn rejects_gossip_attestation_for_block_newer_than_its_slot_with_invalid_signature() {
+    let mut context = Context::electra_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_2, _) = context.empty_block(&state_0, 2, H256::default());
+    let block_root = block_2.message().hash_tree_root();
+
+    context.on_slot(2);
+    context.on_acceptable_block(&block_2);
+
+    let (attestation, subnet_id) = future_block_vote(&context, &state_0, block_root, false);
+
+    assert!(matches!(
+        context.on_gossip_attestation(attestation, subnet_id),
+        Some(P2pMessage::Reject(_, _)),
+    ));
+}
+
+// A single attestation in slot 1 voting for `block_root`.
+// Signed over the changed data if `sign` is set, otherwise left with the old signature.
+fn future_block_vote(
+    context: &Context<Minimal>,
+    state_0: &Arc<BeaconState<Minimal>>,
+    block_root: H256,
+    sign: bool,
+) -> (Attestation<Minimal>, SubnetId) {
+    let config = Config::minimal().start_and_stay_in(Phase::Electra);
+
+    let member = accessors::beacon_committee(state_0, 1, 0)
+        .expect("slot 1 has a committee in the genesis state")
+        .into_iter()
+        .next()
+        .expect("the committee is not empty");
+
+    let (attestation, subnet_id) =
+        context.single_attestation_signed_by(state_0, GENESIS_EPOCH, member, member);
+
+    let Attestation::Single(mut single_attestation) = attestation else {
+        unreachable!("single_attestation_signed_by builds a single attestation");
+    };
+
+    assert_eq!(single_attestation.data.slot, 1);
+
+    single_attestation.data.beacon_block_root = block_root;
+
+    if sign {
+        single_attestation.signature = single_attestation
+            .data
+            .sign(&config, &**state_0, &interop::secret_key(member))
+            .into();
+    }
+
+    (Attestation::Single(single_attestation), subnet_id)
+}
+
 // Passes the structural checks that run before the future slot check. Nothing else is valid.
 fn fulu_data_column_sidecar_at_slot(slot: Slot) -> DataColumnSidecar<Minimal> {
     let mut sidecar = FuluDataColumnSidecar::<Minimal> {
@@ -5319,6 +6442,41 @@ fn gloas_data_column_sidecar(
         beacon_block_root,
         ..Default::default()
     })
+}
+
+// Gloas sidecars for an unknown block are queued after only a shape check, so anyone can fill
+// the queue. A newer gossip sidecar evicts the oldest one, so junk cannot keep it out.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_data_column_sidecars_delayed_until_block_evict_the_oldest() {
+    let mut context = Context::gloas_minimal();
+
+    context.on_slot(1);
+
+    let limit = MAX_DELAYED_BLOCKS_UNTIL_BLOCK * <Minimal as Preset>::NumberOfColumns::USIZE;
+
+    for junk in 0..limit {
+        let block_root = H256::from_low_u64_be(junk.try_into().expect("limit fits in u64"));
+
+        assert!(matches!(
+            context
+                .on_data_column_sidecar(gloas_data_column_sidecar(1, block_root, 1, 1))
+                .await,
+            Some(P2pMessage::BlockNeeded(..)),
+        ));
+    }
+
+    context.on_slot(2);
+
+    let honest_root = H256::repeat_byte(0xff);
+    let honest = gloas_data_column_sidecar(2, honest_root, 1, 1);
+
+    // The honest sidecar is queued and a junk one is evicted to make room.
+    assert!(matches!(
+        context.on_data_column_sidecar(honest).await,
+        Some(P2pMessage::BlockNeeded(needed, _)) if needed == honest_root,
+    ));
+
+    context.assert_data_column_evicted_for_other_root(honest_root);
 }
 
 // A Gloas sidecar for an unknown block is parked until the block arrives.
@@ -5809,6 +6967,41 @@ fn gloas_proposal_keeps_late_weak_head_if_reorgs_are_disabled() {
 // That lifts 2 to 64 ETH, above the threshold of 20% of 62 * 32 ETH / 8, which is 49.6 ETH.
 #[test]
 fn gloas_proposal_counts_equivocators_slashed_in_justified_state_for_head() {
+    gloas_proposal_counts_equivocators_slashed_in_justified_state(|context, equivocators| {
+        context.on_equivocating_validators(equivocators);
+    });
+}
+
+// Same, but the equivocators are recorded through an attester slashing.
+// `on_attester_slashing` records every validator in both attestations, slashed or not.
+#[test]
+fn gloas_attester_slashing_records_equivocators_slashed_in_justified_state() {
+    gloas_proposal_counts_equivocators_slashed_in_justified_state(|context, equivocators| {
+        let indexed_attestation = |beacon_block_root| GloasIndexedAttestation::<Minimal> {
+            attesting_indices: ProgressiveList::try_from(equivocators.clone())
+                .expect("progressive lists have no practical limit"),
+            data: AttestationData {
+                beacon_block_root,
+                ..AttestationData::default()
+            },
+            ..GloasIndexedAttestation::default()
+        };
+
+        let attester_slashing = GloasAttesterSlashing {
+            attestation_1: indexed_attestation(H256::repeat_byte(1)),
+            attestation_2: indexed_attestation(H256::repeat_byte(2)),
+        };
+
+        context.on_test_attester_slashing(
+            AttesterSlashing::Gloas(attester_slashing),
+            BlsSetting::Ignored,
+        );
+    });
+}
+
+fn gloas_proposal_counts_equivocators_slashed_in_justified_state(
+    record_equivocators: impl FnOnce(&mut Context<Minimal>, Vec<ValidatorIndex>),
+) {
     let slot_2_attesters;
     let proposers;
 
@@ -5876,7 +7069,7 @@ fn gloas_proposal_counts_equivocators_slashed_in_justified_state_for_head() {
     context.assert_head(2, root_2);
     context.assert_proposer_head(root_1);
 
-    context.on_equivocating_validators(equivocators);
+    record_equivocators(&mut context, equivocators);
 
     context.assert_head(2, root_2);
     context.assert_proposer_head(root_2);

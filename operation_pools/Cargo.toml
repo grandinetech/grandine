@@ -41,6 +41,7 @@ validator_statistics = { workspace = true }
 
 [dev-dependencies]
 eth2_cache_utils = { workspace = true }
+factory = { workspace = true }
 
 [features]
 eth2-cache = []

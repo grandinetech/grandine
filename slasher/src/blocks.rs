@@ -26,10 +26,12 @@ const BLOCK_RECORD_KEY_LENGTH: usize = SLOT_SIZE + VALIDATOR_INDEX_SIZE;
 type BlockRecordKey = [u8; BLOCK_RECORD_KEY_LENGTH];
 
 // Slot,ValidatorIndex-> BlockRecord
+//
+// Big-endian, so that the database orders keys by slot and a key range is a slot range.
 fn build_block_record_key(proposer_index: ValidatorIndex, slot: Slot) -> BlockRecordKey {
     let mut key = [0; BLOCK_RECORD_KEY_LENGTH];
-    key[..SLOT_SIZE].copy_from_slice(&slot.to_le_bytes());
-    key[SLOT_SIZE..].copy_from_slice(&proposer_index.to_le_bytes());
+    key[..SLOT_SIZE].copy_from_slice(&slot.to_be_bytes());
+    key[SLOT_SIZE..].copy_from_slice(&proposer_index.to_be_bytes());
     key
 }
 
@@ -117,16 +119,14 @@ impl Blocks {
             return Ok(());
         }
 
-        let to_epoch = current_epoch.saturating_sub(epochs_to_keep);
-        let from_epoch = to_epoch.saturating_sub(epochs_to_keep);
+        // Blocks before the start of this epoch are deleted.
+        let first_kept_epoch = current_epoch.saturating_sub(epochs_to_keep);
+        let first_kept_slot = misc::compute_start_slot_at_epoch::<P>(first_kept_epoch);
 
-        let from_slot = misc::compute_start_slot_at_epoch::<P>(from_epoch);
-        let to_slot = misc::compute_start_slot_at_epoch::<P>(to_epoch).saturating_sub(1);
+        let first_key = build_block_record_key(0, 0);
+        let end_key = build_block_record_key(0, first_kept_slot);
 
-        let first_key = build_block_record_key(1, from_slot);
-        let last_key = build_block_record_key(ValidatorIndex::MAX, to_slot);
-
-        self.blocks_db.delete_range(&first_key..&last_key)?;
+        self.blocks_db.delete_range(&first_key..&end_key)?;
 
         Ok(())
     }
@@ -208,6 +208,49 @@ mod tests {
 
         assert_eq!(explained_slashing.slashing.signed_header_1, signed_header_1);
         assert_eq!(explained_slashing.slashing.signed_header_2, signed_header_2);
+
+        Ok(())
+    }
+
+    // Slots past 255 put the bytes of a slot out of order in little-endian keys,
+    // so a key range would miss old blocks or hit recent ones.
+    #[test]
+    fn cleanup_keeps_recent_blocks_and_deletes_old_ones_at_high_slots() -> Result<()> {
+        let blocks = Blocks::new(
+            SlasherConfig {
+                slashing_history_limit: 3,
+            },
+            Database::in_memory(),
+        );
+
+        let current_epoch = 1_000;
+        let first_kept_slot = 997 * 32;
+        let recent = [
+            first_kept_slot,
+            first_kept_slot + 255,
+            current_epoch * 32 + 5,
+        ];
+        let old = [5, 300, first_kept_slot - 1];
+
+        for slot in recent.into_iter().chain(old) {
+            blocks.update::<Mainnet>(&build_block::<Mainnet>(1, slot, H256::zero()))?;
+        }
+
+        blocks.cleanup::<Mainnet>(current_epoch)?;
+
+        for slot in recent {
+            assert!(
+                blocks.find_block_record(1, slot)?.is_some(),
+                "recent slot {slot} was deleted"
+            );
+        }
+
+        for slot in old {
+            assert!(
+                blocks.find_block_record(1, slot)?.is_none(),
+                "old slot {slot} was kept"
+            );
+        }
 
         Ok(())
     }

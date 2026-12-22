@@ -166,6 +166,7 @@ impl SyncToMetrics {
 
 #[derive(Debug)]
 pub enum SyncToP2p<P: Preset> {
+    Ignore(GossipId),
     ReportPeer(PeerId, PeerAction, ReportSource, PeerReportReason),
     RequestBlobsByRange(AppRequestId, PeerId, Slot, u64),
     RequestBlobsByRoot(AppRequestId, PeerId, Vec<BlobIdentifier>),
@@ -276,6 +277,8 @@ impl<P: Preset> P2pToSlasher<P> {
 pub enum ServiceInboundMessage<P: Preset> {
     DiscoverSubnetPeers(Vec<SubnetDiscovery>),
     GoodbyePeer(PeerId, GoodbyeReason, ReportSource),
+    /// Disconnects without a penalty, unlike `GoodbyePeer`.
+    DisconnectPeer(PeerId, GoodbyeReason),
     Publish(PubsubMessage<P>),
     PublishWithDigest(PubsubMessage<P>, ForkDigest),
     ReportPeer(PeerId, PeerAction, ReportSource, &'static str),
