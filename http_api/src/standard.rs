@@ -160,7 +160,7 @@ use crate::{
         SignedAPIBlockPhaseDeserializer, SignedAggregateAndProofListFromPhaseDeserializer,
         SignedAggregateAndProofs, SignedBlindedBeaconPhaseDeserializer,
         SignedExecutionPayloadBidPhaseDeserializer,
-        SignedProposerPreferencesListFromPhaseDeserializer, SingleApiAttestation,
+        SignedProposerPreferencesListFromPhaseDeserializer, SingleApiAttestationList,
         SingleApiAttestationListPhaseDeserializer, SyncedStatus,
     },
     state_id,
@@ -3472,8 +3472,8 @@ pub async fn submit_pool_attestations_v2<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
     State(event_channels): State<Arc<EventChannels<P>>>,
     State(api_to_p2p_tx): State<UnboundedSender<ApiToP2p<P>>>,
-    EthJsonOrSsz(attestations, _): EthJsonOrSsz<
-        ContiguousList<SingleApiAttestation<P>, P::MaxAttestersPerSlot>,
+    EthJsonOrSsz(SingleApiAttestationList(attestations), _): EthJsonOrSsz<
+        SingleApiAttestationList<P>,
         SingleApiAttestationListPhaseDeserializer<P>,
     >,
 ) -> Result<(), Error> {
@@ -3481,9 +3481,7 @@ pub async fn submit_pool_attestations_v2<P: Preset, W: Wait>(
         controller,
         event_channels,
         api_to_p2p_tx,
-        attestations
-            .into_iter()
-            .map(|attestation| Arc::new(attestation.into())),
+        attestations.into_iter().map(Arc::new),
     )
     .await
 }

@@ -359,27 +359,23 @@ impl<P: Preset> From<Phase> for SingleApiAttestationListPhaseDeserializer<P> {
 }
 
 impl<'de, P: Preset> DeserializeSeed<'de> for SingleApiAttestationListPhaseDeserializer<P> {
-    type Value = ContiguousList<SingleApiAttestation<P>, P::MaxAttestersPerSlot>;
+    type Value = SingleApiAttestationList<P>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let result = match self.phase {
+        let list = match self.phase {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
-                ContiguousList::<Phase0Attestation<P>, P::MaxAttestersPerSlot>::deserialize(
-                    deserializer,
-                )?
-                .map(Into::into)
+                ContiguousList::<Phase0Attestation<P>, _>::deserialize(deserializer)?
+                    .map(Into::into)
             }
-            Phase::Electra | Phase::Fulu | Phase::Gloas => ContiguousList::<
-                SingleAttestation,
-                P::MaxAttestersPerSlot,
-            >::deserialize(deserializer)?
-            .map(Into::into),
+            Phase::Electra | Phase::Fulu | Phase::Gloas => {
+                ContiguousList::<SingleAttestation, _>::deserialize(deserializer)?.map(Into::into)
+            }
         };
 
-        Ok(result)
+        Ok(SingleApiAttestationList(list))
     }
 }
 
@@ -462,42 +458,28 @@ impl<'de> DeserializeSeed<'de> for BuilderPreferencesEntryListPhaseDeserializer 
     }
 }
 
-#[derive(From)]
-pub enum SingleApiAttestation<P: Preset> {
-    Phase0(Phase0Attestation<P>),
-    Electra(SingleAttestation),
+// The messages in these lists have different sizes in different phases. Read the list as the
+// phase-specific type rather than treating each item as a union.
+pub struct SingleApiAttestationList<P: Preset>(
+    pub ContiguousList<Attestation<P>, P::MaxAttestersPerSlot>,
+);
+
+impl<P: Preset> SszSize for SingleApiAttestationList<P> {
+    const SIZE: Size = Size::Variable { minimum_size: 0 };
 }
 
-impl<P: Preset> SszSize for SingleApiAttestation<P> {
-    // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
-    // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
-        Phase0Attestation::<P>::SIZE,
-        SingleAttestation::SIZE,
-    ]);
-}
-
-impl<P: Preset> SszRead<Phase> for SingleApiAttestation<P> {
+impl<P: Preset> SszRead<Phase> for SingleApiAttestationList<P> {
     fn from_ssz_unchecked(phase: &Phase, bytes: &[u8]) -> Result<Self, ReadError> {
-        let api_attestation = match phase {
+        let list = match phase {
             Phase::Phase0 | Phase::Altair | Phase::Bellatrix | Phase::Capella | Phase::Deneb => {
-                Self::Phase0(SszReadDefault::from_ssz_default(bytes)?)
+                ContiguousList::<Phase0Attestation<P>, _>::from_ssz_default(bytes)?.map(Into::into)
             }
             Phase::Electra | Phase::Fulu | Phase::Gloas => {
-                Self::Electra(SszReadDefault::from_ssz_default(bytes)?)
+                ContiguousList::<SingleAttestation, _>::from_ssz_default(bytes)?.map(Into::into)
             }
         };
 
-        Ok(api_attestation)
-    }
-}
-
-impl<P: Preset> From<SingleApiAttestation<P>> for Attestation<P> {
-    fn from(single_api_attestation: SingleApiAttestation<P>) -> Self {
-        match single_api_attestation {
-            SingleApiAttestation::Phase0(attestation) => Self::Phase0(attestation),
-            SingleApiAttestation::Electra(attestation) => Self::Single(attestation),
-        }
+        Ok(Self(list))
     }
 }
 
@@ -773,6 +755,17 @@ mod tests {
                 .deserialize(Value::Array(vec![aggregate_and_proof; 17]))?;
 
         assert_eq!(aggregates.len(), 17);
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_attestations_are_read_from_ssz_without_offsets() -> Result<(), ReadError> {
+        let bytes = [0; 2 * SingleAttestation::SIZE.get()];
+        let SingleApiAttestationList(attestations) =
+            SingleApiAttestationList::<Minimal>::from_ssz(&Phase::Electra, bytes)?;
+
+        assert_eq!(attestations.len(), 2);
 
         Ok(())
     }
