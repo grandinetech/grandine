@@ -11,7 +11,7 @@ use helper_functions::{
     },
     izar::{
         attesting_set_position, compute_attesting_set, compute_core_indices_and_update_churn,
-        compute_validator_deposit_pubkey, get_attesting_set,
+        compute_deposit_pubkey, get_attesting_set,
     },
     misc::{self, vec_of_default},
     predicates::is_in_inactivity_leak,
@@ -46,14 +46,14 @@ use types::{
 use crate::{
     altair::{self, AltairEpochDeltas, EpochDeltasForTransition, EpochReport, ValidatorSummary},
     electra, fulu, gloas,
-    izar::execution_requests::{apply_pending_deposit, process_preregistration_expiry},
+    izar::execution_requests::apply_pending_deposit,
     unphased,
 };
 
 #[cfg(feature = "metrics")]
 use prometheus_metrics::METRICS;
 
-/// [`process_epoch`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_epoch)
+/// [`process_epoch`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_epoch)
 pub fn process_epoch<P: Preset>(config: &Config, state: &mut BeaconState<P>) -> Result<()> {
     #[cfg(feature = "metrics")]
     let _timer = METRICS
@@ -108,9 +108,6 @@ pub fn process_epoch<P: Preset>(config: &Config, state: &mut BeaconState<P>) -> 
     process_attesting_set_update(config, state)?;
 
     let (ordered, shuffled) = process_ptc_window(state)?;
-
-    // > [New in PQ:EIP8205]
-    process_preregistration_expiry(state)?;
 
     state.cache.advance_epoch();
 
@@ -173,7 +170,6 @@ pub fn epoch_report<P: Preset>(config: &Config, state: &mut BeaconState<P>) -> R
     fulu::process_proposer_lookahead(config, state)?;
     process_attesting_set_update(config, state)?;
     process_ptc_window(state)?;
-    process_preregistration_expiry(state)?;
 
     state.cache.advance_epoch();
 
@@ -373,7 +369,7 @@ pub fn statistics_and_summaries<P: Preset>(
     Ok((statistics, summaries, participation))
 }
 
-/// [`process_justification_and_finalization`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_justification_and_finalization)
+/// [`process_justification_and_finalization`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_justification_and_finalization)
 pub fn process_justification_and_finalization<P: Preset>(
     state: &mut BeaconState<P>,
     statistics: Statistics,
@@ -390,7 +386,7 @@ pub fn process_justification_and_finalization<P: Preset>(
     )
 }
 
-/// [`get_flag_index_deltas`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-get_flag_index_deltas)
+/// [`get_flag_index_deltas`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-get_flag_index_deltas)
 /// for all flags, with `get_inactivity_penalty_deltas`.
 ///
 /// Orbit flag deltas are scaled per flag, as the spec scales each flag's deltas before they are
@@ -448,8 +444,9 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
             let base_reward =
                 compute_base_reward::<P>(effective_balance, base_reward_per_increment)?;
 
+            // > [New in Izar:EIP8558] Slashed orbit validators keep their unscaled deltas
             let scale = |delta: Gwei| -> Result<Gwei> {
-                if summary.in_previous_orbit {
+                if summary.in_previous_orbit && !slashed {
                     Ok(delta.try_mul(orbit_candidate_count)?.try_div(orbit_size)?)
                 } else {
                     Ok(delta)
@@ -499,7 +496,7 @@ pub fn epoch_deltas<P: Preset, D: AltairEpochDeltas>(
         .collect()
 }
 
-/// [`process_attesting_set_update`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-process_attesting_set_update)
+/// [`process_attesting_set_update`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-process_attesting_set_update)
 pub fn process_attesting_set_update<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -543,7 +540,7 @@ pub fn process_ptc_window<P: Preset>(
     Ok((ordered, shuffled))
 }
 
-/// [`process_pending_deposits`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_pending_deposits)
+/// [`process_pending_deposits`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_pending_deposits)
 pub(super) fn process_pending_deposits<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -574,7 +571,10 @@ pub(super) fn process_pending_deposits<P: Preset>(
         let mut is_validator_withdrawn = false;
 
         // > [Modified in PQ:EIP8530]
-        let pubkey = padded_pubkey(compute_validator_deposit_pubkey(deposit));
+        let pubkey = padded_pubkey(compute_deposit_pubkey(
+            &deposit.pubkey,
+            deposit.withdrawal_credentials,
+        ));
 
         if let Some(validator_index) = index_of_public_key(state, &pubkey) {
             let validator = state.validators.partial_validator(validator_index)?;

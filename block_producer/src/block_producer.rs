@@ -514,6 +514,13 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 attester_slashing,
             ),
             AttesterSlashing::Izar(ref attester_slashing) => {
+                // > [IGNORE] The current epoch is at or after the Izar fork epoch
+                if misc::compute_epoch_at_slot::<P>(state.slot())
+                    < self.producer_context.chain_config.izar_fork_epoch
+                {
+                    return Ok(PoolAdditionOutcome::Ignore);
+                }
+
                 transition_functions::izar::validate_attester_slashing(
                     &self.producer_context.chain_config,
                     &state,
@@ -5436,42 +5443,6 @@ mod payload_id_tests {
 
         // The proposer is checked before the execution engine is asked for a payload.
         fixture.assert_no_payload_preparation();
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn pq_attester_slashing_with_too_many_signatures_is_rejected() -> Result<()> {
-        use transition_functions::unphased::Error;
-        use types::izar::containers::{
-            AttesterSlashing as IzarAttesterSlashing, IndexedAttestation,
-        };
-
-        let fixture = Fixture::new(Phase::Gloas, false)?;
-
-        let attestation = IndexedAttestation::<Minimal> {
-            attesting_indices: (0..=Minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK / 2)
-                .collect_vec()
-                .try_into()?,
-            ..IndexedAttestation::default()
-        };
-
-        let outcome = fixture
-            .producer
-            .handle_external_attester_slashing(AttesterSlashing::Izar(IzarAttesterSlashing {
-                attestation_1: attestation.clone(),
-                attestation_2: attestation,
-            }))
-            .await?;
-
-        let PoolAdditionOutcome::Reject(_, error) = outcome else {
-            panic!("the slashing should be rejected");
-        };
-
-        assert!(matches!(
-            error.downcast_ref::<Error<Minimal>>(),
-            Some(Error::PqAttesterSlashingSignatureCountInvalid),
-        ));
 
         Ok(())
     }

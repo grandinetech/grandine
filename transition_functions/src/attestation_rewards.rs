@@ -550,19 +550,21 @@ mod spec_tests {
     }
 
     #[duplicate_item(
-        glob                                                     function_name;
-        ["consensus-spec-tests/tests/minimal/izar/finality/*/*/*"] [pq_minimal_finality];
-        ["consensus-spec-tests/tests/minimal/izar/random/*/*/*"]   [pq_minimal_random];
+        glob                                                       function_name         preset;
+        ["consensus-spec-tests/tests/mainnet/izar/finality/*/*/*"] [pq_mainnet_finality] [Mainnet];
+        ["consensus-spec-tests/tests/mainnet/izar/random/*/*/*"]   [pq_mainnet_random]   [Mainnet];
+        ["consensus-spec-tests/tests/minimal/izar/finality/*/*/*"] [pq_minimal_finality] [Minimal];
+        ["consensus-spec-tests/tests/minimal/izar/random/*/*/*"]   [pq_minimal_random]   [Minimal];
     )]
     #[test_resources(glob)]
     // These cases have no orbit. `http_api` tests the rewards of one.
     fn function_name(case: Case) {
-        let config = izar::spec_tests::config::<Minimal>(case);
+        let config = izar::spec_tests::config::<preset>(case);
         let state = case
-            .ssz_default::<Hc<IzarBeaconState<Minimal>>>("pre")
+            .ssz_default::<Hc<IzarBeaconState<preset>>>("pre")
             .into();
         let blocks = case
-            .numbered_default::<IzarSignedBeaconBlock<Minimal>>(
+            .numbered_default::<IzarSignedBeaconBlock<preset>>(
                 "blocks",
                 0..case.meta().blocks_count,
             )

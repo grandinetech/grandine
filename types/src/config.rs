@@ -970,7 +970,7 @@ impl Config {
     pub fn rapid_upgrade(mut self) -> Self {
         self.config_name.to_mut().insert_str(0, "rapid-upgrade-");
 
-        // There is no upgrade to PQ. PQ networks start at PQ.
+        // TODO(Izar): Upgrade to Izar too once `upgrade_to_izar` is implemented.
         let upgrades = self
             .fork_epochs_mut()
             .filter(|(phase, _)| *phase != Phase::Izar);

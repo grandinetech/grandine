@@ -25,14 +25,16 @@ mod tested_types {
             BuilderExitRequests, ConsolidationRequests, DataColumn, KzgProofs, Transactions,
             WithdrawalRequests, Withdrawals,
         },
+        heze::{
+            containers::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
+            primitives::{BuilderPqRegistrationRequests, ValidatorPqRegistrationRequests},
+        },
         izar::{
             beacon_state::BeaconState,
             containers::*,
             primitives::{
-                Attestations, AttesterSlashings, AttestingSetIndices,
-                BuilderPqRegistrationRequests, BuilderPreregistrationRequests, ProposerSlashings,
-                ValidatorPqRegistrationRequests, ValidatorPreregistrationRequests,
-                VoluntaryExitRequests,
+                Attestations, AttesterSlashings, AttestingSetIndices, ProposerSlashings,
+                SweepThresholdRequests, VoluntaryExitRequests,
             },
         },
         phase0::containers::{
@@ -180,18 +182,6 @@ tests_for_type! {
 }
 
 tests_for_type! {
-    BuilderPqRegistrationRequest,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPQRegistrationRequest/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPQRegistrationRequest/*/*",
-}
-
-tests_for_type! {
-    BuilderPqRegistrationRequests<_>,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPQRegistrationRequests/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPQRegistrationRequests/*/*",
-}
-
-tests_for_type! {
     BuilderPendingPayment,
     "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPendingPayment/*/*",
     "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPendingPayment/*/*",
@@ -204,21 +194,15 @@ tests_for_type! {
 }
 
 tests_for_type! {
-    BuilderPreregistration,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPreregistration/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPreregistration/*/*",
+    BuilderPqRegistrationRequest,
+    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPQRegistrationRequest/*/*",
+    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPQRegistrationRequest/*/*",
 }
 
 tests_for_type! {
-    BuilderPreregistrationRequest,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPreregistrationRequest/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPreregistrationRequest/*/*",
-}
-
-tests_for_type! {
-    BuilderPreregistrationRequests<_>,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPreregistrationRequests/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPreregistrationRequests/*/*",
+    BuilderPqRegistrationRequests<_>,
+    "consensus-spec-tests/tests/mainnet/izar/ssz_static/BuilderPQRegistrationRequests/*/*",
+    "consensus-spec-tests/tests/minimal/izar/ssz_static/BuilderPQRegistrationRequests/*/*",
 }
 
 tests_for_type! {
@@ -426,9 +410,21 @@ tests_for_type! {
 }
 
 tests_for_type! {
+    SetSweepThresholdRequest,
+    "consensus-spec-tests/tests/mainnet/izar/ssz_static/SetSweepThresholdRequest/*/*",
+    "consensus-spec-tests/tests/minimal/izar/ssz_static/SetSweepThresholdRequest/*/*",
+}
+
+tests_for_type! {
     SingleAttestation,
     "consensus-spec-tests/tests/mainnet/izar/ssz_static/SingleAttestation/*/*",
     "consensus-spec-tests/tests/minimal/izar/ssz_static/SingleAttestation/*/*",
+}
+
+tests_for_type! {
+    SweepThresholdRequests<_>,
+    "consensus-spec-tests/tests/mainnet/izar/ssz_static/SweepThresholdRequests/*/*",
+    "consensus-spec-tests/tests/minimal/izar/ssz_static/SweepThresholdRequests/*/*",
 }
 
 tests_for_type! {
@@ -453,24 +449,6 @@ tests_for_type! {
     ValidatorPqRegistrationRequests<_>,
     "consensus-spec-tests/tests/mainnet/izar/ssz_static/ValidatorPQRegistrationRequests/*/*",
     "consensus-spec-tests/tests/minimal/izar/ssz_static/ValidatorPQRegistrationRequests/*/*",
-}
-
-tests_for_type! {
-    ValidatorPreregistration,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/ValidatorPreregistration/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/ValidatorPreregistration/*/*",
-}
-
-tests_for_type! {
-    ValidatorPreregistrationRequest,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/ValidatorPreregistrationRequest/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/ValidatorPreregistrationRequest/*/*",
-}
-
-tests_for_type! {
-    ValidatorPreregistrationRequests<_>,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/ValidatorPreregistrationRequests/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/ValidatorPreregistrationRequests/*/*",
 }
 
 tests_for_type! {

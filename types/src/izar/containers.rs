@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
-use bls::PublicKeyBytes;
 use serde::{Deserialize, Serialize};
-use ssz::{BitVector, ByteVector, Hc, Ssz};
-use typenum::U80;
-use xmss::{Bytes40, XmssPublicKey, XmssSignature};
+use ssz::{BitVector, Hc, Ssz};
+use xmss::{XmssPublicKey, XmssSignature};
 
 use crate::{
     gloas::{
@@ -19,8 +17,8 @@ use crate::{
     },
     izar::primitives::{
         Attestations, AttesterSlashings, AttestingSetIndices, BuilderPqRegistrationRequests,
-        BuilderPreregistrationRequests, ProposerSlashings, ValidatorPqRegistrationRequests,
-        ValidatorPreregistrationRequests, VoluntaryExitRequests, VrfProof, VrfRoot, XmssSignatures,
+        ProposerSlashings, SweepThresholdRequests, ValidatorPqRegistrationRequests,
+        VoluntaryExitRequests, VrfProof, VrfRoot, XmssSignatures,
     },
     phase0::{
         containers::{AttestationData, BeaconBlockHeader},
@@ -97,32 +95,6 @@ pub struct Builder {
     pub withdrawable_epoch: Epoch,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct BuilderPreregistration {
-    pub pubkey: XmssPublicKey,
-    pub withdrawal_credentials: H256,
-    #[serde(with = "serde_utils::string_or_native")]
-    pub expiry_epoch: Epoch,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct BuilderPreregistrationRequest {
-    pub pubkey: XmssPublicKey,
-    pub withdrawal_credentials: H256,
-}
-
-/// Heze's `BuilderPQRegistrationRequest`. PQ keeps its place in `ExecutionRequests` and ignores
-/// it.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct BuilderPqRegistrationRequest {
-    pub source_address: ExecutionAddress,
-    pub builder_pubkey: PublicKeyBytes,
-    pub pq_data: Bytes40,
-}
-
 #[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]
 #[serde(bound = "", deny_unknown_fields)]
 #[ssz(stable(active = [1; 5]))]
@@ -145,22 +117,9 @@ pub struct BlindedExecutionPayloadEnvelope<P: Preset> {
     pub parent_beacon_block_root: H256,
 }
 
-/// Heze's `ExecutionRequests`, which the bid of a full parent from before the upgrade commits to.
-#[derive(Clone, PartialEq, Eq, Default, Debug, Ssz)]
-#[ssz(derive_read = false, derive_size = false, derive_write = false, stable(active = [1; 7]))]
-pub struct HezeExecutionRequests<P: Preset> {
-    pub deposits: DepositRequests,
-    pub withdrawals: WithdrawalRequests<P>,
-    pub consolidations: ConsolidationRequests<P>,
-    pub builder_deposits: BuilderDepositRequests<P>,
-    pub builder_exits: BuilderExitRequests<P>,
-    pub validator_pq_registrations: ValidatorPqRegistrationRequests<P>,
-    pub builder_pq_registrations: BuilderPqRegistrationRequests<P>,
-}
-
 #[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
 #[serde(bound = "", deny_unknown_fields)]
-#[ssz(stable(active = [1; 10]))]
+#[ssz(stable(active = [1; 9]))]
 pub struct ExecutionRequests<P: Preset> {
     pub deposits: DepositRequests,
     pub withdrawals: WithdrawalRequests<P>,
@@ -169,9 +128,8 @@ pub struct ExecutionRequests<P: Preset> {
     pub builder_exits: BuilderExitRequests<P>,
     pub validator_pq_registrations: ValidatorPqRegistrationRequests<P>,
     pub builder_pq_registrations: BuilderPqRegistrationRequests<P>,
-    pub validator_preregistrations: ValidatorPreregistrationRequests<P>,
-    pub builder_preregistrations: BuilderPreregistrationRequests<P>,
     pub voluntary_exits: VoluntaryExitRequests<P>,
+    pub sweep_thresholds: SweepThresholdRequests<P>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Hash, Serialize, Ssz)]
@@ -244,10 +202,15 @@ pub struct SingleAttestation {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
 #[serde(deny_unknown_fields)]
+#[ssz(stable(active = [1; 11]))]
 pub struct Validator {
+    #[serde(with = "serde_utils::string_or_native")]
+    pub version: u8,
     pub pubkey: XmssPublicKey,
     pub vrf_root: VrfRoot,
-    pub withdrawal_credentials: H256,
+    pub execution_address: ExecutionAddress,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub max_effective_balance: Gwei,
     #[serde(with = "serde_utils::string_or_native")]
     pub effective_balance: Gwei,
     pub slashed: bool,
@@ -261,32 +224,13 @@ pub struct Validator {
     pub withdrawable_epoch: Epoch,
 }
 
-/// Heze's `ValidatorPQRegistrationRequest`. PQ keeps its place in `ExecutionRequests` and ignores
-/// it.
-#[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
 #[serde(deny_unknown_fields)]
-pub struct ValidatorPqRegistrationRequest {
+pub struct SetSweepThresholdRequest {
     pub source_address: ExecutionAddress,
-    pub validator_pubkey: PublicKeyBytes,
-    pub pq_data: ByteVector<U80>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct ValidatorPreregistration {
-    pub pubkey: XmssPublicKey,
-    pub withdrawal_credentials: H256,
-    pub vrf_root: VrfRoot,
+    pub validator_pubkey: XmssPublicKey,
     #[serde(with = "serde_utils::string_or_native")]
-    pub expiry_epoch: Epoch,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct ValidatorPreregistrationRequest {
-    pub pubkey: XmssPublicKey,
-    pub withdrawal_credentials: H256,
-    pub vrf_root: VrfRoot,
+    pub threshold: Gwei,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]

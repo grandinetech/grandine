@@ -442,7 +442,8 @@ fn process_validators_sweep_withdrawals<P: Preset>(
             .index(PREFIX_LEN..)
             .pipe(ExecutionAddress::from_slice);
 
-        if is_fully_withdrawable_validator(validator, balance, current_epoch) {
+        if is_fully_withdrawable_validator(validator, balance, current_epoch, state.is_post_izar())
+        {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
@@ -457,13 +458,17 @@ fn process_validators_sweep_withdrawals<P: Preset>(
             validator,
             validator_effective_balance,
             balance,
+            state.is_post_izar(),
         ) {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
                 address,
                 amount: balance
-                    .checked_sub(get_max_effective_balance::<P>(validator))
+                    .checked_sub(get_max_effective_balance::<P>(
+                        validator,
+                        state.is_post_izar(),
+                    ))
                     .expect(
                         "is_partially_withdrawable_validator should only \
                          return true if the validator has excess balance",
@@ -901,6 +906,8 @@ where
         )?;
     }
 
+    // TODO(Gloas): consensus-specs #6043 (EIP-8560) makes blocks with attester slashings invalid
+    //              from Gloas on. Not on hegota-devnet-1, so not ported yet.
     for attester_slashing in body.attester_slashings() {
         process_attester_slashing(
             config,

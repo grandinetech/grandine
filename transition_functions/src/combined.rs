@@ -790,6 +790,8 @@ pub fn process_slots<P: Preset>(
                     made_progress = true;
                 }
 
+                // TODO(Izar): Implement `upgrade_to_izar`, including the `target_index` filter of
+                //             `get_validator_pq_registrations`.
                 if Toption::Some(last_slot_in_phase) == izar_fork_slot {
                     bail!(Error::<P>::IzarForkTransitionUnsupported);
                 }
@@ -1009,6 +1011,7 @@ fn post_process_slots_for_epoch_report<P: Preset>(
             BeaconState::Heze(_) => {
                 let izar_fork_slot = config.fork_slot::<P>(Phase::Izar);
 
+                // TODO(Izar): Implement `upgrade_to_izar`.
                 if Toption::Some(post_slot) == izar_fork_slot {
                     bail!(Error::<P>::IzarForkTransitionUnsupported);
                 }
@@ -1418,10 +1421,15 @@ mod spec_tests {
         run_slots_case::<preset>(&config, case).expect("slot processing should succeed")
     }
 
-    #[test_resources("consensus-spec-tests/tests/minimal/izar/sanity/slots/*/*")]
-    fn pq_minimal_slots(case: Case) {
-        let config = izar::spec_tests::config::<Minimal>(case);
-        run_slots_case::<Minimal>(&config, case).expect("slot processing should succeed")
+    #[duplicate_item(
+        glob                                                          function_name       preset;
+        ["consensus-spec-tests/tests/mainnet/izar/sanity/slots/*/*"]  [pq_mainnet_slots]  [Mainnet];
+        ["consensus-spec-tests/tests/minimal/izar/sanity/slots/*/*"]  [pq_minimal_slots]  [Minimal];
+    )]
+    #[test_resources(glob)]
+    fn function_name(case: Case) {
+        let config = izar::spec_tests::config::<preset>(case);
+        run_slots_case::<preset>(&config, case).expect("slot processing should succeed")
     }
 
     #[duplicate_item(
@@ -1513,14 +1521,17 @@ mod spec_tests {
 
     // Block signatures in the PQ vectors are not real, so only VRF proofs are verified.
     #[duplicate_item(
-        glob                                                          function_name;
-        ["consensus-spec-tests/tests/minimal/izar/finality/*/*/*"]      [pq_minimal_finality];
-        ["consensus-spec-tests/tests/minimal/izar/random/*/*/*"]        [pq_minimal_random];
-        ["consensus-spec-tests/tests/minimal/izar/sanity/blocks/*/*"]   [pq_minimal_sanity];
+        glob                                                          function_name         preset;
+        ["consensus-spec-tests/tests/mainnet/izar/finality/*/*/*"]      [pq_mainnet_finality] [Mainnet];
+        ["consensus-spec-tests/tests/mainnet/izar/random/*/*/*"]        [pq_mainnet_random]   [Mainnet];
+        ["consensus-spec-tests/tests/mainnet/izar/sanity/blocks/*/*"]   [pq_mainnet_sanity]   [Mainnet];
+        ["consensus-spec-tests/tests/minimal/izar/finality/*/*/*"]      [pq_minimal_finality] [Minimal];
+        ["consensus-spec-tests/tests/minimal/izar/random/*/*/*"]        [pq_minimal_random]   [Minimal];
+        ["consensus-spec-tests/tests/minimal/izar/sanity/blocks/*/*"]   [pq_minimal_sanity]   [Minimal];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
-        run_pq_blocks_case::<Minimal>(case);
+        run_pq_blocks_case::<preset>(case);
     }
 
     fn run_pq_blocks_case<P: Preset>(case: Case) {

@@ -1552,6 +1552,7 @@ mod tests {
                 [1, 7],
                 [1, 8],
                 [1, 9],
+                [1, 10],
             ],
         );
     }
@@ -1735,7 +1736,7 @@ mod tests {
 
     #[test]
     fn a_patch_cursor_rejects_an_empty_patch_and_an_unknown_selector() {
-        for bytes in [&[][..], &[2, 1], &[1], &[1, 0], &[1, 10]] {
+        for bytes in [&[][..], &[2, 1], &[1], &[1, 0], &[1, 11]] {
             assert!(BeaconStatePatchCursor::<Minimal>::new(bytes).is_err());
         }
     }

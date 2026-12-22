@@ -31,6 +31,7 @@ use types::{
         primitives::{BlobCommitmentsInclusionProof, ColumnIndex},
     },
     gloas::{consts::BUILDER_INDEX_FLAG, primitives::BuilderIndex},
+    izar::validator_list::izar_max_effective_balance,
     nonstandard::{PartialValidator, StorageMode},
     phase0::{
         consts::{
@@ -881,8 +882,18 @@ pub fn get_committee_indices<P: Preset>(
 }
 
 // > Get max effective balance for ``validator``.
+//
+// Izar validators have their own `max_effective_balance`. Before Izar, withdrawal credentials are
+// the depositor's and may carry the prefix of Izar ones.
 #[must_use]
-pub fn get_max_effective_balance<P: Preset>(validator: &PartialValidator) -> Gwei {
+pub fn get_max_effective_balance<P: Preset>(validator: &PartialValidator, post_izar: bool) -> Gwei {
+    if post_izar
+        && let Some(max_effective_balance) =
+            izar_max_effective_balance(validator.withdrawal_credentials)
+    {
+        return max_effective_balance;
+    }
+
     if predicates::has_compounding_withdrawal_credential(validator) {
         P::MAX_EFFECTIVE_BALANCE_ELECTRA
     } else {
@@ -983,6 +994,13 @@ pub fn compute_balance_weighted_selection<P: Preset>(
 
     let max_random_value = u64::from(u16::MAX);
 
+    // > [Modified in Izar:EIP8561]
+    let max_effective_balance = if state.is_post_izar() {
+        P::MAX_EFFECTIVE_BALANCE_IZAR
+    } else {
+        P::MAX_EFFECTIVE_BALANCE_ELECTRA
+    };
+
     let mut random_bytes = [0u8; 32];
     let mut selected = vec![];
     let mut i = 0u64;
@@ -1016,7 +1034,7 @@ pub fn compute_balance_weighted_selection<P: Preset>(
         let effective_balance = state.validators().effective_balance(candidate_index)?;
 
         if effective_balance.try_mul(max_random_value)?
-            >= P::MAX_EFFECTIVE_BALANCE_ELECTRA.try_mul(random_value)?
+            >= max_effective_balance.try_mul(random_value)?
         {
             selected.push(candidate_index);
         }
@@ -1056,6 +1074,7 @@ mod tests {
     use itertools::iproduct;
     use nonzero_ext::nonzero;
     use types::{
+        izar::validator_list::izar_withdrawal_credentials,
         nonstandard::{Phase, RelativeEpoch},
         phase0::{
             beacon_state::BeaconState as Phase0BeaconState,
@@ -1236,5 +1255,36 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn izar_credentials_count_only_after_izar() {
+        let validator = PartialValidator {
+            withdrawal_credentials: izar_withdrawal_credentials(
+                0,
+                Mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
+                ExecutionAddress::repeat_byte(1),
+            ),
+            slashed: false,
+            activation_eligibility_epoch: FAR_FUTURE_EPOCH,
+            activation_epoch: FAR_FUTURE_EPOCH,
+            exit_epoch: FAR_FUTURE_EPOCH,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+        };
+
+        assert_eq!(
+            get_max_effective_balance::<Mainnet>(&validator, true),
+            Mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
+        );
+        assert_eq!(
+            get_max_effective_balance::<Mainnet>(&validator, false),
+            Mainnet::MIN_ACTIVATION_BALANCE,
+        );
+        assert!(predicates::has_execution_withdrawal_credential(
+            &validator, true,
+        ));
+        assert!(!predicates::has_execution_withdrawal_credential(
+            &validator, false,
+        ));
     }
 }

@@ -381,7 +381,7 @@ pub fn get_expected_withdrawals<P: Preset>(
             .index(PREFIX_LEN..)
             .pipe(ExecutionAddress::from_slice);
 
-        if is_fully_withdrawable_validator(validator, balance, epoch) {
+        if is_fully_withdrawable_validator(validator, balance, epoch, state.is_post_izar()) {
             withdrawals.push(Withdrawal {
                 index: withdrawal_index,
                 validator_index,
@@ -396,13 +396,17 @@ pub fn get_expected_withdrawals<P: Preset>(
             validator,
             validator_effective_balance,
             balance,
+            state.is_post_izar(),
         ) {
             withdrawals.push(Withdrawal {
                 index: withdrawal_index,
                 validator_index,
                 address,
                 amount: balance
-                    .checked_sub(get_max_effective_balance::<P>(validator))
+                    .checked_sub(get_max_effective_balance::<P>(
+                        validator,
+                        state.is_post_izar(),
+                    ))
                     .expect(
                         "is_partially_withdrawable_validator should only \
                          return true if the validator has excess balance",
@@ -911,7 +915,8 @@ pub fn add_validator_to_registry<P: Preset>(
         withdrawable_epoch: FAR_FUTURE_EPOCH,
     };
 
-    let max_effective_balance = get_max_effective_balance::<P>(&(&validator).into());
+    let max_effective_balance =
+        get_max_effective_balance::<P>(&(&validator).into(), state.is_post_izar());
 
     validator.effective_balance = amount
         .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
@@ -1094,7 +1099,8 @@ pub fn process_withdrawal_request<P: Preset>(
     let validator_effective_balance = state.validators().effective_balance(validator_index)?;
 
     // > Verify withdrawal credentials
-    let has_correct_credential = has_execution_withdrawal_credential(validator);
+    let has_correct_credential =
+        has_execution_withdrawal_credential(validator, state.is_post_izar());
     let source_address = validator
         .withdrawal_credentials
         .as_bytes()
@@ -1246,7 +1252,8 @@ pub fn process_consolidation_request<P: Preset>(
     let target_validator = state.validators().partial_validator(target_index)?;
 
     // > Verify source withdrawal credentials
-    let has_correct_credential = has_execution_withdrawal_credential(source_validator);
+    let has_correct_credential =
+        has_execution_withdrawal_credential(source_validator, state.is_post_izar());
     let computed_source_address = compute_source_address(source_validator);
 
     if !(has_correct_credential && computed_source_address == source_address) {

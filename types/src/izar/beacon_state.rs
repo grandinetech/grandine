@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use derivative::Derivative;
 use serde::{Deserialize, Serialize};
-use ssz::{
-    BitVector, ContiguousVector, Hc, IncompletePersistentVector, PersistentProgressiveList, Ssz,
-    UnhashedBundleSize,
-};
+use ssz::{BitVector, ContiguousVector, Hc, IncompletePersistentVector, Ssz, UnhashedBundleSize};
 use typenum::U3;
 
 use crate::{
@@ -22,10 +19,7 @@ use crate::{
     },
     gloas::{containers::ExecutionPayloadBid, primitives::BuilderIndex},
     izar::{
-        builder_list::IzarBuilders,
-        containers::AttestingSet,
-        containers::{BuilderPreregistration, ValidatorPreregistration},
-        validator_list::IzarValidatorList,
+        builder_list::IzarBuilders, containers::AttestingSet, validator_list::IzarValidatorList,
     },
     phase0::{
         consts::JustificationBitsLength,
@@ -36,9 +30,6 @@ use crate::{
     },
     preset::{Preset, PtcWindowLength, SlotsPerHistoricalRoot},
 };
-
-pub type ValidatorPreregistrations = PersistentProgressiveList<ValidatorPreregistration>;
-pub type BuilderPreregistrations = PersistentProgressiveList<BuilderPreregistration>;
 
 /// The attesting sets of the previous, current and next epochs, at the position of the epoch
 /// modulo `ATTESTING_SET_EPOCHS`.
@@ -54,7 +45,7 @@ pub type PtcWindowIzar<P> =
 #[serde(bound = "", deny_unknown_fields)]
 #[ssz(stable(active = [
     1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
 ]))]
 pub struct BeaconState<P: Preset> {
     // > Versioning
@@ -145,10 +136,6 @@ pub struct BeaconState<P: Preset> {
     // > Payload timeliness
     #[serde(with = "serde_utils::string_or_native_nested_sequence")]
     pub ptc_window: PtcWindowIzar<P>,
-
-    // > Preregistrations
-    pub validator_preregistrations: ValidatorPreregistrations,
-    pub builder_preregistrations: BuilderPreregistrations,
 
     // > Attesting sets
     pub attesting_sets: Arc<Hc<AttestingSets<P>>>,

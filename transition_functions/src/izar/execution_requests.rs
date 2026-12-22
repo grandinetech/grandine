@@ -1,23 +1,29 @@
 use anyhow::Result;
 use arithmetic::U64Ext as _;
 use helper_functions::{
-    accessors::{get_current_epoch, get_pending_balance_to_withdraw, index_of_public_key},
+    accessors::{
+        get_consolidation_churn_limit, get_current_epoch, get_pending_balance_to_withdraw,
+        index_of_public_key,
+    },
     electra::initiate_validator_exit,
     gloas::{add_builder_to_registry, initiate_builder_exit},
-    izar::{
-        builder_exit_pubkey, compute_deposit_pubkey, compute_deposit_vrf_root,
-        compute_validator_deposit_pubkey, is_legacy_pubkey, vrf_root_from_signature_field,
+    izar::{compute_deposit_pubkey, compute_deposit_vrf_root, is_legacy_pubkey},
+    mutators::{
+        balance, compute_exit_epoch_and_update_churn, increase_balance,
+        initiate_validator_consolidation,
     },
-    misc::{compute_epoch_at_slot, get_max_effective_balance},
-    mutators::{balance, increase_balance},
     predicates::{is_active_validator, is_builder_withdrawal_credential},
 };
-use ssz::{PersistentProgressiveList, SszList as _, SszListMut as _};
-use try_from_iterator::TryFromIterator as _;
+use ssz::{SszList as _, SszListMut as _};
+use typenum::Unsigned as _;
 use types::{
     config::Config,
-    electra::containers::{
-        ConsolidationRequest, DepositRequest, PendingDeposit, WithdrawalRequest,
+    electra::{
+        consts::FULL_EXIT_REQUEST_AMOUNT,
+        containers::{
+            ConsolidationRequest, DepositRequest, PendingDeposit, PendingPartialWithdrawal,
+            WithdrawalRequest,
+        },
     },
     gloas::{
         consts::PAYLOAD_BUILDER_VERSION,
@@ -26,13 +32,14 @@ use types::{
     izar::{
         beacon_state::BeaconState,
         containers::{
-            BuilderPreregistration, BuilderPreregistrationRequest, ExecutionRequests, Validator,
-            ValidatorPreregistration, ValidatorPreregistrationRequest, VoluntaryExitRequest,
+            ExecutionRequests, SetSweepThresholdRequest, Validator, VoluntaryExitRequest,
         },
         primitives::VrfRoot,
-        validator_list::{padded_pubkey, unpadded_pubkey},
+        validator_list::{
+            izar_execution_address, izar_max_effective_balance, izar_withdrawal_credentials,
+            padded_pubkey,
+        },
     },
-    nonstandard::PartialValidator,
     phase0::{
         consts::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH},
         primitives::{ExecutionAddress, Gwei, H256},
@@ -42,7 +49,7 @@ use types::{
 };
 use xmss::XmssPublicKey;
 
-use crate::{electra, gloas};
+use crate::gloas;
 
 /// The requests that `apply_parent_execution_payload` processes. PQ registration requests are
 /// ignored.
@@ -71,22 +78,18 @@ pub fn process_execution_requests<P: Preset>(
         process_builder_exit_request(config, state, *exit_request)?;
     }
 
-    for request in &execution_requests.validator_preregistrations {
-        process_validator_preregistration_request(state, *request)?;
-    }
-
-    for request in &execution_requests.builder_preregistrations {
-        process_builder_preregistration_request(state, *request)?;
-    }
-
     for request in &execution_requests.voluntary_exits {
         process_voluntary_exit_request(config, state, *request)?;
+    }
+
+    for request in &execution_requests.sweep_thresholds {
+        process_set_sweep_threshold_request(state, *request)?;
     }
 
     Ok(())
 }
 
-/// [`process_deposit_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_deposit_request)
+/// [`process_deposit_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_deposit_request)
 pub(super) fn process_deposit_request<P: Preset>(
     state: &mut BeaconState<P>,
     deposit_request: DepositRequest,
@@ -99,21 +102,9 @@ pub(super) fn process_deposit_request<P: Preset>(
         ..
     } = deposit_request;
 
-    // > [New in PQ:EIP8530]
-    let Some(deposit_pubkey) = unpadded_pubkey(&pubkey) else {
+    // > [New in Izar:EIP8530]
+    if is_legacy_pubkey(&pubkey) {
         return Ok(());
-    };
-
-    if let Some(preregistration) = get_validator_preregistration(state, deposit_pubkey) {
-        if withdrawal_credentials != preregistration.withdrawal_credentials {
-            return Ok(());
-        }
-
-        if vrf_root_from_signature_field(signature.as_bytes()) != preregistration.vrf_root {
-            return Ok(());
-        }
-
-        remove_validator_preregistration(state, deposit_pubkey)?;
     }
 
     let slot = state.slot;
@@ -129,7 +120,7 @@ pub(super) fn process_deposit_request<P: Preset>(
     Ok(())
 }
 
-/// [`process_withdrawal_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_withdrawal_request)
+/// [`process_withdrawal_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_withdrawal_request)
 ///
 /// Validators are keyed by `XMSS_DEPOSIT_PREFIX + pubkey`, which a request with a non-legacy key
 /// names exactly.
@@ -138,29 +129,242 @@ pub(super) fn process_withdrawal_request<P: Preset>(
     state: &mut BeaconState<P>,
     withdrawal_request: WithdrawalRequest,
 ) -> Result<()> {
-    if is_legacy_pubkey(&withdrawal_request.validator_pubkey) {
+    let WithdrawalRequest {
+        source_address,
+        validator_pubkey,
+        amount,
+    } = withdrawal_request;
+
+    if is_legacy_pubkey(&validator_pubkey) {
         return Ok(());
     }
 
-    electra::process_withdrawal_request(config, state, withdrawal_request)
+    let is_full_exit_request = amount == FULL_EXIT_REQUEST_AMOUNT;
+
+    // > If partial withdrawal queue is full, only full exits are processed
+    if state.pending_partial_withdrawals.len_usize() == P::PendingPartialWithdrawalsLimit::USIZE
+        && !is_full_exit_request
+    {
+        return Ok(());
+    }
+
+    // > Verify pubkey exists
+    let Some(index) = index_of_public_key(state, &validator_pubkey) else {
+        return Ok(());
+    };
+
+    let validator = state.validators.partial_validator(index)?;
+    let current_epoch = get_current_epoch(state);
+
+    // > Verify the execution address
+    if izar_execution_address(validator.withdrawal_credentials) != Some(source_address) {
+        return Ok(());
+    }
+
+    // > Verify the validator is active
+    if !is_active_validator(validator, current_epoch) {
+        return Ok(());
+    }
+
+    // > Verify exit has not been initiated
+    if validator.exit_epoch != FAR_FUTURE_EPOCH {
+        return Ok(());
+    }
+
+    // > Verify the validator has been active long enough
+    if current_epoch
+        < validator
+            .activation_epoch
+            .try_add(config.shard_committee_period)?
+    {
+        return Ok(());
+    }
+
+    let pending_balance_to_withdraw = get_pending_balance_to_withdraw(state, index);
+
+    if is_full_exit_request {
+        // > Only exit validator if it has no pending withdrawals in the queue
+        if pending_balance_to_withdraw == 0 {
+            initiate_validator_exit(config, state, index)?;
+        }
+
+        return Ok(());
+    }
+
+    let validator_balance = *balance(state, index)?;
+    let has_sufficient_effective_balance =
+        state.validators.effective_balance(index)? >= P::MIN_ACTIVATION_BALANCE;
+    let has_excess_balance =
+        validator_balance > P::MIN_ACTIVATION_BALANCE.try_add(pending_balance_to_withdraw)?;
+
+    if has_sufficient_effective_balance && has_excess_balance {
+        let to_withdraw = amount.min(
+            validator_balance
+                .try_sub(P::MIN_ACTIVATION_BALANCE)?
+                .try_sub(pending_balance_to_withdraw)?,
+        );
+
+        let exit_queue_epoch = compute_exit_epoch_and_update_churn(config, state, to_withdraw)?;
+        let withdrawable_epoch =
+            exit_queue_epoch.try_add(config.min_validator_withdrawability_delay)?;
+
+        state
+            .pending_partial_withdrawals
+            .push(PendingPartialWithdrawal {
+                validator_index: index,
+                amount: to_withdraw,
+                withdrawable_epoch,
+            })?;
+    }
+
+    Ok(())
 }
 
-/// [`process_consolidation_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_consolidation_request)
+/// [`process_consolidation_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_consolidation_request)
 pub(super) fn process_consolidation_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
     consolidation_request: ConsolidationRequest,
 ) -> Result<()> {
-    if is_legacy_pubkey(&consolidation_request.source_pubkey)
-        || is_legacy_pubkey(&consolidation_request.target_pubkey)
+    let ConsolidationRequest {
+        source_address,
+        source_pubkey,
+        target_pubkey,
+    } = consolidation_request;
+
+    if is_legacy_pubkey(&source_pubkey) || is_legacy_pubkey(&target_pubkey) {
+        return Ok(());
+    }
+
+    // > Verify that source != target, so a consolidation cannot be used as an exit
+    if source_pubkey == target_pubkey {
+        return Ok(());
+    }
+
+    // > If the pending consolidations queue is full, consolidation requests are ignored
+    if state.pending_consolidations.len_usize() == P::PendingConsolidationsLimit::USIZE {
+        return Ok(());
+    }
+
+    // > If there is too little available consolidation churn limit, consolidation requests are ignored
+    if get_consolidation_churn_limit(config, state)? <= P::MIN_ACTIVATION_BALANCE {
+        return Ok(());
+    }
+
+    // > Verify pubkeys exists
+    let Some(source_index) = index_of_public_key(state, &source_pubkey) else {
+        return Ok(());
+    };
+    let Some(target_index) = index_of_public_key(state, &target_pubkey) else {
+        return Ok(());
+    };
+
+    let source_validator = state.validators.partial_validator(source_index)?;
+    let target_validator = state.validators.partial_validator(target_index)?;
+
+    // > Verify the source execution address
+    if izar_execution_address(source_validator.withdrawal_credentials) != Some(source_address) {
+        return Ok(());
+    }
+
+    let consolidated_balance = state
+        .balances
+        .get(source_index)?
+        .try_add(*state.balances.get(target_index)?)?;
+    let target_max_effective_balance =
+        izar_max_effective_balance(target_validator.withdrawal_credentials).unwrap_or_default();
+
+    if consolidated_balance
+        > target_max_effective_balance.try_add(P::EFFECTIVE_BALANCE_INCREMENT.get())?
     {
         return Ok(());
     }
 
-    electra::process_consolidation_request(config, state, consolidation_request)
+    // > Verify the source and the target are active
+    let current_epoch = get_current_epoch(state);
+
+    if !is_active_validator(source_validator, current_epoch)
+        || !is_active_validator(target_validator, current_epoch)
+    {
+        return Ok(());
+    }
+
+    // > Verify exits for source and target have not been initiated
+    if source_validator.exit_epoch != FAR_FUTURE_EPOCH
+        || target_validator.exit_epoch != FAR_FUTURE_EPOCH
+    {
+        return Ok(());
+    }
+
+    // > Verify the source has been active long enough
+    if current_epoch
+        < source_validator
+            .activation_epoch
+            .try_add(config.shard_committee_period)?
+    {
+        return Ok(());
+    }
+
+    // > Verify the source has no pending withdrawals in the queue
+    if get_pending_balance_to_withdraw(state, source_index) > 0 {
+        return Ok(());
+    }
+
+    initiate_validator_consolidation(config, state, source_index, target_index)
 }
 
-/// [`process_builder_deposit_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_builder_deposit_request)
+/// [`process_set_sweep_threshold_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-process_set_sweep_threshold_request)
+pub(super) fn process_set_sweep_threshold_request<P: Preset>(
+    state: &mut BeaconState<P>,
+    request: SetSweepThresholdRequest,
+) -> Result<()> {
+    let SetSweepThresholdRequest {
+        source_address,
+        validator_pubkey,
+        threshold,
+    } = request;
+
+    let Some(index) = index_of_public_key(state, &padded_pubkey(validator_pubkey)) else {
+        return Ok(());
+    };
+
+    let validator_balance = *state.balances.get(index)?;
+    let validator = state.validators.partial_validator(index)?;
+    let credentials = validator.withdrawal_credentials;
+
+    if izar_execution_address(credentials) != Some(source_address) {
+        return Ok(());
+    }
+
+    if validator.exit_epoch != FAR_FUTURE_EPOCH {
+        return Ok(());
+    }
+
+    if izar_max_effective_balance(credentials) == Some(threshold) {
+        return Ok(());
+    }
+
+    if threshold < validator_balance
+        || threshold % P::EFFECTIVE_BALANCE_INCREMENT != 0
+        || threshold < P::MIN_ACTIVATION_BALANCE
+        || threshold > P::MAX_EFFECTIVE_BALANCE_IZAR
+    {
+        return Ok(());
+    }
+
+    state
+        .validators
+        .partial_validator_mut(index)?
+        .withdrawal_credentials = izar_withdrawal_credentials(
+        credentials[1],
+        threshold,
+        izar_execution_address(credentials).unwrap_or_default(),
+    );
+
+    Ok(())
+}
+
+/// [`process_builder_deposit_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_builder_deposit_request)
 pub(super) fn process_builder_deposit_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -177,17 +381,11 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
         return Ok(());
     }
 
-    let deposit_pubkey = compute_deposit_pubkey(&request_pubkey);
-
-    if let Some(preregistration) = get_builder_preregistration(state, deposit_pubkey) {
-        if withdrawal_credentials != preregistration.withdrawal_credentials {
-            return Ok(());
-        }
-
-        remove_builder_preregistration(state, deposit_pubkey)?;
-    }
-
-    let pubkey = padded_pubkey(deposit_pubkey);
+    let pubkey = padded_pubkey(compute_deposit_pubkey(
+        &request_pubkey,
+        withdrawal_credentials,
+    ));
+    let address = ExecutionAddress::from_slice(&withdrawal_credentials[12..]);
 
     if let Some(builder_index) = state
         .builders()
@@ -197,6 +395,11 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
         let current_epoch = get_current_epoch(state);
         let builder = state.builders_mut().get_mut(builder_index.try_into()?)?;
 
+        // > A legacy deposit tops up only a builder with its own address
+        if is_legacy_pubkey(&request_pubkey) && builder.execution_address != address {
+            return Ok(());
+        }
+
         if builder.withdrawable_epoch != FAR_FUTURE_EPOCH && builder.balance == 0 {
             builder.withdrawable_epoch =
                 current_epoch.try_add(config.min_builder_withdrawability_delay)?;
@@ -204,7 +407,6 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
 
         builder.balance = builder.balance.try_add(amount)?;
     } else {
-        let address = ExecutionAddress::from_slice(&withdrawal_credentials[12..]);
         let slot = state.slot;
 
         let builder_index = add_builder_to_registry(
@@ -225,94 +427,21 @@ pub(super) fn process_builder_deposit_request<P: Preset>(
     Ok(())
 }
 
-/// [`process_builder_exit_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_builder_exit_request)
+/// [`process_builder_exit_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_builder_exit_request)
 pub(super) fn process_builder_exit_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
     exit_request: BuilderExitRequest,
 ) -> Result<()> {
-    let pubkey = builder_exit_pubkey(&exit_request.pubkey);
+    // Builders are keyed by `XMSS_DEPOSIT_PREFIX + pubkey`, which a non-legacy key names exactly.
+    if is_legacy_pubkey(&exit_request.pubkey) {
+        return Ok(());
+    }
 
-    gloas::process_builder_exit_request(
-        config,
-        state,
-        BuilderExitRequest {
-            pubkey,
-            ..exit_request
-        },
-    )
+    gloas::process_builder_exit_request(config, state, exit_request)
 }
 
-/// [`process_validator_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-process_validator_preregistration_request)
-pub(super) fn process_validator_preregistration_request<P: Preset>(
-    state: &mut BeaconState<P>,
-    request: ValidatorPreregistrationRequest,
-) -> Result<()> {
-    if state.validator_preregistrations.len_u64() >= P::PREREGISTRATIONS_LIMIT {
-        return Ok(());
-    }
-
-    if get_validator_preregistration(state, request.pubkey).is_some() {
-        return Ok(());
-    }
-
-    if index_of_public_key(state, &padded_pubkey(request.pubkey)).is_some() {
-        return Ok(());
-    }
-
-    if is_pending_validator(state, request.pubkey) {
-        return Ok(());
-    }
-
-    let expiry_epoch = get_current_epoch(state).try_add(P::PREREGISTRATION_EXPIRY_EPOCHS)?;
-
-    state
-        .validator_preregistrations
-        .push(ValidatorPreregistration {
-            pubkey: request.pubkey,
-            withdrawal_credentials: request.withdrawal_credentials,
-            vrf_root: request.vrf_root,
-            expiry_epoch,
-        })
-        .map_err(Into::into)
-}
-
-/// [`process_builder_preregistration_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-process_builder_preregistration_request)
-pub(super) fn process_builder_preregistration_request<P: Preset>(
-    state: &mut BeaconState<P>,
-    request: BuilderPreregistrationRequest,
-) -> Result<()> {
-    if state.builder_preregistrations.len_u64() >= P::PREREGISTRATIONS_LIMIT {
-        return Ok(());
-    }
-
-    if get_builder_preregistration(state, request.pubkey).is_some() {
-        return Ok(());
-    }
-
-    let padded = padded_pubkey(request.pubkey);
-
-    if state
-        .builders()
-        .into_iter()
-        .any(|builder| builder.pubkey == padded)
-    {
-        return Ok(());
-    }
-
-    let expiry_epoch = get_current_epoch(state).try_add(P::PREREGISTRATION_EXPIRY_EPOCHS)?;
-
-    state
-        .builder_preregistrations
-        .push(BuilderPreregistration {
-            pubkey: request.pubkey,
-            withdrawal_credentials: request.withdrawal_credentials,
-            expiry_epoch,
-        })
-        .map_err(Into::into)
-}
-
-/// [`process_voluntary_exit_request`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-process_voluntary_exit_request)
+/// [`process_voluntary_exit_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-process_voluntary_exit_request)
 pub(super) fn process_voluntary_exit_request<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -348,103 +477,13 @@ pub(super) fn process_voluntary_exit_request<P: Preset>(
     initiate_validator_exit(config, state, index)
 }
 
-/// [`get_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-get_validator_preregistration)
-fn get_validator_preregistration<P: Preset>(
-    state: &BeaconState<P>,
-    pubkey: XmssPublicKey,
-) -> Option<ValidatorPreregistration> {
-    state
-        .validator_preregistrations
-        .into_iter()
-        .find(|preregistration| preregistration.pubkey == pubkey)
-        .copied()
-}
-
-/// [`get_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-get_builder_preregistration)
-fn get_builder_preregistration<P: Preset>(
-    state: &BeaconState<P>,
-    pubkey: XmssPublicKey,
-) -> Option<BuilderPreregistration> {
-    state
-        .builder_preregistrations
-        .into_iter()
-        .find(|preregistration| preregistration.pubkey == pubkey)
-        .copied()
-}
-
-/// [`remove_validator_preregistration`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-remove_validator_preregistration)
-fn remove_validator_preregistration<P: Preset>(
-    state: &mut BeaconState<P>,
-    pubkey: XmssPublicKey,
-) -> Result<()> {
-    state.validator_preregistrations = PersistentProgressiveList::try_from_iter(
-        state
-            .validator_preregistrations
-            .into_iter()
-            .copied()
-            .filter(|preregistration| preregistration.pubkey != pubkey),
-    )?;
-
-    Ok(())
-}
-
-/// [`remove_builder_preregistration`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-remove_builder_preregistration)
-fn remove_builder_preregistration<P: Preset>(
-    state: &mut BeaconState<P>,
-    pubkey: XmssPublicKey,
-) -> Result<()> {
-    state.builder_preregistrations = PersistentProgressiveList::try_from_iter(
-        state
-            .builder_preregistrations
-            .into_iter()
-            .copied()
-            .filter(|preregistration| preregistration.pubkey != pubkey),
-    )?;
-
-    Ok(())
-}
-
-/// [`process_preregistration_expiry`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-process_preregistration_expiry)
-pub fn process_preregistration_expiry<P: Preset>(state: &mut BeaconState<P>) -> Result<()> {
-    let latest_payload_epoch = compute_epoch_at_slot::<P>(state.latest_execution_payload_bid.slot);
-
-    let validator_preregistrations = state
-        .validator_preregistrations
-        .into_iter()
-        .copied()
-        .filter(|preregistration| latest_payload_epoch < preregistration.expiry_epoch)
-        .collect::<Vec<_>>();
-
-    let builder_preregistrations = state
-        .builder_preregistrations
-        .into_iter()
-        .copied()
-        .filter(|preregistration| latest_payload_epoch < preregistration.expiry_epoch)
-        .collect::<Vec<_>>();
-
-    state.validator_preregistrations =
-        PersistentProgressiveList::try_from_iter(validator_preregistrations)?;
-    state.builder_preregistrations =
-        PersistentProgressiveList::try_from_iter(builder_preregistrations)?;
-
-    Ok(())
-}
-
-/// [`is_pending_validator`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-is_pending_validator)
-fn is_pending_validator<P: Preset>(state: &BeaconState<P>, pubkey: XmssPublicKey) -> bool {
-    state
-        .pending_deposits
-        .into_iter()
-        .any(|deposit| compute_validator_deposit_pubkey(deposit) == pubkey)
-}
-
-/// [`apply_pending_deposit`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-apply_pending_deposit)
+/// [`apply_pending_deposit`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-apply_pending_deposit)
 pub fn apply_pending_deposit<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
     deposit: &PendingDeposit,
 ) -> Result<()> {
-    let pubkey = compute_validator_deposit_pubkey(deposit);
+    let pubkey = compute_deposit_pubkey(&deposit.pubkey, deposit.withdrawal_credentials);
 
     if let Some(validator_index) = index_of_public_key(state, &padded_pubkey(pubkey)) {
         return increase_balance(balance(state, validator_index)?, deposit.amount);
@@ -480,7 +519,7 @@ pub fn apply_pending_deposit<P: Preset>(
     Ok(())
 }
 
-/// [`add_validator_to_registry`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-add_validator_to_registry)
+/// [`add_validator_to_registry`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-add_validator_to_registry)
 pub fn add_validator_to_registry<P: Preset>(
     state: &mut BeaconState<P>,
     pubkey: XmssPublicKey,
@@ -488,30 +527,12 @@ pub fn add_validator_to_registry<P: Preset>(
     withdrawal_credentials: H256,
     amount: Gwei,
 ) -> Result<()> {
-    let partial = PartialValidator {
-        withdrawal_credentials,
-        slashed: false,
-        activation_eligibility_epoch: FAR_FUTURE_EPOCH,
-        activation_epoch: FAR_FUTURE_EPOCH,
-        exit_epoch: FAR_FUTURE_EPOCH,
-        withdrawable_epoch: FAR_FUTURE_EPOCH,
-    };
-
-    let effective_balance = amount
-        .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
-        .min(get_max_effective_balance::<P>(&partial));
-
-    state.validators.push_izar(Validator {
+    state.validators.push_izar(get_validator_from_deposit::<P>(
         pubkey,
         vrf_root,
         withdrawal_credentials,
-        effective_balance,
-        slashed: false,
-        activation_eligibility_epoch: FAR_FUTURE_EPOCH,
-        activation_epoch: FAR_FUTURE_EPOCH,
-        exit_epoch: FAR_FUTURE_EPOCH,
-        withdrawable_epoch: FAR_FUTURE_EPOCH,
-    })?;
+        amount,
+    ))?;
 
     state.balances.push(amount)?;
     state.previous_epoch_participation.push(0)?;
@@ -519,4 +540,43 @@ pub fn add_validator_to_registry<P: Preset>(
     state.inactivity_scores.push(0)?;
 
     Ok(())
+}
+
+/// [`get_validator_from_deposit`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-get_validator_from_deposit)
+#[must_use]
+pub fn get_validator_from_deposit<P: Preset>(
+    pubkey: XmssPublicKey,
+    vrf_root: VrfRoot,
+    withdrawal_credentials: H256,
+    amount: Gwei,
+) -> Validator {
+    let increments = u16::from_le_bytes([withdrawal_credentials[1], withdrawal_credentials[2]]);
+    let requested_threshold =
+        Gwei::from(increments).saturating_mul(P::EFFECTIVE_BALANCE_INCREMENT.get());
+
+    let max_effective_balance = if (P::MIN_ACTIVATION_BALANCE..=P::MAX_EFFECTIVE_BALANCE_IZAR)
+        .contains(&requested_threshold)
+    {
+        requested_threshold
+    } else {
+        P::MAX_EFFECTIVE_BALANCE_IZAR
+    };
+
+    let effective_balance = amount
+        .prev_multiple_of(P::EFFECTIVE_BALANCE_INCREMENT)
+        .min(max_effective_balance);
+
+    Validator {
+        version: 0,
+        pubkey,
+        vrf_root,
+        execution_address: ExecutionAddress::from_slice(&withdrawal_credentials[12..]),
+        max_effective_balance,
+        effective_balance,
+        slashed: false,
+        activation_eligibility_epoch: FAR_FUTURE_EPOCH,
+        activation_epoch: FAR_FUTURE_EPOCH,
+        exit_epoch: FAR_FUTURE_EPOCH,
+        withdrawable_epoch: FAR_FUTURE_EPOCH,
+    }
 }

@@ -72,7 +72,7 @@ pub fn process_validator_pq_registration_request<P: Preset>(
     }
 
     // > Verify the validator has execution withdrawal credentials
-    if !has_execution_withdrawal_credential(validator) {
+    if !has_execution_withdrawal_credential(validator, state.is_post_izar()) {
         return Ok(());
     }
 

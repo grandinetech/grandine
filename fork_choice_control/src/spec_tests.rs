@@ -264,6 +264,16 @@ struct ViableHeadRootAndWeight {
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/payload_timeliness/*/*"]             [heze_minimal_payload_timeliness]             [Minimal] [Heze];
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/reorg/*/*"]                          [heze_minimal_reorg]                          [Minimal] [Heze];
     ["consensus-spec-tests/tests/minimal/heze/fork_choice/withholding/*/*"]                    [heze_minimal_withholding]                    [Minimal] [Heze];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/ex_ante/*/*"]                        [izar_mainnet_ex_ante]                        [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/get_head/*/*"]                       [izar_mainnet_get_head]                       [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/get_parent_payload_status/*/*"]      [izar_mainnet_get_parent_payload_status]      [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/on_attestation/*/*"]                 [izar_mainnet_on_attestation]                 [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/on_block/*/*"]                       [izar_mainnet_on_block]                       [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/on_execution_payload_envelope/*/*"]  [izar_mainnet_on_execution_payload_envelope]  [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/on_payload_attestation_message/*/*"] [izar_mainnet_on_payload_attestation_message] [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/payload_boost/*/*"]                  [izar_mainnet_payload_boost]                  [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/payload_data_availability/*/*"]      [izar_mainnet_payload_data_availability]      [Mainnet] [Izar];
+    ["consensus-spec-tests/tests/mainnet/izar/fork_choice/payload_timeliness/*/*"]             [izar_mainnet_payload_timeliness]             [Mainnet] [Izar];
     ["consensus-spec-tests/tests/minimal/izar/fast_confirmation/*/*/*"]                        [izar_minimal_fast_confirmation]              [Minimal] [Izar];
     ["consensus-spec-tests/tests/minimal/izar/fork_choice/ex_ante/*/*"]                        [izar_minimal_ex_ante]                        [Minimal] [Izar];
     ["consensus-spec-tests/tests/minimal/izar/fork_choice/filter_node_tree_variants/*/*"]      [izar_minimal_filter_node_tree_variants]      [Minimal] [Izar];

@@ -24,6 +24,10 @@ pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
 // Deposits
 pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
 
+// Not in the spec: marks the withdrawal credentials that hold Izar validator fields.
+// See `izar_withdrawal_credentials`.
+pub const IZAR_VALIDATOR_PREFIX: u8 = 0xff;
+
 // Legacy domains
 pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
 pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
@@ -32,9 +36,8 @@ pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 // Execution-layer triggered requests
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x05;
 pub const BUILDER_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x06;
-pub const VALIDATOR_PREREGISTRATION_REQUEST_TYPE: u8 = 0x07;
-pub const BUILDER_PREREGISTRATION_REQUEST_TYPE: u8 = 0x08;
-pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x09;
+pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x07;
+pub const SWEEP_THRESHOLD_REQUEST_TYPE: u8 = 0x08;
 
 // Incentivization weights
 pub const TIMELY_SOURCE_WEIGHT_IZAR: u64 = 15;

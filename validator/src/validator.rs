@@ -1620,7 +1620,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let slot_head = beacon_nodes.head();
 
         if slot_head.phase() >= Phase::Izar {
-            // <https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#randao-reveal>
+            // <https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/validator.md#randao-reveal>
             let slot = slot_head.slot();
 
             let Some(pq_key) = signer_snapshot.pq_key(public_key) else {

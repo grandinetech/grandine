@@ -4,7 +4,7 @@
 //! recorded as used before the signature exists, so a crash can skip leaves but not reuse them.
 //! A key without a counter cannot sign: starting it over would reuse its leaves.
 //!
-//! See [`get_next_xmss_leaf_index`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/validator.md#new-get_next_xmss_leaf_index).
+//! See [`get_next_xmss_leaf_index`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/validator.md#new-get_next_xmss_leaf_index).
 //
 // TODO(PQ): Detect an old copy of the database. After one is restored, keys sign again at leaves
 //           they used since the copy was made. Until then the operator has to skip ahead with

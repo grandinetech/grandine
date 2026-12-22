@@ -8519,17 +8519,12 @@ fn is_builder_exiting<P: Preset>(
     builder: &Builder,
     execution_requests: EnvelopeExecutionRequests<'_, P>,
 ) -> bool {
-    let is_izar = matches!(execution_requests, EnvelopeExecutionRequests::Izar(_));
-
+    // Izar builders are kept as `XMSS_DEPOSIT_PREFIX + pubkey`, the form exit requests name them in.
     execution_requests.builder_exits().iter().any(|request| {
         let BuilderExitRequest {
             source_address,
-            mut pubkey,
+            pubkey,
         } = *request;
-
-        if is_izar {
-            pubkey = izar::builder_exit_pubkey(&pubkey);
-        }
 
         pubkey == builder.pubkey && source_address == builder.execution_address
     })

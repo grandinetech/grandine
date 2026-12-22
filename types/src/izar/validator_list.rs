@@ -17,9 +17,16 @@ use xmss::XmssPublicKey;
 
 use crate::{
     gloas::validator_list::ProgressiveValidatorList,
-    izar::{consts::XMSS_DEPOSIT_PREFIX, containers::Validator, primitives::VrfRoot},
+    izar::{
+        consts::{IZAR_VALIDATOR_PREFIX, XMSS_DEPOSIT_PREFIX},
+        containers::Validator,
+        primitives::VrfRoot,
+    },
     nonstandard::{EffectiveBalanceList, PartialValidator, PartialValidatorList, PubkeyList},
-    phase0::{containers::Validator as Phase0Validator, primitives::Gwei},
+    phase0::{
+        containers::Validator as Phase0Validator,
+        primitives::{ExecutionAddress, Gwei},
+    },
     traits::SszValidatorList,
 };
 
@@ -52,13 +59,56 @@ pub fn truncated_pubkey(pubkey: &PublicKeyBytes) -> XmssPublicKey {
     XmssPublicKey::from_array(bytes)
 }
 
+/// The withdrawal credentials of an Izar validator in the fork-agnostic list.
+///
+/// Izar validators have no withdrawal credentials. The list keeps the fields that a phase 0
+/// validator has no place for in them instead:
+/// `IZAR_VALIDATOR_PREFIX ‖ version ‖ max_effective_balance (little-endian) ‖ 0 ‖ 0 ‖ address`.
+#[must_use]
+pub fn izar_withdrawal_credentials(
+    version: u8,
+    max_effective_balance: Gwei,
+    execution_address: ExecutionAddress,
+) -> H256 {
+    let mut credentials = [0; H256::len_bytes()];
+    credentials[0] = IZAR_VALIDATOR_PREFIX;
+    credentials[1] = version;
+    credentials[2..10].copy_from_slice(&max_effective_balance.to_le_bytes());
+    credentials[12..].copy_from_slice(execution_address.as_bytes());
+    H256(credentials)
+}
+
+/// The `max_effective_balance` of an Izar validator, or `None` for credentials of other forks.
+#[must_use]
+pub fn izar_max_effective_balance(withdrawal_credentials: H256) -> Option<Gwei> {
+    let bytes = withdrawal_credentials.as_bytes();
+
+    (bytes[0] == IZAR_VALIDATOR_PREFIX).then(|| {
+        let mut balance = [0; size_of::<Gwei>()];
+        balance.copy_from_slice(&bytes[2..10]);
+        Gwei::from_le_bytes(balance)
+    })
+}
+
+/// The `execution_address` of an Izar validator, or `None` for credentials of other forks.
+#[must_use]
+pub fn izar_execution_address(withdrawal_credentials: H256) -> Option<ExecutionAddress> {
+    let bytes = withdrawal_credentials.as_bytes();
+
+    (bytes[0] == IZAR_VALIDATOR_PREFIX).then(|| ExecutionAddress::from_slice(&bytes[12..]))
+}
+
 impl Validator {
     #[must_use]
     pub fn from_parts(validator: &Phase0Validator, vrf_root: VrfRoot) -> Self {
+        let credentials = validator.withdrawal_credentials;
+
         Self {
+            version: credentials[1],
             pubkey: truncated_pubkey(&validator.pubkey),
             vrf_root,
-            withdrawal_credentials: validator.withdrawal_credentials,
+            execution_address: izar_execution_address(credentials).unwrap_or_default(),
+            max_effective_balance: izar_max_effective_balance(credentials).unwrap_or_default(),
             effective_balance: validator.effective_balance,
             slashed: validator.slashed,
             activation_eligibility_epoch: validator.activation_eligibility_epoch,
@@ -72,7 +122,11 @@ impl Validator {
     pub fn into_parts(self) -> (Phase0Validator, VrfRoot) {
         let validator = Phase0Validator {
             pubkey: padded_pubkey(self.pubkey),
-            withdrawal_credentials: self.withdrawal_credentials,
+            withdrawal_credentials: izar_withdrawal_credentials(
+                self.version,
+                self.max_effective_balance,
+                self.execution_address,
+            ),
             effective_balance: self.effective_balance,
             slashed: self.slashed,
             activation_eligibility_epoch: self.activation_eligibility_epoch,

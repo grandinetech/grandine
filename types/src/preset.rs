@@ -54,8 +54,7 @@ use crate::{
     izar::consts::ATTESTING_SET_EPOCHS,
     izar::containers::{
         Attestation as IzarAttestation, AttesterSlashing as IzarAttesterSlashing,
-        BuilderPqRegistrationRequest, BuilderPreregistrationRequest,
-        ValidatorPqRegistrationRequest, ValidatorPreregistrationRequest, VoluntaryExitRequest,
+        SetSweepThresholdRequest, VoluntaryExitRequest,
     },
     phase0::{
         consts::TargetAggregatorsPerCommittee,
@@ -291,13 +290,11 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
 
     // Heze
     type MaxValidatorPqRegistrationRequestsPerPayload: MerkleElements<HezeValidatorPqRegistrationRequest>
-        + MerkleElements<ValidatorPqRegistrationRequest>
         + Eq
         + Debug
         + Send
         + Sync;
     type MaxBuilderPqRegistrationRequestsPerPayload: MerkleElements<HezeBuilderPqRegistrationRequest>
-        + MerkleElements<BuilderPqRegistrationRequest>
         + Eq
         + Debug
         + Send
@@ -321,17 +318,12 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
         + Debug
         + Send
         + Sync;
-    type MaxValidatorPreregistrationRequestsPerPayload: MerkleElements<ValidatorPreregistrationRequest>
-        + Eq
-        + Debug
-        + Send
-        + Sync;
-    type MaxBuilderPreregistrationRequestsPerPayload: MerkleElements<BuilderPreregistrationRequest>
-        + Eq
-        + Debug
-        + Send
-        + Sync;
     type MaxVoluntaryExitRequestsPerPayload: MerkleElements<VoluntaryExitRequest>
+        + Eq
+        + Debug
+        + Send
+        + Sync;
+    type MaxSetSweepThresholdRequestsPerPayload: MerkleElements<SetSweepThresholdRequest>
         + Eq
         + Debug
         + Send
@@ -407,12 +399,11 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
     // Gloas
     const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 1 << 14;
 
-    // PQ
+    // Izar
+    const MAX_EFFECTIVE_BALANCE_IZAR: Gwei = 8_192_000_000_000;
     const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 10;
     const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
     const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
-    const PREREGISTRATIONS_LIMIT: u64 = 1 << 19;
-    const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 13;
 
     /// Returns the default configuration associated with a preset.
     ///
@@ -501,9 +492,8 @@ impl Preset for Mainnet {
     type AttestingSetLimit = U16384;
     type MaxAttestationsIzar = U16;
     type MaxAttesterSlashingsIzar = U64;
-    type MaxValidatorPreregistrationRequestsPerPayload = U64;
-    type MaxBuilderPreregistrationRequestsPerPayload = U4;
     type MaxVoluntaryExitRequestsPerPayload = U16;
+    type MaxSetSweepThresholdRequestsPerPayload = U16;
 
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
@@ -597,9 +587,8 @@ impl Preset for Minimal {
         // PQ
         type AttestingSetLimit;
         type MaxAttestationsIzar;
-        type MaxValidatorPreregistrationRequestsPerPayload;
-        type MaxBuilderPreregistrationRequestsPerPayload;
         type MaxVoluntaryExitRequestsPerPayload;
+        type MaxSetSweepThresholdRequestsPerPayload;
     }
 
     // Phase 0
@@ -659,8 +648,6 @@ impl Preset for Minimal {
     const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 7;
     const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 1 << 6;
     const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1 << 4;
-    const PREREGISTRATIONS_LIMIT: u64 = 1 << 6;
-    const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 3;
 }
 
 /// [Medalla preset](https://github.com/eth-clients/eth2-networks/blob/674f7a1d01d9c18345456eab76e3871b3df2126b/shared/medalla/config.yaml).
@@ -741,9 +728,8 @@ impl Preset for Medalla {
         type AttestingSetLimit;
         type MaxAttestationsIzar;
         type MaxAttesterSlashingsIzar;
-        type MaxValidatorPreregistrationRequestsPerPayload;
-        type MaxBuilderPreregistrationRequestsPerPayload;
         type MaxVoluntaryExitRequestsPerPayload;
+        type MaxSetSweepThresholdRequestsPerPayload;
 
         // Derived type-level variables
         type MaxAttestersPerSlot;
@@ -1329,6 +1315,8 @@ pub struct IzarPreset {
     #[serde(with = "serde_utils::string_or_native")]
     ptc_size_izar: NonZeroU64,
     #[serde(with = "serde_utils::string_or_native")]
+    max_effective_balance_izar: Gwei,
+    #[serde(with = "serde_utils::string_or_native")]
     attesting_set_epochs: u64,
     #[serde(with = "serde_utils::string_or_native")]
     attesting_set_limit: u64,
@@ -1345,13 +1333,7 @@ pub struct IzarPreset {
     #[serde(with = "serde_utils::string_or_native")]
     max_voluntary_exit_requests_per_payload: u64,
     #[serde(with = "serde_utils::string_or_native")]
-    max_validator_preregistration_requests_per_payload: u64,
-    #[serde(with = "serde_utils::string_or_native")]
-    max_builder_preregistration_requests_per_payload: u64,
-    #[serde(with = "serde_utils::string_or_native")]
-    preregistrations_limit: u64,
-    #[serde(with = "serde_utils::string_or_native")]
-    preregistration_expiry_epochs: u64,
+    max_set_sweep_threshold_requests_per_payload: u64,
 }
 
 impl IzarPreset {
@@ -1359,6 +1341,7 @@ impl IzarPreset {
     pub fn new<P: Preset>() -> Self {
         Self {
             ptc_size_izar: P::PtcSizeIzar::non_zero(),
+            max_effective_balance_izar: P::MAX_EFFECTIVE_BALANCE_IZAR,
             attesting_set_epochs: ATTESTING_SET_EPOCHS,
             attesting_set_limit: P::AttestingSetLimit::U64,
             max_attestations_izar: P::MaxAttestationsIzar::U64,
@@ -1369,12 +1352,8 @@ impl IzarPreset {
                 P::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
             max_attester_slashings_izar: P::MaxAttesterSlashingsIzar::U64,
             max_voluntary_exit_requests_per_payload: P::MaxVoluntaryExitRequestsPerPayload::U64,
-            max_validator_preregistration_requests_per_payload:
-                P::MaxValidatorPreregistrationRequestsPerPayload::U64,
-            max_builder_preregistration_requests_per_payload:
-                P::MaxBuilderPreregistrationRequestsPerPayload::U64,
-            preregistrations_limit: P::PREREGISTRATIONS_LIMIT,
-            preregistration_expiry_epochs: P::PREREGISTRATION_EXPIRY_EPOCHS,
+            max_set_sweep_threshold_requests_per_payload:
+                P::MaxSetSweepThresholdRequestsPerPayload::U64,
         }
     }
 }

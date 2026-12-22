@@ -457,6 +457,8 @@ pub struct StateValidatorResponse {
     #[serde(with = "serde_utils::string_or_native")]
     index: ValidatorIndex,
     status: ValidatorStatus,
+    // TODO(Izar): Serve the Izar validator fields. Izar validators are shown with the
+    //             nonstandard withdrawal credentials that hold them.
     validator: Validator,
 }
 

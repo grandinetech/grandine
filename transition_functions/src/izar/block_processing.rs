@@ -37,13 +37,13 @@ use types::{
         consts::{BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, PAYLOAD_BUILDER_VERSION},
         containers::{BuilderPendingPayment, BuilderPendingWithdrawal, ExecutionPayloadBid},
     },
+    heze::containers::ExecutionRequests as HezeExecutionRequests,
     izar::{
         beacon_state::BeaconState,
         consts::PARTICIPATION_FLAG_WEIGHTS_IZAR,
         containers::{
             Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, ExecutionRequests,
-            HezeExecutionRequests, IndexedAttestation, ProposerSlashing, SignedBeaconBlock,
-            SignedExecutionPayloadBid,
+            IndexedAttestation, ProposerSlashing, SignedBeaconBlock, SignedExecutionPayloadBid,
         },
     },
     nonstandard::{AttestationEpoch, SlashingKind},
@@ -91,7 +91,7 @@ pub fn process_block_for_gossip<P: Preset>(
     verify_block_signature(config, state, block)
 }
 
-/// [`verify_block_signature`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-verify_block_signature)
+/// [`verify_block_signature`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-verify_block_signature)
 pub fn verify_block_signature<P: Preset>(
     config: &Config,
     state: &BeaconState<P>,
@@ -223,7 +223,7 @@ pub fn custom_process_block<P: Preset>(
     process_operations(config, state, &block.body, parent_slot, &mut slot_report)
 }
 
-/// [`process_randao`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_randao)
+/// [`process_randao`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_randao)
 pub(super) fn process_randao<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -255,7 +255,7 @@ pub(super) fn process_randao<P: Preset>(
     Ok(())
 }
 
-/// [`process_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_parent_execution_payload)
+/// [`process_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_parent_execution_payload)
 pub fn process_parent_execution_payload<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -275,17 +275,12 @@ pub fn process_parent_execution_payload<P: Preset>(
     let expected = state.latest_execution_payload_bid.execution_requests_root;
     let parent_epoch = compute_epoch_at_slot::<P>(state.latest_execution_payload_bid.slot);
 
-    // > [Modified in PQ:EIP8530]
+    // > [Modified in Izar:EIP8530]
     let computed = if parent_epoch < config.izar_fork_epoch {
         // > Parent was FULL before the upgrade -- its bid commits to the Heze type
         ensure!(
-            parent_execution_requests
-                .validator_preregistrations
-                .is_empty()
-                && parent_execution_requests
-                    .builder_preregistrations
-                    .is_empty()
-                && parent_execution_requests.voluntary_exits.is_empty(),
+            parent_execution_requests.voluntary_exits.is_empty()
+                && parent_execution_requests.sweep_thresholds.is_empty(),
             Error::<P>::IzarPreForkParentRequestsInvalid,
         );
 
@@ -302,7 +297,7 @@ pub fn process_parent_execution_payload<P: Preset>(
     apply_parent_execution_payload(config, state, parent_execution_requests)
 }
 
-/// [`compute_pre_fork_execution_requests_root`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#new-compute_pre_fork_execution_requests_root)
+/// [`compute_pre_fork_execution_requests_root`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-compute_pre_fork_execution_requests_root)
 fn compute_pre_fork_execution_requests_root<P: Preset>(requests: &ExecutionRequests<P>) -> H256 {
     HezeExecutionRequests::<P> {
         deposits: requests.deposits.clone(),
@@ -316,7 +311,7 @@ fn compute_pre_fork_execution_requests_root<P: Preset>(requests: &ExecutionReque
     .hash_tree_root()
 }
 
-/// [`apply_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-apply_parent_execution_payload)
+/// [`apply_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-apply_parent_execution_payload)
 pub fn apply_parent_execution_payload<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -358,7 +353,7 @@ pub fn apply_parent_execution_payload<P: Preset>(
     Ok(())
 }
 
-/// [`process_execution_payload_bid`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_execution_payload_bid)
+/// [`process_execution_payload_bid`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_execution_payload_bid)
 ///
 /// Blocks have the bid signature checked by [`verify_body_signatures`].
 #[expect(clippy::too_many_lines)]
@@ -501,7 +496,7 @@ pub(super) fn process_execution_payload_bid<P: Preset, V: Verifier>(
     Ok(())
 }
 
-/// [`verify_execution_payload_bid_signature`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-verify_execution_payload_bid_signature)
+/// [`verify_execution_payload_bid_signature`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-verify_execution_payload_bid_signature)
 pub fn verify_execution_payload_bid_signature<P: Preset>(
     config: &Config,
     state: &impl BeaconStateTrait<P>,
@@ -521,7 +516,7 @@ pub fn verify_execution_payload_bid_signature<P: Preset>(
     )
 }
 
-/// [`process_operations`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_operations)
+/// [`process_operations`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_operations)
 ///
 /// Blocks have signatures checked by [`verify_body_signatures`].
 fn process_operations<P: Preset>(
@@ -578,7 +573,7 @@ fn process_operations<P: Preset>(
     Ok(())
 }
 
-/// [`process_proposer_slashing`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_proposer_slashing)
+/// [`process_proposer_slashing`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_proposer_slashing)
 pub(super) fn process_proposer_slashing<P: Preset, V: Verifier>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -805,7 +800,7 @@ fn verify_indexed_attestation<P: Preset>(
     )
 }
 
-/// [`process_attestation`](https://github.com/ethereum/consensus-specs/blob/eda0e51e7f/specs/_features/pq/beacon-chain.md#modified-process_attestation)
+/// [`process_attestation`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_attestation)
 pub(super) fn process_attestation<P: Preset, V: Verifier>(
     config: &Config,
     state: &mut BeaconState<P>,

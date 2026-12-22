@@ -29,12 +29,8 @@ use crate::{
         primitives::BuilderIndex,
     },
     izar::{
-        beacon_state::{
-            AttestingSets, BeaconState, BuilderPreregistrations, PtcWindowIzar,
-            ValidatorPreregistrations,
-        },
+        beacon_state::{AttestingSets, BeaconState, PtcWindowIzar},
         builder_list::IzarBuilders,
-        containers::{BuilderPreregistration, ValidatorPreregistration},
         primitives::VrfRoot,
         validator_list::IzarValidatorList,
     },
@@ -177,10 +173,6 @@ pub struct BeaconStatePatch<P: Preset> {
 
     // > Payload timeliness
     ptc_window: ReplacePatch<Compressed<PtcWindowIzar<P>>>,
-
-    // > Preregistrations
-    validator_preregistrations: Compressed<QueuePatch<ValidatorPreregistration>>,
-    builder_preregistrations: Compressed<QueuePatch<BuilderPreregistration>>,
 
     // > Attesting sets
     attesting_sets: ReplacePatch<Arc<Hc<AttestingSets<P>>>>,
@@ -352,16 +344,6 @@ impl<P: Preset> Patch<BeaconState<P>> for BeaconStatePatch<P> {
                 &changed.payload_expected_withdrawals,
             )?,
             ptc_window: Patch::diff(config, &base.ptc_window, &changed.ptc_window)?,
-            validator_preregistrations: Patch::diff(
-                config,
-                &base.validator_preregistrations,
-                &changed.validator_preregistrations,
-            )?,
-            builder_preregistrations: Patch::diff(
-                config,
-                &base.builder_preregistrations,
-                &changed.builder_preregistrations,
-            )?,
             attesting_sets: Patch::diff(config, &base.attesting_sets, &changed.attesting_sets)?,
             core_entry_balance: Patch::diff(
                 config,
@@ -436,10 +418,6 @@ impl<P: Preset> Patch<BeaconState<P>> for BeaconStatePatch<P> {
         self.payload_expected_withdrawals
             .apply(&mut base.payload_expected_withdrawals)?;
         self.ptc_window.apply(&mut base.ptc_window)?;
-        self.validator_preregistrations
-            .apply(&mut base.validator_preregistrations)?;
-        self.builder_preregistrations
-            .apply(&mut base.builder_preregistrations)?;
         self.attesting_sets.apply(&mut base.attesting_sets)?;
         self.core_entry_balance.apply(&mut base.core_entry_balance)
     }
@@ -521,10 +499,6 @@ pub struct BeaconStateFrame<P: Preset> {
     // > Payload timeliness
     pub ptc_window: Compressed<PtcWindowIzar<P>>,
 
-    // > Preregistrations
-    pub validator_preregistrations: Compressed<ValidatorPreregistrations>,
-    pub builder_preregistrations: Compressed<BuilderPreregistrations>,
-
     // > Attesting sets
     pub attesting_sets: Arc<Hc<AttestingSets<P>>>,
     pub core_entry_balance: Gwei,
@@ -603,20 +577,11 @@ impl<P: Preset> BeaconStateFrame<P> {
                 level,
             ),
             ptc_window: Compressed::with_level(state.ptc_window.clone(), level),
-            validator_preregistrations: Compressed::with_level(
-                state.validator_preregistrations.clone(),
-                level,
-            ),
-            builder_preregistrations: Compressed::with_level(
-                state.builder_preregistrations.clone(),
-                level,
-            ),
             attesting_sets: state.attesting_sets.clone_arc(),
             core_entry_balance: state.core_entry_balance,
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn into_state(self, finalized_pubkeys: &PubkeyList) -> Result<BeaconState<P>, ReadError> {
         let Self {
             genesis_time,
@@ -660,8 +625,6 @@ impl<P: Preset> BeaconStateFrame<P> {
             latest_execution_payload_bid,
             payload_expected_withdrawals,
             ptc_window,
-            validator_preregistrations,
-            builder_preregistrations,
             attesting_sets,
             core_entry_balance,
         } = self;
@@ -709,8 +672,6 @@ impl<P: Preset> BeaconStateFrame<P> {
             latest_execution_payload_bid,
             payload_expected_withdrawals: payload_expected_withdrawals.into_inner(),
             ptc_window: ptc_window.into_inner(),
-            validator_preregistrations: validator_preregistrations.into_inner(),
-            builder_preregistrations: builder_preregistrations.into_inner(),
             attesting_sets,
             core_entry_balance,
             // Not part of the PQ state. These are what reading its SSZ gives.
@@ -806,14 +767,6 @@ mod tests {
         changed
             .builders
             .push(Builder::default())
-            .expect("list is not full");
-        changed
-            .validator_preregistrations
-            .push(ValidatorPreregistration::default())
-            .expect("list is not full");
-        changed
-            .builder_preregistrations
-            .push(BuilderPreregistration::default())
             .expect("list is not full");
         changed.latest_execution_payload_bid.value = 11;
         changed

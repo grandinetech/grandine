@@ -42,8 +42,9 @@ pub fn is_fully_withdrawable_validator(
     validator: &PartialValidator,
     balance: Gwei,
     epoch: Epoch,
+    post_izar: bool,
 ) -> bool {
-    has_execution_withdrawal_credential(validator)
+    has_execution_withdrawal_credential(validator, post_izar)
         && validator.withdrawable_epoch <= epoch
         && balance > 0
 }
@@ -54,12 +55,13 @@ pub fn is_partially_withdrawable_validator<P: Preset>(
     validator: &PartialValidator,
     effective_balance: Gwei,
     balance: Gwei,
+    post_izar: bool,
 ) -> bool {
-    let max_effective_balance = get_max_effective_balance::<P>(validator);
+    let max_effective_balance = get_max_effective_balance::<P>(validator, post_izar);
     let has_max_effective_balance = effective_balance == max_effective_balance;
     let has_excess_balance = balance > max_effective_balance;
 
-    has_execution_withdrawal_credential(validator)
+    has_execution_withdrawal_credential(validator, post_izar)
         && has_max_effective_balance
         && has_excess_balance
 }
