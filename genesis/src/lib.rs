@@ -51,6 +51,13 @@ use types::{
             ExecutionPayloadBid, ExecutionRequests, SignedExecutionPayloadBid,
         },
     },
+    heze::{
+        beacon_state::BeaconState as HezeBeaconState,
+        containers::{
+            BeaconBlock as HezeBeaconBlock, BeaconBlockBody as HezeBeaconBlockBody,
+            ExecutionRequests as HezeExecutionRequests,
+        },
+    },
     nonstandard::{FinalizedCheckpoint, Phase, RelativeEpoch, WithOrigin},
     phase0::{
         beacon_state::BeaconState as Phase0BeaconState,
@@ -91,6 +98,11 @@ impl<'config, P: Preset> Incremental<'config, P> {
             ..ExecutionPayloadBid::default()
         };
 
+        let heze_execution_payload_bid = ExecutionPayloadBid::<P> {
+            execution_requests_root: HezeExecutionRequests::<P>::default().hash_tree_root(),
+            ..ExecutionPayloadBid::default()
+        };
+
         let body_root = match phase {
             Phase::Phase0 => Phase0BeaconBlockBody::<P>::default().hash_tree_root(),
             Phase::Altair => AltairBeaconBlockBody::<P>::default().hash_tree_root(),
@@ -105,6 +117,14 @@ impl<'config, P: Preset> Incremental<'config, P> {
                     ..SignedExecutionPayloadBid::default()
                 },
                 ..GloasBeaconBlockBody::default()
+            }
+            .hash_tree_root(),
+            Phase::Heze => HezeBeaconBlockBody::<P> {
+                signed_execution_payload_bid: SignedExecutionPayloadBid {
+                    message: heze_execution_payload_bid.clone(),
+                    ..SignedExecutionPayloadBid::default()
+                },
+                ..HezeBeaconBlockBody::default()
             }
             .hash_tree_root(),
         };
@@ -174,6 +194,14 @@ impl<'config, P: Preset> Incremental<'config, P> {
                 deposit_requests_start_index: UNSET_DEPOSIT_REQUESTS_START_INDEX,
                 latest_execution_payload_bid: gloas_execution_payload_bid,
                 ..GloasBeaconState::default()
+            }
+            .into(),
+            Phase::Heze => HezeBeaconState {
+                slot,
+                fork,
+                latest_block_header,
+                latest_execution_payload_bid: heze_execution_payload_bid,
+                ..HezeBeaconState::default()
             }
             .into(),
         };
@@ -418,6 +446,16 @@ fn beacon_block_internal<P: Preset>(
             },
             ..Default::default()
         })),
+        Phase::Heze => BeaconBlock::from(Hc::new(HezeBeaconBlock {
+            body: HezeBeaconBlockBody {
+                signed_execution_payload_bid: SignedExecutionPayloadBid {
+                    message: execution_payload_bid.unwrap_or_default(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })),
     }
     .with_state_root(state_root)
     .with_zero_signature()
@@ -516,7 +554,7 @@ mod spec_tests {
         let expected_genesis_state = case.ssz::<_, BeaconState<Minimal>>(&config, "state");
 
         let execution_payload_header = match phase {
-            Phase::Phase0 | Phase::Altair | Phase::Gloas => {
+            Phase::Phase0 | Phase::Altair | Phase::Gloas | Phase::Heze => {
                 assert!(!case.exists("execution_payload_header"));
                 None
             }

@@ -258,6 +258,7 @@ pub fn attestation_rewards<P: Preset>(
         BeaconState::Electra(state) => post_altair_rewards(config, phase, state),
         BeaconState::Fulu(state) => post_altair_rewards(config, phase, state),
         BeaconState::Gloas(state) => post_altair_rewards(config, phase, state),
+        BeaconState::Heze(state) => post_altair_rewards(config, phase, state),
     }
 }
 

@@ -34,7 +34,11 @@ use types::{
         BeaconBlock as CapellaBeaconBlock, BeaconBlockBody as CapellaBeaconBlockBody,
         ExecutionPayload as CapellaExecutionPayload,
     },
-    combined::{Attestation, BeaconBlock, BeaconState, ExecutionPayload, SignedBeaconBlock},
+    combined::{
+        Attestation, BeaconBlock, BeaconState, ExecutionPayload,
+        ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope, SignedBeaconBlock,
+        SignedExecutionPayloadEnvelope as CombinedSignedExecutionPayloadEnvelope,
+    },
     config::Config,
     deneb::containers::{
         BeaconBlock as DenebBeaconBlock, BeaconBlockBody as DenebBeaconBlockBody,
@@ -51,9 +55,13 @@ use types::{
             BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
             ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
             ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
-            SignedExecutionPayloadEnvelope,
         },
         primitives::BlobKzgCommitments as GloasBlobKzgCommitments,
+    },
+    heze::containers::{
+        BeaconBlock as HezeBeaconBlock, BeaconBlockBody as HezeBeaconBlockBody,
+        ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
+        ExecutionRequests as HezeExecutionRequests,
     },
     nonstandard::{AttestationEpoch, Phase, RelativeEpoch},
     phase0::{
@@ -353,7 +361,7 @@ pub fn execution_payload_envelope<P: Preset>(
     config: &Config,
     block: &SignedBeaconBlock<P>,
     state: &BeaconState<P>,
-) -> Result<Arc<SignedExecutionPayloadEnvelope<P>>> {
+) -> Result<Arc<CombinedSignedExecutionPayloadEnvelope<P>>> {
     let Some(post_gloas_state) = state.post_gloas() else {
         bail!("state should be post-Gloas");
     };
@@ -385,21 +393,33 @@ pub fn execution_payload_envelope<P: Preset>(
         ..GloasExecutionPayload::default()
     };
 
-    let message = ExecutionPayloadEnvelope {
-        payload,
-        execution_requests: ExecutionRequests::default(),
-        builder_index: BUILDER_INDEX_SELF_BUILD,
-        beacon_block_root: block.message().hash_tree_root(),
-        parent_beacon_block_root: block.message().parent_root(),
+    let beacon_block_root = block.message().hash_tree_root();
+    let parent_beacon_block_root = block.message().parent_root();
+
+    let message: CombinedExecutionPayloadEnvelope<P> = if state.is_post_heze() {
+        HezeExecutionPayloadEnvelope {
+            payload,
+            execution_requests: HezeExecutionRequests::default(),
+            builder_index: BUILDER_INDEX_SELF_BUILD,
+            beacon_block_root,
+            parent_beacon_block_root,
+        }
+        .into()
+    } else {
+        ExecutionPayloadEnvelope {
+            payload,
+            execution_requests: ExecutionRequests::default(),
+            builder_index: BUILDER_INDEX_SELF_BUILD,
+            beacon_block_root,
+            parent_beacon_block_root,
+        }
+        .into()
     };
 
     let secret_key = interop::secret_key(block.message().proposer_index());
     let signature = message.sign(config, state, &secret_key).into();
 
-    Ok(Arc::new(SignedExecutionPayloadEnvelope {
-        message,
-        signature,
-    }))
+    Ok(Arc::new(message.with_signature(signature)))
 }
 
 pub fn full_blocks_up_to_epoch<P: Preset>(
@@ -581,7 +601,11 @@ fn signed_execution_payload_bid<P: Preset>(
             value: 0,
             execution_payment: 0,
             blob_kzg_commitments,
-            execution_requests_root: ExecutionRequests::<P>::default().hash_tree_root(),
+            execution_requests_root: if state.is_post_heze() {
+                HezeExecutionRequests::<P>::default().hash_tree_root()
+            } else {
+                ExecutionRequests::<P>::default().hash_tree_root()
+            },
             ..Default::default()
         },
         signature: SignatureBytes::empty(),
@@ -631,15 +655,17 @@ pub fn execution_payload<P: Preset>(
             ..CapellaExecutionPayload::default()
         }
         .into(),
-        Phase::Deneb | Phase::Electra | Phase::Fulu | Phase::Gloas => DenebExecutionPayload {
-            parent_hash,
-            prev_randao,
-            timestamp,
-            block_hash,
-            withdrawals,
-            ..DenebExecutionPayload::default()
+        Phase::Deneb | Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
+            DenebExecutionPayload {
+                parent_hash,
+                prev_randao,
+                timestamp,
+                block_hash,
+                withdrawals,
+                ..DenebExecutionPayload::default()
+            }
+            .into()
         }
-        .into(),
     };
 
     Ok(execution_payload)
@@ -862,6 +888,20 @@ fn block_with_parent_payload<P: Preset>(
                 deposits: deposits.into_iter().collect::<Vec<_>>().try_into()?,
                 sync_aggregate,
                 ..GloasBeaconBlockBody::default()
+            },
+        }))
+        .with_signed_execution_payload_bid(signed_execution_payload_bid),
+        Phase::Heze => BeaconBlock::from(Hc::new(HezeBeaconBlock {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root: H256::zero(),
+            body: HezeBeaconBlockBody {
+                randao_reveal,
+                graffiti,
+                attestations: gloas_attestations.try_into()?,
+                sync_aggregate,
+                ..HezeBeaconBlockBody::default()
             },
         }))
         .with_signed_execution_payload_bid(signed_execution_payload_bid),

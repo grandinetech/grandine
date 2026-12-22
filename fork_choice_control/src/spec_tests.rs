@@ -19,15 +19,12 @@ use typenum::Unsigned as _;
 use types::{
     combined::{
         Attestation, AttesterSlashing, BeaconBlock, BeaconState, DataColumnSidecar,
-        SignedBeaconBlock,
+        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::primitives::{Blob, KzgProof},
     electra::containers::{DepositRequest, PendingDeposit},
-    gloas::{
-        containers::{PayloadAttestationMessage, SignedExecutionPayloadEnvelope},
-        primitives::PayloadStatus,
-    },
+    gloas::{containers::PayloadAttestationMessage, primitives::PayloadStatus},
     nonstandard::{Phase, TimedPowBlock},
     phase0::{
         consts::GENESIS_SLOT,
@@ -243,6 +240,30 @@ struct ViableHeadRootAndWeight {
     ["consensus-spec-tests/tests/minimal/gloas/fork_choice/payload_timeliness/*/*"]             [gloas_minimal_payload_timeliness]             [Minimal] [Gloas];
     ["consensus-spec-tests/tests/minimal/gloas/fork_choice/reorg/*/*"]                          [gloas_minimal_reorg]                          [Minimal] [Gloas];
     ["consensus-spec-tests/tests/minimal/gloas/fork_choice/withholding/*/*"]                    [gloas_minimal_withholding]                    [Minimal] [Gloas];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/ex_ante/*/*"]                        [heze_mainnet_ex_ante]                        [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/get_head/*/*"]                       [heze_mainnet_get_head]                       [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/get_parent_payload_status/*/*"]      [heze_mainnet_get_parent_payload_status]      [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/on_attestation/*/*"]                 [heze_mainnet_on_attestation]                 [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/on_block/*/*"]                       [heze_mainnet_on_block]                       [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/on_execution_payload_envelope/*/*"]  [heze_mainnet_on_execution_payload_envelope]  [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/on_payload_attestation_message/*/*"] [heze_mainnet_on_payload_attestation_message] [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/payload_data_availability/*/*"]      [heze_mainnet_payload_data_availability]      [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/mainnet/heze/fork_choice/payload_timeliness/*/*"]             [heze_mainnet_payload_timeliness]             [Mainnet] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fast_confirmation/*/*/*"]                        [heze_minimal_fast_confirmation]              [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/deposit_with_reorg/*/*"]             [heze_minimal_deposit_with_reorg]             [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/ex_ante/*/*"]                        [heze_minimal_ex_ante]                        [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/filter_node_tree_variants/*/*"]      [heze_minimal_filter_node_tree_variants]      [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/get_head/*/*"]                       [heze_minimal_get_head]                       [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/get_parent_payload_status/*/*"]      [heze_minimal_get_parent_payload_status]      [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/on_attestation/*/*"]                 [heze_minimal_on_attestation]                 [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/on_block/*/*"]                       [heze_minimal_on_block]                       [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/on_execution_payload_envelope/*/*"]  [heze_minimal_on_execution_payload_envelope]  [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/on_payload_attestation_message/*/*"] [heze_minimal_on_payload_attestation_message] [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/should_apply_proposer_boost/*/*"]    [heze_minimal_should_apply_proposer_boost]    [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/payload_data_availability/*/*"]      [heze_minimal_payload_data_availability]      [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/payload_timeliness/*/*"]             [heze_minimal_payload_timeliness]             [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/reorg/*/*"]                          [heze_minimal_reorg]                          [Minimal] [Heze];
+    ["consensus-spec-tests/tests/minimal/heze/fork_choice/withholding/*/*"]                    [heze_minimal_withholding]                    [Minimal] [Heze];
 )]
 #[test_resources(glob)]
 fn function_name(case: Case<'_>) {
@@ -466,17 +487,17 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                         trust_deposit_signatures(
                             config,
                             &pubkey_cache,
-                            &envelope.message.execution_requests.deposits,
+                            envelope.message().execution_requests().deposits(),
                         );
                     }
 
                     context.on_valid_execution_payload(&envelope, meta.bls_setting, false);
 
                     if mark_payloads_valid {
-                        let block_hash = envelope.message.payload.block_hash;
+                        let block_hash = envelope.message().block_hash();
 
                         context.on_notified_new_payload(
-                            envelope.message.beacon_block_root,
+                            envelope.block_root(),
                             block_hash,
                             PayloadStatusV1 {
                                 status: PayloadValidationStatus::Valid,
@@ -538,7 +559,7 @@ async fn run_case<P: Preset>(config: &Arc<Config>, case: Case<'_>) {
                     | Phase::Bellatrix
                     | Phase::Capella
                     | Phase::Deneb => AttesterSlashing::Phase0(case.ssz(config, file_name)),
-                    Phase::Electra | Phase::Fulu | Phase::Gloas => {
+                    Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                         AttesterSlashing::Electra(case.ssz(config, file_name))
                     }
                 };

@@ -21,13 +21,12 @@ use types::{
         primitives::SubcommitteeIndex,
     },
     combined::{
-        Attestation, BeaconBlock, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedBlindedBeaconBlock,
+        Attestation, BeaconBlock, ExecutionPayloadEnvelope, SignedAggregateAndProof,
+        SignedBeaconBlock, SignedBlindedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     deneb::primitives::{Blob, KzgProof},
     gloas::containers::{
-        ExecutionPayloadEnvelope, PayloadAttestationData, PayloadAttestationMessage,
-        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+        PayloadAttestationData, PayloadAttestationMessage, SignedProposerPreferences,
     },
     nonstandard::{KzgProofs, OwnAttestation},
     phase0::{

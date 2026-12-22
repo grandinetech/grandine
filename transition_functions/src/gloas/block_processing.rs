@@ -762,6 +762,15 @@ pub fn apply_parent_execution_payload<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
     execution_requests: &ExecutionRequests<P>,
 ) -> Result<()> {
+    settle_parent_builder_payment(state)?;
+    process_execution_requests(config, pubkey_cache, state, execution_requests)?;
+    mark_parent_payload_available(state)
+}
+
+/// The part of [`apply_parent_execution_payload`] before the parent's execution requests.
+pub fn settle_parent_builder_payment<P: Preset>(
+    state: &mut impl PostGloasBeaconState<P>,
+) -> Result<()> {
     let parent_bid = state.latest_execution_payload_bid().clone();
     let parent_slot = state.latest_block_header().slot;
     let parent_epoch = compute_epoch_at_slot::<P>(parent_slot);
@@ -782,15 +791,21 @@ pub fn apply_parent_execution_payload<P: Preset>(
             })?;
     }
 
-    process_execution_requests(config, pubkey_cache, state, execution_requests)?;
+    Ok(())
+}
 
-    let slot: usize = parent_slot.try_into()?;
+/// The part of [`apply_parent_execution_payload`] after the parent's execution requests.
+pub fn mark_parent_payload_available<P: Preset>(
+    state: &mut impl PostGloasBeaconState<P>,
+) -> Result<()> {
+    let slot: usize = state.latest_block_header().slot.try_into()?;
+    let parent_block_hash = state.latest_execution_payload_bid().block_hash;
 
     state
         .execution_payload_availability_mut()
         .set(slot % SlotsPerHistoricalRoot::<P>::non_zero_usize(), true);
 
-    *state.latest_block_hash_mut() = parent_bid.block_hash;
+    *state.latest_block_hash_mut() = parent_block_hash;
 
     Ok(())
 }

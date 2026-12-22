@@ -11,6 +11,7 @@ CONSENSUS_IGNORED_GLOBS = %w[
   **/*.md
   **/*.py
   **/*.typed
+  **/*.bin
   tests/generators/**/*
   tests/*/*/light_client/single_merkle_proof/*/*/*.{ssz_snappy,yaml}
   tests/*/*/light_client/sync/pyspec_tests/*/*.{ssz_snappy,yaml}
@@ -22,7 +23,7 @@ CONSENSUS_IGNORED_GLOBS = %w[
   tests/*/*/ssz_static/PartialDataColumnHeader/*/*/*.{ssz_snappy,yaml}
   tests/*/*/ssz_static/PartialDataColumnPartsMetadata/*/*/*.{ssz_snappy,yaml}
   tests/*/*/ssz_static/PartialDataColumnSidecar/*/*/*.{ssz_snappy,yaml}
-  tests/*/heze/*/*/*/*/*.{ssz_snappy,yaml}
+  tests/*/izar/**/*
   tests/*/*/networking/*/pyspec_tests/*/*.{ssz_snappy,yaml}
 ].map! { |glob| File.join(CONSENSUS_SPEC_TESTS, glob) }
 

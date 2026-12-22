@@ -202,7 +202,7 @@ All other request bodies must be JSON with `Content-Type: application/json`.
 
 Objects such as blocks and states have a different shape in each fork. The header
 `Eth-Consensus-Version` names the fork in lowercase: `phase0`, `altair`, `bellatrix`, `capella`,
-`deneb`, `electra`, `fulu` or `gloas`.
+`deneb`, `electra`, `fulu`, `gloas` or `heze`.
 
 - **Responses.** Endpoints that return fork-specific objects set `Eth-Consensus-Version` and also
   include a `version` field in JSON bodies. Block production endpoints also set

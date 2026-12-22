@@ -132,6 +132,19 @@ pub mod gloas {
     mod spec_tests;
 }
 
+pub mod heze {
+    pub mod beacon_state;
+    pub mod containers;
+    pub mod primitives;
+    #[cfg(not(target_os = "zkvm"))]
+    pub mod storage;
+
+    mod container_impls;
+
+    #[cfg(test)]
+    mod spec_tests;
+}
+
 pub use collections::{
     Balances, BuilderPendingPayments, BuilderPendingWithdrawals, Builders,
     PayloadExpectedWithdrawals, PendingConsolidations, PendingDeposits, PendingPartialWithdrawals,

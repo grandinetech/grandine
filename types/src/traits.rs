@@ -12,7 +12,7 @@
 use core::{fmt::Debug, ops::Range};
 #[cfg(target_os = "zkvm")]
 use std::slice::Iter as VectorIter;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bls::{AggregateSignatureBytes, PublicKeyBytes, SignatureBytes};
 use duplicate::duplicate_item;
@@ -65,10 +65,12 @@ use crate::{
     combined::{
         Attestation as CombinedAtteststation, AttesterSlashing as CombinedAttesterSlashing,
         BeaconBlock as CombinedBeaconBlock, BeaconState as CombinedBeaconState,
-        BlindedBeaconBlock as CombinedBlindedBeaconBlock,
+        BlindedBeaconBlock as CombinedBlindedBeaconBlock, EnvelopeExecutionRequests,
         ExecutionPayloadHeader as CombinedExecutionPayloadHeader,
         SignedBeaconBlock as CombinedSignedBeaconBlock,
         SignedBlindedBeaconBlock as CombinedSignedBlindedBeaconBlock,
+        SignedBlindedExecutionPayloadEnvelope as CombinedSignedBlindedExecutionPayloadEnvelope,
+        SignedExecutionPayloadEnvelope as CombinedSignedExecutionPayloadEnvelope,
     },
     deneb::{
         beacon_state::BeaconState as DenebBeaconState,
@@ -108,15 +110,21 @@ use crate::{
             BlindedExecutionPayloadEnvelope as GloasBlindedExecutionPayloadEnvelope,
             ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
             ExecutionPayloadEnvelope as GloasExecutionPayloadEnvelope,
-            ExecutionRequests as GloasExecutionRequests,
-            IndexedAttestation as GloasIndexedAttestation,
-            SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
-            SignedExecutionPayloadBid,
-            SignedExecutionPayloadEnvelope as GloasSignedExecutionPayloadEnvelope,
+            IndexedAttestation as GloasIndexedAttestation, SignedExecutionPayloadBid,
         },
         primitives::{
             Attestations as GloasAttestations, AttesterSlashings as GloasAttesterSlashings,
-            BuilderIndex, PayloadAttestations,
+            BuilderIndex, Deposits as GloasDeposits, PayloadAttestations,
+        },
+    },
+    heze::{
+        beacon_state::{
+            BeaconState as HezeBeaconState, BuilderPqRegistrations, ValidatorPqRegistrations,
+        },
+        containers::{
+            BeaconBlock as HezeBeaconBlock, BeaconBlockBody as HezeBeaconBlockBody,
+            BlindedExecutionPayloadEnvelope as HezeBlindedExecutionPayloadEnvelope,
+            ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
         },
     },
     nonstandard::{
@@ -204,6 +212,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     fn is_post_electra(&self) -> bool;
     fn is_post_fulu(&self) -> bool;
     fn is_post_gloas(&self) -> bool;
+    fn is_post_heze(&self) -> bool;
+
+    fn post_heze_mut(&mut self) -> Option<&mut dyn PostHezeBeaconState<P>>;
 }
 
 #[duplicate_item(
@@ -220,7 +231,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     is_post_deneb_body
     is_post_electra_body
     is_post_fulu_body
-    is_post_gloas_body;
+    is_post_gloas_body
+    is_post_heze_body
+    post_heze_mut_body;
 
     [P: Preset, S: BeaconState<P> + Clone]
     [Arc<S>]
@@ -235,7 +248,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_deneb()]
     [self.as_ref().is_post_electra()]
     [self.as_ref().is_post_fulu()]
-    [self.as_ref().is_post_gloas()];
+    [self.as_ref().is_post_gloas()]
+    [self.as_ref().is_post_heze()]
+    [self.make_mut().post_heze_mut()];
 
     [P: Preset, S: BeaconState<P>]
     [Hc<S>]
@@ -250,7 +265,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [self.as_ref().is_post_deneb()]
     [self.as_ref().is_post_electra()]
     [self.as_ref().is_post_fulu()]
-    [self.as_ref().is_post_gloas()];
+    [self.as_ref().is_post_gloas()]
+    [self.as_ref().is_post_heze()]
+    [self.as_mut().post_heze_mut()];
 
     [P: Preset]
     [Phase0BeaconState<P>]
@@ -265,7 +282,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [AltairBeaconState<P>]
@@ -280,7 +299,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [BellatrixBeaconState<P>]
@@ -295,7 +316,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [CapellaBeaconState<P>]
@@ -310,7 +333,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [false]
     [false]
     [false]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [DenebBeaconState<P>]
@@ -325,7 +350,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [false]
     [false]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [ElectraBeaconState<P>]
@@ -340,7 +367,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [false]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [FuluBeaconState<P>]
@@ -355,7 +384,9 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [true]
-    [false];
+    [false]
+    [false]
+    [None];
 
     [P: Preset]
     [GloasBeaconState<P>]
@@ -370,7 +401,26 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     [true]
     [true]
     [true]
-    [true];
+    [true]
+    [false]
+    [None];
+
+    [P: Preset]
+    [HezeBeaconState<P>]
+    [self.field]
+    [&self.field]
+    [&mut self.field]
+    [(&mut self.validators, &self.balances)]
+    [(&mut self.balances, &self.slashings)]
+    [Some(self)]
+    [Some(self)]
+    [Some(self)]
+    [true]
+    [true]
+    [true]
+    [true]
+    [true]
+    [Some(self)];
 
     [P: Preset]
     [CombinedBeaconState<P>]
@@ -384,6 +434,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Electra(state) => state.field,
             Self::Fulu(state) => state.field,
             Self::Gloas(state) => state.field,
+            Self::Heze(state) => state.field,
         }
     ]
     [
@@ -396,6 +447,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Electra(state) => &state.field,
             Self::Fulu(state) => &state.field,
             Self::Gloas(state) => &state.field,
+            Self::Heze(state) => &state.field,
         }
     ]
     [
@@ -408,6 +460,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Electra(state) => &mut state.field,
             Self::Fulu(state) => &mut state.field,
             Self::Gloas(state) => &mut state.field,
+            Self::Heze(state) => &mut state.field,
         }
     ]
     [
@@ -420,6 +473,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Electra(state) => state.validators_mut_with_balances(),
             Self::Fulu(state) => state.validators_mut_with_balances(),
             Self::Gloas(state) => state.validators_mut_with_balances(),
+            Self::Heze(state) => state.validators_mut_with_balances(),
         }
     ]
     [
@@ -432,6 +486,7 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
             Self::Electra(state) => state.balances_mut_with_slashings(),
             Self::Fulu(state) => state.balances_mut_with_slashings(),
             Self::Gloas(state) => state.balances_mut_with_slashings(),
+            Self::Heze(state) => state.balances_mut_with_slashings(),
         }
     ]
     [self.post_electra()]
@@ -448,6 +503,12 @@ pub trait BeaconState<P: Preset>: SszHash<PackingFactor = U1> + Send + Sync {
     ]
     [
         self.phase() >= Phase::Gloas
+    ]
+    [
+        self.phase() >= Phase::Heze
+    ]
+    [
+        self.post_heze_mut()
     ];
 )]
 impl<parameters> BeaconState<P> for implementor {
@@ -546,6 +607,14 @@ impl<parameters> BeaconState<P> for implementor {
     fn is_post_gloas(&self) -> bool {
         is_post_gloas_body
     }
+
+    fn is_post_heze(&self) -> bool {
+        is_post_heze_body
+    }
+
+    fn post_heze_mut(&mut self) -> Option<&mut dyn PostHezeBeaconState<P>> {
+        post_heze_mut_body
+    }
 }
 
 pub trait PostAltairBeaconState<P: Preset>: BeaconState<P> {
@@ -626,6 +695,12 @@ pub trait PostAltairBeaconState<P: Preset>: BeaconState<P> {
 
     [P: Preset]
     [GloasBeaconState<P>]
+    [&self.field]
+    [&mut self.field]
+    [(&mut self.field, &self.validators)];
+
+    [P: Preset]
+    [HezeBeaconState<P>]
     [&self.field]
     [&mut self.field]
     [(&mut self.field, &self.validators)];
@@ -736,6 +811,16 @@ impl<P: Preset> PostBellatrixBeaconState<P> for FuluBeaconState<P> {
 }
 
 impl<P: Preset> PostBellatrixBeaconState<P> for GloasBeaconState<P> {
+    fn latest_execution_payload_header(&self) -> &dyn ExecutionPayload<P> {
+        &self.latest_execution_payload_bid
+    }
+
+    fn latest_execution_payload_header_mut(&mut self) -> &mut dyn ExecutionPayload<P> {
+        &mut self.latest_execution_payload_bid
+    }
+}
+
+impl<P: Preset> PostBellatrixBeaconState<P> for HezeBeaconState<P> {
     fn latest_execution_payload_header(&self) -> &dyn ExecutionPayload<P> {
         &self.latest_execution_payload_bid
     }
@@ -861,6 +946,24 @@ impl<P: Preset> PostCapellaBeaconState<P> for GloasBeaconState<P> {
     }
 }
 
+impl<P: Preset> PostCapellaBeaconState<P> for HezeBeaconState<P> {
+    fn next_withdrawal_index(&self) -> WithdrawalIndex {
+        self.next_withdrawal_index
+    }
+
+    fn next_withdrawal_index_mut(&mut self) -> &mut WithdrawalIndex {
+        &mut self.next_withdrawal_index
+    }
+
+    fn next_withdrawal_validator_index(&self) -> ValidatorIndex {
+        self.next_withdrawal_validator_index
+    }
+
+    fn next_withdrawal_validator_index_mut(&mut self) -> &mut ValidatorIndex {
+        &mut self.next_withdrawal_validator_index
+    }
+}
+
 pub trait PostElectraBeaconState<P: Preset>: PostCapellaBeaconState<P> {
     fn deposit_requests_start_index(&self) -> u64;
     fn deposit_balance_to_consume(&self) -> Gwei;
@@ -910,6 +1013,12 @@ pub trait PostElectraBeaconState<P: Preset>: PostCapellaBeaconState<P> {
 
     [P: Preset]
     [GloasBeaconState<P>]
+    [self.field]
+    [&self.field]
+    [&mut self.field];
+
+    [P: Preset]
+    [HezeBeaconState<P>]
     [self.field]
     [&self.field]
     [&mut self.field];
@@ -990,6 +1099,16 @@ impl<P: Preset> PostFuluBeaconState<P> for GloasBeaconState<P> {
     }
 }
 
+impl<P: Preset> PostFuluBeaconState<P> for HezeBeaconState<P> {
+    fn proposer_lookahead(&self) -> &ProposerLookahead<P> {
+        &self.proposer_lookahead
+    }
+
+    fn proposer_lookahead_mut(&mut self) -> &mut ProposerLookahead<P> {
+        &mut self.proposer_lookahead
+    }
+}
+
 pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
     fn latest_execution_payload_bid(&self) -> &ExecutionPayloadBid<P>;
     fn execution_payload_availability(&self) -> BitVector<SlotsPerHistoricalRoot<P>>;
@@ -1027,6 +1146,12 @@ pub trait PostGloasBeaconState<P: Preset>: PostFuluBeaconState<P> {
 
     [P: Preset]
     [GloasBeaconState<P>]
+    [self.field]
+    [&self.field]
+    [&mut self.field];
+
+    [P: Preset]
+    [HezeBeaconState<P>]
     [self.field]
     [&self.field]
     [&mut self.field];
@@ -1072,6 +1197,50 @@ impl<parameters> PostGloasBeaconState<P> for implementor {
     }
 }
 
+pub trait PostHezeBeaconState<P: Preset>: PostGloasBeaconState<P> {
+    fn validator_pq_registrations(&self) -> &ValidatorPqRegistrations;
+    fn builder_pq_registrations(&self) -> &BuilderPqRegistrations;
+
+    fn validator_pq_registrations_mut(&mut self) -> &mut ValidatorPqRegistrations;
+    fn builder_pq_registrations_mut(&mut self) -> &mut BuilderPqRegistrations;
+}
+
+impl<P: Preset, S: PostHezeBeaconState<P>> PostHezeBeaconState<P> for Hc<S> {
+    fn validator_pq_registrations(&self) -> &ValidatorPqRegistrations {
+        self.as_ref().validator_pq_registrations()
+    }
+
+    fn builder_pq_registrations(&self) -> &BuilderPqRegistrations {
+        self.as_ref().builder_pq_registrations()
+    }
+
+    fn validator_pq_registrations_mut(&mut self) -> &mut ValidatorPqRegistrations {
+        self.as_mut().validator_pq_registrations_mut()
+    }
+
+    fn builder_pq_registrations_mut(&mut self) -> &mut BuilderPqRegistrations {
+        self.as_mut().builder_pq_registrations_mut()
+    }
+}
+
+impl<P: Preset> PostHezeBeaconState<P> for HezeBeaconState<P> {
+    fn validator_pq_registrations(&self) -> &ValidatorPqRegistrations {
+        &self.validator_pq_registrations
+    }
+
+    fn builder_pq_registrations(&self) -> &BuilderPqRegistrations {
+        &self.builder_pq_registrations
+    }
+
+    fn validator_pq_registrations_mut(&mut self) -> &mut ValidatorPqRegistrations {
+        &mut self.validator_pq_registrations
+    }
+
+    fn builder_pq_registrations_mut(&mut self) -> &mut BuilderPqRegistrations {
+        &mut self.builder_pq_registrations
+    }
+}
+
 pub trait SignedBeaconBlock<P: Preset>: Debug + Send + Sync {
     type Message: BeaconBlock<P> + ?Sized;
 
@@ -1104,6 +1273,7 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBeaconBlock<P> {
             Self::Electra(block) => &block.message,
             Self::Fulu(block) => &block.message,
             Self::Gloas(block) => &block.message,
+            Self::Heze(block) => &block.message,
         }
     }
 
@@ -1117,6 +1287,7 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBeaconBlock<P> {
             Self::Electra(block) => block.signature,
             Self::Fulu(block) => block.signature,
             Self::Gloas(block) => block.signature,
+            Self::Heze(block) => block.signature,
         }
     }
 }
@@ -1150,16 +1321,16 @@ pub trait SignedExecutionPayloadEnvelope<P: Preset>: Debug + Send + Sync {
     fn signature(&self) -> SignatureBytes;
 
     // `None` when the payload body has been stripped.
-    fn into_full(self: Arc<Self>) -> Option<Arc<GloasSignedExecutionPayloadEnvelope<P>>>;
+    fn into_full(self: Arc<Self>) -> Option<Arc<CombinedSignedExecutionPayloadEnvelope<P>>>;
 }
 
-impl<P: Preset> SignedExecutionPayloadEnvelope<P> for GloasSignedExecutionPayloadEnvelope<P> {
+impl<P: Preset> SignedExecutionPayloadEnvelope<P> for CombinedSignedExecutionPayloadEnvelope<P> {
     fn message(&self) -> &dyn ExecutionPayloadEnvelope<P> {
-        &self.message
+        self.message()
     }
 
     fn signature(&self) -> SignatureBytes {
-        self.signature
+        self.signature()
     }
 
     fn into_full(self: Arc<Self>) -> Option<Arc<Self>> {
@@ -1168,17 +1339,17 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> for GloasSignedExecutionPayloa
 }
 
 impl<P: Preset> SignedExecutionPayloadEnvelope<P>
-    for GloasSignedBlindedExecutionPayloadEnvelope<P>
+    for CombinedSignedBlindedExecutionPayloadEnvelope<P>
 {
     fn message(&self) -> &dyn ExecutionPayloadEnvelope<P> {
-        &self.message
+        self.message()
     }
 
     fn signature(&self) -> SignatureBytes {
-        self.signature
+        self.signature()
     }
 
-    fn into_full(self: Arc<Self>) -> Option<Arc<GloasSignedExecutionPayloadEnvelope<P>>> {
+    fn into_full(self: Arc<Self>) -> Option<Arc<CombinedSignedExecutionPayloadEnvelope<P>>> {
         None
     }
 }
@@ -1188,7 +1359,7 @@ pub trait ExecutionPayloadEnvelope<P: Preset>: SszHash<PackingFactor = U1> {
     fn block_root(&self) -> H256;
     fn builder_index(&self) -> BuilderIndex;
     fn parent_root(&self) -> H256;
-    fn execution_requests(&self) -> &GloasExecutionRequests<P>;
+    fn execution_requests(&self) -> EnvelopeExecutionRequests<'_, P>;
     fn parent_hash(&self) -> ExecutionBlockHash;
     fn block_hash(&self) -> ExecutionBlockHash;
     fn prev_randao(&self) -> H256;
@@ -1209,18 +1380,30 @@ pub trait ExecutionPayloadEnvelope<P: Preset>: SszHash<PackingFactor = U1> {
 
     [GloasExecutionPayloadEnvelope<P>]
     [payload]
-    [&self.execution_requests]
+    [EnvelopeExecutionRequests::Gloas(&self.execution_requests)]
     [self.payload.withdrawals.hash_tree_root()]
     [Some(&self.payload)];
 
     [GloasBlindedExecutionPayloadEnvelope<P>]
     [payload_header]
-    [&self.execution_requests]
+    [EnvelopeExecutionRequests::Gloas(&self.execution_requests)]
+    [self.payload_header.withdrawals_root]
+    [None];
+
+    [HezeExecutionPayloadEnvelope<P>]
+    [payload]
+    [EnvelopeExecutionRequests::Heze(&self.execution_requests)]
+    [self.payload.withdrawals.hash_tree_root()]
+    [Some(&self.payload)];
+
+    [HezeBlindedExecutionPayloadEnvelope<P>]
+    [payload_header]
+    [EnvelopeExecutionRequests::Heze(&self.execution_requests)]
     [self.payload_header.withdrawals_root]
     [None];
 )]
 impl<P: Preset> ExecutionPayloadEnvelope<P> for implementor {
-    fn execution_requests(&self) -> &GloasExecutionRequests<P> {
+    fn execution_requests(&self) -> EnvelopeExecutionRequests<'_, P> {
         execution_requests_body
     }
 
@@ -1288,6 +1471,7 @@ pub trait BeaconBlock<P: Preset>: SszHash<PackingFactor = U1> {
     [Hc<ElectraBeaconBlock<P>>]      [self.field]    [&self.field];
     [Hc<FuluBeaconBlock<P>>]         [self.field]    [&self.field];
     [Hc<GloasBeaconBlock<P>>]        [self.field]    [&self.field];
+    [Hc<HezeBeaconBlock<P>>]         [self.field]    [&self.field];
 
     [BellatrixBlindedBeaconBlock<P>] [self.field]    [&self.field];
     [CapellaBlindedBeaconBlock<P>]   [self.field]    [&self.field];
@@ -1306,6 +1490,7 @@ pub trait BeaconBlock<P: Preset>: SszHash<PackingFactor = U1> {
             Self::Electra(block) => block.field,
             Self::Fulu(block) => block.field,
             Self::Gloas(block) => block.field,
+            Self::Heze(block) => block.field,
         }
     ]
     [
@@ -1318,6 +1503,7 @@ pub trait BeaconBlock<P: Preset>: SszHash<PackingFactor = U1> {
             Self::Electra(block) => &block.field,
             Self::Fulu(block) => &block.field,
             Self::Gloas(block) => &block.field,
+            Self::Heze(block) => &block.field,
         }
     ];
 
@@ -1396,24 +1582,25 @@ pub trait BeaconBlockBody<P: Preset>: SszHash<PackingFactor = U1> {
 }
 
 #[duplicate_item(
-    implementor                          pre_electra_body body_with_sync_aggregate body_with_execution_payload body_with_bls_to_execution_changes body_with_blob_kzg_commitments body_with_electra_attestations body_with_gloas_attestations body_with_execution_requests body_with_payload_bid body_with_payload_attestations;
+    implementor                          pre_electra_body body_with_sync_aggregate body_with_execution_payload body_with_bls_to_execution_changes body_with_blob_kzg_commitments body_with_electra_attestations body_with_gloas_attestations body_with_execution_requests body_with_payload_bid body_with_payload_attestations eth1_data_body     deposits_body;
 
-    [Phase0BeaconBlockBody<P>]           [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None];
-    [AltairBeaconBlockBody<P>]           [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None];
-    [BellatrixBeaconBlockBody<P>]        [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None];
-    [CapellaBeaconBlockBody<P>]          [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None];
-    [DenebBeaconBlockBody<P>]            [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None];
-    [ElectraBeaconBlockBody<P>]          [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None];
-    [FuluBeaconBlockBody<P>]             [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None];
-    [GloasBeaconBlockBody<P>]            [None]           [Some(self)]     [None]           [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [Some(self)]     [Some(self)];
+    [Phase0BeaconBlockBody<P>]           [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [AltairBeaconBlockBody<P>]           [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [BellatrixBeaconBlockBody<P>]        [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [CapellaBeaconBlockBody<P>]          [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [DenebBeaconBlockBody<P>]            [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [ElectraBeaconBlockBody<P>]          [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None] [self.eth1_data] [&self.deposits];
+    [FuluBeaconBlockBody<P>]             [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None] [self.eth1_data] [&self.deposits];
+    [GloasBeaconBlockBody<P>]            [None]           [Some(self)]     [None]           [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [Some(self)]     [Some(self)] [self.eth1_data] [&self.deposits];
+    [HezeBeaconBlockBody<P>]             [None]           [Some(self)]     [None]           [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [Some(self)]     [Some(self)] [Eth1Data::default()] [&*EMPTY_DEPOSITS];
 
     // `BellatrixBlindedBeaconBlockBody` does not implement `BlockBodyWithExecutionPayload`
     // because it does not have an `execution_payload` field.
-    [BellatrixBlindedBeaconBlockBody<P>] [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None];
-    [CapellaBlindedBeaconBlockBody<P>]   [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None];
-    [DenebBlindedBeaconBlockBody<P>]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None];
-    [ElectraBlindedBeaconBlockBody<P>]   [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None];
-    [FuluBlindedBeaconBlockBody<P>]      [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None];
+    [BellatrixBlindedBeaconBlockBody<P>] [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [CapellaBlindedBeaconBlockBody<P>]   [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [DenebBlindedBeaconBlockBody<P>]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [None]           [None]           [None]           [None] [self.eth1_data] [&self.deposits];
+    [ElectraBlindedBeaconBlockBody<P>]   [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None] [self.eth1_data] [&self.deposits];
+    [FuluBlindedBeaconBlockBody<P>]      [None]           [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [Some(self)]     [None]           [Some(self)]     [None]           [None] [self.eth1_data] [&self.deposits];
 )]
 impl<P: Preset> BeaconBlockBody<P> for implementor {
     fn randao_reveal(&self) -> SignatureBytes {
@@ -1421,7 +1608,7 @@ impl<P: Preset> BeaconBlockBody<P> for implementor {
     }
 
     fn eth1_data(&self) -> Eth1Data {
-        self.eth1_data
+        eth1_data_body
     }
 
     fn graffiti(&self) -> H256 {
@@ -1433,7 +1620,7 @@ impl<P: Preset> BeaconBlockBody<P> for implementor {
     }
 
     fn deposits(&self) -> &dyn SszList<Deposit> {
-        &self.deposits
+        deposits_body
     }
 
     fn voluntary_exits(&self) -> &dyn SszList<SignedVoluntaryExit> {
@@ -1507,6 +1694,8 @@ impl<P: Preset> BeaconBlockBody<P> for implementor {
         Box::new(self.attestations.iter().cloned().map(Into::into))
     }
 }
+
+static EMPTY_DEPOSITS: LazyLock<GloasDeposits> = LazyLock::new(GloasDeposits::default);
 
 pub trait PreElectraBeaconBlockBody<P: Preset>: BeaconBlockBody<P> {
     fn attestations(&self) -> &ContiguousList<Phase0Attestation<P>, P::MaxAttestations>;
@@ -1653,6 +1842,12 @@ impl<P: Preset> BlockBodyWithSyncAggregate<P> for FuluBeaconBlockBody<P> {
 }
 
 impl<P: Preset> BlockBodyWithSyncAggregate<P> for GloasBeaconBlockBody<P> {
+    fn sync_aggregate(&self) -> SyncAggregate<P> {
+        self.sync_aggregate
+    }
+}
+
+impl<P: Preset> BlockBodyWithSyncAggregate<P> for HezeBeaconBlockBody<P> {
     fn sync_aggregate(&self) -> SyncAggregate<P> {
         self.sync_aggregate
     }
@@ -1806,6 +2001,12 @@ impl<P: Preset> BlockBodyWithBlsToExecutionChanges<P> for GloasBeaconBlockBody<P
     }
 }
 
+impl<P: Preset> BlockBodyWithBlsToExecutionChanges<P> for HezeBeaconBlockBody<P> {
+    fn bls_to_execution_changes(&self) -> &dyn SszList<SignedBlsToExecutionChange> {
+        &self.bls_to_execution_changes
+    }
+}
+
 // Previously `PostDenebBeaconBlockBody`
 pub trait BlockBodyWithBlobKzgCommitments<P: Preset>: BeaconBlockBody<P> {
     // TODO(feature/deneb): method for state is_post_deneb
@@ -1854,6 +2055,12 @@ impl<P: Preset> BlockBodyWithBlobKzgCommitments<P> for GloasBeaconBlockBody<P> {
     }
 }
 
+impl<P: Preset> BlockBodyWithBlobKzgCommitments<P> for HezeBeaconBlockBody<P> {
+    fn blob_kzg_commitments(&self) -> &dyn SszList<KzgCommitment> {
+        self.signed_execution_payload_bid().blob_kzg_commitments()
+    }
+}
+
 // Previously in `PostElectraBeaconBlockBody`
 pub trait BlockBodyWithElectraAttestations<P: Preset>: BeaconBlockBody<P> {
     fn attestations(&self) -> &ContiguousList<ElectraAttestation<P>, P::MaxAttestationsElectra>;
@@ -1877,6 +2084,12 @@ pub trait BlockBodyWithGloasAttestations<P: Preset>: BeaconBlockBody<P> {
 }
 
 impl<P: Preset> BlockBodyWithGloasAttestations<P> for GloasBeaconBlockBody<P> {
+    fn attestations(&self) -> &GloasAttestations<P> {
+        &self.attestations
+    }
+}
+
+impl<P: Preset> BlockBodyWithGloasAttestations<P> for HezeBeaconBlockBody<P> {
     fn attestations(&self) -> &GloasAttestations<P> {
         &self.attestations
     }
@@ -1908,6 +2121,12 @@ pub trait BlockBodyWithGloasAttesterSlashings<P: Preset>: BeaconBlockBody<P> {
 }
 
 impl<P: Preset> BlockBodyWithGloasAttesterSlashings<P> for GloasBeaconBlockBody<P> {
+    fn attester_slashings(&self) -> &GloasAttesterSlashings<P> {
+        &self.attester_slashings
+    }
+}
+
+impl<P: Preset> BlockBodyWithGloasAttesterSlashings<P> for HezeBeaconBlockBody<P> {
     fn attester_slashings(&self) -> &GloasAttesterSlashings<P> {
         &self.attester_slashings
     }
@@ -1952,11 +2171,23 @@ impl<P: Preset> BlockBodyWithPayloadBid<P> for GloasBeaconBlockBody<P> {
     }
 }
 
+impl<P: Preset> BlockBodyWithPayloadBid<P> for HezeBeaconBlockBody<P> {
+    fn signed_execution_payload_bid(&self) -> &SignedExecutionPayloadBid<P> {
+        &self.signed_execution_payload_bid
+    }
+}
+
 pub trait BlockBodyWithPayloadAttestations<P: Preset>: BeaconBlockBody<P> {
     fn payload_attestations(&self) -> &PayloadAttestations<P>;
 }
 
 impl<P: Preset> BlockBodyWithPayloadAttestations<P> for GloasBeaconBlockBody<P> {
+    fn payload_attestations(&self) -> &PayloadAttestations<P> {
+        &self.payload_attestations
+    }
+}
+
+impl<P: Preset> BlockBodyWithPayloadAttestations<P> for HezeBeaconBlockBody<P> {
     fn payload_attestations(&self) -> &PayloadAttestations<P> {
         &self.payload_attestations
     }

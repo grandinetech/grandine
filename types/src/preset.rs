@@ -21,7 +21,7 @@ use ssz::{
 use strum::{Display, EnumString};
 use typenum::{
     B1, IsGreaterOrEqual, NonZero, Prod, Quot, Sub1, Sum, True, U1, U2, U4, U8, U16, U17, U32, U64,
-    U128, U256, U512, U2048, U4096, U8192, U65536, U262144, U1048576, U16777216, U134217728,
+    U128, U256, U512, U1024, U2048, U4096, U8192, U65536, U262144, U1048576, U16777216, U134217728,
     U1073741824, U1099511627776, Unsigned,
 };
 
@@ -47,6 +47,7 @@ use crate::{
         PayloadAttestation,
     },
     gloas::primitives::Transaction as GloasTransaction,
+    heze::containers::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
     phase0::{
         consts::TargetAggregatorsPerCommittee,
         containers::{
@@ -276,6 +277,18 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
     // A list this long does not fit in a gossip message.
     type GloasDepositRequestsBound: MerkleElements<DepositRequest> + Eq + Debug + Send + Sync;
 
+    // Heze
+    type MaxValidatorPqRegistrationRequestsPerPayload: MerkleElements<ValidatorPqRegistrationRequest>
+        + Eq
+        + Debug
+        + Send
+        + Sync;
+    type MaxBuilderPqRegistrationRequestsPerPayload: MerkleElements<BuilderPqRegistrationRequest>
+        + Eq
+        + Debug
+        + Send
+        + Sync;
+
     // Derived type-level variables
     type MaxAttestersPerSlot: MerkleElements<ValidatorIndex>
         + MerkleBits
@@ -424,6 +437,10 @@ impl Preset for Mainnet {
     type MaxBuilderExitRequestsPerPayload = U16;
     type GloasDepositRequestsBound = U65536;
 
+    // Heze
+    type MaxValidatorPqRegistrationRequestsPerPayload = U1024;
+    type MaxBuilderPqRegistrationRequestsPerPayload = U1024;
+
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
     type MaxAggregatesPerSlot = Prod<Self::MaxCommitteesPerSlot, TargetAggregatorsPerCommittee>;
@@ -508,6 +525,10 @@ impl Preset for Minimal {
         type MaxBuilderDepositRequestsPerPayload;
         type MaxBuilderExitRequestsPerPayload;
         type GloasDepositRequestsBound;
+
+        // Heze
+        type MaxValidatorPqRegistrationRequestsPerPayload;
+        type MaxBuilderPqRegistrationRequestsPerPayload;
     }
 
     // Phase 0
@@ -628,6 +649,10 @@ impl Preset for Medalla {
         type MaxBuilderDepositRequestsPerPayload;
         type MaxBuilderExitRequestsPerPayload;
         type GloasDepositRequestsBound;
+
+        // Heze
+        type MaxValidatorPqRegistrationRequestsPerPayload;
+        type MaxBuilderPqRegistrationRequestsPerPayload;
 
         // Derived type-level variables
         type MaxAttestersPerSlot;
@@ -753,6 +778,15 @@ impl PresetName {
             Self::Mainnet => GloasPreset::new::<Mainnet>(),
             Self::Minimal => GloasPreset::new::<Minimal>(),
             Self::Medalla => GloasPreset::new::<Medalla>(),
+        }
+    }
+
+    #[must_use]
+    pub const fn heze_preset(self) -> HezePreset {
+        match self {
+            Self::Mainnet => HezePreset::new::<Mainnet>(),
+            Self::Minimal => HezePreset::new::<Minimal>(),
+            Self::Medalla => HezePreset::new::<Medalla>(),
         }
     }
 
@@ -1168,6 +1202,27 @@ impl GloasPreset {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct HezePreset {
+    #[serde(with = "serde_utils::string_or_native")]
+    max_validator_pq_registration_requests_per_payload: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    max_builder_pq_registration_requests_per_payload: u64,
+}
+
+impl HezePreset {
+    #[must_use]
+    pub const fn new<P: Preset>() -> Self {
+        Self {
+            max_validator_pq_registration_requests_per_payload:
+                P::MaxValidatorPqRegistrationRequestsPerPayload::U64,
+            max_builder_pq_registration_requests_per_payload:
+                P::MaxBuilderPqRegistrationRequestsPerPayload::U64,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::ops::Deref;
@@ -1224,6 +1279,7 @@ mod tests {
                 &preset_name.electra_preset(),
                 &preset_name.fulu_preset(),
                 &preset_name.gloas_preset(),
+                &preset_name.heze_preset(),
             ];
         }
     }

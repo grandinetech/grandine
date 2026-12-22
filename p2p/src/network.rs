@@ -55,7 +55,7 @@ use types::{
     capella::containers::SignedBlsToExecutionChange,
     combined::{
         Attestation, AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof,
-        SignedBeaconBlock,
+        SignedBeaconBlock, SignedExecutionPayloadEnvelope,
     },
     config::Config,
     deneb::containers::BlobIdentifier,
@@ -64,8 +64,7 @@ use types::{
         primitives::ColumnIndex,
     },
     gloas::containers::{
-        PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
     },
     nonstandard::{CustodyMode, Phase, RelativeEpoch, StorageMode, WithStatus},
     phase0::{
@@ -3539,7 +3538,6 @@ mod tests {
         expected_version_phase: Phase,
         expected_next_fork_epoch: Epoch,
     ) {
-        // Forks after Gloas stay unscheduled, so later phases do not change the cases.
         let mut chain_config = Config::mainnet().upgrade_once(Phase::Gloas, gloas_fork_epoch);
         chain_config.fulu_fork_epoch = fulu_fork_epoch;
         chain_config.blob_schedule = bpo_epochs

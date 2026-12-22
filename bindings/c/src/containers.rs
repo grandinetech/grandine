@@ -723,6 +723,8 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
         let mut consolidation_requests = ContiguousList::default();
         let mut builder_deposit_requests = ContiguousList::default();
         let mut builder_exit_requests = ContiguousList::default();
+        let mut validator_pq_registration_requests = ContiguousList::default();
+        let mut builder_pq_registration_requests = ContiguousList::default();
         for i in self.0 {
             let Some((ty, bytes)) = i.split_first() else {
                 anyhow::bail!("Invalid execution requests - request must have type byte");
@@ -763,6 +765,12 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
                 RequestType::BuilderExits => {
                     builder_exit_requests = ContiguousList::from_ssz_default(bytes)?;
                 }
+                RequestType::ValidatorPqRegistrations => {
+                    validator_pq_registration_requests = ContiguousList::from_ssz_default(bytes)?;
+                }
+                RequestType::BuilderPqRegistrations => {
+                    builder_pq_registration_requests = ContiguousList::from_ssz_default(bytes)?;
+                }
             }
         }
 
@@ -772,6 +780,8 @@ impl TryInto<RawExecutionRequests<Mainnet>> for CExecutionRequests {
             consolidation_requests,
             builder_deposit_requests,
             builder_exit_requests,
+            validator_pq_registration_requests,
+            builder_pq_registration_requests,
         ))
     }
 }

@@ -44,7 +44,7 @@ use std_ext::ArcExt as _;
 use tap::Pipe as _;
 use tokio::task::JoinHandle;
 use tracing::instrument;
-use transition_functions::{capella, electra, gloas, unphased};
+use transition_functions::{capella, electra, gloas, heze, unphased};
 use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
@@ -68,7 +68,8 @@ use types::{
     },
     combined::{
         AttesterSlashing, BeaconBlock, BeaconState, BlindedBeaconBlock, ExecutionPayload,
-        ExecutionPayloadHeader, ExecutionRequests, SignedBlindedBeaconBlock,
+        ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope, ExecutionPayloadHeader,
+        ExecutionRequests, SignedBlindedBeaconBlock,
     },
     config::Config as ChainConfig,
     deneb::{
@@ -95,6 +96,14 @@ use types::{
         },
         primitives::AttesterSlashings as GloasAttesterSlashings,
     },
+    heze::{
+        beacon_state::BeaconState as HezeBeaconState,
+        containers::{
+            BeaconBlock as HezeBeaconBlock, BeaconBlockBody as HezeBeaconBlockBody,
+            ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
+            ExecutionRequests as HezeExecutionRequests,
+        },
+    },
     nonstandard::{BlockRewards, KzgProofs, Phase, WEI_IN_GWEI, WithBlobsAndMev},
     phase0::{
         consts::FAR_FUTURE_EPOCH,
@@ -105,11 +114,11 @@ use types::{
         },
         primitives::{
             CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber,
-            Gwei, H256, Slot, Uint256, ValidatorIndex,
+            Gwei, H256, Slot, Uint256, UnixSeconds, ValidatorIndex,
         },
     },
     preset::{Preset, SyncSubcommitteeSize},
-    traits::{BeaconState as _, PostBellatrixBeaconState, PostGloasBeaconState},
+    traits::{BeaconBlock as _, BeaconState as _, PostBellatrixBeaconState, PostGloasBeaconState},
 };
 
 use crate::misc::{
@@ -636,6 +645,12 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 state,
                 exit,
             ),
+            BeaconState::Heze(state) => electra::validate_voluntary_exit(
+                &self.producer_context.chain_config,
+                &self.producer_context.pubkey_cache,
+                state,
+                exit,
+            ),
         };
 
         let outcome = match result {
@@ -862,23 +877,43 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             ..
         } = local_payload.result;
 
-        let (ExecutionPayload::Gloas(payload), Some(ExecutionRequests::Gloas(execution_requests))) =
-            (execution_payload, execution_requests)
-        else {
-            warn_with_peers!("unexpected non-Gloas payload format in Gloas envelope data");
+        let ExecutionPayload::Gloas(payload) = execution_payload else {
+            warn_with_peers!("unexpected non-Gloas payload format in envelope data");
             return None;
+        };
+
+        let phase = self
+            .producer_context
+            .chain_config
+            .phase_at_slot::<P>(payload.slot_number);
+
+        let envelope: CombinedExecutionPayloadEnvelope<P> = match execution_requests
+            .and_then(|requests| requests.at_phase(phase))
+        {
+            Some(ExecutionRequests::Gloas(execution_requests)) => ExecutionPayloadEnvelope {
+                payload,
+                execution_requests,
+                builder_index: BUILDER_INDEX_SELF_BUILD,
+                beacon_block_root,
+                parent_beacon_block_root,
+            }
+            .into(),
+            Some(ExecutionRequests::Heze(execution_requests)) => HezeExecutionPayloadEnvelope {
+                payload,
+                execution_requests,
+                builder_index: BUILDER_INDEX_SELF_BUILD,
+                beacon_block_root,
+                parent_beacon_block_root,
+            }
+            .into(),
+            _ => {
+                warn_with_peers!("unexpected execution requests format in {phase} envelope data");
+                return None;
+            }
         };
 
         let blobs = blobs.unwrap_or_default();
         let kzg_proofs = proofs.unwrap_or_else(KzgProofs::empty_fulu);
-
-        let envelope = ExecutionPayloadEnvelope {
-            payload,
-            execution_requests,
-            builder_index: BUILDER_INDEX_SELF_BUILD,
-            beacon_block_root,
-            parent_beacon_block_root,
-        };
 
         Some((envelope, blobs, kzg_proofs))
     }
@@ -912,7 +947,7 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
 }
 
 type ExecutionPayloadEnvelopeContents<P> = (
-    ExecutionPayloadEnvelope<P>,
+    CombinedExecutionPayloadEnvelope<P>,
     ContiguousList<Blob<P>, <P as Preset>::MaxBlobCommitmentsPerBlock>,
     KzgProofs<P>,
 );
@@ -1286,7 +1321,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     blob_kzg_commitments: ContiguousList::default(),
                 },
             })),
-            Phase::Electra | Phase::Fulu | Phase::Gloas => {
+            Phase::Electra | Phase::Fulu | Phase::Gloas | Phase::Heze => {
                 // Store results in a vec to preserve insertion order and thus the results of the packing algorithm
                 let mut results: Vec<(
                     AttestationData,
@@ -1392,7 +1427,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                             execution_requests: ElectraExecutionRequests::default(),
                         },
                     })),
-                    Phase::Gloas => {
+                    Phase::Gloas | Phase::Heze => {
                         let snapshot = self.producer_context.controller.snapshot();
                         let parent_slot = self.beacon_state.latest_block_header().slot;
 
@@ -1408,45 +1443,76 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
                         let build_on_full = snapshot.should_build_on_full_for(parent_root, slot);
 
-                        let parent_execution_requests = if build_on_full {
-                            // TODO(gloas): the block root needs to be checked if it is gloas or not.
-                            // the current behavior erroneously returns empty execution requests
-                            // when payload envelope is not found, though block may be from gloas
-                            // phase and envelope is missing (so it should error out).
-                            snapshot
-                                .stored_envelope_by_root(parent_root)?
-                                .map(|envelope| envelope.execution_requests().clone())
-                                .unwrap_or_default()
+                        // TODO(gloas): the block root needs to be checked if it is gloas or not.
+                        // the current behavior erroneously returns empty execution requests
+                        // when payload envelope is not found, though block may be from gloas
+                        // phase and envelope is missing (so it should error out).
+                        let parent_envelope = if build_on_full {
+                            snapshot.stored_envelope_by_root(parent_root)?
                         } else {
-                            GloasExecutionRequests::default()
+                            None
                         };
 
                         info_with_peers!("block producer prepared parent execution requests");
 
-                        BeaconBlock::from(Hc::new(GloasBeaconBlock {
-                            slot,
-                            proposer_index,
-                            parent_root,
-                            state_root,
-                            body: GloasBeaconBlockBody {
-                                randao_reveal,
-                                eth1_data,
-                                graffiti,
-                                proposer_slashings: proposer_slashings.into(),
-                                attester_slashings: self
-                                    .prepare_attester_slashings_gloas(slashed_indices)
-                                    .await,
-                                attestations: attestations.map(Into::into).into(),
-                                // `Deposits` has a limit of 0 in Gloas.
-                                deposits: ProgressiveList::default(),
-                                voluntary_exits: voluntary_exits.into(),
-                                sync_aggregate,
-                                bls_to_execution_changes: bls_to_execution_changes.into(),
-                                signed_execution_payload_bid: SignedExecutionPayloadBid::default(),
-                                payload_attestations,
-                                parent_execution_requests,
-                            },
-                        }))
+                        let attester_slashings =
+                            self.prepare_attester_slashings_gloas(slashed_indices).await;
+
+                        if phase == Phase::Gloas {
+                            let parent_execution_requests = parent_envelope
+                                .and_then(|envelope| envelope.execution_requests().gloas().cloned())
+                                .unwrap_or_default();
+
+                            BeaconBlock::from(Hc::new(GloasBeaconBlock {
+                                slot,
+                                proposer_index,
+                                parent_root,
+                                state_root,
+                                body: GloasBeaconBlockBody {
+                                    randao_reveal,
+                                    eth1_data,
+                                    graffiti,
+                                    proposer_slashings: proposer_slashings.into(),
+                                    attester_slashings,
+                                    attestations: attestations.map(Into::into).into(),
+                                    // `Deposits` has a limit of 0 in Gloas.
+                                    deposits: ProgressiveList::default(),
+                                    voluntary_exits: voluntary_exits.into(),
+                                    sync_aggregate,
+                                    bls_to_execution_changes: bls_to_execution_changes.into(),
+                                    signed_execution_payload_bid:
+                                        SignedExecutionPayloadBid::default(),
+                                    payload_attestations,
+                                    parent_execution_requests,
+                                },
+                            }))
+                        } else {
+                            // A pre-fork parent's requests are carried in the Heze layout.
+                            let parent_execution_requests = parent_envelope
+                                .map(|envelope| envelope.execution_requests().to_heze())
+                                .unwrap_or_default();
+
+                            BeaconBlock::from(Hc::new(HezeBeaconBlock {
+                                slot,
+                                proposer_index,
+                                parent_root,
+                                state_root,
+                                body: HezeBeaconBlockBody {
+                                    randao_reveal,
+                                    graffiti,
+                                    proposer_slashings: proposer_slashings.into(),
+                                    attester_slashings,
+                                    attestations: attestations.map(Into::into).into(),
+                                    voluntary_exits: voluntary_exits.into(),
+                                    sync_aggregate,
+                                    bls_to_execution_changes: bls_to_execution_changes.into(),
+                                    signed_execution_payload_bid:
+                                        SignedExecutionPayloadBid::default(),
+                                    payload_attestations,
+                                    parent_execution_requests,
+                                },
+                            }))
+                        }
                     }
                     _ => {
                         return Err(AnyhowError::msg(
@@ -1712,40 +1778,58 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     }
 
     /// Packs Gloas attestations into `block` against the state after processing the parent's
-    /// payload identified by `parent_block_hash`. Does nothing for other forks.
+    /// payload identified by `parent_block_hash`. Does nothing before Gloas.
     async fn pack_gloas_attestations(
         &self,
         block: &mut BeaconBlock<P>,
         parent_block_hash: ExecutionBlockHash,
     ) -> Result<()> {
-        let (BeaconState::Gloas(state), BeaconBlock::Gloas(block)) = (&*self.beacon_state, block)
-        else {
-            return Ok(());
-        };
-
         let started_at = Instant::now();
         let config = &self.producer_context.chain_config;
-        let scoring_state = prepare_gloas_scoring_state_for_parent(
-            config,
-            &self.producer_context.pubkey_cache,
-            state,
-            block,
-            parent_block_hash,
-            |root| {
-                Ok(self
-                    .producer_context
-                    .controller
-                    .snapshot()
-                    .stored_envelope_by_root(root)?
-                    .map(|envelope| envelope.execution_requests().clone()))
-            },
-        )?;
+        let pubkey_cache = &self.producer_context.pubkey_cache;
+        let stored_envelope = |root| {
+            self.producer_context
+                .controller
+                .snapshot()
+                .stored_envelope_by_root(root)
+        };
+
+        let scoring_state = match (&*self.beacon_state, &mut *block) {
+            (BeaconState::Gloas(state), BeaconBlock::Gloas(block)) => {
+                BeaconState::Gloas(prepare_gloas_scoring_state_for_parent(
+                    config,
+                    pubkey_cache,
+                    state,
+                    block,
+                    parent_block_hash,
+                    |root| {
+                        Ok(stored_envelope(root)?
+                            .and_then(|envelope| envelope.execution_requests().gloas().cloned()))
+                    },
+                )?)
+            }
+            (BeaconState::Heze(state), BeaconBlock::Heze(block)) => {
+                BeaconState::Heze(prepare_heze_scoring_state_for_parent(
+                    config,
+                    pubkey_cache,
+                    state,
+                    block,
+                    parent_block_hash,
+                    |root| {
+                        Ok(stored_envelope(root)?
+                            .map(|envelope| envelope.execution_requests().to_heze()))
+                    },
+                )?)
+            }
+            _ => return Ok(()),
+        };
+
         // Attestation packing is optional; parent processing above and final block
         // validation must still succeed.
-        block.body.attestations = match self
+        let attestations = match self
             .producer_context
             .attestation_agg_pool
-            .gloas_proposable_attestations(Arc::new(BeaconState::Gloas(scoring_state)))
+            .gloas_proposable_attestations(Arc::new(scoring_state))
             .await
             .and_then(|attestations| attestations.try_into().map_err(AnyhowError::from))
         {
@@ -1754,12 +1838,19 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 warn_with_peers!(
                     "unable to prepare Gloas attestations for slot {} with parent {:?}; \
                      proposing without attestations: {error:?}",
-                    block.slot,
-                    block.parent_root,
+                    block.slot(),
+                    block.parent_root(),
                 );
                 ProgressiveList::default()
             }
         };
+
+        match block {
+            BeaconBlock::Gloas(block) => block.body.attestations = attestations,
+            BeaconBlock::Heze(block) => block.body.attestations = attestations,
+            _ => {}
+        }
+
         info_with_peers!(
             "Gloas proposal parent processing and packing elapsed {} us",
             started_at.elapsed().as_micros()
@@ -2224,6 +2315,12 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     state,
                     *voluntary_exit,
                 ),
+                BeaconState::Heze(state) => electra::validate_voluntary_exit(
+                    &self.producer_context.chain_config,
+                    &self.producer_context.pubkey_cache,
+                    state,
+                    *voluntary_exit,
+                ),
             }
             .is_ok()
         });
@@ -2384,7 +2481,6 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
     }
 
     #[instrument(skip_all, level = "debug")]
-    #[expect(clippy::too_many_lines)]
     pub async fn prepare_execution_payload_attributes(
         &self,
     ) -> Result<Option<PayloadAttributes<P>>> {
@@ -2476,72 +2572,114 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     parent_beacon_block_root,
                 })
             }
-            BeaconState::Gloas(state) => {
-                let head_root = self.head_block_root;
-                let target_gas_limit = self.gas_limit()?;
-                let snapshot = self.producer_context.controller.snapshot();
-
-                let withdrawals = if snapshot.should_build_on_full_for(head_root, state.slot())
-                    && let Some(envelope) = snapshot.stored_envelope_by_root(head_root)?
-                {
-                    debug_with_peers!(
-                        "applying parent execution payload from envelope for payload attributes \
-                         preparation (head slot: {}, head root: {head_root:?})",
-                        state.slot(),
-                    );
-
-                    let mut state_copy = state.clone();
-
-                    gloas::apply_parent_execution_payload(
-                        chain_config,
-                        &self.producer_context.pubkey_cache,
-                        &mut state_copy,
-                        envelope.execution_requests(),
-                    )?;
-
-                    gloas::get_expected_withdrawals(&state_copy)?.0
-                } else if state.latest_execution_payload_bid().block_hash
-                    == state.latest_block_hash()
-                {
-                    debug_with_peers!(
-                        "fork boundary case for payload attributes preparation \
-                            (head slot: {}, head root: {head_root:?})",
-                        state.slot(),
-                    );
-
-                    gloas::get_expected_withdrawals(state)?.0
-                } else {
-                    debug_with_peers!(
-                        "using expected withdrawals from the beacon state for payload attributes preparation, \
-                         falling back to direct state access (head slot: {}, head root: {head_root:?})",
-                        state.slot(),
-                    );
-
-                    state
-                        .payload_expected_withdrawals()
-                        .into_iter()
-                        .copied()
-                        .collect()
-                };
-
-                let withdrawals = withdrawals
-                    .into_iter()
-                    .map_into()
-                    .pipe(ContiguousList::try_from_iter)?;
-
-                PayloadAttributes::Gloas(PayloadAttributesV4 {
-                    timestamp,
-                    prev_randao,
-                    suggested_fee_recipient,
-                    withdrawals,
-                    parent_beacon_block_root: state.latest_block_header().hash_tree_root(),
-                    slot_number: state.slot(),
-                    target_gas_limit,
-                })
-            }
+            BeaconState::Gloas(state) => self.post_gloas_payload_attributes(
+                state,
+                timestamp,
+                prev_randao,
+                suggested_fee_recipient,
+            )?,
+            BeaconState::Heze(state) => self.post_gloas_payload_attributes(
+                state,
+                timestamp,
+                prev_randao,
+                suggested_fee_recipient,
+            )?,
         };
 
         Ok(Some(payload_attributes))
+    }
+
+    fn post_gloas_payload_attributes(
+        &self,
+        state: &(impl PostGloasBeaconState<P> + Clone),
+        timestamp: UnixSeconds,
+        prev_randao: H256,
+        suggested_fee_recipient: ExecutionAddress,
+    ) -> Result<PayloadAttributes<P>> {
+        let chain_config = &self.producer_context.chain_config;
+        let head_root = self.head_block_root;
+        let target_gas_limit = self.gas_limit()?;
+        let snapshot = self.producer_context.controller.snapshot();
+
+        let withdrawals = if snapshot.should_build_on_full_for(head_root, state.slot())
+            && let Some(envelope) = snapshot.stored_envelope_by_root(head_root)?
+        {
+            debug_with_peers!(
+                "applying parent execution payload from envelope for payload attributes \
+                 preparation (head slot: {}, head root: {head_root:?})",
+                state.slot(),
+            );
+
+            let pubkey_cache = &self.producer_context.pubkey_cache;
+            let requests = envelope.execution_requests();
+
+            match self.beacon_state.as_ref() {
+                BeaconState::Gloas(state) => {
+                    let mut state = state.clone();
+                    let requests = requests
+                        .gloas()
+                        .ok_or_else(|| anyhow!("Heze parent execution requests in Gloas"))?;
+
+                    gloas::apply_parent_execution_payload(
+                        chain_config,
+                        pubkey_cache,
+                        &mut state,
+                        requests,
+                    )?;
+
+                    gloas::get_expected_withdrawals(&state)?.0
+                }
+                BeaconState::Heze(state) => {
+                    let mut state = state.clone();
+
+                    heze::apply_parent_execution_payload(
+                        chain_config,
+                        pubkey_cache,
+                        &mut state,
+                        &requests.to_heze(),
+                    )?;
+
+                    gloas::get_expected_withdrawals(&state)?.0
+                }
+                _ => return Err(anyhow!("payload attributes for a state before Gloas")),
+            }
+        } else if state.latest_execution_payload_bid().block_hash == state.latest_block_hash() {
+            debug_with_peers!(
+                "fork boundary case for payload attributes preparation \
+                    (head slot: {}, head root: {head_root:?})",
+                state.slot(),
+            );
+
+            gloas::get_expected_withdrawals(state)?.0
+        } else {
+            debug_with_peers!(
+                "using expected withdrawals from the beacon state for payload attributes preparation, \
+                 falling back to direct state access (head slot: {}, head root: {head_root:?})",
+                state.slot(),
+            );
+
+            state
+                .payload_expected_withdrawals()
+                .into_iter()
+                .copied()
+                .collect()
+        };
+
+        let withdrawals = withdrawals
+            .into_iter()
+            .map_into()
+            .pipe(ContiguousList::try_from_iter)?;
+
+        PayloadAttributes::Gloas(PayloadAttributesV4 {
+            timestamp,
+            prev_randao,
+            suggested_fee_recipient,
+            withdrawals,
+            parent_beacon_block_root: state.latest_block_header().hash_tree_root(),
+            slot_number: state.slot(),
+            target_gas_limit,
+        })
+        .pipe(Ok)
     }
 
     /// Execution block that the payload prepared for this context will extend.
@@ -3011,41 +3149,50 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             return vec![];
         }
 
-        let (BeaconState::Gloas(state), BeaconBlock::Gloas(block)) =
-            (&*self.beacon_state, block_without_state_root)
-        else {
-            return vec![];
-        };
-
         let chain_config = &self.producer_context.chain_config;
         let pubkey_cache = &self.producer_context.pubkey_cache;
-        let mut state = state.clone();
 
-        // advance state by processing parent payload envelope and withdrawals, so that bids can be
-        // validated against the correct state
-        if let Err(error) = prepare_state_for_execution_payload_bid(
-            chain_config,
-            pubkey_cache,
-            &mut state,
-            parent_block_hash,
-            &block.body.parent_execution_requests,
-        ) {
-            warn_with_peers!("unable to validate builder API bids: {error:?}");
-            return vec![];
+        match (&*self.beacon_state, block_without_state_root) {
+            (BeaconState::Gloas(state), BeaconBlock::Gloas(block)) => {
+                let mut state = state.clone();
+
+                // advance state by processing parent payload envelope and withdrawals, so that
+                // bids can be validated against the correct state
+                if let Err(error) = gloas::process_parent_execution_payload(
+                    chain_config,
+                    pubkey_cache,
+                    &mut state,
+                    parent_block_hash,
+                    &block.body.parent_execution_requests,
+                )
+                .and_then(|()| gloas::process_withdrawals(&mut state))
+                {
+                    warn_with_peers!("unable to validate builder API bids: {error:?}");
+                    return vec![];
+                }
+
+                validate_builder_api_bids(chain_config, pubkey_cache, &state, bids)
+            }
+            (BeaconState::Heze(state), BeaconBlock::Heze(block)) => {
+                let mut state = state.clone();
+
+                if let Err(error) = heze::process_parent_execution_payload(
+                    chain_config,
+                    pubkey_cache,
+                    &mut state,
+                    parent_block_hash,
+                    &block.body.parent_execution_requests,
+                )
+                .and_then(|()| gloas::process_withdrawals(&mut state))
+                {
+                    warn_with_peers!("unable to validate builder API bids: {error:?}");
+                    return vec![];
+                }
+
+                validate_builder_api_bids(chain_config, pubkey_cache, &state, bids)
+            }
+            _ => vec![],
         }
-
-        bids.into_iter()
-            .filter(|(bid, _, _)| {
-                gloas::validate_execution_payload_bid(chain_config, pubkey_cache, &state, bid)
-                    .inspect_err(|error| {
-                        warn_with_peers!(
-                            "rejected builder API bid from builder {}: {error:?}",
-                            bid.message.builder_index,
-                        );
-                    })
-                    .is_ok()
-            })
-            .collect()
     }
 
     pub fn get_local_execution_payload(&self) -> Option<LocalExecutionPayloadJoinHandle<P>> {
@@ -3230,7 +3377,8 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 .cache_get(&payload_root)?
                 .result
                 .execution_requests
-                .as_ref()?
+                .clone()?
+                .at_phase(self.beacon_state.phase())?
                 .hash_tree_root(),
         )
     }
@@ -3414,6 +3562,35 @@ fn prepare_gloas_scoring_state_for_parent<P: Preset>(
     Ok(scoring_state)
 }
 
+/// [`prepare_gloas_scoring_state_for_parent`] for Heze blocks.
+fn prepare_heze_scoring_state_for_parent<P: Preset>(
+    config: &ChainConfig,
+    pubkey_cache: &PubkeyCache,
+    state: &Hc<HezeBeaconState<P>>,
+    block: &mut HezeBeaconBlock<P>,
+    parent_block_hash: ExecutionBlockHash,
+    parent_requests: impl FnOnce(H256) -> Result<Option<HezeExecutionRequests<P>>>,
+) -> Result<Hc<HezeBeaconState<P>>> {
+    let parent_bid = &state.latest_execution_payload_bid;
+    block.body.parent_execution_requests = if parent_block_hash == parent_bid.block_hash
+        && config.phase_at_slot::<P>(parent_bid.slot) >= Phase::Gloas
+    {
+        parent_requests(block.parent_root)?
+            .ok_or_else(|| anyhow!("missing FULL parent payload envelope"))?
+    } else {
+        HezeExecutionRequests::default()
+    };
+    let mut scoring_state = state.clone();
+    heze::process_parent_execution_payload(
+        config,
+        pubkey_cache,
+        &mut scoring_state,
+        parent_block_hash,
+        &block.body.parent_execution_requests,
+    )?;
+    Ok(scoring_state)
+}
+
 /// A Gloas block completed with the chosen payload bid.
 struct ProducedGloasBlock<P: Preset> {
     block: BeaconBlock<P>,
@@ -3560,22 +3737,32 @@ fn bid_parent_block_hash<P: Preset>(
     }
 }
 
-fn prepare_state_for_execution_payload_bid<P: Preset>(
+fn validate_builder_api_bids<'bids, P: Preset>(
     chain_config: &ChainConfig,
     pubkey_cache: &PubkeyCache,
-    state: &mut impl PostGloasBeaconState<P>,
-    parent_block_hash: ExecutionBlockHash,
-    parent_execution_requests: &GloasExecutionRequests<P>,
-) -> Result<()> {
-    gloas::process_parent_execution_payload(
-        chain_config,
-        pubkey_cache,
-        state,
-        parent_block_hash,
-        parent_execution_requests,
-    )?;
-
-    gloas::process_withdrawals(state)
+    state: &impl PostGloasBeaconState<P>,
+    bids: Vec<(
+        &'bids SignedExecutionPayloadBid<P>,
+        BidWeighting,
+        Option<&'bids BuilderUrl>,
+    )>,
+) -> Vec<(
+    &'bids SignedExecutionPayloadBid<P>,
+    BidWeighting,
+    Option<&'bids BuilderUrl>,
+)> {
+    bids.into_iter()
+        .filter(|(bid, _, _)| {
+            gloas::validate_execution_payload_bid(chain_config, pubkey_cache, state, bid)
+                .inspect_err(|error| {
+                    warn_with_peers!(
+                        "rejected builder API bid from builder {}: {error:?}",
+                        bid.message.builder_index,
+                    );
+                })
+                .is_ok()
+        })
+        .collect()
 }
 
 fn matches_proposer_preferences<P: Preset>(
@@ -4105,10 +4292,8 @@ mod gloas_scoring_tests {
             .await
             .expect("cached local payload");
         let post = controller.preprocessed_state_at_current_slot_blocking()?;
-        let signed = types::gloas::containers::SignedExecutionPayloadEnvelope {
-            signature: envelope.sign(&config, &post, &keys[0]).into(),
-            message: envelope,
-        };
+        let signature = envelope.sign(&config, &post, &keys[0]).into();
+        let signed = envelope.with_signature(signature);
         controller.on_own_execution_payload_envelope(Arc::new(signed));
         controller.wait_for_tasks();
         assert!(
@@ -4857,7 +5042,7 @@ mod payload_id_tests {
         )?;
 
         let envelope_1 = factory::execution_payload_envelope(config, &block_1, &state_1)?;
-        let payload_1_hash = envelope_1.message.payload.block_hash;
+        let payload_1_hash = envelope_1.message().block_hash();
 
         let (block_2, _) = factory::empty_block_extending_parent_payload(
             config,

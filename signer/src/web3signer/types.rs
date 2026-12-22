@@ -157,7 +157,8 @@ mod tests {
             ..ExecutionPayloadEnvelope::default()
         };
 
-        let request = SigningRequest::new(SigningMessage::from(&envelope), H256::zero(), None);
+        let combined = types::combined::ExecutionPayloadEnvelope::from(envelope.clone());
+        let request = SigningRequest::new(SigningMessage::from(&combined), H256::zero(), None);
         let request = serde_json::to_value(request).expect("request should serialize");
 
         assert_eq!(request["type"], "EXECUTION_PAYLOAD_ENVELOPE");
