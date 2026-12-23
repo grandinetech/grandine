@@ -177,6 +177,8 @@ pub type PqValidator = (PublicKeyBytes, Arc<PqKey>);
 
 /// What loading the keys of ERC-8519 keystores takes.
 pub struct PqKeyOptions<'config> {
+    /// Before Izar, validators sign with BLS keys, so a network that forks to Izar needs both.
+    pub bls_keys_allowed: bool,
     pub chain_id: ChainId,
     pub ranges: Option<&'config PqKeyRanges>,
     pub cache_directory: Option<PathBuf>,
@@ -186,7 +188,7 @@ pub struct PqKeyOptions<'config> {
 /// Decrypt the keystores of all enabled validator definitions into signing keys.
 ///
 /// Sources keystores and passwords from `validators.yml`; settings-only entries are skipped.
-/// `pq_options` is `None` on networks that refuse ERC-8519 keystores.
+/// `pq_options` is `None` on networks without Izar, which refuse ERC-8519 keystores.
 pub fn normalize_definitions(
     definitions: &ValidatorDefinitions,
     validator_directory: Option<&Path>,
@@ -221,7 +223,7 @@ pub fn normalize_definitions(
 
     // Building PQ keys can take minutes, so refuse before that.
     ensure!(
-        pq_options.is_none() || bls_keystores.is_empty(),
+        bls_keys_allowed(pq_options) || bls_keystores.is_empty(),
         RuntimeError::BlsKeysOnPqNetwork,
     );
 
@@ -244,6 +246,11 @@ pub fn normalize_definitions(
         .collect::<Result<Vec<_>>>()?;
 
     Ok((bls_validators, pq_validators))
+}
+
+#[must_use]
+pub fn bls_keys_allowed(pq_options: Option<&PqKeyOptions>) -> bool {
+    pq_options.is_none_or(|options| options.bls_keys_allowed)
 }
 
 fn load_bls_keys(
@@ -341,11 +348,12 @@ fn load_pq_key(
     pq_options: Option<&PqKeyOptions>,
 ) -> Result<PqKey> {
     let PqKeyOptions {
+        bls_keys_allowed: _,
         chain_id,
         ranges,
         cache_directory,
         published_caches,
-    } = pq_options.context("only networks with PQ at genesis use ERC-8519 keystores")?;
+    } = pq_options.context("only networks with Izar use ERC-8519 keystores")?;
 
     let ranges = ranges.context("--xmss-leaves and --vrf-slots are required")?;
     let public_key = XmssPublicKey::from_array(keystore.pubkey());
@@ -379,12 +387,12 @@ fn load_pq_key(
 /// Starts the leaf counters of PQ keys that have none, which keys need to sign.
 ///
 /// The first leaf of a key signed its registration. A key that signed nothing else can start at
-/// the next one. That is certain before genesis only: later the key may have signed with a
-/// database that is gone.
+/// the next one. That is certain before Izar only: later the key may have signed with a database
+/// that is gone.
 pub fn start_leaf_counters(
     signer: &Signer,
     slashing_protector: &mut SlashingProtector,
-    started_before_genesis: bool,
+    started_before_izar: bool,
 ) -> Result<()> {
     let mut to_start = vec![];
     let mut to_raise = vec![];
@@ -401,7 +409,7 @@ pub fn start_leaf_counters(
                 "XMSS key {public_key:?} will not sign: it was moved to another signer with \
                  `interchange export-xmss`",
             ),
-            None if started_before_genesis => to_start.push((pubkey, first_unused)),
+            None if started_before_izar => to_start.push((pubkey, first_unused)),
             None => warn_with_peers!(
                 "XMSS key {public_key:?} will not sign: the slashing protection database has no \
                  record of the leaves it used, and signing at one of them again would expose the \
@@ -480,8 +488,50 @@ mod tests {
     }
 
     // Discovers and loads a keystore laid out as `eth2-val-tools` does for Teku.
+    // The PBKDF2 test vector of EIP-2335, which has the same password.
+    const BLS_PUBLIC_KEY: &str = "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07";
+
+    fn bls_keystore() -> Value {
+        json!({
+            "crypto": {
+                "kdf": {
+                    "function": "pbkdf2",
+                    "params": {
+                        "dklen": 32,
+                        "c": 1 << 18,
+                        "prf": "hmac-sha256",
+                        "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3",
+                    },
+                    "message": "",
+                },
+                "checksum": {
+                    "function": "sha256",
+                    "params": {},
+                    "message": "8a9f5d9912ed7e75ea794bc5a89bca5f193721d30868ade6f73043c6ea6febf1",
+                },
+                "cipher": {
+                    "function": "aes-128-ctr",
+                    "params": {"iv": "264daa3f303d7259501c93d997d84fe6"},
+                    "message": "cee03fde2af33149775b7223e7845e4fb2c8ae1792e5f99fe9ecf474cc8c16ad",
+                },
+            },
+            "pubkey": BLS_PUBLIC_KEY,
+            "path": "m/12381/60/0/0",
+            "uuid": "64625def-3331-4eea-ab6f-782f3ed16a83",
+            "version": 4,
+        })
+    }
+
     fn load_pq_keystore(
         path: &str,
+        pq_options: Option<&PqKeyOptions>,
+    ) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
+        load_keystores(path, false, pq_options)
+    }
+
+    fn load_keystores(
+        path: &str,
+        with_bls_keystore: bool,
         pq_options: Option<&PqKeyOptions>,
     ) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
         let directory = tempfile::tempdir()?;
@@ -499,6 +549,17 @@ mod tests {
             PASSWORD,
         )?;
 
+        if with_bls_keystore {
+            fs_err::write(
+                keystore_dir.join(format!("0x{BLS_PUBLIC_KEY}.json")),
+                serde_json::to_vec(&bls_keystore())?,
+            )?;
+            fs_err::write(
+                keystore_password_file.join(format!("0x{BLS_PUBLIC_KEY}.txt")),
+                PASSWORD,
+            )?;
+        }
+
         let mut definitions = ValidatorDefinitions::default();
 
         Validators {
@@ -512,6 +573,7 @@ mod tests {
 
     const fn pq_options(chain_id: ChainId, ranges: Option<&PqKeyRanges>) -> PqKeyOptions<'_> {
         PqKeyOptions {
+            bls_keys_allowed: false,
             chain_id,
             ranges,
             cache_directory: None,
@@ -550,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn leaf_counters_start_before_genesis_only() -> Result<()> {
+    fn leaf_counters_start_before_izar_only() -> Result<()> {
         let (signer, mut protector, public_key) = load_pq_signer()?;
 
         start_leaf_counters(&signer, &mut protector, false)?;
@@ -583,10 +645,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bls_and_pq_keystores_load_on_a_network_that_forks_to_izar() -> Result<()> {
+        let pq_options = PqKeyOptions {
+            bls_keys_allowed: true,
+            ..pq_options(1, Some(&RANGES))
+        };
+
+        let (bls_validators, pq_validators) =
+            load_keystores("m/5326/3600/1/0/0", true, Some(&pq_options))?;
+
+        assert_eq!(
+            bls_validators
+                .iter()
+                .map(|(public_key, _, _)| *public_key)
+                .collect_vec(),
+            [format!("0x{BLS_PUBLIC_KEY}").parse()?],
+        );
+        assert_eq!(pq_validators.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bls_keystores_are_refused_on_a_network_with_izar_at_genesis() {
+        let error = load_keystores(
+            "m/5326/3600/1/0/0",
+            true,
+            Some(&pq_options(1, Some(&RANGES))),
+        )
+        .map(drop)
+        .expect_err("BLS keystores should be refused");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(RuntimeError::BlsKeysOnPqNetwork),
+        ));
+    }
+
     #[test_case("m/5326/3600/1/0/0", Some(&pq_options(2, Some(&RANGES))); "other chain")]
     #[test_case("m/5326/3600/1/1/0", Some(&pq_options(1, Some(&RANGES))); "builder role")]
     #[test_case("m/5326/3600/1/0/0", Some(&pq_options(1, None)); "unknown ranges")]
-    #[test_case("m/5326/3600/1/0/0", None; "network without PQ at genesis")]
+    #[test_case("m/5326/3600/1/0/0", None; "network without Izar")]
     fn pq_keystore_is_refused(path: &str, pq_options: Option<&PqKeyOptions>) {
         load_pq_keystore(path, pq_options)
             .map(drop)

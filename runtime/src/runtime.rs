@@ -99,7 +99,10 @@ use types::{
     config::Config as ChainConfig,
     izar::validator_list::padded_pubkey,
     nonstandard::{Phase, PublishedDuty},
-    phase0::{consts::GENESIS_SLOT, primitives::H256},
+    phase0::{
+        consts::{FAR_FUTURE_EPOCH, GENESIS_SLOT},
+        primitives::H256,
+    },
     preset::{Preset, PresetName},
     redacting_url::RedactingUrl,
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -120,7 +123,9 @@ use crate::{
     initialize_schema,
     misc::{MetricsConfig, StorageConfig},
     predefined_network::PredefinedNetwork,
-    validators::{PqKeyOptions, Validators, normalize_definitions, start_leaf_counters},
+    validators::{
+        PqKeyOptions, Validators, bls_keys_allowed, normalize_definitions, start_leaf_counters,
+    },
 };
 
 #[cfg(any(feature = "preset-mainnet", test))]
@@ -1041,10 +1046,18 @@ async fn run_services<P: Preset>(
 
     slashing_protector.register_validators(validator_keys.iter().copied())?;
 
-    let started_before_genesis =
-        started_at.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() < genesis.genesis_time;
+    let started_at = started_at.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+    // Ticks before genesis are in the genesis slot, which may be the first slot of Izar.
+    let started_before_izar = started_at < genesis.genesis_time
+        || chain_config
+            .fork_slot::<P>(Phase::Izar)
+            .into_option()
+            .is_some_and(|fork_slot| {
+                Tick::at_time::<P>(&chain_config, started_at, genesis.genesis_time)
+                    .is_ok_and(|tick| tick.slot < fork_slot)
+            });
 
-    start_leaf_counters(&signer, &mut slashing_protector, started_before_genesis)?;
+    start_leaf_counters(&signer, &mut slashing_protector, started_before_izar)?;
 
     let slashing_protector = Arc::new(Mutex::new(slashing_protector));
 
@@ -1860,17 +1873,18 @@ fn load_validator_keys(
 
     let published_caches = PublishedKeyCaches::new(pq_key_cache_sources, client)?;
 
-    // TODO(PQ): Load PQ keys before the PQ fork. Nothing that signs with BLS keys expects them yet.
-    let pq_options = (chain_config.genesis_phase() == Phase::Izar).then(|| PqKeyOptions {
-        chain_id: chain_config.deposit_chain_id,
-        ranges: pq_key_ranges.as_ref(),
-        cache_directory: directories
-            .validator_dir
-            .as_ref()
-            .filter(|_| !in_memory)
-            .map(|validator_dir| validator_dir.join("pq_keys")),
-        published_caches,
-    });
+    let pq_options =
+        (chain_config.fork_epoch(Phase::Izar) != FAR_FUTURE_EPOCH).then(|| PqKeyOptions {
+            bls_keys_allowed: chain_config.genesis_phase() < Phase::Izar,
+            chain_id: chain_config.deposit_chain_id,
+            ranges: pq_key_ranges.as_ref(),
+            cache_directory: directories
+                .validator_dir
+                .as_ref()
+                .filter(|_| !in_memory)
+                .map(|validator_dir| validator_dir.join("pq_keys")),
+            published_caches,
+        });
 
     let (mut validator_keys, pq_validators) = normalize_definitions(
         &validator_definitions.read(),
@@ -1895,7 +1909,7 @@ fn load_validator_keys(
 
     // TODO(PQ): Refuse Web3Signer keys too. They load later, and never match a validator.
     ensure!(
-        pq_options.is_none() || validator_keys.is_empty(),
+        bls_keys_allowed(pq_options.as_ref()) || validator_keys.is_empty(),
         Error::BlsKeysOnPqNetwork,
     );
 
