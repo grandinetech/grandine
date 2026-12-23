@@ -103,6 +103,8 @@ pub enum Error<P: Preset> {
     BlockNotFound { block_root: H256 },
     #[error("block rejected without a valid proposer signature (block root: {block_root:?})")]
     BlockWithoutValidProposerSignature { block_root: H256 },
+    #[error("block contains attester slashings: {block:?}")]
+    BlockWithAttesterSlashings { block: Arc<SignedBeaconBlock<P>> },
     #[error("block carries too many signatures (block root: {block_root:?})")]
     BlockWithInvalidSignatureCounts { block_root: H256 },
     #[error("block parent rejected (block: {block:?}")]

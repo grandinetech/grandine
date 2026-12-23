@@ -2482,6 +2482,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     #[instrument(level = "debug", skip_all)]
+    #[expect(clippy::too_many_lines)]
     fn validate_gossip_rules(
         &self,
         mut block: BlockItem<P>,
@@ -2614,6 +2615,22 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         ensure!(
             parent.slot() >= self.finalized_slot() || parent_root == self.finalized_checkpoint.root,
             Error::<P>::BlockNotADescendantOfFinalized {
+                block: block.item.clone_arc(),
+            },
+        );
+
+        // > [New in Gloas:EIP8560]
+        // # [REJECT] The block contains no attester slashings
+        ensure!(
+            block.item.phase().allows_attester_slashings()
+                || block
+                    .item
+                    .message()
+                    .body()
+                    .combined_attester_slashings()
+                    .next()
+                    .is_none(),
+            Error::<P>::BlockWithAttesterSlashings {
                 block: block.item.clone_arc(),
             },
         );
