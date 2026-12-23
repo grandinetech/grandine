@@ -21,7 +21,6 @@ use crate::{
     accessors::get_current_epoch,
     electra::{self, get_attesting_indices},
     error::Error,
-    heze,
     misc::compute_epoch_at_slot,
     slot_report::SlotReport,
 };
@@ -171,13 +170,6 @@ pub fn initiate_builder_exit<P: Preset>(
     builder.withdrawable_epoch = current_epoch
         .checked_add(config.min_builder_withdrawability_delay)
         .ok_or(Error::EpochOverflow)?;
-
-    let builder_pubkey = builder.pubkey;
-
-    // > [New in Heze:EIP8483]
-    if let Some(state) = state.post_heze_mut() {
-        heze::remove_builder_pq_registration(state, builder_pubkey)?;
-    }
 
     Ok(())
 }

@@ -55,7 +55,7 @@ pub fn process_pq_registration_requests<P: Preset>(
     Ok(())
 }
 
-/// [`process_validator_pq_registration_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.0/specs/heze/beacon-chain.md#new-process_validator_pq_registration_request)
+/// [`process_validator_pq_registration_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/heze/beacon-chain.md#new-process_validator_pq_registration_request)
 pub fn process_validator_pq_registration_request<P: Preset>(
     state: &mut (impl PostHezeBeaconState<P> + ?Sized),
     request: &ValidatorPqRegistrationRequest,
@@ -128,10 +128,12 @@ pub fn process_validator_pq_registration_request<P: Preset>(
             return Ok(());
         }
 
-        // > Verify the target is active
+        // > Verify the target is active and has not initiated an exit
         let target_validator = state.validators().partial_validator(target_index)?;
 
-        if !is_active_validator(target_validator, get_current_epoch(state)) {
+        if !is_active_validator(target_validator, get_current_epoch(state))
+            || target_validator.exit_epoch != FAR_FUTURE_EPOCH
+        {
             return Ok(());
         }
 
