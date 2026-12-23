@@ -11,6 +11,7 @@ CONSENSUS_IGNORED_GLOBS = %w[
   **/*.md
   **/*.py
   **/*.typed
+  **/*.bin
   tests/generators/**/*
   tests/*/*/light_client/single_merkle_proof/*/*/*.{ssz_snappy,yaml}
   tests/*/*/light_client/sync/pyspec_tests/*/*.{ssz_snappy,yaml}
