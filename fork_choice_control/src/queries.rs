@@ -46,7 +46,7 @@ use types::{
     gloas::{consts::PAYLOAD_STATUS_FULL, primitives::PayloadStatus as ExecutionPayloadStatus},
     nonstandard::{
         BlockRewards, EffectiveBalanceList, ExecutionPayloadBody, PartialValidatorList,
-        PayloadStatus, Phase, PubkeyList, RawValidatorList, RelativeEpoch, WithStatus,
+        PayloadStatus, Phase, PubkeyList, RawValidatorList, WithStatus,
     },
     phase0::{
         consts::{DOMAIN_BEACON_ATTESTER, GENESIS_SLOT},
@@ -2797,15 +2797,14 @@ where
         slot: Slot,
     ) -> Result<H256> {
         let epoch = misc::compute_epoch_at_slot::<P>(slot);
-        let state_epoch = misc::compute_epoch_at_slot::<P>(state.slot());
 
-        let dependent_root_epoch = match accessors::relative_epoch(state, epoch)? {
-            RelativeEpoch::Next => state_epoch,
-            RelativeEpoch::Current => misc::previous_epoch(state_epoch),
-            RelativeEpoch::Previous => misc::previous_epoch(misc::previous_epoch(state_epoch)),
-        };
+        // The state has committees for 3 epochs only.
+        accessors::relative_epoch(state, epoch)?;
 
-        self.dependent_root(state, dependent_root_epoch)
+        self.dependent_root(
+            state,
+            misc::attester_dependent_epoch(self.chain_config(), epoch),
+        )
     }
 
     #[must_use]

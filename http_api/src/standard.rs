@@ -4033,20 +4033,37 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
     }
 
     let head_state = controller.head_state();
-    let relative_epoch = accessors::relative_epoch(&head_state.value, epoch).ok();
+
+    // An upgrade may replace the committees of its fork epoch, so they come from a state past it.
+    let (head_state, head_status) =
+        if controller.chain_config().phase_at_epoch(epoch) > head_state.value.phase() {
+            let head = controller.head();
+            let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch);
+
+            let state = controller
+                .preprocessed_state_for_block_production(head.value.block_root, start_slot)
+                .await?;
+
+            (state, head.status)
+        } else {
+            (head_state.value, head_state.status)
+        };
+
+    let relative_epoch = accessors::relative_epoch(&head_state, epoch).ok();
 
     // Unlike `GET /eth/v1/validator/duties/proposer/{epoch}`,
     // this endpoint is supposed to return the dependent root for the previous epoch.
-    let previous_epoch = misc::previous_epoch(epoch);
+    let dependent_epoch = misc::attester_dependent_epoch(controller.chain_config(), epoch);
 
-    // Committees are known an epoch ahead, so the state at the start of the previous
-    // epoch serves them without advancing through that whole epoch.
-    let start_slot = misc::compute_start_slot_at_epoch::<P>(previous_epoch);
+    // Committees are known an epoch ahead, so the state at the start of the dependent epoch serves
+    // them without advancing through that whole epoch. That is the previous epoch, or the fork
+    // epoch itself when the upgrade replaces its committees.
+    let start_slot = misc::compute_start_slot_at_epoch::<P>(dependent_epoch);
 
     let (dependent_root, status) = if relative_epoch.is_some() {
         (
-            controller.dependent_root(&head_state.value, previous_epoch)?,
-            head_state.status,
+            controller.dependent_root(&head_state, dependent_epoch)?,
+            head_status,
         )
     } else {
         let status = controller
@@ -4054,15 +4071,17 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
             .ok_or(Error::StateNotFound)?
             .status;
 
-        let dependent_root =
-            match controller.block_root_before_or_at_slot(start_slot.saturating_sub(1))? {
-                Some(dependent_root) => dependent_root,
-                None => {
-                    let state = state_id::state_at_slot(start_slot, &controller)?.value;
+        let dependent_slot =
+            misc::compute_start_slot_at_epoch::<P>(dependent_epoch).saturating_sub(1);
 
-                    controller.dependent_root(&state, previous_epoch)?
-                }
-            };
+        let dependent_root = match controller.block_root_before_or_at_slot(dependent_slot)? {
+            Some(dependent_root) => dependent_root,
+            None => {
+                let state = state_id::state_at_slot(start_slot, &controller)?.value;
+
+                controller.dependent_root(&state, dependent_epoch)?
+            }
+        };
 
         (dependent_root, status)
     };
@@ -4076,7 +4095,7 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
         vec![]
     } else {
         let shuffled = if let Some(relative_epoch) = relative_epoch {
-            accessors::active_validator_indices_shuffled(&head_state.value, relative_epoch)?.clone()
+            accessors::active_validator_indices_shuffled(&head_state, relative_epoch)?.clone()
         } else {
             tokio::task::block_in_place(|| {
                 controller.shuffled_active_validator_indices(start_slot, epoch)
@@ -4087,7 +4106,7 @@ pub async fn validator_attester_duties<P: Preset, W: Wait>(
         let duties = misc::slots_in_epoch::<P>(epoch)?
             .map(|slot| {
                 attester_duties_from_shuffling::<P>(
-                    head_state.value.validators(),
+                    head_state.validators(),
                     &shuffled,
                     slot,
                     &indices,
@@ -4152,7 +4171,9 @@ pub async fn validator_ptc_duties<P: Preset, W: Wait>(
     // it has no PTC window.
     let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch);
 
+    // An upgrade may replace the PTCs of its fork epoch, so they come from a state past it.
     let (state, status) = if head_state.value.is_post_gloas()
+        && controller.chain_config().phase_at_epoch(epoch) <= head_state.value.phase()
         && (misc::previous_epoch(head_epoch)..=head_epoch.saturating_add(P::MinSeedLookahead::U64))
             .contains(&epoch)
     {

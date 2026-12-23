@@ -4751,16 +4751,22 @@ where
     // if we can avoid making it if no event listeners are present
     fn calculate_dependent_roots(&self, head: &ChainLink<P>) -> Result<DependentRootsBundle> {
         let state = head.state(&self.store);
+        let config = self.store.chain_config();
         let current_epoch = accessors::get_current_epoch(&state);
-        let previous_epoch = accessors::get_previous_epoch(&state);
+        let next_epoch = current_epoch.saturating_add(1);
 
-        let current_duty_dependent_root =
-            self.storage
-                .dependent_root(&self.store, &state, current_epoch)?;
+        // The roots of the attester duties of the next epoch and of the current one.
+        let current_duty_dependent_root = self.storage.dependent_root(
+            &self.store,
+            &state,
+            misc::attester_dependent_epoch(config, next_epoch),
+        )?;
 
-        let previous_duty_dependent_root =
-            self.storage
-                .dependent_root(&self.store, &state, previous_epoch)?;
+        let previous_duty_dependent_root = self.storage.dependent_root(
+            &self.store,
+            &state,
+            misc::attester_dependent_epoch(config, current_epoch),
+        )?;
 
         Ok(DependentRootsBundle {
             current_duty_dependent_root,

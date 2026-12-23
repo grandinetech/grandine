@@ -7,7 +7,7 @@ use helper_functions::{accessors, izar, misc, signing::SignForSingleFork as _};
 use hex_literal::hex;
 use http_api_utils::{
     ETH_BLOB_DATA_INCLUDED, ETH_CONSENSUS_VERSION, ETH_EXECUTION_PAYLOAD_INCLUDED,
-    ValidatorAttesterDutyResponse,
+    ValidatorAttesterDutyResponse, ValidatorPTCDutyResponse, ValidatorProposerDutyResponse,
 };
 use itertools::{Itertools as _, izip};
 use mime::{APPLICATION_JSON, APPLICATION_OCTET_STREAM, Mime};
@@ -34,6 +34,7 @@ use types::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{ExecutionPayloadBid, PayloadAttestationData, ProposerPreferences},
     },
+    heze::containers::ValidatorPqRegistration,
     izar::{
         containers::{
             AttesterSlashing, BeaconBlock, ExecutionPayloadEnvelope, IndexedAttestation,
@@ -628,6 +629,141 @@ fn committees_are_drawn_from_attesting_sets() -> Result<()> {
                 .collect_vec();
 
             assert_eq!(bytes, expected_bytes);
+        }
+
+        Ok(())
+    });
+
+    Ok(())
+}
+
+#[expect(clippy::too_many_lines)]
+#[test]
+fn duties_of_the_fork_epoch_come_from_the_upgraded_state() -> Result<()> {
+    let vrf_root = vrf_key()?.vrf_root();
+
+    // The others are exited by the upgrade.
+    let registrations = (0..40)
+        .zip(fake_public_keys())
+        .map(|(validator_index, public_key)| {
+            let pq_data = [public_key.as_ref(), vrf_root.as_ref()].concat();
+
+            Ok(ValidatorPqRegistration {
+                validator_index,
+                pq_data: pq_data.as_slice().try_into()?,
+                target_index: validator_index,
+                sweep_threshold: 0,
+                slot: 0,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let context = Context::minimal_izar_upgrade(registrations);
+    let config = Context::minimal_izar_upgrade_config();
+    let genesis_state = context.anchor_state();
+    let genesis_block_root = accessors::latest_block_root(&*genesis_state);
+
+    let mut fork_state = genesis_state.clone_arc();
+    combined::process_slots(&config, &PubkeyCache::default(), fork_state.make_mut(), 8)?;
+
+    let attesting_set = izar::get_attesting_set(&fork_state, 1)?;
+
+    assert_eq!(attesting_set.core.len(), 32);
+    assert_eq!(attesting_set.orbit.len(), 8);
+
+    let expected_attesters = izar::attesting_set_indices(attesting_set).collect::<HashSet<_>>();
+
+    let expected_ptc_members = (8..16)
+        .map(|slot| {
+            Ok(accessors::get_ptc(&config, &*fork_state, slot)?
+                .iter()
+                .map(move |validator_index| (*validator_index, slot))
+                .collect_vec())
+        })
+        .flatten_ok()
+        .collect::<Result<HashSet<_>>>()?;
+
+    let expected_proposers = (8..16)
+        .map(|slot| accessors::get_beacon_proposer_index_at_slot(&config, &*fork_state, slot))
+        .collect::<Result<Vec<_>>>()?;
+
+    context.run_requests(|address| async move {
+        let client = Client::new();
+        let indices = (0..VALIDATOR_COUNT)
+            .map(|index| index.to_string())
+            .collect_vec();
+
+        let post = async |path: &str| -> Result<Value> {
+            client
+                .post(format!("http://{address}/eth/v1/validator/duties/{path}"))
+                .json(&indices)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+                .map_err(Into::into)
+        };
+
+        // The head stays at genesis, before the fork.
+        start_slot(&client, address, 7).await?;
+
+        let response = post("attester/1").await?;
+        let duties =
+            serde_json::from_value::<Vec<ValidatorAttesterDutyResponse>>(response["data"].clone())?;
+
+        assert_eq!(response["dependent_root"], json!(genesis_block_root));
+
+        assert_eq!(
+            duties
+                .iter()
+                .map(|duty| duty.validator_index)
+                .collect::<HashSet<_>>(),
+            expected_attesters,
+        );
+
+        for duty in duties {
+            assert_eq!(
+                duty.pubkey,
+                *accessors::public_key(&*fork_state, duty.validator_index)?,
+            );
+        }
+
+        let response = post("ptc/1").await?;
+        let duties =
+            serde_json::from_value::<Vec<ValidatorPTCDutyResponse>>(response["data"].clone())?;
+
+        assert_eq!(response["dependent_root"], json!(genesis_block_root));
+
+        assert_eq!(
+            duties
+                .iter()
+                .map(|duty| (duty.validator_index, duty.slot))
+                .collect::<HashSet<_>>(),
+            expected_ptc_members,
+        );
+
+        for version in ["v1", "v2"] {
+            let response = client
+                .get(format!(
+                    "http://{address}/eth/{version}/validator/duties/proposer/1"
+                ))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+
+            let duties = serde_json::from_value::<Vec<ValidatorProposerDutyResponse>>(
+                response["data"].clone(),
+            )?;
+
+            assert_eq!(response["dependent_root"], json!(genesis_block_root));
+
+            assert_eq!(
+                duties.iter().map(|duty| duty.validator_index).collect_vec(),
+                expected_proposers,
+            );
         }
 
         Ok(())

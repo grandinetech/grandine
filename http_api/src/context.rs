@@ -39,12 +39,15 @@ use scc::HashMap as SccHashMap;
 use signer::{KeyOrigin, Signer, Web3SignerConfig};
 use slashing_protection::{DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT, SlashingProtector};
 use snapshot_test_utils::Case;
+use ssz::PersistentProgressiveList;
 use std_ext::ArcExt as _;
 use tap::Pipe as _;
 use tokio::runtime::Builder;
+use try_from_iterator::TryFromIterator as _;
 use types::{
     combined::{BeaconState, SignedBeaconBlock},
     config::Config as ChainConfig,
+    heze::containers::ValidatorPqRegistration,
     nonstandard::{FinalizedCheckpoint, Phase, StorageMode},
     phase0::primitives::{ExecutionAddress, ExecutionBlockHash, H256, NodeId},
     preset::{Mainnet, Minimal, Preset},
@@ -776,6 +779,50 @@ impl Context<Minimal> {
 
         let anchor_checkpoint_provider =
             AnchorCheckpointProvider::custom_from_genesis(Arc::new(genesis_state));
+
+        let FinalizedCheckpoint {
+            block: anchor_block,
+            state: anchor_state,
+        } = anchor_checkpoint_provider.checkpoint().value;
+
+        Self {
+            chain_config,
+            anchor_checkpoint_provider,
+            anchor_block,
+            anchor_state,
+            deposit_tree: Some(deposit_tree),
+            extra_blocks: vec![],
+            validator_keys: vec![],
+        }
+    }
+
+    pub fn minimal_izar_upgrade_config() -> ChainConfig {
+        ChainConfig {
+            core_size: 32,
+            orbit_size: 16,
+            ..ChainConfig::minimal().upgrade_once(Phase::Izar, 1)
+        }
+    }
+
+    /// A Heze genesis with PQ registrations finalized at genesis, upgrading to Izar at epoch 1.
+    pub fn minimal_izar_upgrade(
+        registrations: impl IntoIterator<Item = ValidatorPqRegistration>,
+    ) -> Self {
+        let chain_config = Self::minimal_izar_upgrade_config();
+        let pubkey_cache = PubkeyCache::default();
+        let (mut genesis_state, deposit_tree) =
+            Self::min_genesis_state(&chain_config, &pubkey_cache);
+
+        let BeaconState::Heze(heze_state) = genesis_state.make_mut() else {
+            panic!("the genesis state should be in Heze");
+        };
+
+        heze_state.validator_pq_registrations =
+            PersistentProgressiveList::try_from_iter(registrations)
+                .expect("the registrations should fit in the list");
+
+        let anchor_checkpoint_provider =
+            AnchorCheckpointProvider::custom_from_genesis(genesis_state);
 
         let FinalizedCheckpoint {
             block: anchor_block,

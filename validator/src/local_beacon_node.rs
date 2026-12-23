@@ -140,14 +140,14 @@ impl<P: Preset, W: Wait + Sync> LocalBeaconNode<P, W> {
         slots: Range<Slot>,
         validator_indices: &[ValidatorIndex],
     ) -> Result<AttesterDuties> {
-        let state = self.beacon_state.as_ref();
         // `slots` must lie within one epoch, as the duties carry a single dependent root.
         let epoch = misc::compute_epoch_at_slot::<P>(slots.start);
+        let state = self.state_for_duties_at(epoch)?;
         let dependent_root = self.dependent_root_at(epoch)?;
         let indices = validator_indices.iter().copied().collect::<HashSet<_>>();
 
         let duties = slots
-            .map(|slot| attester_duties_at_slot(state, slot, &indices))
+            .map(|slot| attester_duties_at_slot(&state, slot, &indices))
             .flatten_ok()
             .try_collect()?;
 
@@ -271,10 +271,26 @@ impl<P: Preset, W: Wait + Sync> LocalBeaconNode<P, W> {
     }
 
     fn dependent_root_at(&self, epoch: Epoch) -> Result<H256> {
-        self.context
-            .chain
-            .controller
-            .dependent_root(&self.beacon_state, misc::previous_epoch(epoch))
+        self.context.chain.controller.dependent_root(
+            &self.beacon_state,
+            misc::attester_dependent_epoch(&self.slot_head.config, epoch),
+        )
+    }
+
+    // An upgrade may replace the duties of its fork epoch, so they come from a state past it.
+    fn state_for_duties_at(&self, epoch: Epoch) -> Result<Arc<BeaconState<P>>> {
+        if self.slot_head.config.phase_at_epoch(epoch) <= self.beacon_state.phase() {
+            return Ok(self.beacon_state.clone_arc());
+        }
+
+        let slot = misc::compute_start_slot_at_epoch::<P>(epoch);
+
+        tokio::task::block_in_place(|| {
+            self.context
+                .chain
+                .controller
+                .preprocessed_state_post_block_blocking(self.slot_head.beacon_block_root, slot)
+        })
     }
 }
 
@@ -560,14 +576,10 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
             ptc_dependent_epoch(&self.slot_head.config, epoch),
         )?;
         let indices = validator_indices.iter().copied().collect::<HashSet<_>>();
+        let state = self.state_for_duties_at(epoch)?;
 
         let duties = tokio::task::block_in_place(|| {
-            ptc_duties_at_epoch(
-                &self.slot_head.config,
-                self.beacon_state.as_ref(),
-                epoch,
-                &indices,
-            )
+            ptc_duties_at_epoch(&self.slot_head.config, &state, epoch, &indices)
         })?;
 
         Ok(PtcDuties {
@@ -577,12 +589,12 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
     }
 
     async fn proposer_duties(&self, epoch: Epoch) -> Result<ProposerDuties> {
-        let state = self.beacon_state.as_ref();
+        let state = self.state_for_duties_at(epoch)?;
 
         let dependent_root =
             self.dependent_root_at(proposer_dependent_epoch(&self.slot_head.config, epoch))?;
 
-        let duties = proposer_duties_at_epoch(&self.slot_head.config, state, epoch)?;
+        let duties = proposer_duties_at_epoch(&self.slot_head.config, &state, epoch)?;
 
         Ok(ProposerDuties {
             dependent_root,
@@ -1071,10 +1083,10 @@ pub fn ptc_duties_at_slot<P: Preset>(
 }
 
 /// The Fulu lookahead fixes proposers an epoch earlier, but it is first filled as the fork epoch
-/// begins, so the fork epoch itself keeps the old dependency.
+/// begins and filled again as the Izar fork epoch begins, so those epochs keep the old dependency.
 #[must_use]
 pub fn proposer_lookahead_applies(config: &Config, epoch: Epoch) -> bool {
-    config.phase_at_epoch(epoch.saturating_sub(1)) >= Phase::Fulu
+    config.phase_at_epoch(epoch.saturating_sub(1)) >= Phase::Fulu && epoch != config.izar_fork_epoch
 }
 
 #[must_use]
@@ -1088,7 +1100,8 @@ pub fn proposer_dependent_epoch(config: &Config, epoch: Epoch) -> Epoch {
 
 #[must_use]
 pub fn ptc_dependent_epoch(config: &Config, epoch: Epoch) -> Epoch {
-    if epoch == config.gloas_fork_epoch {
+    // Both upgrades compute the PTCs of their fork epoch.
+    if epoch == config.gloas_fork_epoch || epoch == config.izar_fork_epoch {
         epoch
     } else {
         misc::previous_epoch(epoch)

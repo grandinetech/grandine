@@ -2205,6 +2205,8 @@ impl<P: Preset> Storage<P> {
         let start_slot = misc::compute_start_slot_at_epoch::<P>(epoch);
 
         match start_slot.checked_sub(1) {
+            // The state knows of no later block yet.
+            Some(root_slot) if root_slot >= state.slot() => Ok(accessors::latest_block_root(state)),
             Some(root_slot) => accessors::get_block_root_at_slot(state, root_slot),
             None => self.genesis_block_root(store),
         }

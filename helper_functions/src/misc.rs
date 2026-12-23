@@ -100,6 +100,19 @@ pub fn previous_epoch(epoch: Epoch) -> Epoch {
     epoch.try_sub(1).unwrap_or(GENESIS_EPOCH).max(GENESIS_EPOCH)
 }
 
+/// The epoch before which lies the block that the attester duties of `epoch` depend on.
+///
+/// The upgrade to Izar replaces the committees of its fork epoch, so they depend on the last
+/// block before the fork.
+#[must_use]
+pub fn attester_dependent_epoch(config: &Config, epoch: Epoch) -> Epoch {
+    if epoch == config.izar_fork_epoch {
+        epoch
+    } else {
+        previous_epoch(epoch)
+    }
+}
+
 #[expect(
     clippy::unnecessary_min_or_max,
     reason = "GENESIS_SLOT const might be adjusted independently."
