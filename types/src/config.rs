@@ -970,12 +970,7 @@ impl Config {
     pub fn rapid_upgrade(mut self) -> Self {
         self.config_name.to_mut().insert_str(0, "rapid-upgrade-");
 
-        // TODO(Izar): Upgrade to Izar too once `upgrade_to_izar` is implemented.
-        let upgrades = self
-            .fork_epochs_mut()
-            .filter(|(phase, _)| *phase != Phase::Izar);
-
-        for ((_, field), epoch) in upgrades.zip(1..) {
+        for ((_, field), epoch) in self.fork_epochs_mut().zip(1..) {
             *field = epoch;
         }
 

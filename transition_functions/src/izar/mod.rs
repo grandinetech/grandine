@@ -32,6 +32,7 @@ pub use epoch_processing::{
     epoch_deltas, epoch_report, process_justification_and_finalization, statistics_and_summaries,
 };
 pub use execution_requests::add_validator_to_registry;
+pub use fork::upgrade_to_izar;
 
 use crate::{
     gloas,
@@ -41,6 +42,7 @@ use crate::{
 mod block_processing;
 mod epoch_processing;
 mod execution_requests;
+mod fork;
 
 #[cfg(test)]
 pub(crate) mod spec_tests;

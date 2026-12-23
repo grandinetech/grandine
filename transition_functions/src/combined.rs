@@ -790,10 +790,10 @@ pub fn process_slots<P: Preset>(
                     made_progress = true;
                 }
 
-                // TODO(Izar): Implement `upgrade_to_izar`, including the `target_index` filter of
-                //             `get_validator_pq_registrations`.
                 if Toption::Some(last_slot_in_phase) == izar_fork_slot {
-                    bail!(Error::<P>::IzarForkTransitionUnsupported);
+                    *state = izar::upgrade_to_izar(config, heze_state)?.into();
+
+                    made_progress = true;
                 }
             }
             BeaconState::Izar(izar_state) => {
@@ -1008,12 +1008,11 @@ fn post_process_slots_for_epoch_report<P: Preset>(
                     *state = fork::upgrade_to_heze(config, gloas_state.as_ref().clone()).into();
                 }
             }
-            BeaconState::Heze(_) => {
+            BeaconState::Heze(heze_state) => {
                 let izar_fork_slot = config.fork_slot::<P>(Phase::Izar);
 
-                // TODO(Izar): Implement `upgrade_to_izar`.
                 if Toption::Some(post_slot) == izar_fork_slot {
-                    bail!(Error::<P>::IzarForkTransitionUnsupported);
+                    *state = izar::upgrade_to_izar(config, heze_state)?.into();
                 }
             }
             BeaconState::Izar(_) => {}
@@ -1380,7 +1379,7 @@ pub struct PayloadEnvelopePhaseError {
 mod spec_tests {
     use arithmetic::UsizeExt as _;
     use duplicate::duplicate_item;
-    use spec_test_utils::Case;
+    use spec_test_utils::{BlsSetting, Case};
     use ssz::Hc;
     use test_generator::test_resources;
     use types::{
@@ -1393,7 +1392,7 @@ mod spec_tests {
 
     use super::*;
 
-    // We do not honor `bls_setting` in the tests here because none of them customize it.
+    // Only the transition tests honor `bls_setting`. No other test here customizes it.
     #[duplicate_item(
         glob                                                              function_name             preset    phase;
         ["consensus-spec-tests/tests/mainnet/phase0/sanity/slots/*/*"]    [phase0_mainnet_slots]    [Mainnet] [Phase0];
@@ -1513,6 +1512,8 @@ mod spec_tests {
         ["consensus-spec-tests/tests/mainnet/heze/transition/*/*/*"]     [heze_mainnet_transition]      [Mainnet];
         ["consensus-spec-tests/tests/minimal/gloas/transition/*/*/*"]     [gloas_minimal_transition]      [Minimal];
         ["consensus-spec-tests/tests/minimal/heze/transition/*/*/*"]     [heze_minimal_transition]      [Minimal];
+        ["consensus-spec-tests/tests/mainnet/izar/transition/*/*/*"]     [izar_mainnet_transition]      [Mainnet];
+        ["consensus-spec-tests/tests/minimal/izar/transition/*/*/*"]     [izar_minimal_transition]      [Minimal];
     )]
     #[test_resources(glob)]
     fn function_name(case: Case) {
@@ -1659,8 +1660,25 @@ mod spec_tests {
             assert_eq!(expected_post.phase(), post_phase);
         }
 
+        let transition = |state: &mut _, block: &_| match meta.bls_setting {
+            BlsSetting::Optional | BlsSetting::Required => {
+                untrusted_state_transition(&config, &pubkey_cache, state, block)
+            }
+            BlsSetting::Ignored => custom_state_transition(
+                &config,
+                &pubkey_cache,
+                state,
+                block,
+                ProcessSlots::Always,
+                StateRootPolicy::Verify,
+                NullExecutionEngine,
+                NullVerifier,
+                NullSlotReport,
+            ),
+        };
+
         for pre_block in case.numbered(&config, "blocks", 0..pre_block_count) {
-            untrusted_state_transition(&config, &pubkey_cache, &mut state, &pre_block)
+            transition(&mut state, &pre_block)
                 .expect("every transition test should process pre-phase blocks successfully");
         }
 
@@ -1678,19 +1696,19 @@ mod spec_tests {
                 .expect("transition test without post state should have a post-phase block");
 
             for valid_block in valid_blocks {
-                untrusted_state_transition(&config, &pubkey_cache, &mut state, valid_block).expect(
+                transition(&mut state, valid_block).expect(
                     "transition test without post state should only fail on the last block",
                 );
             }
 
-            untrusted_state_transition(&config, &pubkey_cache, &mut state, last_block)
+            transition(&mut state, last_block)
                 .expect_err("transition test without post state should fail on the last block");
 
             return;
         };
 
         for post_block in post_blocks {
-            untrusted_state_transition(&config, &pubkey_cache, &mut state, &post_block)
+            transition(&mut state, &post_block)
                 .expect("every transition test should process post-phase blocks successfully");
         }
 

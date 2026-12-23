@@ -1,16 +1,46 @@
+use ssz::ProgressiveList;
+
 use crate::{
     combined::UnblindError,
     gloas::containers::{
         BlindedExecutionPayloadEnvelope as GloasBlindedExecutionPayloadEnvelope,
         SignedBlindedExecutionPayloadEnvelope as GloasSignedBlindedExecutionPayloadEnvelope,
     },
+    heze::containers::ExecutionRequests as HezeExecutionRequests,
     izar::containers::{
-        BlindedExecutionPayloadEnvelope, ExecutionPayloadEnvelope,
+        BlindedExecutionPayloadEnvelope, ExecutionPayloadEnvelope, ExecutionRequests,
         SignedBlindedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelope,
     },
     nonstandard::ExecutionPayloadBody,
     preset::Preset,
 };
+
+/// The requests of a Heze parent, as the first Izar block carries them.
+impl<P: Preset> From<HezeExecutionRequests<P>> for ExecutionRequests<P> {
+    fn from(requests: HezeExecutionRequests<P>) -> Self {
+        let HezeExecutionRequests {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations,
+            builder_pq_registrations,
+        } = requests;
+
+        Self {
+            deposits,
+            withdrawals,
+            consolidations,
+            builder_deposits,
+            builder_exits,
+            validator_pq_registrations,
+            builder_pq_registrations,
+            voluntary_exits: ProgressiveList::default(),
+            sweep_thresholds: ProgressiveList::default(),
+        }
+    }
+}
 
 impl<P: Preset> SignedBlindedExecutionPayloadEnvelope<P> {
     pub fn unblind(

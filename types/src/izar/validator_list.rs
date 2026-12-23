@@ -297,6 +297,10 @@ impl SszValidatorList for IzarValidatorList {
     fn clone_boxed(&self) -> Box<dyn SszValidatorList> {
         Box::new(self.clone())
     }
+
+    fn has_xmss_pubkeys(&self) -> bool {
+        true
+    }
 }
 
 impl FromIterator<Validator> for IzarValidatorList {

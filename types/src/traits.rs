@@ -2869,4 +2869,9 @@ pub trait SszValidatorList: SszHash<PackingFactor = U1> {
     fn iter<'a>(&'a self) -> Box<dyn ExactSizeIterator<Item = Validator> + 'a>;
 
     fn clone_boxed(&self) -> Box<dyn SszValidatorList>;
+
+    /// Whether the public keys are the XMSS ones that the Izar upgrade puts in place of BLS ones.
+    fn has_xmss_pubkeys(&self) -> bool {
+        false
+    }
 }

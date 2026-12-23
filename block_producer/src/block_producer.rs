@@ -1981,14 +1981,13 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .message
             .parent_block_hash;
 
-        // TODO(PQ): Convert the requests of a Gloas envelope at the fork boundary.
         if parent_block_hash == state.latest_execution_payload_bid.block_hash {
             block.body.parent_execution_requests = self
                 .producer_context
                 .controller
                 .snapshot()
                 .stored_envelope_by_root(block.parent_root)?
-                .and_then(|envelope| envelope.execution_requests().izar().cloned())
+                .map(|envelope| envelope.execution_requests().to_izar())
                 .ok_or_else(|| anyhow!("missing FULL parent payload envelope"))?;
         }
 
@@ -2745,13 +2744,10 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     prev_randao,
                     suggested_fee_recipient,
                     |state, execution_requests| {
-                        // TODO(PQ): Convert the requests of a Gloas envelope at the fork boundary.
                         transition_functions::izar::apply_parent_execution_payload(
                             chain_config,
                             state,
-                            execution_requests
-                                .izar()
-                                .ok_or_else(|| anyhow!("Gloas envelope after a PQ block"))?,
+                            &execution_requests.to_izar(),
                         )
                     },
                 )?)

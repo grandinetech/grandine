@@ -152,8 +152,6 @@ pub enum Error<P: Preset> {
     IzarPreForkParentRequestsInvalid,
     #[error("deposit data cannot be processed after PQ")]
     IzarDepositDataUnsupported,
-    #[error("the PQ fork transition is not supported")]
-    IzarForkTransitionUnsupported,
     #[error("RANDAO reveal is not a valid VRF proof")]
     RandaoRevealInvalid,
     #[error("proposer (validator {index}) is slashed")]

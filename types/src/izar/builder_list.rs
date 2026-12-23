@@ -63,6 +63,13 @@ impl DerefMut for IzarBuilders {
     }
 }
 
+/// From builders whose public keys are already padded.
+impl From<Builders> for IzarBuilders {
+    fn from(builders: Builders) -> Self {
+        Self(builders)
+    }
+}
+
 impl IzarBuilders {
     fn to_izar(&self) -> Vec<Builder> {
         self.0.into_iter().map(Builder::from).collect()

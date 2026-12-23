@@ -2130,6 +2130,18 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         }
     }
 
+    /// The requests in the Izar layout, as an Izar block carries those of its parent.
+    #[must_use]
+    pub fn to_izar(self) -> IzarExecutionRequests<P> {
+        match self {
+            Self::Gloas(execution_requests) => {
+                HezeExecutionRequests::from(execution_requests.clone()).into()
+            }
+            Self::Heze(execution_requests) => execution_requests.clone().into(),
+            Self::Izar(execution_requests) => execution_requests.clone(),
+        }
+    }
+
     #[must_use]
     pub const fn izar(self) -> Option<&'requests IzarExecutionRequests<P>> {
         match self {

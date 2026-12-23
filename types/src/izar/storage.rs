@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use bls::PublicKeyBytes;
 use diff::{
     Error, Patch, PatchConfig, PositionalPatch, QueuePatch, ReplacePatch, Unlimited, VectorPatch,
 };
@@ -101,6 +102,59 @@ impl Patch<IzarValidatorList> for VrfRootsPatch {
     }
 }
 
+/// The public keys of the validators appended to a [`IzarValidatorList`].
+///
+/// Other forks take them from the finalized validators, which hold BLS keys. A validator's XMSS
+/// key never changes, so a patch only carries the keys of new validators. It is applied after the
+/// [`ValidatorListPatch`] that appends them.
+#[derive(Clone, Debug, Ssz)]
+#[ssz(derive_hash = false)]
+pub struct AppendedPubkeysPatch {
+    base_len: u32,
+    appended: ContiguousList<PublicKeyBytes, Unlimited>,
+}
+
+impl Patch<IzarValidatorList> for AppendedPubkeysPatch {
+    fn diff(
+        _config: PatchConfig,
+        base: &IzarValidatorList,
+        changed: &IzarValidatorList,
+    ) -> Result<Self, Error> {
+        let base_len = base.len_usize();
+
+        if changed.len_usize() < base_len {
+            return Err(Error::UnsupportedDiff);
+        }
+
+        Ok(Self {
+            base_len: u32::try_from(base_len).map_err(|_| Error::PatchListLimitExceeded)?,
+            appended: ContiguousList::try_from_iter(
+                changed.pubkeys().iter().skip(base_len).copied(),
+            )
+            .expect("appended public keys should fit in the SSZ list"),
+        })
+    }
+
+    /// Expects `base` to have the validators of the matching [`ValidatorListPatch`] appended.
+    fn apply(self, base: &mut IzarValidatorList) -> Result<(), Error> {
+        let Self { base_len, appended } = self;
+
+        let base_len = usize::try_from(base_len).map_err(|_| Error::InvalidPatchEncoding)?;
+        let length = base.len_usize();
+
+        if length != base_len.saturating_add(appended.len()) {
+            return Err(Error::PatchBaseLengthMismatch);
+        }
+
+        let mut pubkeys = base.pubkeys().prefix(base_len);
+
+        pubkeys.extend(appended);
+
+        base.restore_pubkeys_in(&pubkeys, base_len..length)
+            .map_err(|_| Error::PatchIndexOutOfBounds)
+    }
+}
+
 #[derive(Debug, Clone, Ssz)]
 #[ssz(derive_hash = false, derive_cursor = true)]
 pub struct BeaconStatePatch<P: Preset> {
@@ -116,6 +170,7 @@ pub struct BeaconStatePatch<P: Preset> {
     // > Registry
     validators: Compressed<ValidatorListPatch>,
     vrf_roots: Compressed<VrfRootsPatch>,
+    pubkeys: Compressed<AppendedPubkeysPatch>,
     balances: Compressed<BalancesPatch>,
 
     // > Randomness
@@ -209,6 +264,7 @@ impl<P: Preset> Patch<BeaconState<P>> for BeaconStatePatch<P> {
             )?,
             validators: Patch::diff(config, &base.validators, &changed.validators)?,
             vrf_roots: Patch::diff(config, &base.validators, &changed.validators)?,
+            pubkeys: Patch::diff(config, &base.validators, &changed.validators)?,
             balances: Patch::diff(config, &base.balances, &changed.balances)?,
             randao_mixes: Patch::diff(config, &base.randao_mixes, &changed.randao_mixes)?,
             slashings: Patch::diff(config, &base.slashings, &changed.slashings)?,
@@ -360,10 +416,11 @@ impl<P: Preset> Patch<BeaconState<P>> for BeaconStatePatch<P> {
         self.block_roots.apply(&mut base.block_roots)?;
         self.state_roots.apply(&mut base.state_roots)?;
         self.historical_roots.apply(&mut base.historical_roots)?;
-        // The validator patch appends new validators with zero VRF roots, which the VRF root
-        // patch then fills in.
+        // The validator patch appends new validators with zero VRF roots and public keys, which
+        // the next two patches then fill in.
         self.validators.apply(&mut base.validators)?;
         self.vrf_roots.apply(&mut base.validators)?;
+        self.pubkeys.apply(&mut base.validators)?;
         self.balances.apply(&mut base.balances)?;
         self.randao_mixes.apply(&mut base.randao_mixes)?;
         self.slashings.apply(&mut base.slashings)?;
@@ -709,7 +766,6 @@ fn stored_validator_list<N: typenum::Unsigned>(
 mod tests {
     use ssz::{SszHash as _, SszListMut as _, SszRead as _, SszWrite as _};
 
-    use crate::traits::BeaconState as _;
     use xmss::XmssPublicKey;
 
     use crate::{
@@ -791,12 +847,6 @@ mod tests {
 
         let mut applied = base;
         patch.apply(&mut applied).expect("patch should apply");
-
-        // Patches leave out the public keys of appended validators, which storage restores.
-        applied
-            .validators
-            .restore_pubkeys_in(changed.validators.pubkeys(), 4..5)
-            .expect("public keys should be restored");
 
         assert_eq!(applied, changed);
         assert_eq!(applied.hash_tree_root(), changed.hash_tree_root());
@@ -885,14 +935,6 @@ mod tests {
             .expect("patch should deserialize")
             .apply(&mut applied)
             .expect("patch should apply");
-
-        if let crate::combined::BeaconState::Izar(state) = Arc::make_mut(&mut applied) {
-            state
-                .as_mut()
-                .validators
-                .restore_pubkeys_in(changed.validators().pubkeys(), 4..5)
-                .expect("public keys should be restored");
-        }
 
         assert_eq!(applied, changed);
         assert_eq!(applied.hash_tree_root(), changed.hash_tree_root());

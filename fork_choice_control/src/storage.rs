@@ -15,6 +15,7 @@ use genesis::AnchorCheckpointProvider;
 use helper_functions::{accessors, deposit_signatures, misc};
 use itertools::Itertools as _;
 use logging::{debug_with_peers, info_with_peers, warn_with_peers};
+use once_cell::unsync::OnceCell;
 use parking_lot::Mutex;
 use pubkey_cache::PubkeyCache;
 use reqwest::Client;
@@ -832,6 +833,7 @@ impl<P: Preset> Storage<P> {
 
         let anchor_slot = self.anchor_slot.load(Ordering::SeqCst);
         let mut update_finalized_validators = false;
+        let mut newest_saved_pre_izar = None::<&ChainLink<P>>;
         let mut states_to_save = Vec::new();
         let mut newer_finalized = None::<&ChainLink<P>>;
         let mut empty_slot_state = None::<Arc<BeaconState<P>>>;
@@ -927,6 +929,10 @@ impl<P: Preset> Storage<P> {
 
                     checkpoint_slot = Some(state_slot);
                     update_finalized_validators = true;
+
+                    if self.config.phase_at_slot::<P>(state_slot) < Phase::Izar {
+                        newest_saved_pre_izar.get_or_insert(chain_link);
+                    }
                 }
 
                 let empty_hierarchy_slots = newer
@@ -948,6 +954,10 @@ impl<P: Preset> Storage<P> {
                 }
 
                 if save_link_state || !empty_hierarchy_slots.is_empty() {
+                    if self.config.phase_at_slot::<P>(state_slot) < Phase::Izar {
+                        newest_saved_pre_izar.get_or_insert(chain_link);
+                    }
+
                     states_to_save.push((chain_link, save_link_state, empty_hierarchy_slots));
 
                     update_finalized_validators = true;
@@ -957,6 +967,17 @@ impl<P: Preset> Storage<P> {
 
         if update_finalized_validators {
             self.append_finalized_validator_pubkeys_to_batch(&mut batch, &*finalized_validators)?;
+
+            // Once the finalized validators have XMSS keys, pre-Izar states still saved here take
+            // the keys of their new validators from the BLS list, so it grows with them.
+            if finalized_validators.has_xmss_pubkeys()
+                && let Some(chain_link) = newest_saved_pre_izar
+            {
+                self.append_finalized_validator_pubkeys_to_batch(
+                    &mut batch,
+                    chain_link.state(store).validators(),
+                )?;
+            }
         }
 
         let mut stored_checkpoint_slot = self.checkpoint_slot.lock();
@@ -980,12 +1001,14 @@ impl<P: Preset> Storage<P> {
                 BlockCheckpoint { block },
             )?);
 
+            let stripped_pubkeys = stripped_pubkey_count(&state, &*finalized_validators);
+
             batch.push(serialize(
                 StateCheckpoint::<P>::KEY,
                 StateCheckpoint {
                     block_root,
                     head_slot: store_head_slot,
-                    state: prepare_state(state, finalized_validators.len_usize()),
+                    state: prepare_state(state, stripped_pubkeys),
                 },
             )?);
 
@@ -1805,15 +1828,16 @@ impl<P: Preset> Storage<P> {
         // applying all necessary deltas in our way.
         items.reverse();
 
-        let pubkeys_from_disk;
-
-        let pubkeys = match finalized_validators {
-            Some(validators) => validators.pubkeys(),
-            None => {
-                pubkeys_from_disk = self.finalized_pubkeys()?;
-                &pubkeys_from_disk
-            }
+        // Only pre-Izar frames and patches leave out public keys, which are BLS ones.
+        let in_memory_pubkeys = finalized_validators
+            .filter(|validators| !validators.has_xmss_pubkeys())
+            .map(SszValidatorList::pubkeys);
+        let pubkeys_from_disk = OnceCell::new();
+        let pubkeys = || match in_memory_pubkeys {
+            Some(pubkeys) => Ok(pubkeys),
+            None => pubkeys_from_disk.get_or_try_init(|| self.finalized_pubkeys()),
         };
+        let no_pubkeys = PubkeyList::default();
 
         let (mut frame, deltas) = if let Some(frame) = frame {
             // If we've found value from cache, no decoding needed - just take the frame
@@ -1825,14 +1849,25 @@ impl<P: Preset> Storage<P> {
             };
 
             let frame = match encoding {
-                StateEncoding::Frame => Arc::new(
-                    BeaconStateFrame::<P>::from_ssz(&self.config, frame_bytes)?
-                        .into_state(pubkeys)?,
-                ),
+                StateEncoding::Frame => {
+                    let frame = BeaconStateFrame::<P>::from_ssz(&self.config, frame_bytes)?;
+
+                    let pubkeys = if matches!(frame, BeaconStateFrame::Izar(_)) {
+                        &no_pubkeys
+                    } else {
+                        pubkeys()?
+                    };
+
+                    Arc::new(frame.into_state(pubkeys)?)
+                }
                 StateEncoding::LegacySnappy => {
                     let mut frame = Arc::<BeaconState<P>>::from_ssz(&self.config, frame_bytes)?;
-                    Self::restore_pubkeys_to_state(frame.make_mut(), pubkeys, None)
-                        .context("invalid finalized validators list")?;
+
+                    if !frame.is_post_izar() {
+                        Self::restore_pubkeys_to_state(frame.make_mut(), pubkeys()?, None)
+                            .context("invalid finalized validators list")?;
+                    }
+
                     frame
                 }
                 StateEncoding::Delta => {
@@ -1855,10 +1890,13 @@ impl<P: Preset> Storage<P> {
 
             patch.apply(&mut frame)?;
 
-            let appended = validators_before..frame.validators().len_usize();
+            // Izar patches carry the public keys of the validators they append.
+            if !frame.is_post_izar() {
+                let appended = validators_before..frame.validators().len_usize();
 
-            Self::restore_pubkeys_to_state(frame.make_mut(), pubkeys, Some(appended))
-                .context("invalid finalized validators list")?;
+                Self::restore_pubkeys_to_state(frame.make_mut(), pubkeys()?, Some(appended))
+                    .context("invalid finalized validators list")?;
+            }
 
             if *layer < self.hierarchy.depth() {
                 self.frame_cache
@@ -2400,12 +2438,17 @@ impl<P: Preset> Storage<P> {
         state: &mut BeaconState<P>,
         finalized_validators: Option<&dyn SszValidatorList>,
     ) -> Result<()> {
+        // Izar states are stored with their public keys.
+        if state.is_post_izar() {
+            return Ok(());
+        }
+
         match finalized_validators {
-            Some(validators) => {
+            Some(validators) if !validators.has_xmss_pubkeys() => {
                 Self::restore_pubkeys_to_state(state, validators.pubkeys(), None)
                     .context("invalid finalized validators list")?;
             }
-            None => {
+            _ => {
                 Self::restore_pubkeys_to_state(state, &self.finalized_pubkeys()?, None)
                     .context("invalid finalized validators list loaded from disk")?;
             }
@@ -2443,7 +2486,7 @@ impl<P: Preset> Storage<P> {
     /// Serializes `state` as a frame, along with the key it is stored under.
     ///
     /// Validators in `finalized_validators` are stored without their public keys, which readers
-    /// take from the finalized validators.
+    /// take from the finalized validators. See [`stripped_pubkey_count`] for the exceptions.
     pub(crate) fn serialize_frame(
         &self,
         block_root: H256,
@@ -2452,7 +2495,7 @@ impl<P: Preset> Storage<P> {
     ) -> Result<(StateByBlockRoot, Vec<u8>)> {
         let frame = BeaconStateFrame::new(
             state,
-            finalized_validators.len_usize(),
+            stripped_pubkey_count(state, finalized_validators),
             self.zstd_compression_level,
         )
         .to_ssz()?;
@@ -2499,6 +2542,11 @@ impl<P: Preset> Storage<P> {
         batch: &mut Vec<(String, Vec<u8>)>,
         validators: &dyn SszValidatorList,
     ) -> Result<()> {
+        // The list on disk restores the keys of pre-Izar states, so it keeps the BLS keys.
+        if validators.has_xmss_pubkeys() {
+            return Ok(());
+        }
+
         let current_validator_count = self.get::<u64>(FinalizedValidatorCount)?.unwrap_or(0);
 
         if validators.len_u64() <= current_validator_count {
@@ -3384,13 +3432,27 @@ pub fn print_beacon_database_info(database: &Database) -> Result<()> {
     Ok(())
 }
 
+/// The number of leading public keys a stored state leaves out, for readers to take from the
+/// finalized validators on disk. Those are BLS keys, so neither Izar states nor states stored
+/// once the finalized validators have XMSS keys leave any out.
+fn stripped_pubkey_count<P: Preset>(
+    state: &BeaconState<P>,
+    finalized_validators: &dyn SszValidatorList,
+) -> usize {
+    if state.is_post_izar() || finalized_validators.has_xmss_pubkeys() {
+        0
+    } else {
+        finalized_validators.len_usize()
+    }
+}
+
 fn prepare_state<P: Preset>(
     mut state: Arc<BeaconState<P>>,
     finalized_validator_list_len: usize,
 ) -> Arc<BeaconState<P>> {
     let state_mut = state.make_mut();
 
-    // pubkeys never change, so they can be restored later from the finalized
+    // pubkeys only change at the Izar upgrade, so they can be restored later from the finalized
     // validator list; zero out the leading (finalized) prefix to shrink the
     // serialized state.
     state_mut
@@ -3504,7 +3566,7 @@ mod tests {
     use bytesize::ByteSize;
     use database::DatabaseMode;
     use diff::{PositionSet, QueuePatch};
-    use ssz::{ContiguousList, PersistentList, PersistentVector, SszListMut};
+    use ssz::{ContiguousList, Hc, PersistentList, PersistentVector, SszListMut};
     use tempfile::TempDir;
     use try_from_iterator::TryFromIterator as _;
     use types::{
@@ -3519,6 +3581,10 @@ mod tests {
         gloas::containers::{
             BeaconBlock as GloasBeaconBlock, SignedBeaconBlock as GloasSignedBeaconBlock,
         },
+        izar::{
+            beacon_state::BeaconState as IzarBeaconState,
+            containers::{SignedBeaconBlock as IzarSignedBeaconBlock, Validator as IzarValidator},
+        },
         nonstandard::{EffectiveBalanceList, PartialValidatorList},
         phase0::{
             balances_patch::BalancesPatch,
@@ -3532,6 +3598,7 @@ mod tests {
         },
         preset::Mainnet,
     };
+    use xmss::{XmssPublicKey, XmssSignature};
 
     use crate::derived_fields::{
         DerivedFieldsV1, ElectraDerivedFields, ElectraSlotFields, EpochRewardInputs,
@@ -3589,6 +3656,69 @@ mod tests {
             },
         ))
         .map(drop)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn an_izar_anchor_keeps_its_public_keys_across_a_restart() -> Result<()> {
+        let directory = TempDir::new()?;
+        let config = Arc::new(Config::mainnet().start_and_stay_in(Phase::Izar));
+
+        let open = || {
+            Storage::<Mainnet>::new(
+                config.clone_arc(),
+                Arc::new(PubkeyCache::default()),
+                Database::persistent(
+                    "test_db",
+                    &directory,
+                    ByteSize::mib(10),
+                    DatabaseMode::ReadWrite,
+                    None,
+                )?,
+                StorageMode::default(),
+                true,
+                DEFAULT_ZSTD_COMPRESSION_LEVEL,
+                StateStorageConfig {
+                    hierarchy: Hierarchy::new([11, 9, 5])?,
+                    cache_sizes: vec![0; 3],
+                },
+            )
+        };
+
+        let mut izar_state = IzarBeaconState::<Mainnet>::default();
+
+        for byte in 1..=4 {
+            izar_state.validators.push_izar(IzarValidator {
+                pubkey: XmssPublicKey::from_array([byte; xmss::PUBLIC_KEY_SIZE]),
+                ..IzarValidator::default()
+            })?;
+        }
+
+        let state = Arc::new(BeaconState::Izar(izar_state.into()));
+        let block = Arc::new(SignedBeaconBlock::Izar(IzarSignedBeaconBlock {
+            message: Hc::default(),
+            signature: XmssSignature::empty(),
+        }));
+
+        {
+            let storage = open()?;
+
+            futures::executor::block_on(storage.load(
+                &Client::new(),
+                StateLoadStrategy::Anchor {
+                    block,
+                    state: state.clone_arc(),
+                },
+            ))
+            .map(drop)?;
+        }
+
+        let OptionalStateStorage::Full((loaded, _, _)) = open()?.load_latest_state(None)? else {
+            panic!("the anchor should load from storage");
+        };
+
+        assert_eq!(loaded.validators().pubkeys(), state.validators().pubkeys());
 
         Ok(())
     }

@@ -561,7 +561,8 @@ where
             })));
         }
 
-        if let Some(stored_slot) = self.slot_before_or_at(slot)?
+        if self.finalized_pubkeys_fit(slot)
+            && let Some(stored_slot) = self.slot_before_or_at(slot)?
             && let Some(derived_patches) = self.storage().slot_patches(
                 stored_slot.value,
                 slot,
@@ -628,7 +629,8 @@ where
             })));
         }
 
-        if let Some(stored_slot) = self.slot_before_or_at(slot)?
+        if self.finalized_pubkeys_fit(slot)
+            && let Some(stored_slot) = self.slot_before_or_at(slot)?
             && let Some((derived_validator_patches, derived_balance_patches)) = self
                 .storage()
                 .slot_patches(stored_slot.value, slot, |fields, count| {
@@ -1716,6 +1718,18 @@ where
             status,
             finalized,
         })
+    }
+
+    /// Whether the finalized public keys are of the kind a state at `slot` has. The Izar upgrade
+    /// replaces BLS keys with XMSS ones, so other slots take the slow path.
+    fn finalized_pubkeys_fit(&self, slot: Slot) -> bool {
+        let post_izar = self.chain_config().phase_at_slot::<P>(slot) >= Phase::Izar;
+
+        post_izar
+            == self
+                .store_snapshot()
+                .finalized_validators()
+                .has_xmss_pubkeys()
     }
 
     #[must_use]

@@ -11,6 +11,7 @@ use ssz::{Hc, SszReadDefault};
 use test_generator::test_resources;
 use types::{
     config::Config,
+    heze::beacon_state::BeaconState as HezeBeaconState,
     izar::{
         beacon_state::BeaconState,
         containers::{
@@ -23,7 +24,9 @@ use types::{
     preset::{Mainnet, Minimal, Preset},
 };
 
-use super::{block_processing, epoch_processing, execution_requests, process_epoch};
+use super::{
+    block_processing, epoch_processing, execution_requests, process_epoch, upgrade_to_izar,
+};
 use crate::{
     altair::{self, EpochDeltasForReport, EpochDeltasForTransition, ValidatorSummary},
     electra, fulu, gloas,
@@ -400,6 +403,26 @@ fn mainnet_rewards(case: Case) {
 #[test_resources("consensus-spec-tests/tests/minimal/izar/rewards/*/*/*")]
 fn minimal_rewards(case: Case) {
     run_rewards_case::<Minimal>(case).expect("rewards test should not return an error");
+}
+
+#[test_resources("consensus-spec-tests/tests/mainnet/izar/fork/*/*/*")]
+fn mainnet_fork(case: Case) {
+    run_fork_case::<Mainnet>(case);
+}
+
+#[test_resources("consensus-spec-tests/tests/minimal/izar/fork/*/*/*")]
+fn minimal_fork(case: Case) {
+    run_fork_case::<Minimal>(case);
+}
+
+fn run_fork_case<P: Preset>(case: Case) {
+    let pre = case.ssz_default::<HezeBeaconState<P>>("pre");
+    let expected_post = case.ssz_default::<BeaconState<P>>("post");
+
+    let actual_post = upgrade_to_izar(&P::default_config(), &pre)
+        .expect("upgrade from Heze to Izar should succeed");
+
+    assert_eq!(actual_post, expected_post);
 }
 
 fn run_operation_case<P: Preset, O: SszReadDefault>(
