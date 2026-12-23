@@ -322,11 +322,18 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             .last_finalized_state()
             .value;
 
+        // Slashings signed before the PQ fork cannot be included after it.
+        let post_izar = current_epoch >= self.producer_context.chain_config.izar_fork_epoch;
+
         self.producer_context
             .proposer_slashings
             .lock()
             .await
             .retain(|slashing| {
+                if post_izar && slashing.izar().is_none() {
+                    return false;
+                }
+
                 let proposer_index = slashing.proposer_index();
 
                 let proposer = match finalized_state
@@ -368,13 +375,16 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
             .await
             .retain(|slashing| match slashing {
                 AttesterSlashing::Phase0(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).any(is_still_slashable)
+                    !post_izar
+                        && accessors::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
                 AttesterSlashing::Electra(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).any(is_still_slashable)
+                    !post_izar
+                        && accessors::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
                 AttesterSlashing::Gloas(attester_slashing) => {
-                    accessors::slashable_indices(attester_slashing).any(is_still_slashable)
+                    !post_izar
+                        && accessors::slashable_indices(attester_slashing).any(is_still_slashable)
                 }
                 AttesterSlashing::Izar(attester_slashing) => {
                     izar::slashable_indices(attester_slashing).any(is_still_slashable)
@@ -441,7 +451,6 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
     ) -> Result<PoolAdditionOutcome> {
         let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
 
-        // TODO(PQ): Do not let slashings from before the fork hide PQ ones.
         let seen_indices = attester_slashings
             .iter()
             .flat_map(|attester_slashing| match attester_slashing {
@@ -552,7 +561,6 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
     ) -> Result<PoolAdditionOutcome> {
         let mut proposer_slashings = self.producer_context.proposer_slashings.lock().await;
 
-        // TODO(PQ): Do not let slashings from before the fork hide PQ ones.
         let index_seen = proposer_slashings
             .iter()
             .map(ProposerSlashing::proposer_index)
