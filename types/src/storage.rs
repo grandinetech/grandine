@@ -1421,7 +1421,8 @@ mod tests {
         }
     }
 
-    // An exit swap-removes the registration, so the list shrinks and its last entry moves.
+    // Before consensus-specs v1.7.2, an exit swap-removed the registration, so the list shrank
+    // and its last entry moved. Stored states can still have such patches.
     #[test]
     fn heze_patch_round_trips_a_removed_pq_registration() -> Result<()> {
         let registration = |validator_index| ValidatorPqRegistration {

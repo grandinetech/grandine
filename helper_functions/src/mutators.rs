@@ -25,7 +25,6 @@ use crate::{
         get_exit_churn_limit, get_validator_churn_limit,
     },
     error::Error,
-    heze,
     misc::compute_activation_exit_epoch,
 };
 
@@ -292,8 +291,7 @@ pub fn initiate_validator_consolidation<P: Preset>(
             target_index,
         })?;
 
-    // > [New in Heze:EIP8483]
-    heze::remove_validator_pq_registration_if_post_heze(state, source_index)
+    Ok(())
 }
 
 #[cfg(test)]
