@@ -2,9 +2,11 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
+    time::Instant,
 };
 
-use anyhow::{Context as _, Error, Result, ensure};
+use anyhow::{Context as _, Error, Result, bail, ensure};
 use bls::{PublicKeyBytes, SecretKey, traits::SecretKey as _};
 use eip_2335::Keystore;
 use erc_8519::{Erc8517Path, PqKeystore};
@@ -13,10 +15,11 @@ use keymanager::{SigningMethod, ValidatorDefinition, ValidatorDefinitions};
 use logging::{info_with_peers, warn_with_peers};
 use rayon::iter::{IntoParallelIterator as _, IntoParallelRefIterator as _, ParallelIterator as _};
 use serde::Deserialize;
-use signer::{KeyOrigin, PqKey, PqKeyRanges, PublishedKeyCaches, Signer};
+use signer::{KeyOrigin, PqKey, PqKeyRanges, PublishedKeyCaches};
 use slashing_protection::SlashingProtector;
 use std_ext::ArcExt;
 use tap::{Pipe as _, TryConv as _};
+use tokio::sync::watch;
 use types::{izar::validator_list::padded_pubkey, phase0::primitives::ChainId};
 use validator_key_cache::ValidatorKeyCache;
 use xmss::XmssPublicKey;
@@ -176,25 +179,114 @@ pub type BlsValidator = (PublicKeyBytes, Arc<SecretKey>, KeyOrigin);
 pub type PqValidator = (PublicKeyBytes, Arc<PqKey>);
 
 /// What loading the keys of ERC-8519 keystores takes.
-pub struct PqKeyOptions<'config> {
+pub struct PqKeyOptions {
     /// Before Izar, validators sign with BLS keys, so a network that forks to Izar needs both.
     pub bls_keys_allowed: bool,
     pub chain_id: ChainId,
-    pub ranges: Option<&'config PqKeyRanges>,
+    pub ranges: Option<PqKeyRanges>,
     pub cache_directory: Option<PathBuf>,
     pub published_caches: Option<PublishedKeyCaches>,
+}
+
+/// Decrypted ERC-8519 keystores whose keys are not built yet. Building them takes minutes for
+/// many keys.
+pub struct PendingPqKeys {
+    keys: Vec<PendingPqKey>,
+    ranges: PqKeyRanges,
+    cache_directory: Option<PathBuf>,
+    published_caches: Option<PublishedKeyCaches>,
+}
+
+struct PendingPqKey {
+    pubkey: PublicKeyBytes,
+    public_key: XmssPublicKey,
+    account_seed: Zeroizing<[u8; 32]>,
+    account: Option<u32>,
+    keystore_path: PathBuf,
+}
+
+impl PendingPqKeys {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn load(self) -> Result<Vec<PqValidator>> {
+        let Self {
+            keys,
+            ranges,
+            cache_directory,
+            published_caches,
+        } = self;
+
+        keys.into_par_iter()
+            .map(|key| {
+                let pq_key = PqKey::load(
+                    &key.account_seed,
+                    key.public_key,
+                    &ranges,
+                    cache_directory.as_deref(),
+                    published_caches.as_ref().zip(key.account),
+                )
+                .with_context(|| {
+                    format!("failed to load PQ keystore {}", key.keystore_path.display())
+                })?;
+
+                Ok((key.pubkey, Arc::new(pq_key)))
+            })
+            .collect()
+    }
+}
+
+/// PQ keys built on a thread of their own, so that BLS keys can sign while they are.
+#[derive(Clone)]
+pub struct BackgroundPqKeys(watch::Receiver<Option<Arc<Result<Vec<PqValidator>>>>>);
+
+impl BackgroundPqKeys {
+    pub fn start(pending_pq_keys: PendingPqKeys) -> Result<Self> {
+        let (sender, receiver) = watch::channel(None);
+        let count = pending_pq_keys.len();
+
+        info_with_peers!("building {count} PQ key(s) in the background");
+
+        thread::Builder::new()
+            .name("pq-key-builder".to_owned())
+            .spawn(move || {
+                let started_at = Instant::now();
+                let result = pending_pq_keys.load();
+
+                if result.is_ok() {
+                    info_with_peers!("built {count} PQ key(s) in {:?}", started_at.elapsed());
+                }
+
+                sender.send_replace(Some(Arc::new(result)));
+            })?;
+
+        Ok(Self(receiver))
+    }
+
+    pub async fn wait(mut self) -> Result<Vec<PqValidator>> {
+        let built = self.0.wait_for(Option::is_some).await;
+
+        match built.as_deref().map(Option::as_deref) {
+            Ok(Some(Ok(pq_validators))) => Ok(pq_validators.clone()),
+            Ok(Some(Err(error))) => bail!("{error:?}"),
+            Ok(None) | Err(_) => bail!("the PQ key builder stopped"),
+        }
+    }
 }
 
 /// Decrypt the keystores of all enabled validator definitions into signing keys.
 ///
 /// Sources keystores and passwords from `validators.yml`; settings-only entries are skipped.
-/// `pq_options` is `None` on networks without Izar, which refuse ERC-8519 keystores.
+/// `pq_options` is `None` on networks without Izar, which refuse ERC-8519 keystores. PQ keystores
+/// are only decrypted: [`PendingPqKeys::load`] builds their keys.
 pub fn normalize_definitions(
     definitions: &ValidatorDefinitions,
     validator_directory: Option<&Path>,
     validator_key_cache: Option<&mut ValidatorKeyCache>,
-    pq_options: Option<&PqKeyOptions>,
-) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
+    pq_options: Option<PqKeyOptions>,
+) -> Result<(Vec<BlsValidator>, Option<PendingPqKeys>)> {
     let key_definitions = definitions.enabled_keystores().collect::<Vec<_>>();
 
     // Collect keystores and passwords first; keys are loaded from the cache or decrypted below.
@@ -223,29 +315,52 @@ pub fn normalize_definitions(
 
     // Building PQ keys can take minutes, so refuse before that.
     ensure!(
-        bls_keys_allowed(pq_options) || bls_keystores.is_empty(),
+        bls_keys_allowed(pq_options.as_ref()) || bls_keystores.is_empty(),
         RuntimeError::BlsKeysOnPqNetwork,
     );
 
     let bls_validators = load_bls_keys(bls_keystores, validator_directory, validator_key_cache)?;
 
-    let pq_validators = pq_keystores
+    if pq_keystores.is_empty() {
+        return Ok((bls_validators, None));
+    }
+
+    let PqKeyOptions {
+        bls_keys_allowed: _,
+        chain_id,
+        ranges,
+        cache_directory,
+        published_caches,
+    } = pq_options.context("only networks with Izar use ERC-8519 keystores")?;
+
+    let ranges = ranges.context("--xmss-leaves and --vrf-slots are required")?;
+
+    let keys = pq_keystores
         .into_par_iter()
         .map(|(definition, keystore, normalized_password)| {
             let keystore_path = definition
                 .keystore_file()
                 .expect("enabled_keystores yields only file-backed entries");
 
-            let pq_key = load_pq_key(definition, &keystore, &normalized_password, pq_options)
-                .with_context(|| {
-                    format!("failed to load PQ keystore {}", keystore_path.display())
-                })?;
-
-            Ok((definition.pubkey, Arc::new(pq_key)))
+            decrypt_pq_keystore(
+                definition,
+                keystore_path,
+                &keystore,
+                &normalized_password,
+                chain_id,
+            )
+            .with_context(|| format!("failed to load PQ keystore {}", keystore_path.display()))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<_>>()?;
 
-    Ok((bls_validators, pq_validators))
+    let pending_pq_keys = PendingPqKeys {
+        keys,
+        ranges,
+        cache_directory,
+        published_caches,
+    };
+
+    Ok((bls_validators, Some(pending_pq_keys)))
 }
 
 #[must_use]
@@ -341,21 +456,13 @@ fn load_bls_keys(
         .collect()
 }
 
-fn load_pq_key(
+fn decrypt_pq_keystore(
     definition: &ValidatorDefinition,
+    keystore_path: &Path,
     keystore: &PqKeystore,
     normalized_password: &str,
-    pq_options: Option<&PqKeyOptions>,
-) -> Result<PqKey> {
-    let PqKeyOptions {
-        bls_keys_allowed: _,
-        chain_id,
-        ranges,
-        cache_directory,
-        published_caches,
-    } = pq_options.context("only networks with Izar use ERC-8519 keystores")?;
-
-    let ranges = ranges.context("--xmss-leaves and --vrf-slots are required")?;
+    chain_id: ChainId,
+) -> Result<PendingPqKey> {
     let public_key = XmssPublicKey::from_array(keystore.pubkey());
 
     ensure!(
@@ -368,20 +475,18 @@ fn load_pq_key(
 
     if let Some(path) = path {
         ensure!(
-            u64::from(path.chain_id) == *chain_id && path.role == Erc8517Path::VALIDATOR_ROLE,
+            u64::from(path.chain_id) == chain_id && path.role == Erc8517Path::VALIDATOR_ROLE,
             "its path {path} is not of a validator on chain {chain_id}",
         );
     }
 
-    let account_seed = keystore.decrypt(normalized_password)?;
-
-    PqKey::load(
-        &account_seed,
+    Ok(PendingPqKey {
+        pubkey: definition.pubkey,
         public_key,
-        ranges,
-        cache_directory.as_deref(),
-        published_caches.as_ref().zip(path.map(|path| path.account)),
-    )
+        account_seed: keystore.decrypt(normalized_password)?,
+        account: path.map(|path| path.account),
+        keystore_path: keystore_path.to_path_buf(),
+    })
 }
 
 /// Starts the leaf counters of PQ keys that have none, which keys need to sign.
@@ -389,15 +494,15 @@ fn load_pq_key(
 /// The first leaf of a key signed its registration. A key that signed nothing else can start at
 /// the next one. That is certain before Izar only: later the key may have signed with a database
 /// that is gone.
-pub fn start_leaf_counters(
-    signer: &Signer,
+pub fn start_leaf_counters<'key>(
+    pq_keys: impl IntoIterator<Item = (PublicKeyBytes, &'key Arc<PqKey>)>,
     slashing_protector: &mut SlashingProtector,
     started_before_izar: bool,
 ) -> Result<()> {
     let mut to_start = vec![];
     let mut to_raise = vec![];
 
-    for (pubkey, pq_key) in signer.load().pq_keys() {
+    for (pubkey, pq_key) in pq_keys {
         let public_key = pq_key.xmss().public_key();
         let first_unused = u64::from(*pq_key.xmss().leaf_indices().start()).saturating_add(1);
 
@@ -436,7 +541,7 @@ fn keystore_origin(validator_directory: Option<&Path>, keystore_path: &Path) -> 
 mod tests {
     use reqwest::Client;
     use serde_json::{Value, json};
-    use signer::Web3SignerConfig;
+    use signer::{Signer, Web3SignerConfig};
     use slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
     use test_case::test_case;
     use types::phase0::primitives::H256;
@@ -524,7 +629,7 @@ mod tests {
 
     fn load_pq_keystore(
         path: &str,
-        pq_options: Option<&PqKeyOptions>,
+        pq_options: Option<PqKeyOptions>,
     ) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
         load_keystores(path, false, pq_options)
     }
@@ -532,8 +637,24 @@ mod tests {
     fn load_keystores(
         path: &str,
         with_bls_keystore: bool,
-        pq_options: Option<&PqKeyOptions>,
+        pq_options: Option<PqKeyOptions>,
     ) -> Result<(Vec<BlsValidator>, Vec<PqValidator>)> {
+        let (bls_validators, pending_pq_keys) =
+            decrypt_keystores(path, with_bls_keystore, pq_options)?;
+
+        let pq_validators = pending_pq_keys
+            .map(PendingPqKeys::load)
+            .transpose()?
+            .unwrap_or_default();
+
+        Ok((bls_validators, pq_validators))
+    }
+
+    fn decrypt_keystores(
+        path: &str,
+        with_bls_keystore: bool,
+        pq_options: Option<PqKeyOptions>,
+    ) -> Result<(Vec<BlsValidator>, Option<PendingPqKeys>)> {
         let directory = tempfile::tempdir()?;
         let keystore_dir = directory.path().join("teku-keys");
         let keystore_password_file = directory.path().join("teku-secrets");
@@ -571,7 +692,7 @@ mod tests {
         normalize_definitions(&definitions, None, None, pq_options)
     }
 
-    const fn pq_options(chain_id: ChainId, ranges: Option<&PqKeyRanges>) -> PqKeyOptions<'_> {
+    const fn pq_options(chain_id: ChainId, ranges: Option<PqKeyRanges>) -> PqKeyOptions {
         PqKeyOptions {
             bls_keys_allowed: false,
             chain_id,
@@ -585,7 +706,7 @@ mod tests {
     #[test_case(""; "unknown path")]
     fn pq_keystore_is_loaded(path: &str) -> Result<()> {
         let (bls_validators, pq_validators) =
-            load_pq_keystore(path, Some(&pq_options(1, Some(&RANGES))))?;
+            load_pq_keystore(path, Some(pq_options(1, Some(RANGES))))?;
 
         assert!(bls_validators.is_empty());
 
@@ -602,7 +723,7 @@ mod tests {
     }
 
     fn load_pq_signer() -> Result<(Signer, SlashingProtector, PublicKeyBytes)> {
-        let (_, pq_validators) = load_pq_keystore("", Some(&pq_options(1, Some(&RANGES))))?;
+        let (_, pq_validators) = load_pq_keystore("", Some(pq_options(1, Some(RANGES))))?;
         let signer = Signer::new([], Client::new(), Web3SignerConfig::default(), None);
         signer.add_pq_keys(&pq_validators);
 
@@ -615,20 +736,20 @@ mod tests {
     fn leaf_counters_start_before_izar_only() -> Result<()> {
         let (signer, mut protector, public_key) = load_pq_signer()?;
 
-        start_leaf_counters(&signer, &mut protector, false)?;
+        start_leaf_counters(signer.load().pq_keys(), &mut protector, false)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, None);
 
         // Leaf 0 signed the registration.
-        start_leaf_counters(&signer, &mut protector, true)?;
+        start_leaf_counters(signer.load().pq_keys(), &mut protector, true)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, Some(1));
 
         protector.raise_xmss_leaves([(public_key, 9)])?;
-        start_leaf_counters(&signer, &mut protector, true)?;
+        start_leaf_counters(signer.load().pq_keys(), &mut protector, true)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, Some(9));
 
         let directory = tempfile::tempdir()?;
         protector.export_xmss_keys(directory.path().join("xmss.json"), H256::zero())?;
-        start_leaf_counters(&signer, &mut protector, true)?;
+        start_leaf_counters(signer.load().pq_keys(), &mut protector, true)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, None);
 
         Ok(())
@@ -639,7 +760,7 @@ mod tests {
         let (signer, mut protector, public_key) = load_pq_signer()?;
 
         protector.raise_xmss_leaves([(public_key, 0)])?;
-        start_leaf_counters(&signer, &mut protector, false)?;
+        start_leaf_counters(signer.load().pq_keys(), &mut protector, false)?;
         assert_eq!(protector.next_xmss_leaf(public_key)?, Some(1));
 
         Ok(())
@@ -649,11 +770,11 @@ mod tests {
     fn bls_and_pq_keystores_load_on_a_network_that_forks_to_izar() -> Result<()> {
         let pq_options = PqKeyOptions {
             bls_keys_allowed: true,
-            ..pq_options(1, Some(&RANGES))
+            ..pq_options(1, Some(RANGES))
         };
 
         let (bls_validators, pq_validators) =
-            load_keystores("m/5326/3600/1/0/0", true, Some(&pq_options))?;
+            load_keystores("m/5326/3600/1/0/0", true, Some(pq_options))?;
 
         assert_eq!(
             bls_validators
@@ -667,15 +788,40 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn pq_keys_build_in_the_background() -> Result<()> {
+        let (_, pending_pq_keys) = decrypt_keystores(
+            "m/5326/3600/1/0/0",
+            false,
+            Some(pq_options(1, Some(RANGES))),
+        )?;
+
+        let pending_pq_keys = pending_pq_keys.expect("the keystore is a PQ one");
+        let background_pq_keys = BackgroundPqKeys::start(pending_pq_keys)?;
+
+        let public_key = format!("0x{XMSS_PUBLIC_KEY}").parse::<XmssPublicKey>()?;
+
+        // Every clone gets the keys, as `Context` is cloned for each restart.
+        for background_pq_keys in [background_pq_keys.clone(), background_pq_keys] {
+            let pq_validators = background_pq_keys.wait().await?;
+
+            assert_eq!(
+                pq_validators
+                    .iter()
+                    .map(|(pubkey, pq_key)| (*pubkey, pq_key.xmss().public_key()))
+                    .collect_vec(),
+                [(padded_pubkey(public_key), public_key)],
+            );
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn bls_keystores_are_refused_on_a_network_with_izar_at_genesis() {
-        let error = load_keystores(
-            "m/5326/3600/1/0/0",
-            true,
-            Some(&pq_options(1, Some(&RANGES))),
-        )
-        .map(drop)
-        .expect_err("BLS keystores should be refused");
+        let error = load_keystores("m/5326/3600/1/0/0", true, Some(pq_options(1, Some(RANGES))))
+            .map(drop)
+            .expect_err("BLS keystores should be refused");
 
         assert!(matches!(
             error.downcast_ref(),
@@ -683,11 +829,11 @@ mod tests {
         ));
     }
 
-    #[test_case("m/5326/3600/1/0/0", Some(&pq_options(2, Some(&RANGES))); "other chain")]
-    #[test_case("m/5326/3600/1/1/0", Some(&pq_options(1, Some(&RANGES))); "builder role")]
-    #[test_case("m/5326/3600/1/0/0", Some(&pq_options(1, None)); "unknown ranges")]
+    #[test_case("m/5326/3600/1/0/0", Some(pq_options(2, Some(RANGES))); "other chain")]
+    #[test_case("m/5326/3600/1/1/0", Some(pq_options(1, Some(RANGES))); "builder role")]
+    #[test_case("m/5326/3600/1/0/0", Some(pq_options(1, None)); "unknown ranges")]
     #[test_case("m/5326/3600/1/0/0", None; "network without Izar")]
-    fn pq_keystore_is_refused(path: &str, pq_options: Option<&PqKeyOptions>) {
+    fn pq_keystore_is_refused(path: &str, pq_options: Option<PqKeyOptions>) {
         load_pq_keystore(path, pq_options)
             .map(drop)
             .expect_err("the keystore should be refused");

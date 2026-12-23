@@ -101,7 +101,7 @@ use types::{
     nonstandard::{Phase, PublishedDuty},
     phase0::{
         consts::{FAR_FUTURE_EPOCH, GENESIS_SLOT},
-        primitives::H256,
+        primitives::{H256, UnixSeconds},
     },
     preset::{Preset, PresetName},
     redacting_url::RedactingUrl,
@@ -124,7 +124,8 @@ use crate::{
     misc::{MetricsConfig, StorageConfig},
     predefined_network::PredefinedNetwork,
     validators::{
-        PqKeyOptions, Validators, bls_keys_allowed, normalize_definitions, start_leaf_counters,
+        BackgroundPqKeys, PendingPqKeys, PqKeyOptions, Validators, bls_keys_allowed,
+        normalize_definitions, start_leaf_counters,
     },
 };
 
@@ -157,6 +158,7 @@ struct SharedConfig {
     validator_config: Arc<ValidatorConfig>,
     genesis: Genesis,
     signer: Arc<Signer>,
+    background_pq_keys: Option<BackgroundPqKeys>,
     validator_keys: Arc<HashSet<PublicKeyBytes>>,
     proposer_configs: Arc<ProposerConfigs>,
     metrics_config: MetricsConfig,
@@ -880,6 +882,7 @@ fn shared_config(
     config: &GrandineConfig,
     validator_config: Arc<ValidatorConfig>,
     signer: Arc<Signer>,
+    background_pq_keys: Option<BackgroundPqKeys>,
     genesis: Genesis,
     tracing_handle: Option<TracingHandle>,
 ) -> SharedConfig {
@@ -957,6 +960,7 @@ fn shared_config(
         validator_config,
         genesis,
         signer,
+        background_pq_keys,
         validator_keys,
         proposer_configs,
         metrics_config,
@@ -981,6 +985,7 @@ async fn run_services<P: Preset>(
         validator_config,
         genesis,
         signer,
+        background_pq_keys,
         validator_keys,
         proposer_configs,
         metrics_config,
@@ -1057,9 +1062,50 @@ async fn run_services<P: Preset>(
                     .is_ok_and(|tick| tick.slot < fork_slot)
             });
 
-    start_leaf_counters(&signer, &mut slashing_protector, started_before_izar)?;
+    start_leaf_counters(
+        signer.load().pq_keys(),
+        &mut slashing_protector,
+        started_before_izar,
+    )?;
 
     let slashing_protector = Arc::new(Mutex::new(slashing_protector));
+
+    if chain_config.genesis_phase() < Phase::Izar {
+        let chain_config = chain_config.clone_arc();
+        let genesis_time = genesis.genesis_time;
+        let signer = signer.clone_arc();
+
+        tokio::spawn(async move {
+            if let Err(error) =
+                warn_about_idle_bls_keys::<P>(&chain_config, genesis_time, &signer).await
+            {
+                warn_with_peers!("unable to check for idle BLS keys: {error:?}");
+            }
+        });
+    }
+
+    if let Some(background_pq_keys) = background_pq_keys {
+        let chain_config = chain_config.clone_arc();
+        let genesis_time = genesis.genesis_time;
+        let signer = signer.clone_arc();
+        let slashing_protector = slashing_protector.clone_arc();
+
+        tokio::spawn(async move {
+            let result = add_background_pq_keys::<P>(
+                &chain_config,
+                genesis_time,
+                background_pq_keys,
+                &signer,
+                &slashing_protector,
+                started_before_izar,
+            )
+            .await;
+
+            if let Err(error) = result {
+                error_with_peers!("unable to load PQ keys: {error:?}");
+            }
+        });
+    }
 
     let keymanager = validator_client
         .map(|validator_client| -> Result<_> {
@@ -1305,6 +1351,7 @@ struct Context {
     eth1_auth: Arc<Auth>,
     validator_config: Arc<ValidatorConfig>,
     signer: Arc<Signer>,
+    background_pq_keys: Option<BackgroundPqKeys>,
     tracing_handle: Option<TracingHandle>,
     // Keys take a while to load, so a node started before genesis may run only after it.
     started_at: SystemTime,
@@ -1432,6 +1479,7 @@ impl Context {
             eth1_auth,
             validator_config,
             signer,
+            background_pq_keys,
             tracing_handle,
             started_at,
         } = self;
@@ -1448,6 +1496,7 @@ impl Context {
                     eth1_auth,
                     validator_config,
                     signer,
+                    background_pq_keys,
                     beacon_node_config.clone(),
                     command.clone(),
                     tracing_handle,
@@ -1466,6 +1515,7 @@ impl Context {
                     client,
                     validator_config,
                     signer,
+                    background_pq_keys,
                     beacon_node_urls.clone(),
                     publish_to_every_node.clone(),
                     *use_builder,
@@ -1479,12 +1529,14 @@ impl Context {
 }
 
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)]
 async fn run_beacon_node<P: Preset>(
     config: &GrandineConfig,
     client: Client,
     eth1_auth: Arc<Auth>,
     validator_config: Arc<ValidatorConfig>,
     signer: Arc<Signer>,
+    background_pq_keys: Option<BackgroundPqKeys>,
     beacon_node: BeaconNodeConfig,
     command: Option<GrandineCommand>,
     tracing_handle: Option<TracingHandle>,
@@ -1582,7 +1634,14 @@ async fn run_beacon_node<P: Preset>(
     let anchor_checkpoint_provider = load_anchor_checkpoint_provider().await?;
     let genesis = anchor_genesis(&config.chain_config, &anchor_checkpoint_provider);
 
-    let shared = shared_config(config, validator_config, signer, genesis, tracing_handle);
+    let shared = shared_config(
+        config,
+        validator_config,
+        signer,
+        background_pq_keys,
+        genesis,
+        tracing_handle,
+    );
 
     let (chain, services) = build_local_node(
         LocalNodeConfig {
@@ -1612,6 +1671,7 @@ async fn run_remote_validator<P: Preset>(
     client: Client,
     validator_config: Arc<ValidatorConfig>,
     signer: Arc<Signer>,
+    background_pq_keys: Option<BackgroundPqKeys>,
     beacon_node_urls: Vec<RedactingUrl>,
     publish_to_every_node: Vec<PublishedDuty>,
     use_builder: bool,
@@ -1683,7 +1743,14 @@ async fn run_remote_validator<P: Preset>(
     // Nodes unreachable now are held to the agreed root on their first poll.
     remote_beacon_nodes.seed_genesis_validators_root(genesis.genesis_validators_root);
 
-    let shared = shared_config(config, validator_config, signer, genesis, tracing_handle);
+    let shared = shared_config(
+        config,
+        validator_config,
+        signer,
+        background_pq_keys,
+        genesis,
+        tracing_handle,
+    );
 
     // Without the built-in node's fork choice the validator receives ticks straight from the clock.
     let (runtime_tx, runtime_rx) = mpsc::unbounded();
@@ -1827,7 +1894,11 @@ fn load_validator_keys(
     validator_client: &ValidatorClientConfig,
     config: &GrandineConfig,
     client: &Client,
-) -> Result<(Arc<ValidatorDefinitionsWithStorage>, Arc<Signer>)> {
+) -> Result<(
+    Arc<ValidatorDefinitionsWithStorage>,
+    Arc<Signer>,
+    Option<BackgroundPqKeys>,
+)> {
     let ValidatorClientConfig {
         validators,
         keystore_storage_password_file,
@@ -1877,7 +1948,7 @@ fn load_validator_keys(
         (chain_config.fork_epoch(Phase::Izar) != FAR_FUTURE_EPOCH).then(|| PqKeyOptions {
             bls_keys_allowed: chain_config.genesis_phase() < Phase::Izar,
             chain_id: chain_config.deposit_chain_id,
-            ranges: pq_key_ranges.as_ref(),
+            ranges: pq_key_ranges.clone(),
             cache_directory: directories
                 .validator_dir
                 .as_ref()
@@ -1886,11 +1957,13 @@ fn load_validator_keys(
             published_caches,
         });
 
-    let (mut validator_keys, pq_validators) = normalize_definitions(
+    let bls_keys_allowed = bls_keys_allowed(pq_options.as_ref());
+
+    let (mut validator_keys, pending_pq_keys) = normalize_definitions(
         &validator_definitions.read(),
         directories.validator_dir.as_deref(),
         validator_key_cache.as_mut(),
-        pq_options.as_ref(),
+        pq_options,
     )
     .context("unable to load validator keys")?;
 
@@ -1909,7 +1982,7 @@ fn load_validator_keys(
 
     // TODO(PQ): Refuse Web3Signer keys too. They load later, and never match a validator.
     ensure!(
-        bls_keys_allowed(pq_options.as_ref()) || validator_keys.is_empty(),
+        bls_keys_allowed || validator_keys.is_empty(),
         Error::BlsKeysOnPqNetwork,
     );
 
@@ -1944,7 +2017,7 @@ fn load_validator_keys(
         metrics_config.metrics.clone(),
     ));
 
-    signer.add_pq_keys(&pq_validators);
+    let background_pq_keys = build_pq_keys(&signer, pending_pq_keys, bls_keys_allowed)?;
 
     if let Some(cache) = validator_key_cache
         && let Err(error) = cache.save()
@@ -1952,7 +2025,105 @@ fn load_validator_keys(
         warn_with_peers!("Unable to save validator key cache: {error:?}");
     }
 
-    Ok((validator_definitions, signer))
+    Ok((validator_definitions, signer, background_pq_keys))
+}
+
+// From Izar on, validators sign with PQ keys only.
+async fn warn_about_idle_bls_keys<P: Preset>(
+    chain_config: &ChainConfig,
+    genesis_time: UnixSeconds,
+    signer: &Signer,
+) -> Result<()> {
+    let Some(fork_slot) = chain_config.fork_slot::<P>(Phase::Izar).into_option() else {
+        return Ok(());
+    };
+
+    let fork_time = Duration::from_secs(genesis_time).saturating_add(
+        chain_config
+            .slot_duration_ms
+            .saturating_mul(fork_slot.try_into()?),
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+
+    sleep(fork_time.saturating_sub(now)).await;
+
+    let snapshot = signer.load();
+    let bls_keys = snapshot
+        .keys()
+        .len()
+        .saturating_sub(snapshot.pq_keys().count());
+
+    if bls_keys > 0 {
+        warn_with_peers!(
+            "{bls_keys} BLS key(s) are idle: since the Izar fork validators sign with PQ keys \
+             only, so they can be removed",
+        );
+    }
+
+    Ok(())
+}
+
+// With Izar at genesis there is nothing to sign until the PQ keys are built.
+fn build_pq_keys(
+    signer: &Signer,
+    pending_pq_keys: Option<PendingPqKeys>,
+    bls_keys_allowed: bool,
+) -> Result<Option<BackgroundPqKeys>> {
+    let Some(pending_pq_keys) = pending_pq_keys else {
+        return Ok(None);
+    };
+
+    if bls_keys_allowed {
+        return BackgroundPqKeys::start(pending_pq_keys).map(Some);
+    }
+
+    signer.add_pq_keys(&pending_pq_keys.load()?);
+
+    Ok(None)
+}
+
+// Like keys imported through the keymanager, but with their leaf counters started first.
+async fn add_background_pq_keys<P: Preset>(
+    chain_config: &ChainConfig,
+    genesis_time: UnixSeconds,
+    background_pq_keys: BackgroundPqKeys,
+    signer: &Signer,
+    slashing_protector: &Mutex<SlashingProtector>,
+    started_before_izar: bool,
+) -> Result<()> {
+    let pq_validators = background_pq_keys.wait().await?;
+
+    {
+        let mut slashing_protector = slashing_protector.lock().await;
+
+        slashing_protector.register_validators(pq_validators.iter().map(|(pubkey, _)| *pubkey))?;
+
+        start_leaf_counters(
+            pq_validators
+                .iter()
+                .map(|(pubkey, pq_key)| (*pubkey, pq_key)),
+            &mut slashing_protector,
+            started_before_izar,
+        )?;
+    }
+
+    signer.add_pq_keys(&pq_validators);
+
+    let current_slot = Tick::current::<P>(chain_config, genesis_time)?.slot;
+
+    signer.update_doppelganger_protection_pubkeys(current_slot);
+
+    if let Some(fork_slot) = chain_config.fork_slot::<P>(Phase::Izar).into_option()
+        && current_slot >= fork_slot
+    {
+        warn_with_peers!(
+            "PQ keys were built {} slot(s) after the Izar fork; their validators missed duties \
+             until now",
+            current_slot.saturating_sub(fork_slot),
+        );
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Error)]
@@ -1976,6 +2147,7 @@ pub enum Error {
     },
 }
 
+#[expect(clippy::too_many_lines)]
 pub fn run(parsed_args: GrandineArgs) -> Result<()> {
     let started_at = SystemTime::now();
     let data_dir = parsed_args.data_dir();
@@ -2058,7 +2230,7 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
         .validator_client_config()
         .filter(|_| config.command().is_none());
 
-    let (validator_definitions, signer) = match validator_client_config {
+    let (validator_definitions, signer, background_pq_keys) = match validator_client_config {
         Some(validator_client_config) => {
             load_validator_keys(validator_client_config, &config, &client)?
         }
@@ -2074,6 +2246,7 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
                 Web3SignerConfig::default(),
                 config.metrics_config.metrics.clone(),
             )),
+            None,
         ),
     };
 
@@ -2090,6 +2263,7 @@ pub fn run(parsed_args: GrandineArgs) -> Result<()> {
         eth1_auth,
         validator_config,
         signer,
+        background_pq_keys,
         tracing_handle: Some(log_handle),
         started_at,
     };
