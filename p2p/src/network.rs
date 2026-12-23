@@ -2635,8 +2635,12 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
                 let gossip_id = GossipId { source, message_id };
 
-                self.controller
-                    .on_gossip_attester_slashing(attester_slashing.clone());
+                // > [New in Gloas:EIP8560]
+                // The validator ignores them on gossip, so they must not reach fork choice either.
+                if self.controller.phase().allows_attester_slashings() {
+                    self.controller
+                        .on_gossip_attester_slashing(attester_slashing.clone());
+                }
 
                 P2pToValidator::AttesterSlashing(attester_slashing, gossip_id, W::default())
                     .send(&self.channels.p2p_to_validator_tx);

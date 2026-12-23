@@ -449,6 +449,19 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
         &self,
         slashing: AttesterSlashing<P>,
     ) -> Result<PoolAdditionOutcome> {
+        // > [New in Gloas:EIP8560]
+        // Attester slashings outside blocks are ignored from Gloas.
+        let current_slot = self.producer_context.controller.slot();
+
+        if !self
+            .producer_context
+            .chain_config
+            .phase_at_slot::<P>(current_slot)
+            .allows_attester_slashings()
+        {
+            return Ok(PoolAdditionOutcome::Ignore);
+        }
+
         let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
 
         let seen_indices = attester_slashings
@@ -1435,8 +1448,9 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
 
                         info_with_peers!("block producer prepared parent execution requests");
 
-                        let attester_slashings =
-                            self.prepare_attester_slashings_gloas(slashed_indices).await;
+                        // > [Modified in Gloas:EIP8560]
+                        // > Attester slashings are disabled, so proposers MUST NOT include them in blocks.
+                        let attester_slashings = GloasAttesterSlashings::default();
 
                         if phase == Phase::Gloas {
                             let parent_execution_requests = parent_envelope
@@ -1963,38 +1977,6 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 slashed_indices,
             )
             .filter_map(AttesterSlashing::post_electra),
-        )
-        .expect(
-            "select_attester_slashings limits the \
-             iterator to P::MaxAttesterSlashingsElectra::USIZE elements",
-        );
-
-        log_with_feature(format_args!(
-            "attester slashings for proposal: {slashings:?}"
-        ));
-
-        slashings
-    }
-
-    async fn prepare_attester_slashings_gloas(
-        &self,
-        slashed_indices: HashSet<ValidatorIndex>,
-    ) -> GloasAttesterSlashings<P> {
-        let _timer = self
-            .producer_context
-            .metrics
-            .as_ref()
-            .map(|metrics| metrics.prepare_attester_slashings_times.start_timer());
-
-        let mut slashings = self.producer_context.attester_slashings.lock().await;
-
-        let slashings = ProgressiveList::try_from_iter(
-            self.select_attester_slashings(
-                &mut slashings,
-                P::MaxAttesterSlashingsElectra::USIZE,
-                slashed_indices,
-            )
-            .filter_map(AttesterSlashing::post_gloas),
         )
         .expect(
             "select_attester_slashings limits the \

@@ -2529,6 +2529,22 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
+        // > [New in Gloas:EIP8560]
+        // # [REJECT] The block contains no attester slashings
+        ensure!(
+            block.item.phase().allows_attester_slashings()
+                || block
+                    .item
+                    .message()
+                    .body()
+                    .combined_attester_slashings()
+                    .next()
+                    .is_none(),
+            Error::<P>::BlockWithAttesterSlashings {
+                block: block.item.clone_arc(),
+            },
+        );
+
         Ok(Either::Left(block))
     }
 

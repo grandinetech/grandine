@@ -101,6 +101,8 @@ pub enum Error<P: Preset> {
     BlockNotFound { block_root: H256 },
     #[error("block rejected without a valid proposer signature (block root: {block_root:?})")]
     BlockWithoutValidProposerSignature { block_root: H256 },
+    #[error("block contains attester slashings: {block:?}")]
+    BlockWithAttesterSlashings { block: Arc<SignedBeaconBlock<P>> },
     #[error("block parent rejected (block: {block:?}")]
     BlockParentRejectedBlock { block: Arc<SignedBeaconBlock<P>> },
     #[error("the current finalized_checkpoint is not an ancestor of the block: {block:?}")]

@@ -100,6 +100,12 @@ impl Phase {
     pub fn is_peerdas_activated(self) -> bool {
         self >= Self::Fulu
     }
+
+    /// [EIP-8560](https://eips.ethereum.org/EIPS/eip-8560) disables attester slashings from Gloas.
+    #[must_use]
+    pub fn allows_attester_slashings(self) -> bool {
+        self < Self::Gloas
+    }
 }
 
 /// Like [`Option`], but with [`None`] greater than any [`Some`].
