@@ -643,22 +643,12 @@ impl<P: Preset> SszRead<Config> for SignedBeaconBlock<P> {
         // There are 2 fixed parts before `block.message.slot`:
         // - The offset of `block.message`.
         // - The contents of `block.signature`.
-        // The signature is 96 bytes before PQ and 2404 bytes after it.
-        let slot_at = |signature_size: usize| {
-            let slot_start = Offset::SIZE.get().saturating_add(signature_size);
-            let slot_end = slot_start.saturating_add(Slot::SIZE.get());
-            Slot::from_ssz_default(ssz::subslice(bytes, slot_start..slot_end)?)
-        };
-
-        // The slot read with the BLS layout is meaningless for a PQ block, but it falls in a
-        // pre-PQ phase with negligible probability.
-        let mut slot = slot_at(SignatureBytes::SIZE.get())?;
-        let mut phase = config.phase_at_slot::<P>(slot);
-
-        if phase >= Phase::Izar {
-            slot = slot_at(XmssSignature::SIZE.get())?;
-            phase = config.phase_at_slot::<P>(slot);
-        }
+        // The offset is the size of both, so it tells a BLS signature from an XMSS one.
+        let offset_end = Offset::SIZE.get();
+        let slot_start = ssz::read_offset_unchecked(ssz::subslice(bytes, 0..offset_end)?)?;
+        let slot_end = slot_start.saturating_add(Slot::SIZE.get());
+        let slot = Slot::from_ssz_default(ssz::subslice(bytes, slot_start..slot_end)?)?;
+        let phase = config.phase_at_slot::<P>(slot);
 
         let block = Self::from_ssz_at_phase(phase, bytes)?;
 
