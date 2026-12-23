@@ -30,8 +30,8 @@ use directories::Directories;
 use doppelganger_protection::DoppelgangerProtection;
 use eth1::{Eth1Chain, Eth1Config};
 use eth1_api::{
-    Auth, Eth1Api, Eth1ApiToMetrics, Eth1ConnectionData, Eth1ExecutionEngine, Eth1Metrics,
-    ExecutionBlobFetcher, ExecutionService, RealController,
+    ApiController, Auth, Eth1Api, Eth1ApiToMetrics, Eth1ConnectionData, Eth1ExecutionEngine,
+    Eth1Metrics, ExecutionBlobFetcher, ExecutionService, RealController,
 };
 use eth2_libp2p::NetworkGlobals;
 use features::Feature;
@@ -55,6 +55,7 @@ use grandine_version::{
 };
 use helper_functions::misc;
 use http_api::{Channels as HttpApiChannels, HttpApi};
+use itertools::Itertools as _;
 use keymanager::{
     DefinitionsStorage, KeyManager, LegacyMigration, ProposerConfigs, ValidatorDefinitions,
     ValidatorDefinitionsWithStorage,
@@ -124,8 +125,8 @@ use crate::{
     misc::{MetricsConfig, StorageConfig},
     predefined_network::PredefinedNetwork,
     validators::{
-        BackgroundPqKeys, PendingPqKeys, PqKeyOptions, Validators, bls_keys_allowed,
-        normalize_definitions, start_leaf_counters,
+        BackgroundPqKeys, PendingPqKeys, PqKeyOptions, UnregisteredValidators, Validators,
+        bls_keys_allowed, normalize_definitions, start_leaf_counters, unregistered_validators,
     },
 };
 
@@ -1080,6 +1081,30 @@ async fn run_services<P: Preset>(
                 warn_about_idle_bls_keys::<P>(&chain_config, genesis_time, &signer).await
             {
                 warn_with_peers!("unable to check for idle BLS keys: {error:?}");
+            }
+        });
+    }
+
+    // Under `vc` the beacon nodes have no endpoint for registrations.
+    if chain_config.genesis_phase() < Phase::Izar
+        && let Chain::Local(local_chain) = &chain
+    {
+        let chain_config = chain_config.clone_arc();
+        let genesis_time = genesis.genesis_time;
+        let controller = local_chain.controller.clone_arc();
+        let signer = signer.clone_arc();
+
+        tokio::spawn(async move {
+            let result = warn_about_unregistered_validators::<P>(
+                &chain_config,
+                genesis_time,
+                &controller,
+                &signer,
+            )
+            .await;
+
+            if let Err(error) = result {
+                warn_with_peers!("unable to check for unregistered validators: {error:?}");
             }
         });
     }
@@ -2061,6 +2086,54 @@ async fn warn_about_idle_bls_keys<P: Preset>(
     }
 
     Ok(())
+}
+
+/// Checks once an epoch until the fork, as registrations are only counted once finalized.
+async fn warn_about_unregistered_validators<P: Preset>(
+    chain_config: &ChainConfig,
+    genesis_time: UnixSeconds,
+    controller: &ApiController<P, ()>,
+    signer: &Signer,
+) -> Result<()> {
+    let fork_epoch = chain_config.fork_epoch(Phase::Izar);
+
+    loop {
+        let epoch = Tick::current::<P>(chain_config, genesis_time)?.epoch::<P>();
+
+        if epoch >= fork_epoch {
+            return Ok(());
+        }
+
+        if controller.is_forward_synced() {
+            let UnregisteredValidators { indices, pending } = unregistered_validators(
+                &controller.last_finalized_state().value,
+                &controller.head_state().value,
+                signer.load().keys().copied(),
+            );
+
+            if !indices.is_empty() {
+                let shown = indices.iter().take(10).join(", ");
+                let more = if indices.len() > 10 { ", …" } else { "" };
+
+                warn_with_peers!(
+                    "{} validator(s) have no finalized PQ registration, so the Izar fork in epoch \
+                     {fork_epoch} exits them ({pending} of them registered, but not finalized \
+                     yet): {shown}{more}",
+                    indices.len(),
+                );
+            }
+        }
+
+        let next_epoch_slot = misc::compute_start_slot_at_epoch::<P>(epoch.saturating_add(1));
+        let next_epoch_time = Duration::from_secs(genesis_time).saturating_add(
+            chain_config
+                .slot_duration_ms
+                .saturating_mul(next_epoch_slot.try_into()?),
+        );
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+
+        sleep(next_epoch_time.saturating_sub(now)).await;
+    }
 }
 
 // With Izar at genesis there is nothing to sign until the PQ keys are built.

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -10,6 +10,7 @@ use anyhow::{Context as _, Error, Result, bail, ensure};
 use bls::{PublicKeyBytes, SecretKey, traits::SecretKey as _};
 use eip_2335::Keystore;
 use erc_8519::{Erc8517Path, PqKeystore};
+use helper_functions::accessors;
 use itertools::{Either, Itertools as _};
 use keymanager::{SigningMethod, ValidatorDefinition, ValidatorDefinitions};
 use logging::{info_with_peers, warn_with_peers};
@@ -20,7 +21,16 @@ use slashing_protection::SlashingProtector;
 use std_ext::ArcExt;
 use tap::{Pipe as _, TryConv as _};
 use tokio::sync::watch;
-use types::{izar::validator_list::padded_pubkey, phase0::primitives::ChainId};
+use types::{
+    combined::BeaconState,
+    izar::validator_list::{padded_pubkey, unpadded_pubkey},
+    phase0::{
+        consts::FAR_FUTURE_EPOCH,
+        primitives::{ChainId, ValidatorIndex},
+    },
+    preset::Preset,
+    traits::BeaconState as _,
+};
 use validator_key_cache::ValidatorKeyCache;
 use xmss::XmssPublicKey;
 use zeroize::Zeroizing;
@@ -537,14 +547,69 @@ fn keystore_origin(validator_directory: Option<&Path>, keystore_path: &Path) -> 
     }
 }
 
+/// Own validators that the upgrade to Izar would exit if it happened now.
+#[derive(PartialEq, Eq, Debug)]
+pub struct UnregisteredValidators {
+    /// Those without a self-registration in the finalized state.
+    pub indices: Vec<ValidatorIndex>,
+    /// How many of them have one that is not finalized yet.
+    pub pending: usize,
+}
+
+/// The upgrade exits every validator without a finalized self-registration. Validators that are
+/// already exiting are left out.
+pub fn unregistered_validators<P: Preset>(
+    finalized_state: &BeaconState<P>,
+    head_state: &BeaconState<P>,
+    pubkeys: impl IntoIterator<Item = PublicKeyBytes>,
+) -> UnregisteredValidators {
+    let self_registered = |state: &BeaconState<P>| match state {
+        BeaconState::Heze(state) => (&state.validator_pq_registrations)
+            .into_iter()
+            .filter(|registration| registration.validator_index == registration.target_index)
+            .map(|registration| registration.validator_index)
+            .collect(),
+        _ => HashSet::new(),
+    };
+
+    let finalized = self_registered(finalized_state);
+    let registered = self_registered(head_state);
+
+    let indices = pubkeys
+        .into_iter()
+        .filter(|pubkey| unpadded_pubkey(pubkey).is_none())
+        .filter_map(|pubkey| accessors::index_of_public_key(head_state, &pubkey))
+        .filter(|index| {
+            head_state
+                .validators()
+                .partial_validator(*index)
+                .is_ok_and(|validator| validator.exit_epoch == FAR_FUTURE_EPOCH)
+        })
+        .filter(|index| !finalized.contains(index))
+        .sorted()
+        .collect_vec();
+
+    let pending = indices
+        .iter()
+        .filter(|index| registered.contains(index))
+        .count();
+
+    UnregisteredValidators { indices, pending }
+}
+
 #[cfg(test)]
 mod tests {
     use reqwest::Client;
     use serde_json::{Value, json};
     use signer::{Signer, Web3SignerConfig};
     use slashing_protection::DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT;
+    use ssz::{ByteVector, SszListMut as _};
     use test_case::test_case;
-    use types::phase0::primitives::H256;
+    use types::{
+        heze::{beacon_state::BeaconState as HezeBeaconState, containers::ValidatorPqRegistration},
+        phase0::{containers::Validator, primitives::H256},
+        preset::Minimal,
+    };
 
     use super::*;
 
@@ -890,5 +955,62 @@ mod tests {
             keystore_origin(None, &api_keystore),
             KeyOrigin::External,
         ));
+    }
+
+    #[test]
+    fn validators_without_a_finalized_self_registration_are_listed() -> Result<()> {
+        let bls_pubkey = |index: u8| PublicKeyBytes::repeat_byte(index.saturating_add(0x80));
+
+        let registration = |validator_index, target_index| ValidatorPqRegistration {
+            validator_index,
+            pq_data: ByteVector::default(),
+            target_index,
+            sweep_threshold: 0,
+            slot: 0,
+        };
+
+        let mut head_state = HezeBeaconState::<Minimal> {
+            validators: (0..5)
+                .map(|index| Validator {
+                    pubkey: bls_pubkey(index),
+                    // Validator 4 is already exiting.
+                    exit_epoch: if index == 4 { 3 } else { FAR_FUTURE_EPOCH },
+                    ..Validator::default()
+                })
+                .collect(),
+            ..HezeBeaconState::default()
+        };
+
+        let mut finalized_state = head_state.clone();
+
+        finalized_state
+            .validator_pq_registrations
+            .push(registration(0, 0))?;
+
+        // Validator 3 registered for another validator only.
+        for (validator_index, target_index) in [(0, 0), (1, 1), (3, 0)] {
+            head_state
+                .validator_pq_registrations
+                .push(registration(validator_index, target_index))?;
+        }
+
+        let own_pubkeys = (0..5).map(bls_pubkey).chain([
+            padded_pubkey(XmssPublicKey::from_array([1; xmss::PUBLIC_KEY_SIZE])),
+            bls_pubkey(9),
+        ]);
+
+        assert_eq!(
+            unregistered_validators(
+                &BeaconState::from(finalized_state),
+                &BeaconState::from(head_state),
+                own_pubkeys,
+            ),
+            UnregisteredValidators {
+                indices: vec![1, 2, 3],
+                pending: 1,
+            },
+        );
+
+        Ok(())
     }
 }
