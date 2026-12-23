@@ -435,9 +435,9 @@ mod tests {
 
     use super::*;
 
-    // Account 0 of test case 0 of ERC-8517, as `eth2-val-tools` makes it over these leaves.
+    // Account 0 of test case 0 of ERC-8517, as leanXMSS makes it over these leaves.
     const XMSS_PUBLIC_KEY: &str =
-        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
+        "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58";
     const RANGES: PqKeyRanges = PqKeyRanges {
         xmss_leaves: 0..=15,
         vrf_slots: 0..=255,

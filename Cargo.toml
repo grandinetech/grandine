@@ -370,10 +370,9 @@ itertools = '0.14'
 jwt-simple = { version = '0.15', default-features = false, features = ['pure-rust'] }
 keccak-hasher = '0.15'
 kzg = { git = 'https://github.com/grandinetech/rust-kzg.git', rev = 'bf57df7cdb2e38ecc92332fa2e16b121de2f625e' }
-# leanVM `bindings-v0.24.0`, which the devnet names. Its keys and signatures are those of `0.24.0-beta.1`,
-# which the PQ spec pins through py-lean-pq 0.24.0b1. Both crates must stay at one revision.
-lean_vrf = { git = 'https://github.com/leanEthereum/leanVM', rev = '8b49ee6b722003675d0eaeeb6ff005c05075c0e9' }
-lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = '8b49ee6b722003675d0eaeeb6ff005c05075c0e9' }
+# Both crates must stay at one revision.
+lean_vrf = { git = 'https://github.com/leanEthereum/leanVM', rev = '9e2be15fa108cebd2b374f20e7e5955af6cacdbf' }
+lean_xmss = { git = 'https://github.com/leanEthereum/leanVM', rev = '9e2be15fa108cebd2b374f20e7e5955af6cacdbf' }
 libmdbx = { git = 'https://github.com/paradigmxyz/reth.git', package = 'reth-libmdbx', rev = 'd6324d63e27ef6b7c49cdc9b1977c1b808234c7b' }
 libp2p = { git = 'https://github.com/libp2p/rust-libp2p.git', default-features = false, features = ['metrics', 'dns', 'identify', 'macros', 'noise', 'plaintext', 'secp256k1', 'serde', 'tcp', 'tokio', 'yamux', 'quic', 'upnp', 'gossipsub'] }
 libp2p-identity = { version = '0.3', features = ['peerid'] }

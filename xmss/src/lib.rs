@@ -93,11 +93,11 @@ impl Bytes40 {
     }
 }
 
-/// The spec's `XMSSPubkey`: the Merkle root followed by the public parameter.
+/// The spec's `XMSSPubkey`: the public parameter followed by the Merkle root.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct XmssPublicKey([u8; PUBLIC_KEY_SIZE]);
 
-/// The spec's `XMSSSignature`: the leaf index (little-endian `u32`), the randomizer, the chain
+/// The spec's `XMSSSignature`: the leaf index (big-endian `u32`), the randomizer, the chain
 /// values and the Merkle path.
 ///
 /// Boxed so that containers holding one stay small enough to move around cheaply.
@@ -155,7 +155,7 @@ impl XmssSignature {
     pub fn leaf_index(&self) -> LeafIndex {
         let mut leaf_index = [0; LEAF_INDEX_SIZE];
         leaf_index.copy_from_slice(&self.0[..LEAF_INDEX_SIZE]);
-        LeafIndex::from_le_bytes(leaf_index)
+        LeafIndex::from_be_bytes(leaf_index)
     }
 }
 
@@ -477,7 +477,7 @@ mod tests {
         ));
 
         let mut relabelled = *signature.as_array();
-        relabelled[..LEAF_INDEX_SIZE].copy_from_slice(&(LEAF + 1).to_le_bytes());
+        relabelled[..LEAF_INDEX_SIZE].copy_from_slice(&(LEAF + 1).to_be_bytes());
 
         assert!(!verify(
             &public_key,
@@ -500,18 +500,25 @@ mod tests {
             .expect_err("leaf is above the range");
     }
 
-    // The first two public keys of the pyspec's `xmss_pubkeys.bin`.
+    // The first two public keys of the pyspec's `xmss_pubkeys.bin`, pruned to its first 1024
+    // leaves.
     #[cfg(not(feature = "fake_crypto"))]
     #[test]
     fn pyspec_test_keys() -> Result<(), Error> {
+        let pyspec_key = |seed| {
+            let mut seed_bytes = [0; SEED_SIZE];
+            *seed_bytes.last_mut().expect("seeds are not empty") = seed;
+            XmssSecretKey::pruned(&seed_bytes, 0..=1023).expect("range is not empty")
+        };
+
         assert_eq!(
-            test_key(1).public_key(),
-            "0x097c0cc96c9fe9d510b3dd47689da578d281341a2911692487572306935c0b40dfd959bfe2fa906c"
+            pyspec_key(1).public_key(),
+            "0xa025ca32d70f9c2b88123139248bf8214b3b59b8142bf2a05dd1c3ed530ced00017404969bc43a96"
                 .parse()?,
         );
         assert_eq!(
-            test_key(2).public_key(),
-            "0x82a50229203a20d237aa6b190f5c5ce90a27df625c24aba98d2b7590f128c8f29467f39abd1fa502"
+            pyspec_key(2).public_key(),
+            "0x66775468f07c7e2883c6e77169c6d50a670f6c1ee2c88548fd4b40818f52da05c242fab515260117"
                 .parse()?,
         );
 

@@ -990,7 +990,7 @@ fn vrf_key() -> Result<PqKey> {
     PqKey::load(
         &hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1"),
         XmssPublicKey::from_array(hex!(
-            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+            "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
         )),
         &PqKeyRanges {
             xmss_leaves: 0..=15,

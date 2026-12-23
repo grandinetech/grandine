@@ -262,12 +262,12 @@ mod tests {
 
     use super::*;
 
-    // Account 0 of test case 0 of ERC-8517. The public key is the one `eth2-val-tools` makes of it
-    // over these leaves.
+    // Account 0 of test case 0 of ERC-8517. The public key is the one leanXMSS makes of it over
+    // these leaves.
     const ACCOUNT_SEED: [u8; 32] =
         hex!("78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1");
     const PUBLIC_KEY: XmssPublicKey = XmssPublicKey::from_array(hex!(
-        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+        "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
     ));
 
     const RANGES: PqKeyRanges = PqKeyRanges {

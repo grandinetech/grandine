@@ -2,7 +2,7 @@
 //! verifies for the key, leaf index and message it was made for:
 //!
 //! - public key: `sha256("fake-xmss-pk" ‖ seed ‖ first leaf ‖ last leaf)`, zero-padded
-//! - signature: `leaf_index (u32 LE) ‖ sha256(public key ‖ leaf_index (u32 LE) ‖ message)`,
+//! - signature: `leaf_index (u32 BE) ‖ sha256(public key ‖ leaf_index (u32 BE) ‖ message)`,
 //!   zero-padded
 
 use core::ops::RangeInclusive;
@@ -72,7 +72,7 @@ fn fake_signature(
     message: &[u8; MESSAGE_SIZE],
     leaf_index: LeafIndex,
 ) -> [u8; SIGNATURE_SIZE] {
-    let leaf_bytes = leaf_index.to_le_bytes();
+    let leaf_bytes = leaf_index.to_be_bytes();
 
     let digest = Sha256::new()
         .chain_update(public_key)
@@ -103,7 +103,7 @@ pub fn verify(
 ) -> bool {
     let mut leaf_bytes = [0; LEAF_INDEX_SIZE];
     leaf_bytes.copy_from_slice(&signature[..LEAF_INDEX_SIZE]);
-    let leaf_index = LeafIndex::from_le_bytes(leaf_bytes);
+    let leaf_index = LeafIndex::from_be_bytes(leaf_bytes);
 
     fake_signature(public_key, message, leaf_index) == *signature
 }
