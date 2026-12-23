@@ -10,7 +10,10 @@ use types::phase0::primitives::{Epoch, H256, Slot};
 
 const INTERCHANGE_FORMAT_VERSION: InterchangeFormatVersion = 5;
 
-type InterchangeFormatVersion = usize;
+/// [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) follows EIP-3076 with the next version.
+pub const XMSS_INTERCHANGE_FORMAT_VERSION: InterchangeFormatVersion = 6;
+
+pub type InterchangeFormatVersion = usize;
 
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,10 +69,7 @@ impl InterchangeFormat {
     #[must_use]
     pub const fn new(genesis_validators_root: H256, data: Vec<InterchangeData>) -> Self {
         Self {
-            metadata: InterchangeMeta {
-                interchange_format_version: INTERCHANGE_FORMAT_VERSION,
-                genesis_validators_root,
-            },
+            metadata: InterchangeMeta::new(INTERCHANGE_FORMAT_VERSION, genesis_validators_root),
             data,
         }
     }
@@ -81,15 +81,47 @@ impl InterchangeFormat {
     }
 
     pub fn validate(&self, genesis_validators_root: H256) -> Result<()> {
-        let version = self.metadata.interchange_format_version;
+        ensure!(
+            self.metadata.interchange_format_version != XMSS_INTERCHANGE_FORMAT_VERSION,
+            Error::XmssInterchange,
+        );
+
+        self.metadata
+            .validate(INTERCHANGE_FORMAT_VERSION, genesis_validators_root)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.data.iter().all(InterchangeData::is_empty)
+    }
+}
+
+impl InterchangeMeta {
+    #[must_use]
+    pub const fn new(
+        interchange_format_version: InterchangeFormatVersion,
+        genesis_validators_root: H256,
+    ) -> Self {
+        Self {
+            interchange_format_version,
+            genesis_validators_root,
+        }
+    }
+
+    pub fn validate(
+        &self,
+        supported: InterchangeFormatVersion,
+        genesis_validators_root: H256,
+    ) -> Result<()> {
+        let version = self.interchange_format_version;
 
         ensure!(
-            version == INTERCHANGE_FORMAT_VERSION,
-            Error::UnsupportedVersion { version },
+            version == supported,
+            Error::UnsupportedVersion { supported, version },
         );
 
         let in_chain = genesis_validators_root;
-        let in_metadata = self.metadata.genesis_validators_root;
+        let in_metadata = self.genesis_validators_root;
 
         ensure!(
             in_chain == in_metadata,
@@ -101,11 +133,6 @@ impl InterchangeFormat {
 
         Ok(())
     }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.data.iter().all(InterchangeData::is_empty)
-    }
 }
 
 #[derive(Debug, Error)]
@@ -113,9 +140,14 @@ impl InterchangeFormat {
 enum Error {
     #[error(
         "unsupported interchange format version \
-         (supported: {INTERCHANGE_FORMAT_VERSION}, in metadata: {version})"
+         (supported: {supported}, in metadata: {version})"
     )]
-    UnsupportedVersion { version: InterchangeFormatVersion },
+    UnsupportedVersion {
+        supported: InterchangeFormatVersion,
+        version: InterchangeFormatVersion,
+    },
+    #[error("an EIP-8559 file of XMSS keys, import it with `interchange import-xmss` instead")]
+    XmssInterchange,
     #[error(
         "incorrect genesis validators root \
          (in current chain: {in_chain:?}, in metadata: {in_metadata:?})"
@@ -148,10 +180,27 @@ mod tests {
 
         assert_eq!(
             result.downcast_ref(),
-            Some(&Error::UnsupportedVersion { version: 4 }),
+            Some(&Error::UnsupportedVersion {
+                supported: 5,
+                version: 4,
+            }),
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn eip_8559_files_are_pointed_to_their_command() {
+        let interchange = InterchangeFormat {
+            metadata: InterchangeMeta::new(XMSS_INTERCHANGE_FORMAT_VERSION, H256::zero()),
+            data: vec![],
+        };
+
+        let error = interchange
+            .validate(H256::zero())
+            .expect_err("EIP-8559 files are not EIP-3076 files");
+
+        assert_eq!(error.downcast_ref(), Some(&Error::XmssInterchange));
     }
 
     #[test]

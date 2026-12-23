@@ -2554,7 +2554,7 @@ where
 
                     info_with_peers!(
                         "{} XMSS key(s) moved to {}, they cannot sign here anymore",
-                        interchange.next_leaves.len(),
+                        interchange.data.len(),
                         file_path.display(),
                     );
                 }

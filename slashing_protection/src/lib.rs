@@ -20,7 +20,7 @@ use crate::interchange_format::{
     InterchangeAttestation, InterchangeBlock, InterchangeData, InterchangeFormat,
 };
 
-pub use crate::xmss_leaves::{XmssInterchange, XmssLeafError};
+pub use crate::xmss_leaves::{LeafRange, XmssInterchange, XmssInterchangeData, XmssLeafError};
 
 pub mod interchange_format;
 

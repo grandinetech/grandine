@@ -767,6 +767,35 @@ mod tests {
     }
 
     #[test]
+    fn imported_keys_sign_after_the_leaf_of_the_registration() -> Result<()> {
+        let (signer, mut protector, public_key) = load_pq_signer()?;
+        let directory = tempfile::tempdir()?;
+        let file_path = directory.path().join("xmss.json");
+
+        let file = json!({
+            "metadata": {
+                "interchange_format_version": "6",
+                "genesis_validators_root": H256::zero(),
+            },
+            "data": [{
+                "pubkey": XMSS_PUBLIC_KEY,
+                // Another tool signed the registration at leaf 5.
+                "used_leaf_ranges": [{ "first": "5", "last": "5" }],
+                "signed_blocks": [],
+                "signed_attestations": [],
+            }],
+        });
+
+        fs_err::write(&file_path, serde_json::to_vec(&file)?)?;
+        protector.import_xmss_keys(&file_path, H256::zero())?;
+        start_leaf_counters(signer.load().pq_keys(), &mut protector, false)?;
+
+        assert_eq!(protector.next_xmss_leaf(public_key)?, Some(6));
+
+        Ok(())
+    }
+
+    #[test]
     fn bls_and_pq_keystores_load_on_a_network_that_forks_to_izar() -> Result<()> {
         let pq_options = PqKeyOptions {
             bls_keys_allowed: true,

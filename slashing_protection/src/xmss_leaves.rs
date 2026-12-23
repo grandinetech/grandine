@@ -24,12 +24,18 @@ use helper_functions::izar::is_legacy_pubkey;
 use rusqlite::{OptionalExtension as _, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use types::phase0::primitives::H256;
-use xmss::LeafIndex;
+use types::{
+    izar::validator_list::{padded_pubkey, unpadded_pubkey},
+    phase0::primitives::H256,
+};
+use xmss::{LeafIndex, XmssPublicKey};
 
 use crate::{
     ImportReport, SlashingProtector,
-    interchange_format::{InterchangeData, InterchangeFormat},
+    interchange_format::{
+        InterchangeAttestation, InterchangeBlock, InterchangeData, InterchangeMeta,
+        XMSS_INTERCHANGE_FORMAT_VERSION,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -52,6 +58,15 @@ enum Error {
     #[error("no XMSS leaf counters to export")]
     NothingToExport,
     #[error(
+        "a used leaf range ends before it starts \
+         (pubkey: {pubkey:?}, first: {first}, last: {last})"
+    )]
+    InvalidLeafRange {
+        pubkey: XmssPublicKey,
+        first: LeafIndex,
+        last: LeafIndex,
+    },
+    #[error(
         "an XMSS key was exported with later leaves \
          (pubkey: {pubkey:?}, leaf: {leaf}, exported leaf: {exported})"
     )]
@@ -64,14 +79,54 @@ enum Error {
     NotXmssPublicKey { pubkey: PublicKeyBytes },
 }
 
-/// Everything another signer needs to take over XMSS keys.
-///
-/// The format of EIP-3076 has no place for the leaf counter.
-#[derive(Debug, Deserialize, Serialize)]
+/// [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559): everything another signer needs to take
+/// over XMSS keys.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct XmssInterchange {
-    pub next_leaves: HashMap<PublicKeyBytes, u64>,
-    pub slashing_protection: InterchangeFormat,
+    pub metadata: InterchangeMeta,
+    pub data: Vec<XmssInterchangeData>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct XmssInterchangeData {
+    pub pubkey: XmssPublicKey,
+    pub used_leaf_ranges: Vec<LeafRange>,
+    pub signed_blocks: Vec<InterchangeBlock>,
+    pub signed_attestations: Vec<InterchangeAttestation>,
+}
+
+/// Leaves that may have been used, both ends included.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeafRange {
+    #[serde(with = "serde_utils::string_or_native")]
+    pub first: LeafIndex,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub last: LeafIndex,
+}
+
+impl XmssInterchangeData {
+    /// The first leaf after all the ranges. Leaves between them are left unused.
+    fn next_leaf(&self) -> Result<u64> {
+        let mut next_leaf = 0;
+
+        for &LeafRange { first, last } in &self.used_leaf_ranges {
+            ensure!(
+                first <= last,
+                Error::InvalidLeafRange {
+                    pubkey: self.pubkey,
+                    first,
+                    last,
+                },
+            );
+
+            next_leaf = next_leaf.max(u64::from(last).saturating_add(1));
+        }
+
+        Ok(next_leaf)
+    }
 }
 
 impl SlashingProtector {
@@ -197,19 +252,56 @@ impl SlashingProtector {
                 "SELECT pubkey, next_leaf
                 FROM xmss_leaves, validators
                 WHERE xmss_leaves.validator_id = validators.id
-                AND NOT exported",
+                AND NOT exported
+                ORDER BY pubkey",
             )?
-            .query_map([], |row| Ok((PublicKeyBytes(row.get(0)?), row.get(1)?)))?
-            .collect::<Result<HashMap<_, _>, _>>()?;
+            .query_map([], |row| {
+                Ok((PublicKeyBytes(row.get(0)?), row.get::<_, u64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
 
         ensure!(!next_leaves.is_empty(), Error::NothingToExport);
 
-        let mut records = Self::interchange_records(&transaction)?;
-        records.retain(|record| next_leaves.contains_key(&record.pubkey));
+        let mut records = Self::interchange_records(&transaction)?
+            .into_iter()
+            .map(|record| (record.pubkey, record))
+            .collect::<HashMap<_, _>>();
+
+        let data = next_leaves
+            .into_iter()
+            .map(|(pubkey, next_leaf)| {
+                let xmss_pubkey =
+                    unpadded_pubkey(&pubkey).ok_or(Error::NotXmssPublicKey { pubkey })?;
+
+                // Every leaf below the counter counts as used, even one that was skipped.
+                let used_leaf_ranges = match next_leaf.checked_sub(1) {
+                    Some(last) => vec![LeafRange {
+                        first: 0,
+                        last: last.try_into()?,
+                    }],
+                    None => vec![],
+                };
+
+                let (signed_blocks, signed_attestations) = records
+                    .remove(&pubkey)
+                    .map(|record| (record.signed_blocks, record.signed_attestations))
+                    .unwrap_or_default();
+
+                Ok(XmssInterchangeData {
+                    pubkey: xmss_pubkey,
+                    used_leaf_ranges,
+                    signed_blocks,
+                    signed_attestations,
+                })
+            })
+            .collect::<Result<_>>()?;
 
         let interchange = XmssInterchange {
-            next_leaves,
-            slashing_protection: InterchangeFormat::new(genesis_validators_root, records),
+            metadata: InterchangeMeta::new(
+                XMSS_INTERCHANGE_FORMAT_VERSION,
+                genesis_validators_root,
+            ),
+            data,
         };
 
         ensure!(
@@ -247,8 +339,8 @@ impl SlashingProtector {
             return Ok(false);
         };
 
-        for pubkey in interchange.next_leaves.into_keys() {
-            if Self::find_exported_xmss_leaf(transaction, pubkey)?.is_some() {
+        for data in interchange.data {
+            if Self::find_exported_xmss_leaf(transaction, padded_pubkey(data.pubkey))?.is_some() {
                 return Ok(true);
             }
         }
@@ -263,12 +355,29 @@ impl SlashingProtector {
         genesis_validators_root: H256,
     ) -> Result<ImportReport> {
         let bytes = fs_err::read(file_path)?;
-        let XmssInterchange {
-            next_leaves,
-            slashing_protection,
-        } = serde_json::from_slice(&bytes)?;
+        let XmssInterchange { metadata, data } = serde_json::from_slice(&bytes)?;
 
-        slashing_protection.validate(genesis_validators_root)?;
+        metadata.validate(XMSS_INTERCHANGE_FORMAT_VERSION, genesis_validators_root)?;
+
+        let mut next_leaves = HashMap::<_, u64>::new();
+        let mut records = vec![];
+
+        // A key may appear more than once. All of its ranges count.
+        for data in data {
+            let pubkey = padded_pubkey(data.pubkey);
+            let next_leaf = data.next_leaf()?;
+
+            next_leaves
+                .entry(pubkey)
+                .and_modify(|leaf| *leaf = next_leaf.max(*leaf))
+                .or_insert(next_leaf);
+
+            records.push(InterchangeData {
+                pubkey,
+                signed_blocks: data.signed_blocks,
+                signed_attestations: data.signed_attestations,
+            });
+        }
 
         let transaction = self.transaction()?;
 
@@ -280,10 +389,10 @@ impl SlashingProtector {
         drop(transaction);
 
         // The counters come last: without them the keys cannot sign before their history is there.
-        let report = self.import_records(slashing_protection.data.clone())?;
+        let report = self.import_records(records.clone())?;
         let transaction = self.transaction()?;
 
-        for data in &slashing_protection.data {
+        for data in &records {
             ensure!(
                 Self::has_history(&transaction, data)?,
                 Error::IncompleteHistory {
@@ -413,13 +522,14 @@ const fn sync_parent_directory(_file_path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tempfile::TempDir;
     use types::{izar::validator_list::padded_pubkey, phase0::primitives::Slot};
     use xmss::XmssPublicKey;
 
     use crate::{
         Attestation, BlockProposal, DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT,
-        SlashingValidationOutcome,
+        SlashingValidationOutcome, interchange_format::InterchangeFormat,
     };
 
     use super::*;
@@ -540,8 +650,9 @@ mod tests {
             .import_xmss_keys(&file_path, H256::zero())
             .expect_err("the file is from another chain");
 
+        // Both keys, the block and the attestation.
         let report = target.import_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)?;
-        assert_eq!(report.imported_records(), 3);
+        assert_eq!(report.imported_records(), 4);
         assert_eq!(report.failed_records(), 0);
         assert_eq!(reserve(&mut target, [active, idle])?, [3, 1]);
 
@@ -657,7 +768,10 @@ mod tests {
         fs_err::rename(&file_path, &temporary_path)?;
         assert_eq!(reserve(&mut protector, [first])?, [1]);
         let interchange = protector.export_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)?;
-        assert_eq!(interchange.next_leaves[&first], 2);
+        assert_eq!(
+            interchange.data[0].used_leaf_ranges,
+            [LeafRange { first: 0, last: 1 }],
+        );
 
         // Interrupted before the file got its final name.
         fs_err::rename(&file_path, &temporary_path)?;
@@ -668,6 +782,128 @@ mod tests {
             .expect_err("the temporary file has the only copy of the first key");
         assert_eq!(fs_err::read(&temporary_path)?, exported);
         assert_eq!(reserve(&mut protector, [second])?, [1]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn exports_follow_eip_8559() -> Result<()> {
+        let directory = TempDir::new()?;
+        let file_path = directory.path().join("xmss.json");
+        let pubkey = pubkey(1);
+
+        let mut protector = in_memory()?;
+        protector.start_xmss_keys([(pubkey, 1)])?;
+        protector.validate_and_store_proposal(proposal(5), pubkey, 0)?;
+        protector.validate_and_store_own_attestations(0, [(attestation(), pubkey)])?;
+        assert_eq!(reserve(&mut protector, [pubkey, pubkey])?, [1, 2]);
+        protector.export_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)?;
+
+        let json = serde_json::from_slice::<serde_json::Value>(&fs_err::read(&file_path)?)?;
+
+        assert_eq!(
+            json,
+            json!({
+                "metadata": {
+                    "interchange_format_version": "6",
+                    "genesis_validators_root": GENESIS_VALIDATORS_ROOT,
+                },
+                "data": [{
+                    "pubkey": format!("0x{}", "01".repeat(xmss::PUBLIC_KEY_SIZE)),
+                    "used_leaf_ranges": [{ "first": "0", "last": "2" }],
+                    "signed_blocks": [{
+                        "slot": "5",
+                        "signing_root": H256::repeat_byte(2),
+                    }],
+                    "signed_attestations": [{
+                        "source_epoch": "0",
+                        "target_epoch": "1",
+                        "signing_root": H256::repeat_byte(3),
+                    }],
+                }],
+            }),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn imports_sign_after_every_used_range() -> Result<()> {
+        let directory = TempDir::new()?;
+        let file_path = directory.path().join("xmss.json");
+        let repeated = pubkey(1);
+        let unused = pubkey(2);
+
+        let item = |byte: u8, ranges: serde_json::Value| {
+            json!({
+                "pubkey": format!("0x{}", format!("{byte:02x}").repeat(xmss::PUBLIC_KEY_SIZE)),
+                "used_leaf_ranges": ranges,
+                "signed_blocks": [],
+                "signed_attestations": [],
+            })
+        };
+
+        let json = json!({
+            "metadata": {
+                "interchange_format_version": "6",
+                "genesis_validators_root": GENESIS_VALIDATORS_ROOT,
+            },
+            "data": [
+                // Overlapping, out of order and with a gap.
+                item(1, json!([{ "first": "30", "last": "40" }, { "first": "0", "last": "9" }])),
+                item(1, json!([{ "first": "35", "last": "35" }])),
+                // A key that has signed nothing.
+                item(2, json!([])),
+            ],
+        });
+
+        fs_err::write(&file_path, serde_json::to_vec(&json)?)?;
+
+        let mut protector = in_memory()?;
+        protector.import_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)?;
+        assert_eq!(reserve(&mut protector, [repeated, unused])?, [41, 0]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn imports_with_a_reversed_range_change_nothing() -> Result<()> {
+        let directory = TempDir::new()?;
+        let file_path = directory.path().join("xmss.json");
+        let pubkey = pubkey(1);
+
+        let json = json!({
+            "metadata": {
+                "interchange_format_version": "6",
+                "genesis_validators_root": GENESIS_VALIDATORS_ROOT,
+            },
+            "data": [{
+                "pubkey": format!("0x{}", "01".repeat(xmss::PUBLIC_KEY_SIZE)),
+                "used_leaf_ranges": [{ "first": "0", "last": "9" }, { "first": "5", "last": "4" }],
+                "signed_blocks": [{ "slot": "5" }],
+                "signed_attestations": [],
+            }],
+        });
+
+        fs_err::write(&file_path, serde_json::to_vec(&json)?)?;
+
+        let mut protector = in_memory()?;
+        protector
+            .import_xmss_keys(&file_path, GENESIS_VALIDATORS_ROOT)
+            .expect_err("a range ends before it starts");
+
+        assert_eq!(protector.next_xmss_leaf(pubkey)?, None);
+
+        // The block in the file was not recorded.
+        let proposal = BlockProposal {
+            slot: 5,
+            signing_root: None,
+        };
+
+        assert!(matches!(
+            protector.validate_and_store_proposal(proposal, pubkey, 0)?,
+            SlashingValidationOutcome::Accept,
+        ));
 
         Ok(())
     }
