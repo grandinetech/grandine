@@ -123,6 +123,8 @@ pub struct BuilderOptions {
     pub builders: Option<Vec<BuilderEntryOptions>>,
 }
 
+// TODO(Izar): Support PQ validators. A validator moving to Izar has a BLS entry and a PQ entry, and
+//             from the fork only the settings of its PQ entry apply.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ValidatorDefinition {
     #[serde(default = "default_enabled")]

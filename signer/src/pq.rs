@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use fs_err as fs;
 use hmac::{Hmac, Mac as _};
 use lean_vrf::VrfKey;
-use logging::{info_with_peers, warn_with_peers};
+use logging::{debug_with_peers, warn_with_peers};
 use sha2::Sha256;
 use try_from_iterator::TryFromIterator as _;
 use types::{izar::primitives::VrfProof, phase0::primitives::Slot};
@@ -193,7 +193,7 @@ fn load_or_build<T>(
     let key = match published {
         Some(key) => key,
         None => {
-            info_with_peers!("building the {name} of validator {public_key:?}");
+            debug_with_peers!("building the {name} of validator {public_key:?}");
             build()?
         }
     };

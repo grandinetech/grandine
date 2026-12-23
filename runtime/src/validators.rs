@@ -14,7 +14,10 @@ use helper_functions::accessors;
 use itertools::{Either, Itertools as _};
 use keymanager::{SigningMethod, ValidatorDefinition, ValidatorDefinitions};
 use logging::{info_with_peers, warn_with_peers};
-use rayon::iter::{IntoParallelIterator as _, IntoParallelRefIterator as _, ParallelIterator as _};
+use rayon::{
+    ThreadPoolBuilder,
+    iter::{IntoParallelIterator as _, IntoParallelRefIterator as _, ParallelIterator as _},
+};
 use serde::Deserialize;
 use signer::{KeyOrigin, PqKey, PqKeyRanges, PublishedKeyCaches};
 use slashing_protection::SlashingProtector;
@@ -257,13 +260,20 @@ impl BackgroundPqKeys {
         let (sender, receiver) = watch::channel(None);
         let count = pending_pq_keys.len();
 
+        // Builds take seconds per key and cannot be preempted, so on the global pool they would
+        // hold up the work of the node.
+        let pool = ThreadPoolBuilder::new()
+            .num_threads((num_cpus::get() / 2).max(1))
+            .thread_name(|index| format!("pq-key-builder-{index}"))
+            .build()?;
+
         info_with_peers!("building {count} PQ key(s) in the background");
 
         thread::Builder::new()
             .name("pq-key-builder".to_owned())
             .spawn(move || {
                 let started_at = Instant::now();
-                let result = pending_pq_keys.load();
+                let result = pool.install(|| pending_pq_keys.load());
 
                 if result.is_ok() {
                     info_with_peers!("built {count} PQ key(s) in {:?}", started_at.elapsed());
