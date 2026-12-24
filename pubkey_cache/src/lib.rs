@@ -184,6 +184,11 @@ impl PubkeyCache {
     // - Inserts any missing pubkeys from anchor state into the cache
     // - Persists unpersisted pubkeys to disk, making persist task on finalization faster
     pub fn load_and_persist_state_keys<P: Preset>(&self, state: &BeaconState<P>) -> Result<()> {
+        // Izar states hold XMSS keys, which are plain bytes and need no decompression.
+        if state.is_post_izar() {
+            return Ok(());
+        }
+
         info_with_peers!(
             "decompressing new validator keys for state at slot: {}",
             state.slot()
@@ -349,6 +354,12 @@ mod tests {
     use database::DatabaseMode;
     use hex_literal::hex;
     use tempfile::TempDir;
+    use types::{
+        izar::{
+            beacon_state::BeaconState as IzarBeaconState, containers::Validator as IzarValidator,
+        },
+        preset::Minimal,
+    };
 
     #[test]
     fn test_validator_pubkey_cache() -> Result<()> {
@@ -424,6 +435,20 @@ mod tests {
         )?;
 
         assert_eq!(map.len(), 21_063);
+
+        Ok(())
+    }
+
+    #[test]
+    fn izar_state_keys_are_not_loaded() -> Result<()> {
+        let pubkey_cache = PubkeyCache::load(build_persistent_database()?);
+        let mut state = IzarBeaconState::<Minimal>::default();
+
+        state.validators.push_izar(IzarValidator::default())?;
+
+        pubkey_cache.load_and_persist_state_keys(&BeaconState::Izar(state.into()))?;
+
+        assert_eq!(pubkey_cache.keys.len(), 0);
 
         Ok(())
     }
