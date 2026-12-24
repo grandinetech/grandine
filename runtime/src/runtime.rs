@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     io::ErrorKind,
     net::{TcpListener, UdpSocket},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     thread::Builder as ThreadBuilder,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -89,7 +89,7 @@ use slashing_protection::{
     DEFAULT_SLASHING_PROTECTION_HISTORY_LIMIT, SlashingProtector,
     interchange_format::InterchangeData,
 };
-use ssz::SszRead as _;
+use ssz::{ReadError, SszRead as _};
 use std_ext::ArcExt as _;
 use thiserror::Error;
 use tokio::{runtime::Builder, select, time::sleep};
@@ -1444,6 +1444,9 @@ impl Context {
                             StorageError::StateHierarchyMismatch { .. }
                                 | StorageError::EraSyncOverExistingAnchor { .. }
                         )
+                    ) || matches!(
+                        error.downcast_ref::<Error>(),
+                        Some(Error::InvalidGenesisState { .. })
                     ) {
                         break Err(error);
                     }
@@ -2205,6 +2208,8 @@ pub enum Error {
     PresetNotIncluded { preset_name: PresetName },
     #[error("validators of a PQ network need ERC-8519 keystores, but BLS keys are configured")]
     BlsKeysOnPqNetwork,
+    #[error("genesis state in {path:?} cannot be decoded: {error}")]
+    InvalidGenesisState { path: PathBuf, error: ReadError },
     #[error("--execution-endpoint must be specified when validators are present")]
     MissingExecutionEndpointWithValidators,
     #[error(
@@ -2661,7 +2666,13 @@ async fn genesis_checkpoint_provider<P: Preset>(
 ) -> Result<Option<AnchorCheckpointProvider<P>>> {
     if let Some(file_path) = config.genesis_state_file.as_deref() {
         let bytes = fs_err::read(file_path)?;
-        let genesis_state = Arc::from_ssz(config.chain_config.as_ref(), bytes)?;
+        let genesis_state =
+            Arc::from_ssz(config.chain_config.as_ref(), bytes).map_err(|error| {
+                Error::InvalidGenesisState {
+                    path: file_path.to_owned(),
+                    error,
+                }
+            })?;
         return Ok(Some(AnchorCheckpointProvider::custom_from_genesis(
             genesis_state,
         )));
