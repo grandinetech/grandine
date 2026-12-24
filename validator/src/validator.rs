@@ -71,8 +71,8 @@ use types::{
     },
     combined::{
         AggregateAndProof, Attestation, AttesterSlashing, BeaconState, ExecutionPayloadEnvelope,
-        ProposerSlashing, RandaoReveal, SignedAggregateAndProof, SignedExecutionPayloadEnvelope,
-        SignedProposerPreferences,
+        OwnedSignature, ProposerSlashing, RandaoReveal, SignedAggregateAndProof,
+        SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     },
     config::Config,
     electra::containers::{
@@ -1754,7 +1754,7 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
                 )
                 .await?;
 
-            return envelope.with_xmss_signature(signature).map(Arc::new);
+            return envelope.with_signature(signature.into()).map(Arc::new);
         }
         let result = signer_snapshot
             .sign_without_slashing_protection(
@@ -1766,7 +1766,9 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
             .await;
 
         match result {
-            Ok(signature) => envelope.with_signature(signature.into()).map(Arc::new),
+            Ok(signature) => envelope
+                .with_signature(OwnedSignature::Bls(signature.into()))
+                .map(Arc::new),
             Err(error) => {
                 warn_with_peers!(
                     "failed to sign execution payload envelope (slot: {}, public_key: {public_key}): \

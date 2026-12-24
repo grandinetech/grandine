@@ -31,7 +31,6 @@ use types::{
         PayloadAttestationData, ProposerPreferences,
     },
     heze::containers::ExecutionPayloadEnvelope as HezeExecutionPayloadEnvelope,
-    izar::containers::ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
     phase0::{
         containers::{
             AttestationData, BeaconBlock as Phase0BeaconBlock, BeaconBlockHeader, VoluntaryExit,
@@ -103,9 +102,6 @@ impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
             CombinedExecutionPayloadEnvelope::Heze(envelope) => {
                 VersionedExecutionPayloadEnvelope::Heze(envelope)
             }
-            CombinedExecutionPayloadEnvelope::Izar(envelope) => {
-                VersionedExecutionPayloadEnvelope::Izar(envelope)
-            }
         };
 
         Self::ExecutionPayloadEnvelope(envelope)
@@ -123,7 +119,6 @@ impl<'block, P: Preset> From<&'block CombinedExecutionPayloadEnvelope<P>>
 pub enum VersionedExecutionPayloadEnvelope<'block, P: Preset> {
     Gloas(&'block GloasExecutionPayloadEnvelope<P>),
     Heze(&'block HezeExecutionPayloadEnvelope<P>),
-    Izar(&'block IzarExecutionPayloadEnvelope<P>),
 }
 
 impl<P: Preset> From<PayloadAttestationData> for SigningMessage<'_, P> {

@@ -6,19 +6,15 @@ use xmss::{XmssPublicKey, XmssSignature};
 
 use crate::{
     gloas::{
-        containers::{
-            ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadHeader, PayloadAttestationData,
-            ProposerPreferences,
-        },
-        primitives::{
-            AggregationBits, AttestingIndices, BuilderDepositRequests, BuilderExitRequests,
-            BuilderIndex, ConsolidationRequests, DepositRequests, WithdrawalRequests,
-        },
+        containers::{ExecutionPayloadBid, PayloadAttestationData, ProposerPreferences},
+        primitives::{AggregationBits, AttestingIndices},
+    },
+    heze::containers::{
+        BlindedExecutionPayloadEnvelope, ExecutionPayloadEnvelope, ExecutionRequests,
     },
     izar::primitives::{
-        Attestations, AttesterSlashings, AttestingSetIndices, BuilderPqRegistrationRequests,
-        ProposerSlashings, SweepThresholdRequests, ValidatorPqRegistrationRequests,
-        VoluntaryExitRequests, VrfProof, VrfRoot, XmssSignatures,
+        Attestations, AttesterSlashings, AttestingSetIndices, ProposerSlashings, VrfProof, VrfRoot,
+        XmssSignatures,
     },
     phase0::{
         containers::{AttestationData, BeaconBlockHeader},
@@ -93,43 +89,6 @@ pub struct Builder {
     pub deposit_epoch: Epoch,
     #[serde(with = "serde_utils::string_or_native")]
     pub withdrawable_epoch: Epoch,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Serialize, Ssz)]
-#[serde(bound = "", deny_unknown_fields)]
-#[ssz(stable(active = [1; 5]))]
-pub struct ExecutionPayloadEnvelope<P: Preset> {
-    pub payload: ExecutionPayload<P>,
-    pub execution_requests: ExecutionRequests<P>,
-    #[serde(with = "serde_utils::string_or_native")]
-    pub builder_index: BuilderIndex,
-    pub beacon_block_root: H256,
-    pub parent_beacon_block_root: H256,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Default, Ssz)]
-#[ssz(stable(active = [1; 5]))]
-pub struct BlindedExecutionPayloadEnvelope<P: Preset> {
-    pub payload_header: ExecutionPayloadHeader<P>,
-    pub execution_requests: ExecutionRequests<P>,
-    pub builder_index: BuilderIndex,
-    pub beacon_block_root: H256,
-    pub parent_beacon_block_root: H256,
-}
-
-#[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(bound = "", deny_unknown_fields)]
-#[ssz(stable(active = [1; 9]))]
-pub struct ExecutionRequests<P: Preset> {
-    pub deposits: DepositRequests,
-    pub withdrawals: WithdrawalRequests<P>,
-    pub consolidations: ConsolidationRequests<P>,
-    pub builder_deposits: BuilderDepositRequests<P>,
-    pub builder_exits: BuilderExitRequests<P>,
-    pub validator_pq_registrations: ValidatorPqRegistrationRequests<P>,
-    pub builder_pq_registrations: BuilderPqRegistrationRequests<P>,
-    pub voluntary_exits: VoluntaryExitRequests<P>,
-    pub sweep_thresholds: SweepThresholdRequests<P>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize, Hash, Serialize, Ssz)]
@@ -222,21 +181,6 @@ pub struct Validator {
     pub exit_epoch: Epoch,
     #[serde(with = "serde_utils::string_or_native")]
     pub withdrawable_epoch: Epoch,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct SetSweepThresholdRequest {
-    pub source_address: ExecutionAddress,
-    pub validator_pubkey: XmssPublicKey,
-    #[serde(with = "serde_utils::string_or_native")]
-    pub threshold: Gwei,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]
-#[serde(deny_unknown_fields)]
-pub struct VoluntaryExitRequest {
-    pub pubkey: XmssPublicKey,
 }
 
 #[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize, Ssz)]

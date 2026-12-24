@@ -228,14 +228,6 @@ operation_tests! {
     "consensus-spec-tests/tests/minimal/izar/operations/builder_exit_request/*/*",
 }
 
-operation_tests! {
-    voluntary_exit_request,
-    |config, state, request, _| execution_requests::process_voluntary_exit_request(config, state, request),
-    "voluntary_exit_request",
-    "consensus-spec-tests/tests/mainnet/izar/operations/voluntary_exit_request/*/*",
-    "consensus-spec-tests/tests/minimal/izar/operations/voluntary_exit_request/*/*",
-}
-
 #[test_resources("consensus-spec-tests/tests/mainnet/izar/operations/withdrawals/*/*")]
 fn mainnet_withdrawals(case: Case) {
     run_epoch_step_case::<Mainnet>(case, |_, state| gloas::process_withdrawals(state));

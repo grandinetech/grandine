@@ -2515,11 +2515,36 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return Ok(Either::Right(BlockAction::Ignore(false)));
         }
 
-        // > [REJECT] The block's signature counts are within the limits
         if let SignedBeaconBlock::Izar(izar_block) = block.item.as_ref() {
+            let body = &izar_block.message.body;
+
+            // > [REJECT] The block's signature counts are within the limits
             ensure!(
-                izar::has_valid_signature_counts(&izar_block.message.body),
+                izar::has_valid_signature_counts(body),
                 Error::<P>::BlockWithInvalidSignatureCounts { block_root },
+            );
+
+            // > [REJECT] Each attestation has one signature for each set aggregation bit
+            ensure!(
+                IntoIterator::into_iter(&body.attestations).all(|attestation| {
+                    attestation.signature.len() == attestation.aggregation_bits.count_ones()
+                }),
+                Error::<P>::BlockAttestationWithWrongSignatureCount { block_root },
+            );
+
+            // > [REJECT] Each attester slashing has one signature for each attesting index
+            ensure!(
+                IntoIterator::into_iter(&body.attester_slashings).all(|attester_slashing| {
+                    [
+                        &attester_slashing.attestation_1,
+                        &attester_slashing.attestation_2,
+                    ]
+                    .into_iter()
+                    .all(|attestation| {
+                        attestation.signature.len() == attestation.attesting_indices.len()
+                    })
+                }),
+                Error::<P>::BlockAttesterSlashingWithWrongSignatureCount { block_root },
             );
         }
 
@@ -4979,8 +5004,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             },
         );
 
-        // The spec decodes an envelope as the type of its fork. Grandine decodes by layout.
-        let envelope_phase = envelope.message().execution_requests().phase();
+        // The spec decodes an envelope as the type of its fork.
+        // Grandine decodes by layout and signature, as Izar envelopes have the Heze message.
+        let envelope_phase = envelope.phase();
 
         ensure!(
             envelope_phase == block.phase(),
@@ -8773,6 +8799,11 @@ mod envelope_phase_tests {
             ExecutionRequests as HezeExecutionRequests,
             SignedExecutionPayloadEnvelope as HezeSignedExecutionPayloadEnvelope,
         },
+        izar::containers::{
+            BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
+            SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
+            SignedExecutionPayloadEnvelope as IzarSignedExecutionPayloadEnvelope,
+        },
         preset::Minimal,
     };
 
@@ -8865,5 +8896,51 @@ mod envelope_phase_tests {
         );
 
         assert_eq!(phase_mismatch(result), Some((Phase::Heze, Phase::Gloas)));
+    }
+
+    // Izar envelopes have the Heze message, so only the signature tells them apart.
+    #[test]
+    fn bls_envelope_for_izar_block_is_rejected() {
+        let block = izar_block();
+
+        let envelope =
+            SignedExecutionPayloadEnvelope::from(HezeSignedExecutionPayloadEnvelope::default());
+
+        let result = Store::<Minimal, NoStorage>::validate_execution_payload_envelope_against_bid(
+            &envelope, &block,
+        );
+
+        assert_eq!(phase_mismatch(result), Some((Phase::Izar, Phase::Heze)));
+    }
+
+    #[test]
+    fn izar_envelope_for_izar_block_is_accepted() -> Result<()> {
+        let block = izar_block();
+
+        let envelope =
+            SignedExecutionPayloadEnvelope::from(IzarSignedExecutionPayloadEnvelope::default());
+
+        Store::<Minimal, NoStorage>::validate_execution_payload_envelope_against_bid(
+            &envelope, &block,
+        )?;
+
+        Ok(())
+    }
+
+    fn izar_block() -> SignedBeaconBlock<Minimal> {
+        BeaconBlock::from(Hc::new(IzarBeaconBlock {
+            body: IzarBeaconBlockBody {
+                signed_execution_payload_bid: IzarSignedExecutionPayloadBid {
+                    message: signed_execution_payload_bid(
+                        HezeExecutionRequests::<Minimal>::default().hash_tree_root(),
+                    )
+                    .message,
+                    ..IzarSignedExecutionPayloadBid::default()
+                },
+                ..IzarBeaconBlockBody::default()
+            },
+            ..IzarBeaconBlock::default()
+        }))
+        .with_zero_signature()
     }
 }

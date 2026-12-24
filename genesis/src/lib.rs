@@ -63,7 +63,6 @@ use types::{
         beacon_state::BeaconState as IzarBeaconState,
         containers::{
             BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
-            ExecutionRequests as IzarExecutionRequests,
             SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
         },
         primitives::VrfRoot,
@@ -116,7 +115,7 @@ impl<'config, P: Preset> Incremental<'config, P> {
         };
 
         let izar_execution_payload_bid = ExecutionPayloadBid::<P> {
-            execution_requests_root: IzarExecutionRequests::<P>::default().hash_tree_root(),
+            execution_requests_root: HezeExecutionRequests::<P>::default().hash_tree_root(),
             ..ExecutionPayloadBid::default()
         };
 

@@ -148,8 +148,6 @@ pub enum Error<P: Preset> {
     PqBlockSignatureCountsInvalid,
     #[error("PQ block carries too many attestation signatures of orbit validators")]
     PqBlockOrbitSignatureCountInvalid,
-    #[error("a full parent from before the PQ upgrade cannot carry PQ execution requests")]
-    IzarPreForkParentRequestsInvalid,
     #[error("deposit data cannot be processed after PQ")]
     IzarDepositDataUnsupported,
     #[error("RANDAO reveal is not a valid VRF proof")]

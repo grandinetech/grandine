@@ -52,10 +52,7 @@ use crate::{
         ValidatorPqRegistrationRequest as HezeValidatorPqRegistrationRequest,
     },
     izar::consts::ATTESTING_SET_EPOCHS,
-    izar::containers::{
-        Attestation as IzarAttestation, AttesterSlashing as IzarAttesterSlashing,
-        SetSweepThresholdRequest, VoluntaryExitRequest,
-    },
+    izar::containers::{Attestation as IzarAttestation, AttesterSlashing as IzarAttesterSlashing},
     phase0::{
         consts::TargetAggregatorsPerCommittee,
         containers::{
@@ -318,16 +315,6 @@ pub trait Preset: Copy + Eq + Ord + Hash + Default + Debug + Send + Sync + 'stat
         + Debug
         + Send
         + Sync;
-    type MaxVoluntaryExitRequestsPerPayload: MerkleElements<VoluntaryExitRequest>
-        + Eq
-        + Debug
-        + Send
-        + Sync;
-    type MaxSetSweepThresholdRequestsPerPayload: MerkleElements<SetSweepThresholdRequest>
-        + Eq
-        + Debug
-        + Send
-        + Sync;
 
     // Derived type-level variables
     type MaxAttestersPerSlot: MerkleElements<ValidatorIndex>
@@ -492,8 +479,6 @@ impl Preset for Mainnet {
     type AttestingSetLimit = U16384;
     type MaxAttestationsIzar = U16;
     type MaxAttesterSlashingsIzar = U64;
-    type MaxVoluntaryExitRequestsPerPayload = U16;
-    type MaxSetSweepThresholdRequestsPerPayload = U16;
 
     // Derived type-level variables
     type MaxAttestersPerSlot = Prod<Self::MaxValidatorsPerCommittee, Self::MaxCommitteesPerSlot>;
@@ -587,8 +572,6 @@ impl Preset for Minimal {
         // PQ
         type AttestingSetLimit;
         type MaxAttestationsIzar;
-        type MaxVoluntaryExitRequestsPerPayload;
-        type MaxSetSweepThresholdRequestsPerPayload;
     }
 
     // Phase 0
@@ -728,8 +711,6 @@ impl Preset for Medalla {
         type AttestingSetLimit;
         type MaxAttestationsIzar;
         type MaxAttesterSlashingsIzar;
-        type MaxVoluntaryExitRequestsPerPayload;
-        type MaxSetSweepThresholdRequestsPerPayload;
 
         // Derived type-level variables
         type MaxAttestersPerSlot;
@@ -1330,10 +1311,6 @@ pub struct IzarPreset {
     max_orbit_attestation_signatures_per_block: u64,
     #[serde(with = "serde_utils::string_or_native")]
     max_attester_slashings_izar: u64,
-    #[serde(with = "serde_utils::string_or_native")]
-    max_voluntary_exit_requests_per_payload: u64,
-    #[serde(with = "serde_utils::string_or_native")]
-    max_set_sweep_threshold_requests_per_payload: u64,
 }
 
 impl IzarPreset {
@@ -1351,9 +1328,6 @@ impl IzarPreset {
             max_orbit_attestation_signatures_per_block:
                 P::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
             max_attester_slashings_izar: P::MaxAttesterSlashingsIzar::U64,
-            max_voluntary_exit_requests_per_payload: P::MaxVoluntaryExitRequestsPerPayload::U64,
-            max_set_sweep_threshold_requests_per_payload:
-                P::MaxSetSweepThresholdRequestsPerPayload::U64,
         }
     }
 }

@@ -45,10 +45,6 @@ use types::{
         containers::ExecutionRequests as HezeExecutionRequests,
         primitives::{BuilderPqRegistrationRequests, ValidatorPqRegistrationRequests},
     },
-    izar::{
-        containers::ExecutionRequests as IzarExecutionRequests,
-        primitives::{SweepThresholdRequests, VoluntaryExitRequests},
-    },
     nonstandard::{
         BlockOrDataColumnSidecar, ExecutionPayloadBody, KzgProofs, Phase, WithBlobsAndMev,
     },
@@ -61,7 +57,7 @@ use types::{
 
 pub const MAX_PAYLOAD_BODIES_PER_REQUEST: usize = 32;
 
-const SUPPORTED_REQUEST_TYPES: &[&str; 9] = &[
+const SUPPORTED_REQUEST_TYPES: &[&str; 7] = &[
     RequestType::Deposits.request_type(),
     RequestType::Withdrawals.request_type(),
     RequestType::Consolidations.request_type(),
@@ -69,8 +65,6 @@ const SUPPORTED_REQUEST_TYPES: &[&str; 9] = &[
     RequestType::BuilderExits.request_type(),
     RequestType::ValidatorPqRegistrations.request_type(),
     RequestType::BuilderPqRegistrations.request_type(),
-    RequestType::VoluntaryExits.request_type(),
-    RequestType::SweepThresholds.request_type(),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,8 +76,6 @@ pub enum RequestType {
     BuilderExits,
     ValidatorPqRegistrations,
     BuilderPqRegistrations,
-    VoluntaryExits,
-    SweepThresholds,
 }
 
 impl RequestType {
@@ -97,8 +89,6 @@ impl RequestType {
             Self::BuilderExits => "0x04",
             Self::ValidatorPqRegistrations => "0x05",
             Self::BuilderPqRegistrations => "0x06",
-            Self::VoluntaryExits => "0x07",
-            Self::SweepThresholds => "0x08",
         }
     }
 
@@ -112,8 +102,6 @@ impl RequestType {
             Self::BuilderExits => 0x04,
             Self::ValidatorPqRegistrations => 0x05,
             Self::BuilderPqRegistrations => 0x06,
-            Self::VoluntaryExits => 0x07,
-            Self::SweepThresholds => 0x08,
         }
     }
 
@@ -127,8 +115,6 @@ impl RequestType {
             Self::BuilderExits => "builder_exit",
             Self::ValidatorPqRegistrations => "validator_pq_registration",
             Self::BuilderPqRegistrations => "builder_pq_registration",
-            Self::VoluntaryExits => "voluntary_exit",
-            Self::SweepThresholds => "sweep_threshold",
         }
     }
 }
@@ -145,8 +131,6 @@ impl TryFrom<u8> for RequestType {
             0x04 => Ok(Self::BuilderExits),
             0x05 => Ok(Self::ValidatorPqRegistrations),
             0x06 => Ok(Self::BuilderPqRegistrations),
-            0x07 => Ok(Self::VoluntaryExits),
-            0x08 => Ok(Self::SweepThresholds),
             v => Err(v),
         }
     }
@@ -936,25 +920,21 @@ pub struct EngineGetPayloadV6Response<P: Preset> {
     pub execution_requests: RawExecutionRequests<P>,
 }
 
-impl<P: Preset> EngineGetPayloadV6Response<P> {
-    /// The phase of `payload_id` decides which execution requests the payload can have.
-    pub fn try_into_payload(
-        self,
-        payload_id: PayloadId,
-    ) -> Result<WithBlobsAndMev<ExecutionPayload<P>, P>, ReadError> {
-        let Self {
+// Heze and Izar keep the Gloas Engine API methods, so the response does not say which phase it is.
+// `ExecutionRequests::at_phase` converts the requests to the layout of the payload's phase.
+impl<P: Preset> TryFrom<EngineGetPayloadV6Response<P>> for WithBlobsAndMev<ExecutionPayload<P>, P> {
+    type Error = ReadError;
+
+    fn try_from(response: EngineGetPayloadV6Response<P>) -> Result<Self, Self::Error> {
+        let EngineGetPayloadV6Response {
             execution_payload,
             block_value,
             blobs_bundle,
             execution_requests,
             ..
-        } = self;
+        } = response;
 
-        let execution_requests = match payload_id {
-            PayloadId::Izar(_) => ExecutionRequests::Izar(execution_requests.try_into()?),
-            // Heze keeps the Gloas Engine API methods.
-            _ => execution_requests.try_into()?,
-        };
+        let execution_requests = execution_requests.try_into()?;
 
         let execution_payload = ExecutionPayload::Gloas(execution_payload.into());
 
@@ -964,7 +944,7 @@ impl<P: Preset> EngineGetPayloadV6Response<P> {
             blobs,
         } = blobs_bundle;
 
-        Ok(WithBlobsAndMev::new(
+        Ok(Self::new(
             execution_payload,
             Some(commitments),
             Some(KzgProofs::Fulu(proofs)),
@@ -1105,10 +1085,6 @@ pub enum PayloadId {
     Electra(H64),
     Fulu(H64),
     Gloas(H64),
-    // PQ uses the Gloas engine methods. Only the execution requests differ.
-    // TODO(PQ): Use `engine_newPayloadV6` and `engine_forkchoiceUpdatedV5` once execution clients
-    //           have them. They need the inclusion lists of EIP-7805.
-    Izar(H64),
 }
 
 #[derive(Deserialize, Debug)]
@@ -1154,8 +1130,6 @@ pub struct RawExecutionRequests<P: Preset> {
     builder_exits: BuilderExitRequests<P>,
     validator_pq_registrations: ValidatorPqRegistrationRequests<P>,
     builder_pq_registrations: BuilderPqRegistrationRequests<P>,
-    voluntary_exits: VoluntaryExitRequests<P>,
-    sweep_thresholds: SweepThresholdRequests<P>,
 }
 
 impl<P: Preset> RawExecutionRequests<P> {
@@ -1182,11 +1156,7 @@ impl<P: Preset> RawExecutionRequests<P> {
         !self.validator_pq_registrations.is_empty() || !self.builder_pq_registrations.is_empty()
     }
 
-    fn has_izar_requests(&self) -> bool {
-        !self.voluntary_exits.is_empty() || !self.sweep_thresholds.is_empty()
-    }
-
-    /// [`get_execution_requests_list`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-get_execution_requests_list)
+    /// [`get_execution_requests_list`](https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/heze/beacon-chain.md#modified-get_execution_requests_list)
     /// with the type of each request apart from its data.
     pub fn to_list(&self) -> Result<Vec<(RequestType, Vec<u8>)>, WriteError> {
         let Self {
@@ -1197,8 +1167,6 @@ impl<P: Preset> RawExecutionRequests<P> {
             builder_exits,
             validator_pq_registrations,
             builder_pq_registrations,
-            voluntary_exits,
-            sweep_thresholds,
         } = self;
 
         let mut list = vec![];
@@ -1217,8 +1185,6 @@ impl<P: Preset> RawExecutionRequests<P> {
                 RequestType::BuilderPqRegistrations,
                 builder_pq_registrations.to_ssz(),
             ),
-            (RequestType::VoluntaryExits, voluntary_exits.to_ssz()),
-            (RequestType::SweepThresholds, sweep_thresholds.to_ssz()),
         ] {
             // Request types have fixed-size SSZ encodings.
             // An empty list is exactly an empty encoding.
@@ -1275,12 +1241,6 @@ impl<P: Preset> RawExecutionRequests<P> {
                 }
                 RequestType::BuilderPqRegistrations => {
                     requests.builder_pq_registrations = SszReadDefault::from_ssz_default(bytes)?;
-                }
-                RequestType::VoluntaryExits => {
-                    requests.voluntary_exits = SszReadDefault::from_ssz_default(bytes)?;
-                }
-                RequestType::SweepThresholds => {
-                    requests.sweep_thresholds = SszReadDefault::from_ssz_default(bytes)?;
                 }
             }
         }
@@ -1378,8 +1338,6 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                 let mut builder_exits = ProgressiveList::default();
                 let mut validator_pq_registrations = ProgressiveList::default();
                 let mut builder_pq_registrations = ProgressiveList::default();
-                let mut voluntary_exits = ProgressiveList::default();
-                let mut sweep_thresholds = ProgressiveList::default();
 
                 while let Some(next_element) = seq.next_element::<String>()? {
                     if let Some(digits) =
@@ -1463,30 +1421,6 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                         continue;
                     }
 
-                    if let Some(digits) =
-                        next_element.strip_prefix(RequestType::VoluntaryExits.request_type())
-                    {
-                        voluntary_exits = decode_requests(
-                            digits,
-                            RequestType::VoluntaryExits,
-                            &mut prev_request_type,
-                        )?;
-
-                        continue;
-                    }
-
-                    if let Some(digits) =
-                        next_element.strip_prefix(RequestType::SweepThresholds.request_type())
-                    {
-                        sweep_thresholds = decode_requests(
-                            digits,
-                            RequestType::SweepThresholds,
-                            &mut prev_request_type,
-                        )?;
-
-                        continue;
-                    }
-
                     return Err(serde::de::Error::unknown_variant(
                         &next_element,
                         SUPPORTED_REQUEST_TYPES,
@@ -1501,8 +1435,6 @@ impl<'de, P: Preset> Deserialize<'de> for RawExecutionRequests<P> {
                     builder_exits,
                     validator_pq_registrations,
                     builder_pq_registrations,
-                    voluntary_exits,
-                    sweep_thresholds,
                 })
             }
         }
@@ -1592,66 +1524,7 @@ impl<P: Preset> From<HezeExecutionRequests<P>> for RawExecutionRequests<P> {
             builder_exits,
             validator_pq_registrations,
             builder_pq_registrations,
-            ..Self::default()
         }
-    }
-}
-
-impl<P: Preset> From<IzarExecutionRequests<P>> for RawExecutionRequests<P> {
-    fn from(execution_requests: IzarExecutionRequests<P>) -> Self {
-        let IzarExecutionRequests {
-            deposits,
-            withdrawals,
-            consolidations,
-            builder_deposits,
-            builder_exits,
-            validator_pq_registrations,
-            builder_pq_registrations,
-            voluntary_exits,
-            sweep_thresholds,
-        } = execution_requests;
-
-        Self {
-            deposits,
-            withdrawals,
-            consolidations,
-            builder_deposits,
-            builder_exits,
-            validator_pq_registrations,
-            builder_pq_registrations,
-            voluntary_exits,
-            sweep_thresholds,
-        }
-    }
-}
-
-impl<P: Preset> TryFrom<RawExecutionRequests<P>> for IzarExecutionRequests<P> {
-    type Error = ReadError;
-
-    fn try_from(raw_execution_requests: RawExecutionRequests<P>) -> Result<Self, Self::Error> {
-        let RawExecutionRequests {
-            deposits,
-            withdrawals,
-            consolidations,
-            builder_deposits,
-            builder_exits,
-            validator_pq_registrations,
-            builder_pq_registrations,
-            voluntary_exits,
-            sweep_thresholds,
-        } = raw_execution_requests;
-
-        Ok(Self {
-            deposits,
-            withdrawals,
-            consolidations,
-            builder_deposits,
-            builder_exits,
-            validator_pq_registrations,
-            builder_pq_registrations,
-            voluntary_exits,
-            sweep_thresholds,
-        })
     }
 }
 
@@ -1659,13 +1532,6 @@ impl<P: Preset> TryFrom<RawExecutionRequests<P>> for HezeExecutionRequests<P> {
     type Error = ReadError;
 
     fn try_from(raw_execution_requests: RawExecutionRequests<P>) -> Result<Self, Self::Error> {
-        // Dropping them would change the requests hash.
-        if raw_execution_requests.has_izar_requests() {
-            return Err(ReadError::Custom {
-                message: "Heze payloads cannot have Izar execution requests",
-            });
-        }
-
         let RawExecutionRequests {
             deposits,
             withdrawals,
@@ -1674,7 +1540,6 @@ impl<P: Preset> TryFrom<RawExecutionRequests<P>> for HezeExecutionRequests<P> {
             builder_exits,
             validator_pq_registrations,
             builder_pq_registrations,
-            ..
         } = raw_execution_requests;
 
         Ok(Self {
@@ -1694,10 +1559,9 @@ impl<P: Preset> TryFrom<RawExecutionRequests<P>> for GloasExecutionRequests<P> {
 
     fn try_from(raw_execution_requests: RawExecutionRequests<P>) -> Result<Self, Self::Error> {
         // Dropping them would change the requests hash.
-        if raw_execution_requests.has_heze_requests() || raw_execution_requests.has_izar_requests()
-        {
+        if raw_execution_requests.has_heze_requests() {
             return Err(ReadError::Custom {
-                message: "Gloas payloads cannot have Heze or Izar execution requests",
+                message: "Gloas payloads cannot have Heze execution requests",
             });
         }
 
@@ -1742,7 +1606,6 @@ impl<P: Preset> TryFrom<ExecutionRequests<P>> for RawExecutionRequests<P> {
             ExecutionRequests::Electra(requests) => Ok(requests.into()),
             ExecutionRequests::Gloas(requests) => Ok(requests.into()),
             ExecutionRequests::Heze(requests) => Ok(requests.into()),
-            ExecutionRequests::Izar(requests) => Ok(requests.into()),
         }
     }
 }
@@ -1799,7 +1662,6 @@ mod tests {
         electra::containers::{ConsolidationRequest, DepositRequest, WithdrawalRequest},
         gloas::containers::{BuilderDepositRequest, BuilderExitRequest},
         heze::containers::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
-        izar::containers::{SetSweepThresholdRequest, VoluntaryExitRequest},
         phase0::primitives::H160,
         preset::Mainnet,
     };
@@ -1953,8 +1815,6 @@ mod tests {
             builder_exits: [BuilderExitRequest::default()].try_into()?,
             validator_pq_registrations: [ValidatorPqRegistrationRequest::default()].try_into()?,
             builder_pq_registrations: [BuilderPqRegistrationRequest::default()].try_into()?,
-            voluntary_exits: [VoluntaryExitRequest::default()].try_into()?,
-            sweep_thresholds: [SetSweepThresholdRequest::default()].try_into()?,
         };
 
         let list = raw_execution_requests.to_list()?;
@@ -1982,51 +1842,6 @@ mod tests {
             serde_json::from_value::<RawExecutionRequests<Mainnet>>(serialized)?,
             raw_execution_requests,
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn gloas_execution_requests_reject_izar_requests() -> Result<()> {
-        let raw_execution_requests = RawExecutionRequests::from(IzarExecutionRequests::<Mainnet> {
-            voluntary_exits: [VoluntaryExitRequest::default()].try_into()?,
-            ..IzarExecutionRequests::default()
-        });
-
-        GloasExecutionRequests::try_from(raw_execution_requests)
-            .expect_err("dropping the exit would change the requests hash");
-
-        Ok(())
-    }
-
-    #[test]
-    fn pq_payload_keeps_pq_requests() -> Result<()> {
-        let voluntary_exits = [VoluntaryExitRequest::default()].try_into()?;
-
-        let response = EngineGetPayloadV6Response::<Mainnet> {
-            execution_payload: GloasExecutionPayload::default().try_into()?,
-            block_value: Wei::ZERO,
-            blobs_bundle: BlobsBundleV2 {
-                commitments: ContiguousList::default(),
-                proofs: ContiguousList::default(),
-                blobs: ContiguousList::default(),
-            },
-            should_override_builder: false,
-            execution_requests: IzarExecutionRequests {
-                voluntary_exits,
-                ..IzarExecutionRequests::default()
-            }
-            .into(),
-        };
-
-        let Some(ExecutionRequests::Izar(execution_requests)) = response
-            .try_into_payload(PayloadId::Izar(H64::zero()))?
-            .execution_requests
-        else {
-            panic!("the payload should have PQ execution requests");
-        };
-
-        assert_eq!(execution_requests.voluntary_exits.len(), 1);
 
         Ok(())
     }

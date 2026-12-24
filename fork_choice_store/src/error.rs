@@ -107,6 +107,15 @@ pub enum Error<P: Preset> {
     BlockWithAttesterSlashings { block: Arc<SignedBeaconBlock<P>> },
     #[error("block carries too many signatures (block root: {block_root:?})")]
     BlockWithInvalidSignatureCounts { block_root: H256 },
+    #[error(
+        "block has an attestation with the wrong number of signatures (block root: {block_root:?})"
+    )]
+    BlockAttestationWithWrongSignatureCount { block_root: H256 },
+    #[error(
+        "block has an attester slashing with the wrong number of signatures \
+         (block root: {block_root:?})"
+    )]
+    BlockAttesterSlashingWithWrongSignatureCount { block_root: H256 },
     #[error("block parent rejected (block: {block:?}")]
     BlockParentRejectedBlock { block: Arc<SignedBeaconBlock<P>> },
     #[error("the current finalized_checkpoint is not an ancestor of the block: {block:?}")]

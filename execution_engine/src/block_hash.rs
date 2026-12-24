@@ -132,7 +132,6 @@ fn requests_hash<P: Preset>(
     let requests = match execution_requests {
         EnvelopeExecutionRequests::Gloas(requests) => RawExecutionRequests::from(requests.clone()),
         EnvelopeExecutionRequests::Heze(requests) => RawExecutionRequests::from(requests.clone()),
-        EnvelopeExecutionRequests::Izar(requests) => RawExecutionRequests::from(requests.clone()),
     };
 
     let mut hasher = Sha256::new();

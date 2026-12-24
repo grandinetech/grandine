@@ -130,11 +130,7 @@ use crate::{
     },
     izar::{
         beacon_state::{AttestingSets, BeaconState as IzarBeaconState, PtcWindowIzar},
-        containers::{
-            BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
-            BlindedExecutionPayloadEnvelope as IzarBlindedExecutionPayloadEnvelope,
-            ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
-        },
+        containers::{BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody},
     },
     nonstandard::{
         EffectiveBalanceList, PartialValidator, PartialValidatorList, Phase, PubkeyList,
@@ -1467,6 +1463,7 @@ impl<P: Preset> SignedBeaconBlock<P> for CombinedSignedBlindedBeaconBlock<P> {
 pub trait SignedExecutionPayloadEnvelope<P: Preset>: Debug + Send + Sync {
     fn message(&self) -> &dyn ExecutionPayloadEnvelope<P>;
     fn signature(&self) -> SignatureRef<'_>;
+    fn phase(&self) -> Phase;
 
     // `None` when the payload body has been stripped.
     fn into_full(self: Arc<Self>) -> Option<Arc<CombinedSignedExecutionPayloadEnvelope<P>>>;
@@ -1479,6 +1476,10 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> for CombinedSignedExecutionPay
 
     fn signature(&self) -> SignatureRef<'_> {
         self.signature()
+    }
+
+    fn phase(&self) -> Phase {
+        self.phase()
     }
 
     fn into_full(self: Arc<Self>) -> Option<Arc<Self>> {
@@ -1495,6 +1496,10 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P>
 
     fn signature(&self) -> SignatureRef<'_> {
         self.signature()
+    }
+
+    fn phase(&self) -> Phase {
+        self.phase()
     }
 
     fn into_full(self: Arc<Self>) -> Option<Arc<CombinedSignedExecutionPayloadEnvelope<P>>> {
@@ -1547,18 +1552,6 @@ pub trait ExecutionPayloadEnvelope<P: Preset>: SszHash<PackingFactor = U1> {
     [HezeBlindedExecutionPayloadEnvelope<P>]
     [payload_header]
     [EnvelopeExecutionRequests::Heze(&self.execution_requests)]
-    [self.payload_header.withdrawals_root]
-    [None];
-
-    [IzarExecutionPayloadEnvelope<P>]
-    [payload]
-    [EnvelopeExecutionRequests::Izar(&self.execution_requests)]
-    [self.payload.withdrawals.hash_tree_root()]
-    [Some(&self.payload)];
-
-    [IzarBlindedExecutionPayloadEnvelope<P>]
-    [payload_header]
-    [EnvelopeExecutionRequests::Izar(&self.execution_requests)]
     [self.payload_header.withdrawals_root]
     [None];
 )]

@@ -196,6 +196,12 @@ fn participation_flags<P: Preset>(
     state: &BeaconState<P>,
     data: AttestationData,
 ) -> Option<ParticipationFlags> {
+    // `is_valid_single_attestation_for_block` checks these as `process_attestation` does.
+    // The other conditions are checked below or while packing.
+    if data.target.epoch != misc::compute_epoch_at_slot::<P>(data.slot) || data.index >= 2 {
+        return None;
+    }
+
     let inclusion_delay = state
         .slot
         .checked_sub(data.slot)
@@ -397,6 +403,49 @@ mod tests {
         let reserved = Minimal::MAX_ATTESTATION_SIGNATURES_PER_BLOCK - 5;
         let (total, _) = count(&pool.pack(&state, reserved)?)?;
         assert_eq!(total, 5);
+
+        Ok(())
+    }
+
+    #[test]
+    fn skips_attestations_with_a_target_in_another_epoch() -> Result<()> {
+        let state = state_at_slot(&config_with_core_size(64), 9)?;
+        let mut pool = IzarAttestations::default();
+        let mut data = data_at_slot(&state, 7)?;
+        let attester_index = attesters(&state, 7)?[0];
+
+        // The current epoch, but not the epoch of slot 7.
+        data.target.epoch = 1;
+
+        pool.insert(&SingleAttestation {
+            committee_index: 0,
+            attester_index,
+            data,
+            signature: signature(attester_index)?,
+        });
+
+        assert!(pool.pack(&state, 0)?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn skips_attestations_with_an_invalid_payload_status() -> Result<()> {
+        let state = state_at_slot(&config_with_core_size(64), 3)?;
+        let mut pool = IzarAttestations::default();
+        let mut data = data_at_slot(&state, 2)?;
+        let attester_index = attesters(&state, 2)?[0];
+
+        data.index = 2;
+
+        pool.insert(&SingleAttestation {
+            committee_index: 0,
+            attester_index,
+            data,
+            signature: signature(attester_index)?,
+        });
+
+        assert!(pool.pack(&state, 0)?.is_empty());
 
         Ok(())
     }

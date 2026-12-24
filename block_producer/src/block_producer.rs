@@ -109,8 +109,6 @@ use types::{
         beacon_state::BeaconState as IzarBeaconState,
         containers::{
             BeaconBlock as IzarBeaconBlock, BeaconBlockBody as IzarBeaconBlockBody,
-            ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
-            ExecutionRequests as IzarExecutionRequests,
             SignedExecutionPayloadBid as IzarSignedExecutionPayloadBid,
         },
         primitives::{
@@ -923,14 +921,6 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
                 parent_beacon_block_root,
             }
             .into(),
-            Some(ExecutionRequests::Izar(execution_requests)) => IzarExecutionPayloadEnvelope {
-                payload,
-                execution_requests,
-                builder_index: BUILDER_INDEX_SELF_BUILD,
-                beacon_block_root,
-                parent_beacon_block_root,
-            }
-            .into(),
             _ => {
                 warn_with_peers!("unexpected execution requests format in {phase} envelope data");
                 return None;
@@ -1564,7 +1554,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                         } else {
                             // A pre-fork parent's requests are carried in the Heze layout.
                             let parent_execution_requests = parent_envelope
-                                .and_then(|envelope| envelope.execution_requests().to_heze())
+                                .map(|envelope| envelope.execution_requests().to_heze())
                                 .unwrap_or_default();
 
                             BeaconBlock::from(Hc::new(HezeBeaconBlock {
@@ -1836,7 +1826,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             (BeaconState::Heze(state), BeaconBlock::Heze(block)) => Some(BeaconState::Heze(
                 prepare_heze_scoring_state(config, pubkey_cache, state, block, |root| {
                     Ok(stored_envelope(root)?
-                        .and_then(|envelope| envelope.execution_requests().to_heze()))
+                        .map(|envelope| envelope.execution_requests().to_heze()))
                 })?,
             )),
             _ => None,
@@ -1985,7 +1975,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 attester_slashings,
                 attestations: ProgressiveList::default(),
                 signed_execution_payload_bid: IzarSignedExecutionPayloadBid::default(),
-                parent_execution_requests: IzarExecutionRequests::default(),
+                parent_execution_requests: HezeExecutionRequests::default(),
             },
         })))
     }
@@ -2010,7 +2000,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 .controller
                 .snapshot()
                 .stored_envelope_by_root(block.parent_root)?
-                .map(|envelope| envelope.execution_requests().to_izar())
+                .map(|envelope| envelope.execution_requests().to_heze())
                 .ok_or_else(|| anyhow!("missing FULL parent payload envelope"))?;
         }
 
@@ -2738,7 +2728,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                         transition_functions::izar::apply_parent_execution_payload(
                             chain_config,
                             state,
-                            &execution_requests.to_izar(),
+                            &execution_requests.to_heze(),
                         )
                     },
                 )?)
@@ -3513,7 +3503,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         let mut response = WithBlobsAndMev::with_default(payload);
 
         response.execution_requests = Some(if self.beacon_state.is_post_izar() {
-            ExecutionRequests::Izar(IzarExecutionRequests::default())
+            ExecutionRequests::Heze(HezeExecutionRequests::default())
         } else {
             ExecutionRequests::Gloas(GloasExecutionRequests::default())
         });
@@ -4038,7 +4028,7 @@ fn select_weighted_bid<'bid, P: Preset, S>(
 
 #[cfg(test)]
 mod gloas_scoring_tests {
-    use types::{gloas::containers::BuilderExitRequest, preset::Minimal};
+    use types::{combined::OwnedSignature, gloas::containers::BuilderExitRequest, preset::Minimal};
 
     use super::*;
 
@@ -4467,9 +4457,9 @@ mod gloas_scoring_tests {
             .await
             .expect("cached local payload");
         let post = controller.preprocessed_state_at_current_slot_blocking()?;
-        let signature = envelope.sign(&config, &post, &keys[0]).into();
+        let signature = envelope.sign(&config, &post, &keys[0]);
         let signed = envelope
-            .with_signature(signature)
+            .with_signature(OwnedSignature::Bls(signature.into()))
             .expect("a Gloas envelope takes a BLS signature");
         controller.on_own_execution_payload_envelope(Arc::new(signed));
         controller.wait_for_tasks();
@@ -5763,7 +5753,7 @@ mod payload_id_tests {
 
         let mut response = WithBlobsAndMev::with_default(payload.clone());
         response.execution_requests =
-            Some(ExecutionRequests::Izar(IzarExecutionRequests::default()));
+            Some(ExecutionRequests::Heze(HezeExecutionRequests::default()));
 
         producer_context.payload_cache.lock().await.cache_set(
             payload.hash_tree_root(),
@@ -5830,8 +5820,9 @@ mod payload_id_tests {
             .await
             .expect("the payload is cached");
 
-        let CombinedExecutionPayloadEnvelope::Izar(envelope) = envelope else {
-            panic!("the envelope should be a PQ envelope");
+        // PQ envelopes have the Heze message.
+        let CombinedExecutionPayloadEnvelope::Heze(envelope) = envelope else {
+            panic!("the envelope should have the Heze message");
         };
 
         assert_eq!(ExecutionPayload::Gloas(envelope.payload), payload);

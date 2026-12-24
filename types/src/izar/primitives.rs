@@ -5,10 +5,7 @@ use xmss::{Bytes40, XmssSignature};
 pub use crate::heze::primitives::{BuilderPqRegistrationRequests, ValidatorPqRegistrationRequests};
 
 use crate::{
-    izar::containers::{
-        Attestation, AttesterSlashing, ProposerSlashing, SetSweepThresholdRequest,
-        VoluntaryExitRequest,
-    },
+    izar::containers::{Attestation, AttesterSlashing, ProposerSlashing},
     phase0::primitives::ValidatorIndex,
     preset::Preset,
 };
@@ -31,9 +28,3 @@ pub type AttesterSlashings<P> =
     ProgressiveList<AttesterSlashing<P>, <P as Preset>::MaxAttesterSlashingsIzar>;
 pub type ProposerSlashings<P> =
     ProgressiveList<ProposerSlashing, <P as Preset>::MaxProposerSlashings>;
-pub type VoluntaryExitRequests<P> =
-    ProgressiveList<VoluntaryExitRequest, <P as Preset>::MaxVoluntaryExitRequestsPerPayload>;
-pub type SweepThresholdRequests<P> = ProgressiveList<
-    SetSweepThresholdRequest,
-    <P as Preset>::MaxSetSweepThresholdRequestsPerPayload,
->;

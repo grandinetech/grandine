@@ -37,13 +37,13 @@ use types::{
         consts::{BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, PAYLOAD_BUILDER_VERSION},
         containers::{BuilderPendingPayment, BuilderPendingWithdrawal, ExecutionPayloadBid},
     },
-    heze::containers::ExecutionRequests as HezeExecutionRequests,
+    heze::containers::ExecutionRequests,
     izar::{
         beacon_state::BeaconState,
         consts::PARTICIPATION_FLAG_WEIGHTS_IZAR,
         containers::{
-            Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, ExecutionRequests,
-            IndexedAttestation, ProposerSlashing, SignedBeaconBlock, SignedExecutionPayloadBid,
+            Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, IndexedAttestation,
+            ProposerSlashing, SignedBeaconBlock, SignedExecutionPayloadBid,
         },
     },
     nonstandard::{AttestationEpoch, SlashingKind},
@@ -255,7 +255,7 @@ pub(super) fn process_randao<P: Preset>(
     Ok(())
 }
 
-/// [`process_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_parent_execution_payload)
+/// [`process_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/beacon-chain.md#modified-process_parent_execution_payload)
 pub fn process_parent_execution_payload<P: Preset>(
     config: &Config,
     state: &mut BeaconState<P>,
@@ -272,22 +272,9 @@ pub fn process_parent_execution_payload<P: Preset>(
         return Ok(());
     }
 
+    // > Parent was FULL -- verify the bid commitment and apply the payload
     let expected = state.latest_execution_payload_bid.execution_requests_root;
-    let parent_epoch = compute_epoch_at_slot::<P>(state.latest_execution_payload_bid.slot);
-
-    // > [Modified in Izar:EIP8530]
-    let computed = if parent_epoch < config.izar_fork_epoch {
-        // > Parent was FULL before the upgrade -- its bid commits to the Heze type
-        ensure!(
-            parent_execution_requests.voluntary_exits.is_empty()
-                && parent_execution_requests.sweep_thresholds.is_empty(),
-            Error::<P>::IzarPreForkParentRequestsInvalid,
-        );
-
-        compute_pre_fork_execution_requests_root(parent_execution_requests)
-    } else {
-        parent_execution_requests.hash_tree_root()
-    };
+    let computed = parent_execution_requests.hash_tree_root();
 
     ensure!(
         computed == expected,
@@ -295,20 +282,6 @@ pub fn process_parent_execution_payload<P: Preset>(
     );
 
     apply_parent_execution_payload(config, state, parent_execution_requests)
-}
-
-/// [`compute_pre_fork_execution_requests_root`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-compute_pre_fork_execution_requests_root)
-fn compute_pre_fork_execution_requests_root<P: Preset>(requests: &ExecutionRequests<P>) -> H256 {
-    HezeExecutionRequests::<P> {
-        deposits: requests.deposits.clone(),
-        withdrawals: requests.withdrawals.clone(),
-        consolidations: requests.consolidations.clone(),
-        builder_deposits: requests.builder_deposits.clone(),
-        builder_exits: requests.builder_exits.clone(),
-        validator_pq_registrations: requests.validator_pq_registrations.clone(),
-        builder_pq_registrations: requests.builder_pq_registrations.clone(),
-    }
-    .hash_tree_root()
 }
 
 /// [`apply_parent_execution_payload`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-apply_parent_execution_payload)

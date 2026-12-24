@@ -36,7 +36,8 @@ use types::{
     },
     combined::{
         Attestation, BeaconBlock, BeaconState, ExecutionPayload,
-        ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope, SignedBeaconBlock,
+        ExecutionPayloadEnvelope as CombinedExecutionPayloadEnvelope, OwnedSignature,
+        SignedBeaconBlock,
         SignedExecutionPayloadEnvelope as CombinedSignedExecutionPayloadEnvelope,
     },
     config::Config,
@@ -420,10 +421,10 @@ pub fn execution_payload_envelope<P: Preset>(
     };
 
     let secret_key = interop::secret_key(block.message().proposer_index());
-    let signature = message.sign(config, state, &secret_key).into();
+    let signature = message.sign(config, state, &secret_key);
 
     message
-        .with_signature(signature)
+        .with_signature(OwnedSignature::Bls(signature.into()))
         .map(Arc::new)
         .ok_or_else(|| anyhow!("factory builds Gloas and Heze envelopes only"))
 }

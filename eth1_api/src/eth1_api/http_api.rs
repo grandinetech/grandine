@@ -461,8 +461,9 @@ impl Eth1Api {
             Phase::Deneb => payload_id.map(PayloadId::Deneb),
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
-            Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
-            Phase::Izar => payload_id.map(PayloadId::Izar),
+            // TODO(PQ): Use `engine_newPayloadV6` and `engine_forkchoiceUpdatedV5` once execution
+            //           clients have them. They need the inclusion lists of EIP-7805.
+            Phase::Gloas | Phase::Heze | Phase::Izar => payload_id.map(PayloadId::Gloas),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -558,7 +559,7 @@ impl Eth1Api {
                 .transpose()
                 .map_err(Into::into)
             }
-            PayloadId::Gloas(id) | PayloadId::Izar(id) => {
+            PayloadId::Gloas(id) => {
                 let params = vec![serde_json::to_value(id)?];
 
                 self.execute::<EngineGetPayloadV6Response<P>>(
@@ -568,7 +569,7 @@ impl Eth1Api {
                     None,
                 )
                 .await?
-                .map(|response| response.try_into_payload(payload_id))
+                .map(TryInto::try_into)
                 .transpose()
                 .map_err(Into::into)
             }
@@ -788,7 +789,9 @@ mod tests {
         combined::EnvelopeExecutionRequests,
         electra::containers::{DepositRequest, ExecutionRequests},
         gloas::containers::ExecutionPayload as GloasExecutionPayload,
-        izar::containers::{ExecutionRequests as IzarExecutionRequests, VoluntaryExitRequest},
+        heze::containers::{
+            ExecutionRequests as HezeExecutionRequests, ValidatorPqRegistrationRequest,
+        },
         phase0::primitives::H256,
         preset::Mainnet,
     };
@@ -1315,7 +1318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pq_payloads_are_sent_with_their_execution_requests() -> Result<()> {
+    async fn heze_requests_are_sent_to_the_execution_client() -> Result<()> {
         let server = MockServer::start();
 
         let mock = server.mock(|when, then| {
@@ -1323,8 +1326,8 @@ mod tests {
                 .path("/")
                 .body_includes(ENGINE_NEW_PAYLOAD_V5)
                 .body_includes(format!(
-                    "[\"0x09{}\"]",
-                    "00".repeat(<VoluntaryExitRequest as ssz::SszSize>::SIZE.get()),
+                    "[\"0x05{}\"]",
+                    "00".repeat(<ValidatorPqRegistrationRequest as ssz::SszSize>::SIZE.get()),
                 ));
             then.status(200).body(
                 json!({
@@ -1349,12 +1352,12 @@ mod tests {
             None,
         );
 
-        let execution_requests = IzarExecutionRequests {
-            voluntary_exits: [VoluntaryExitRequest::default()].try_into()?,
-            ..IzarExecutionRequests::default()
+        let execution_requests = HezeExecutionRequests {
+            validator_pq_registrations: [ValidatorPqRegistrationRequest::default()].try_into()?,
+            ..HezeExecutionRequests::default()
         };
 
-        let params = EnvelopeExecutionRequests::Izar(&execution_requests)
+        let params = EnvelopeExecutionRequests::Heze(&execution_requests)
             .payload_params(vec![], H256::zero());
 
         let status = eth1_api

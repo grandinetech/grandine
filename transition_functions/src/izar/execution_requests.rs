@@ -29,16 +29,12 @@ use types::{
         consts::PAYLOAD_BUILDER_VERSION,
         containers::{BuilderDepositRequest, BuilderExitRequest},
     },
+    heze::containers::ExecutionRequests,
     izar::{
         beacon_state::BeaconState,
-        containers::{
-            ExecutionRequests, SetSweepThresholdRequest, Validator, VoluntaryExitRequest,
-        },
+        containers::Validator,
         primitives::VrfRoot,
-        validator_list::{
-            izar_execution_address, izar_max_effective_balance, izar_withdrawal_credentials,
-            padded_pubkey,
-        },
+        validator_list::{izar_execution_address, izar_max_effective_balance, padded_pubkey},
     },
     phase0::{
         consts::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH},
@@ -76,14 +72,6 @@ pub fn process_execution_requests<P: Preset>(
 
     for exit_request in &execution_requests.builder_exits {
         process_builder_exit_request(config, state, *exit_request)?;
-    }
-
-    for request in &execution_requests.voluntary_exits {
-        process_voluntary_exit_request(config, state, *request)?;
-    }
-
-    for request in &execution_requests.sweep_thresholds {
-        process_set_sweep_threshold_request(state, *request)?;
     }
 
     Ok(())
@@ -313,57 +301,6 @@ pub(super) fn process_consolidation_request<P: Preset>(
     initiate_validator_consolidation(config, state, source_index, target_index)
 }
 
-/// [`process_set_sweep_threshold_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-process_set_sweep_threshold_request)
-pub(super) fn process_set_sweep_threshold_request<P: Preset>(
-    state: &mut BeaconState<P>,
-    request: SetSweepThresholdRequest,
-) -> Result<()> {
-    let SetSweepThresholdRequest {
-        source_address,
-        validator_pubkey,
-        threshold,
-    } = request;
-
-    let Some(index) = index_of_public_key(state, &padded_pubkey(validator_pubkey)) else {
-        return Ok(());
-    };
-
-    let validator_balance = *state.balances.get(index)?;
-    let validator = state.validators.partial_validator(index)?;
-    let credentials = validator.withdrawal_credentials;
-
-    if izar_execution_address(credentials) != Some(source_address) {
-        return Ok(());
-    }
-
-    if validator.exit_epoch != FAR_FUTURE_EPOCH {
-        return Ok(());
-    }
-
-    if izar_max_effective_balance(credentials) == Some(threshold) {
-        return Ok(());
-    }
-
-    if threshold < validator_balance
-        || threshold % P::EFFECTIVE_BALANCE_INCREMENT != 0
-        || threshold < P::MIN_ACTIVATION_BALANCE
-        || threshold > P::MAX_EFFECTIVE_BALANCE_IZAR
-    {
-        return Ok(());
-    }
-
-    state
-        .validators
-        .partial_validator_mut(index)?
-        .withdrawal_credentials = izar_withdrawal_credentials(
-        credentials[1],
-        threshold,
-        izar_execution_address(credentials).unwrap_or_default(),
-    );
-
-    Ok(())
-}
-
 /// [`process_builder_deposit_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-process_builder_deposit_request)
 pub(super) fn process_builder_deposit_request<P: Preset>(
     config: &Config,
@@ -439,42 +376,6 @@ pub(super) fn process_builder_exit_request<P: Preset>(
     }
 
     gloas::process_builder_exit_request(config, state, exit_request)
-}
-
-/// [`process_voluntary_exit_request`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#new-process_voluntary_exit_request)
-pub(super) fn process_voluntary_exit_request<P: Preset>(
-    config: &Config,
-    state: &mut BeaconState<P>,
-    request: VoluntaryExitRequest,
-) -> Result<()> {
-    let Some(index) = index_of_public_key(state, &padded_pubkey(request.pubkey)) else {
-        return Ok(());
-    };
-
-    let validator = state.validators.partial_validator(index)?;
-    let current_epoch = get_current_epoch(state);
-
-    if !is_active_validator(validator, current_epoch) {
-        return Ok(());
-    }
-
-    if validator.exit_epoch != FAR_FUTURE_EPOCH {
-        return Ok(());
-    }
-
-    if current_epoch
-        < validator
-            .activation_epoch
-            .try_add(config.shard_committee_period)?
-    {
-        return Ok(());
-    }
-
-    if get_pending_balance_to_withdraw(state, index) != 0 {
-        return Ok(());
-    }
-
-    initiate_validator_exit(config, state, index)
 }
 
 /// [`apply_pending_deposit`](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/izar/beacon-chain.md#modified-apply_pending_deposit)

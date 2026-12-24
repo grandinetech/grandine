@@ -138,8 +138,6 @@ use crate::{
         containers::{
             Attestation as IzarAttestation, AttesterSlashing as IzarAttesterSlashing,
             BeaconBlock as IzarBeaconBlock,
-            ExecutionPayloadEnvelope as IzarExecutionPayloadEnvelope,
-            ExecutionRequests as IzarExecutionRequests,
             PayloadAttestationMessage as IzarPayloadAttestationMessage,
             ProposerSlashing as IzarProposerSlashing, SignedBeaconBlock as IzarSignedBeaconBlock,
             SignedBeaconBlockHeader as IzarSignedBeaconBlockHeader,
@@ -1992,7 +1990,6 @@ pub enum ExecutionRequests<P: Preset> {
     Electra(ElectraExecutionRequests<P>),
     Gloas(GloasExecutionRequests<P>),
     Heze(HezeExecutionRequests<P>),
-    Izar(IzarExecutionRequests<P>),
 }
 
 impl<P: Preset> ExecutionRequests<P> {
@@ -2001,7 +1998,7 @@ impl<P: Preset> ExecutionRequests<P> {
     #[must_use]
     pub fn at_phase(self, phase: Phase) -> Option<Self> {
         match (self, phase) {
-            (Self::Gloas(requests), Phase::Heze) => Some(Self::Heze(requests.into())),
+            (Self::Gloas(requests), Phase::Heze | Phase::Izar) => Some(Self::Heze(requests.into())),
             (Self::Heze(requests), Phase::Gloas) => requests.to_gloas().map(Self::Gloas),
             (requests, _) => Some(requests),
         }
@@ -2011,11 +2008,10 @@ impl<P: Preset> ExecutionRequests<P> {
 impl<P: Preset> SszSize for ExecutionRequests<P> {
     // The const parameter should be `Self::VARIANT_COUNT`, but `Self` refers to a generic type.
     // Type parameters cannot be used in `const` contexts until `generic_const_exprs` is stable.
-    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 6 }>([
+    const SIZE: Size = Size::for_untagged_union::<{ Phase::CARDINALITY - 7 }>([
         ElectraExecutionRequests::<P>::SIZE,
         GloasExecutionRequests::<P>::SIZE,
         HezeExecutionRequests::<P>::SIZE,
-        IzarExecutionRequests::<P>::SIZE,
     ]);
 }
 
@@ -2025,7 +2021,6 @@ impl<P: Preset> SszWrite for ExecutionRequests<P> {
             Self::Electra(execution_requests) => execution_requests.write_variable(bytes),
             Self::Gloas(execution_requests) => execution_requests.write_variable(bytes),
             Self::Heze(execution_requests) => execution_requests.write_variable(bytes),
-            Self::Izar(execution_requests) => execution_requests.write_variable(bytes),
         }
     }
 }
@@ -2038,7 +2033,6 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
             Self::Electra(execution_requests) => execution_requests.hash_tree_root(),
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
             Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
-            Self::Izar(execution_requests) => execution_requests.hash_tree_root(),
         }
     }
 }
@@ -2048,7 +2042,6 @@ impl<P: Preset> SszHash for ExecutionRequests<P> {
 pub enum EnvelopeExecutionRequests<'requests, P: Preset> {
     Gloas(&'requests GloasExecutionRequests<P>),
     Heze(&'requests HezeExecutionRequests<P>),
-    Izar(&'requests IzarExecutionRequests<P>),
 }
 
 impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
@@ -2057,7 +2050,6 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => execution_requests.hash_tree_root(),
             Self::Heze(execution_requests) => execution_requests.hash_tree_root(),
-            Self::Izar(execution_requests) => execution_requests.hash_tree_root(),
         }
     }
 
@@ -2070,18 +2062,6 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
             Self::Heze(execution_requests) => {
                 *execution_requests == HezeExecutionRequests::default()
             }
-            Self::Izar(execution_requests) => {
-                *execution_requests == IzarExecutionRequests::default()
-            }
-        }
-    }
-
-    #[must_use]
-    pub const fn phase(self) -> Phase {
-        match self {
-            Self::Gloas(_) => Phase::Gloas,
-            Self::Heze(_) => Phase::Heze,
-            Self::Izar(_) => Phase::Izar,
         }
     }
 
@@ -2090,7 +2070,6 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => &execution_requests.deposits,
             Self::Heze(execution_requests) => &execution_requests.deposits,
-            Self::Izar(execution_requests) => &execution_requests.deposits,
         }
     }
 
@@ -2099,7 +2078,6 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => &execution_requests.builder_exits,
             Self::Heze(execution_requests) => &execution_requests.builder_exits,
-            Self::Izar(execution_requests) => &execution_requests.builder_exits,
         }
     }
 
@@ -2107,7 +2085,7 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
     pub const fn gloas(self) -> Option<&'requests GloasExecutionRequests<P>> {
         match self {
             Self::Gloas(execution_requests) => Some(execution_requests),
-            Self::Heze(_) | Self::Izar(_) => None,
+            Self::Heze(_) => None,
         }
     }
 
@@ -2116,37 +2094,16 @@ impl<'requests, P: Preset> EnvelopeExecutionRequests<'requests, P> {
         match self {
             Self::Gloas(execution_requests) => execution_requests.clone().into(),
             Self::Heze(execution_requests) => execution_requests.clone().into(),
-            Self::Izar(execution_requests) => execution_requests.clone().into(),
         }
     }
 
-    /// The requests in the Heze layout, which is a superset of the Gloas one.
+    /// The requests in the Heze layout, which is a superset of the Gloas one and also the Izar
+    /// layout.
     #[must_use]
-    pub fn to_heze(self) -> Option<HezeExecutionRequests<P>> {
+    pub fn to_heze(self) -> HezeExecutionRequests<P> {
         match self {
-            Self::Gloas(execution_requests) => Some(execution_requests.clone().into()),
-            Self::Heze(execution_requests) => Some(execution_requests.clone()),
-            Self::Izar(_) => None,
-        }
-    }
-
-    /// The requests in the Izar layout, as an Izar block carries those of its parent.
-    #[must_use]
-    pub fn to_izar(self) -> IzarExecutionRequests<P> {
-        match self {
-            Self::Gloas(execution_requests) => {
-                HezeExecutionRequests::from(execution_requests.clone()).into()
-            }
-            Self::Heze(execution_requests) => execution_requests.clone().into(),
-            Self::Izar(execution_requests) => execution_requests.clone(),
-        }
-    }
-
-    #[must_use]
-    pub const fn izar(self) -> Option<&'requests IzarExecutionRequests<P>> {
-        match self {
-            Self::Gloas(_) | Self::Heze(_) => None,
-            Self::Izar(execution_requests) => Some(execution_requests),
+            Self::Gloas(execution_requests) => execution_requests.clone().into(),
+            Self::Heze(execution_requests) => execution_requests.clone(),
         }
     }
 
@@ -2171,6 +2128,13 @@ pub enum SignatureRef<'signature> {
     Xmss(&'signature XmssSignature),
 }
 
+/// The owned counterpart of [`SignatureRef`].
+#[derive(Clone, PartialEq, Eq, Debug, From)]
+pub enum OwnedSignature {
+    Bls(SignatureBytes),
+    Xmss(XmssSignature),
+}
+
 // Envelopes cannot be told apart by their slot alone without a `Config`.
 // PQ envelopes are signed with XMSS, which moves the offset of `message`.
 // Gloas and Heze layouts differ in the number of fields in `execution_requests`, which the first
@@ -2188,7 +2152,6 @@ pub enum SignedExecutionPayloadEnvelope<P: Preset> {
 pub enum ExecutionPayloadEnvelope<P: Preset> {
     Gloas(GloasExecutionPayloadEnvelope<P>),
     Heze(HezeExecutionPayloadEnvelope<P>),
-    Izar(IzarExecutionPayloadEnvelope<P>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, From)]
@@ -2202,7 +2165,6 @@ const BLS_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + SignatureBytes::
 const XMSS_ENVELOPE_MESSAGE_OFFSET: usize = Offset::SIZE.get() + XmssSignature::SIZE.get();
 const GLOAS_EXECUTION_REQUESTS_FIXED_SIZE: usize = 5 * Offset::SIZE.get();
 const HEZE_EXECUTION_REQUESTS_FIXED_SIZE: usize = 7 * Offset::SIZE.get();
-const IZAR_EXECUTION_REQUESTS_FIXED_SIZE: usize = 10 * Offset::SIZE.get();
 
 fn read_offset(bytes: &[u8], start: usize) -> Result<usize, ReadError> {
     let end = start.saturating_add(Offset::SIZE.get());
@@ -2222,7 +2184,6 @@ fn envelope_message_phase(message: &[u8]) -> Result<Phase, ReadError> {
     match read_offset(requests, 0)? {
         GLOAS_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Gloas),
         HEZE_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Heze),
-        IZAR_EXECUTION_REQUESTS_FIXED_SIZE => Ok(Phase::Izar),
         _ => Err(ReadError::Custom {
             message: "payload envelope has an unknown layout",
         }),
@@ -2246,7 +2207,6 @@ impl<P: Preset> SszSize for ExecutionPayloadEnvelope<P> {
     const SIZE: Size = Size::for_untagged_union([
         GloasExecutionPayloadEnvelope::<P>::SIZE,
         HezeExecutionPayloadEnvelope::<P>::SIZE,
-        IzarExecutionPayloadEnvelope::<P>::SIZE,
     ]);
 }
 
@@ -2254,7 +2214,6 @@ impl<P: Preset, C> SszRead<C> for ExecutionPayloadEnvelope<P> {
     fn from_ssz_unchecked(_context: &C, bytes: &[u8]) -> Result<Self, ReadError> {
         match envelope_message_phase(bytes)? {
             Phase::Heze => Ok(Self::Heze(SszReadDefault::from_ssz_default(bytes)?)),
-            Phase::Izar => Ok(Self::Izar(SszReadDefault::from_ssz_default(bytes)?)),
             _ => Ok(Self::Gloas(SszReadDefault::from_ssz_default(bytes)?)),
         }
     }
@@ -2265,7 +2224,6 @@ impl<P: Preset> SszWrite for ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope.write_variable(bytes),
             Self::Heze(envelope) => envelope.write_variable(bytes),
-            Self::Izar(envelope) => envelope.write_variable(bytes),
         }
     }
 }
@@ -2277,7 +2235,6 @@ impl<P: Preset> SszHash for ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope.hash_tree_root(),
             Self::Heze(envelope) => envelope.hash_tree_root(),
-            Self::Izar(envelope) => envelope.hash_tree_root(),
         }
     }
 }
@@ -2288,46 +2245,27 @@ impl<P: Preset> ExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => envelope,
             Self::Heze(envelope) => envelope,
-            Self::Izar(envelope) => envelope,
         }
     }
 
-    /// `None` if the envelope is from PQ or later.
+    /// Izar envelopes have the Heze message and an XMSS signature.
+    /// `None` for a Gloas message with an XMSS signature.
     #[must_use]
     pub fn with_signature(
         self,
-        signature: SignatureBytes,
+        signature: OwnedSignature,
     ) -> Option<SignedExecutionPayloadEnvelope<P>> {
-        match self {
-            Self::Gloas(message) => {
+        match (self, signature) {
+            (Self::Gloas(message), OwnedSignature::Bls(signature)) => {
                 Some(GloasSignedExecutionPayloadEnvelope { message, signature }.into())
             }
-            Self::Heze(message) => {
+            (Self::Heze(message), OwnedSignature::Bls(signature)) => {
                 Some(HezeSignedExecutionPayloadEnvelope { message, signature }.into())
             }
-            Self::Izar(_) => None,
-        }
-    }
-
-    /// `None` unless the envelope is from PQ or later.
-    #[must_use]
-    pub fn with_xmss_signature(
-        self,
-        signature: XmssSignature,
-    ) -> Option<SignedExecutionPayloadEnvelope<P>> {
-        match self {
-            Self::Gloas(_) | Self::Heze(_) => None,
-            Self::Izar(message) => {
+            (Self::Heze(message), OwnedSignature::Xmss(signature)) => {
                 Some(IzarSignedExecutionPayloadEnvelope { message, signature }.into())
             }
-        }
-    }
-
-    pub const fn phase(&self) -> Phase {
-        match self {
-            Self::Gloas(_) => Phase::Gloas,
-            Self::Heze(_) => Phase::Heze,
-            Self::Izar(_) => Phase::Izar,
+            (Self::Gloas(_), OwnedSignature::Xmss(_)) => None,
         }
     }
 }
@@ -2412,6 +2350,7 @@ duplicate::duplicate! {
             self.message().builder_index()
         }
 
+        #[expect(clippy::same_name_method)]
         pub const fn phase(&self) -> Phase {
             match self {
                 Self::Gloas(_) => Phase::Gloas,
@@ -2446,16 +2385,6 @@ impl<P: Preset> SignedExecutionPayloadEnvelope<P> {
         match self {
             Self::Gloas(envelope) => Some(envelope),
             Self::Heze(_) | Self::Izar(_) => None,
-        }
-    }
-
-    /// The message and BLS signature of a Gloas or Heze envelope. `None` for PQ envelopes.
-    #[must_use]
-    pub fn split(self) -> Option<(ExecutionPayloadEnvelope<P>, SignatureBytes)> {
-        match self {
-            Self::Gloas(envelope) => Some((envelope.message.into(), envelope.signature)),
-            Self::Heze(envelope) => Some((envelope.message.into(), envelope.signature)),
-            Self::Izar(_) => None,
         }
     }
 }
@@ -3928,6 +3857,19 @@ mod extra_tests {
         );
 
         Ok(())
+    }
+
+    // Heze and Izar payloads use the Gloas Engine API methods, so their requests may come back as
+    // the Gloas layout.
+    #[test_case(Phase::Heze)]
+    #[test_case(Phase::Izar)]
+    fn gloas_requests_take_the_heze_layout(phase: Phase) {
+        let requests = ExecutionRequests::<Mainnet>::Gloas(GloasExecutionRequests::default());
+
+        assert!(matches!(
+            requests.at_phase(phase),
+            Some(ExecutionRequests::Heze(_)),
+        ));
     }
 
     #[test]

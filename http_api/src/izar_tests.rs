@@ -34,13 +34,13 @@ use types::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{ExecutionPayloadBid, PayloadAttestationData, ProposerPreferences},
     },
-    heze::containers::ValidatorPqRegistration,
+    heze::containers::{ExecutionPayloadEnvelope, ValidatorPqRegistration},
     izar::{
         containers::{
-            AttesterSlashing, BeaconBlock, ExecutionPayloadEnvelope, IndexedAttestation,
-            PayloadAttestationMessage, ProposerSlashing, SignedBeaconBlock,
-            SignedBeaconBlockHeader, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-            SignedProposerPreferences, SingleAttestation,
+            AttesterSlashing, BeaconBlock, IndexedAttestation, PayloadAttestationMessage,
+            ProposerSlashing, SignedBeaconBlock, SignedBeaconBlockHeader,
+            SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+            SingleAttestation,
         },
         primitives::VrfProof,
     },

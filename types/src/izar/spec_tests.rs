@@ -26,16 +26,16 @@ mod tested_types {
             WithdrawalRequests, Withdrawals,
         },
         heze::{
-            containers::{BuilderPqRegistrationRequest, ValidatorPqRegistrationRequest},
+            containers::{
+                BuilderPqRegistrationRequest, ExecutionPayloadEnvelope, ExecutionRequests,
+                ValidatorPqRegistrationRequest,
+            },
             primitives::{BuilderPqRegistrationRequests, ValidatorPqRegistrationRequests},
         },
         izar::{
             beacon_state::BeaconState,
             containers::*,
-            primitives::{
-                Attestations, AttesterSlashings, AttestingSetIndices, ProposerSlashings,
-                SweepThresholdRequests, VoluntaryExitRequests,
-            },
+            primitives::{Attestations, AttesterSlashings, AttestingSetIndices, ProposerSlashings},
         },
         phase0::containers::{
             AttestationData, BeaconBlockHeader, Checkpoint, DepositData, DepositMessage, Fork,
@@ -410,21 +410,9 @@ tests_for_type! {
 }
 
 tests_for_type! {
-    SetSweepThresholdRequest,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/SetSweepThresholdRequest/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/SetSweepThresholdRequest/*/*",
-}
-
-tests_for_type! {
     SingleAttestation,
     "consensus-spec-tests/tests/mainnet/izar/ssz_static/SingleAttestation/*/*",
     "consensus-spec-tests/tests/minimal/izar/ssz_static/SingleAttestation/*/*",
-}
-
-tests_for_type! {
-    SweepThresholdRequests<_>,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/SweepThresholdRequests/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/SweepThresholdRequests/*/*",
 }
 
 tests_for_type! {
@@ -449,18 +437,6 @@ tests_for_type! {
     ValidatorPqRegistrationRequests<_>,
     "consensus-spec-tests/tests/mainnet/izar/ssz_static/ValidatorPQRegistrationRequests/*/*",
     "consensus-spec-tests/tests/minimal/izar/ssz_static/ValidatorPQRegistrationRequests/*/*",
-}
-
-tests_for_type! {
-    VoluntaryExitRequest,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/VoluntaryExitRequest/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/VoluntaryExitRequest/*/*",
-}
-
-tests_for_type! {
-    VoluntaryExitRequests<_>,
-    "consensus-spec-tests/tests/mainnet/izar/ssz_static/VoluntaryExitRequests/*/*",
-    "consensus-spec-tests/tests/minimal/izar/ssz_static/VoluntaryExitRequests/*/*",
 }
 
 tests_for_type! {

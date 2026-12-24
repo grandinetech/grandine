@@ -661,8 +661,7 @@ impl Eth1Api {
             Phase::Deneb => payload_id.map(PayloadId::Deneb),
             Phase::Electra => payload_id.map(PayloadId::Electra),
             Phase::Fulu => payload_id.map(PayloadId::Fulu),
-            Phase::Gloas | Phase::Heze => payload_id.map(PayloadId::Gloas),
-            Phase::Izar => payload_id.map(PayloadId::Izar),
+            Phase::Gloas | Phase::Heze | Phase::Izar => payload_id.map(PayloadId::Gloas),
             _ => {
                 // This match arm will silently match any new phases.
                 // Cause a compilation error if a new phase is added.
@@ -789,7 +788,7 @@ impl Eth1Api {
 
                 value.try_into()?
             }
-            PayloadId::Gloas(id) | PayloadId::Izar(id) => {
+            PayloadId::Gloas(id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
                     prometheus_metrics::start_timer_vec(
                         &metrics.eth1_api_request_times,
@@ -806,7 +805,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.try_into_payload(payload_id)?
+                value.try_into()?
             }
         };
 
