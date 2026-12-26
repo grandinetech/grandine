@@ -4690,6 +4690,15 @@ async fn proposal_parent<P: Preset, W: Wait>(
     controller: &ApiController<P, W>,
     slot: Slot,
 ) -> Result<(H256, Arc<BeaconState<P>>), Error> {
+    // Validator clients request proposals at the start of the slot, often before the store
+    // has applied the tick of the slot. Without it the head cannot be re-orged.
+    if !controller.wait_for_store_slot(slot).await {
+        debug_with_peers!(
+            "store has not reached slot {slot} for a proposal (store slot: {})",
+            controller.slot(),
+        );
+    }
+
     let head = controller.head().value;
     let head_root = head.block_root;
     let parent_root = head.parent_root();

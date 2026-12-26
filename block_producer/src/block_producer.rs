@@ -2,6 +2,7 @@ use core::{fmt::Display, future::Future, ops::Div as _};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Context as _, Error as AnyhowError, Result, anyhow, ensure};
@@ -1544,6 +1545,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             Option<BuilderUrl>,
         )>,
     > {
+        let started_at = Instant::now();
         let mut payload_with_data = None;
         if let Some(handle) = local_execution_payload_handle {
             payload_with_data = handle
@@ -1559,6 +1561,11 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             None => vec![],
         };
 
+        info_with_peers!(
+            "block producer obtained the local payload and builder API bids in {} us",
+            started_at.elapsed().as_micros(),
+        );
+
         let WithClientVersions {
             client_versions,
             result:
@@ -1567,7 +1574,7 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                     commitments,
                     proofs,
                     blobs,
-                    mev: mut block_mev,
+                    mev: block_mev,
                     execution_requests,
                 },
         } = match payload_with_data {
@@ -1585,112 +1592,252 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         };
 
         let has_local_payload = execution_payload.is_some();
-        let mut builder_url = None;
+        let local_mev = block_mev;
 
-        let mut without_state_root_with_payload = if let Some(state) =
-            self.beacon_state.post_gloas()
-        {
-            let builder_bid = self.select_best_builder_bid(
-                state,
-                &block_without_state_root,
-                &builder_api_bids,
-                block_mev,
-                has_local_payload,
-            );
-
-            let signed_payload_bid = if let Some((bid, url)) = builder_bid {
-                // Set block_mev value to the in-protocol builder bid value
-                block_mev = Some(Uint256::from_u64(bid.message.value).saturating_mul(WEI_IN_GWEI));
-                builder_url = url;
-
-                Some(bid)
-            } else {
-                // No builder bid selected — self-build using the local payload that was
-                // already prepared via engine_forkchoiceUpdated
-                self.cache_and_build_self_payload_bid(state, execution_payload, commitments)
-                    .await?
-            };
-
-            let Some(signed_payload_bid) = signed_payload_bid else {
-                return Ok(None);
-            };
-
-            block_without_state_root.with_signed_execution_payload_bid(Some(signed_payload_bid))
-        } else {
-            block_without_state_root
+        let Some(state) = self.beacon_state.post_gloas() else {
+            let mut block = block_without_state_root
                 .with_execution_payload(execution_payload)?
                 .with_blob_kzg_commitments(commitments)
-                .with_execution_requests(execution_requests)
+                .with_execution_requests(execution_requests);
+
+            if !self.options.disable_blockprint_graffiti {
+                let graffiti = build_graffiti(self.options.graffiti, client_versions);
+                block.set_graffiti(graffiti);
+            }
+
+            return self
+                .process_beacon_block(block)
+                .map(|(beacon_block, block_rewards)| {
+                    (
+                        WithBlobsAndMev::new(
+                            beacon_block,
+                            // Commitments are moved to block.
+                            None,
+                            proofs,
+                            blobs,
+                            block_mev,
+                            // Execution requests are moved to block.
+                            None,
+                        ),
+                        block_rewards,
+                        None,
+                    )
+                })
+                .pipe(Ok);
         };
 
-        if let (BeaconState::Gloas(state), BeaconBlock::Gloas(block)) =
-            (&*self.beacon_state, &mut without_state_root_with_payload)
-        {
-            let started_at = std::time::Instant::now();
-            let config = &self.producer_context.chain_config;
-            let scoring_state = prepare_gloas_scoring_state(
-                config,
-                &self.producer_context.pubkey_cache,
-                state,
-                block,
-                |root| {
-                    Ok(self
-                        .producer_context
-                        .controller
-                        .snapshot()
-                        .stored_envelope_by_root(root)?
-                        .map(|envelope| envelope.execution_requests().clone()))
-                },
-            )?;
-            // Attestation packing is optional; parent processing above and final block
-            // validation below must still succeed.
-            block.body.attestations = match self
-                .producer_context
-                .attestation_agg_pool
-                .gloas_proposable_attestations(Arc::new(BeaconState::Gloas(scoring_state)))
-                .await
-                .and_then(|attestations| attestations.try_into().map_err(AnyhowError::from))
-            {
-                Ok(attestations) => attestations,
-                Err(error) => {
-                    warn_with_peers!(
-                        "unable to prepare Gloas attestations for slot {} with parent {:?}; \
-                         proposing without attestations: {error:?}",
-                        block.slot,
-                        block.parent_root,
-                    );
-                    ProgressiveList::default()
-                }
-            };
-            info_with_peers!(
-                "Gloas proposal parent processing and packing elapsed {} us",
-                started_at.elapsed().as_micros()
-            );
-        }
+        let mut packed_block = block_without_state_root;
 
         if !self.options.disable_blockprint_graffiti {
             let graffiti = build_graffiti(self.options.graffiti, client_versions);
-            without_state_root_with_payload.set_graffiti(graffiti);
+            packed_block.set_graffiti(graffiti);
         }
 
-        self.process_beacon_block(without_state_root_with_payload)
-            .map(|(beacon_block, block_rewards)| {
-                (
-                    WithBlobsAndMev::new(
-                        beacon_block,
-                        // Commitments are moved to block.
-                        None,
-                        proofs,
-                        blobs,
-                        block_mev,
-                        // Execution requests are moved to block.
-                        None,
-                    ),
-                    block_rewards,
-                    builder_url,
-                )
-            })
-            .pipe(Ok)
+        // Pack attestations before choosing the payload bid, so the bid is chosen as late as
+        // possible: builders keep raising their bids early in the slot. Packing depends on the bid
+        // only through the parent block hash, so pack for the parent that fork choice says
+        // the proposal builds on. The chosen bid usually builds on it too, but not always:
+        // selection reads a newer fork choice snapshot, and a self-built bid uses the parent of
+        // the local payload. `produce_with_payload_bid` packs again if the parents differ.
+        let packing_parent_hash = bid_parent_block_hash(
+            &self.producer_context.controller.snapshot(),
+            state,
+            self.head_block_root,
+        );
+        self.pack_gloas_attestations(&mut packed_block, packing_parent_hash)
+            .await?;
+
+        let choice = self.select_best_builder_bid(
+            state,
+            &packed_block,
+            &builder_api_bids,
+            local_mev,
+            has_local_payload,
+        );
+
+        let Some(produced) = self
+            .produce_with_payload_bid(
+                state,
+                packed_block,
+                packing_parent_hash,
+                choice,
+                local_mev,
+                execution_payload.as_ref(),
+                commitments.as_ref(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        info_with_peers!(
+            "block producer finished the Gloas block for slot {} in {} us",
+            state.slot(),
+            started_at.elapsed().as_micros(),
+        );
+
+        Ok(Some((
+            WithBlobsAndMev::new(
+                produced.block,
+                // Commitments are moved to block.
+                None,
+                proofs,
+                blobs,
+                produced.mev,
+                // Execution requests are moved to block.
+                None,
+            ),
+            produced.block_rewards,
+            produced.builder_url,
+        )))
+    }
+
+    /// Packs Gloas attestations into `block` against the state after processing the parent's
+    /// payload identified by `parent_block_hash`. Does nothing for other forks.
+    async fn pack_gloas_attestations(
+        &self,
+        block: &mut BeaconBlock<P>,
+        parent_block_hash: ExecutionBlockHash,
+    ) -> Result<()> {
+        let (BeaconState::Gloas(state), BeaconBlock::Gloas(block)) = (&*self.beacon_state, block)
+        else {
+            return Ok(());
+        };
+
+        let started_at = Instant::now();
+        let config = &self.producer_context.chain_config;
+        let scoring_state = prepare_gloas_scoring_state_for_parent(
+            config,
+            &self.producer_context.pubkey_cache,
+            state,
+            block,
+            parent_block_hash,
+            |root| {
+                Ok(self
+                    .producer_context
+                    .controller
+                    .snapshot()
+                    .stored_envelope_by_root(root)?
+                    .map(|envelope| envelope.execution_requests().clone()))
+            },
+        )?;
+        // Attestation packing is optional; parent processing above and final block
+        // validation must still succeed.
+        block.body.attestations = match self
+            .producer_context
+            .attestation_agg_pool
+            .gloas_proposable_attestations(Arc::new(BeaconState::Gloas(scoring_state)))
+            .await
+            .and_then(|attestations| attestations.try_into().map_err(AnyhowError::from))
+        {
+            Ok(attestations) => attestations,
+            Err(error) => {
+                warn_with_peers!(
+                    "unable to prepare Gloas attestations for slot {} with parent {:?}; \
+                     proposing without attestations: {error:?}",
+                    block.slot,
+                    block.parent_root,
+                );
+                ProgressiveList::default()
+            }
+        };
+        info_with_peers!(
+            "Gloas proposal parent processing and packing elapsed {} us",
+            started_at.elapsed().as_micros()
+        );
+
+        Ok(())
+    }
+
+    /// Completes `packed_block` with `choice` (a builder bid, or `None` for a self-built payload)
+    /// and runs the state transition to set its state root.
+    #[expect(clippy::too_many_arguments)]
+    async fn produce_with_payload_bid(
+        &self,
+        state: &(impl PostGloasBeaconState<P> + ?Sized),
+        packed_block: BeaconBlock<P>,
+        packing_parent_hash: ExecutionBlockHash,
+        choice: Option<(SignedExecutionPayloadBid<P>, Option<BuilderUrl>)>,
+        local_mev: Option<Uint256>,
+        execution_payload: Option<&ExecutionPayload<P>>,
+        commitments: Option<&ContiguousList<KzgCommitment, P::MaxBlobCommitmentsPerBlock>>,
+    ) -> Result<Option<ProducedGloasBlock<P>>> {
+        let (signed_payload_bid, builder_url, mev) = match choice {
+            Some((bid, url)) => {
+                info_with_peers!(
+                    "block producer chose payload bid for slot {}: builder {}, value {} Gwei, \
+                     execution payment {} Gwei",
+                    state.slot(),
+                    bid.message.builder_index,
+                    bid.message.value,
+                    bid.message.execution_payment,
+                );
+
+                // The block's MEV is the in-protocol builder bid value.
+                let mev = Some(Uint256::from_u64(bid.message.value).saturating_mul(WEI_IN_GWEI));
+                (bid, url, mev)
+            }
+            None => {
+                // No builder bid selected — self-build using the local payload that was
+                // already prepared via engine_forkchoiceUpdated.
+                // Cache the payload root first: building the self bid reads the cached payload,
+                // and compute_execution_payload_envelope retrieves it after the block is signed
+                // and published (external builders publish their own envelope).
+                if let Some(payload) = execution_payload {
+                    self.producer_context
+                        .cached_payload_roots
+                        .lock()
+                        .await
+                        .cache_set(self.head_block_root, payload.hash_tree_root());
+                }
+
+                let Some(bid) = self
+                    .construct_self_payload_bid(
+                        state,
+                        execution_payload.cloned(),
+                        commitments.cloned(),
+                    )
+                    .await?
+                else {
+                    warn_with_peers!(
+                        "block producer has neither a payload bid nor a local payload for slot {}; \
+                         producing no block",
+                        state.slot(),
+                    );
+                    return Ok(None);
+                };
+
+                info_with_peers!(
+                    "block producer chose self-built payload for slot {}",
+                    state.slot(),
+                );
+
+                (bid, None, local_mev)
+            }
+        };
+
+        let bid_parent_hash = signed_payload_bid.message.parent_block_hash;
+        let mut block = packed_block.with_signed_execution_payload_bid(Some(signed_payload_bid));
+
+        if bid_parent_hash != packing_parent_hash {
+            warn_with_peers!(
+                "payload bid builds on parent {bid_parent_hash:?}, attestations were packed for \
+                 {packing_parent_hash:?}; packing again",
+            );
+            self.pack_gloas_attestations(&mut block, bid_parent_hash)
+                .await?;
+        }
+
+        let Some((block, block_rewards)) = self.process_beacon_block(block) else {
+            return Ok(None);
+        };
+
+        Ok(Some(ProducedGloasBlock {
+            block,
+            block_rewards,
+            builder_url,
+            mev,
+        }))
     }
 
     async fn produce_blinded_block(
@@ -2151,26 +2298,6 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
                 "the call to Iterator::take limits the number of \
                  BlsToExecutionChange to P::MaxBlsToExecutionChanges::USIZE",
             )
-    }
-
-    async fn cache_and_build_self_payload_bid(
-        &self,
-        state: &(impl PostGloasBeaconState<P> + ?Sized),
-        execution_payload: Option<ExecutionPayload<P>>,
-        commitments: Option<ContiguousList<KzgCommitment, P::MaxBlobCommitmentsPerBlock>>,
-    ) -> Result<Option<SignedExecutionPayloadBid<P>>> {
-        // Cache payload root so compute_execution_payload_envelope can retrieve the full payload
-        // after the block is signed and published (external builders publish their own envelope)
-        if let Some(ref payload) = execution_payload {
-            self.producer_context
-                .cached_payload_roots
-                .lock()
-                .await
-                .cache_set(self.head_block_root, payload.hash_tree_root());
-        }
-
-        self.construct_self_payload_bid(state, execution_payload, commitments)
-            .await
     }
 
     async fn construct_self_payload_bid(
@@ -3183,8 +3310,8 @@ fn log_with_feature(message: impl Display) {
     features::log!(DebugBlockProducer, "{message}");
 }
 
-// Both builder and self-build bids use the parent path encoded in the final bid.
-// The state must belong to block.parent_root; discard the candidate block on error.
+/// [`prepare_gloas_scoring_state_for_parent`] for the parent of the payload bid already in `block`.
+#[cfg(test)]
 fn prepare_gloas_scoring_state<P: Preset>(
     config: &ChainConfig,
     pubkey_cache: &PubkeyCache,
@@ -3192,13 +3319,42 @@ fn prepare_gloas_scoring_state<P: Preset>(
     block: &mut GloasBeaconBlock<P>,
     parent_requests: impl FnOnce(H256) -> Result<Option<GloasExecutionRequests<P>>>,
 ) -> Result<Hc<GloasBeaconState<P>>> {
-    let parent_bid = &state.latest_execution_payload_bid;
-    block.body.parent_execution_requests = if block
+    let parent_block_hash = block
         .body
         .signed_execution_payload_bid
         .message
-        .parent_block_hash
-        == parent_bid.block_hash
+        .parent_block_hash;
+
+    prepare_gloas_scoring_state_for_parent(
+        config,
+        pubkey_cache,
+        state,
+        block,
+        parent_block_hash,
+        parent_requests,
+    )
+}
+
+/// Sets `block.body.parent_execution_requests` and returns a copy of `state` with the parent's
+/// payload processed, for scoring attestations to pack into `block`.
+///
+/// `parent_block_hash` is the parent block hash of the payload bid the block will carry,
+/// which may not be chosen yet. Builder and self-built bids are treated alike: if it is the
+/// hash of the parent's payload, the parent is FULL and its execution requests are looked up
+/// with `parent_requests`; otherwise the parent is EMPTY and has none.
+///
+/// `state` must be the state of `block.parent_root` at the slot of `block`; it is not modified.
+/// On error the candidate block should be discarded.
+fn prepare_gloas_scoring_state_for_parent<P: Preset>(
+    config: &ChainConfig,
+    pubkey_cache: &PubkeyCache,
+    state: &Hc<GloasBeaconState<P>>,
+    block: &mut GloasBeaconBlock<P>,
+    parent_block_hash: ExecutionBlockHash,
+    parent_requests: impl FnOnce(H256) -> Result<Option<GloasExecutionRequests<P>>>,
+) -> Result<Hc<GloasBeaconState<P>>> {
+    let parent_bid = &state.latest_execution_payload_bid;
+    block.body.parent_execution_requests = if parent_block_hash == parent_bid.block_hash
         && config.phase_at_slot::<P>(parent_bid.slot) >= Phase::Gloas
     {
         parent_requests(block.parent_root)?
@@ -3211,14 +3367,18 @@ fn prepare_gloas_scoring_state<P: Preset>(
         config,
         pubkey_cache,
         &mut scoring_state,
-        block
-            .body
-            .signed_execution_payload_bid
-            .message
-            .parent_block_hash,
+        parent_block_hash,
         &block.body.parent_execution_requests,
     )?;
     Ok(scoring_state)
+}
+
+/// A Gloas block completed with the chosen payload bid.
+struct ProducedGloasBlock<P: Preset> {
+    block: BeaconBlock<P>,
+    block_rewards: Option<BlockRewards>,
+    builder_url: Option<BuilderUrl>,
+    mev: Option<Uint256>,
 }
 
 fn post_merge_state<P: Preset>(state: &BeaconState<P>) -> Option<&dyn PostBellatrixBeaconState<P>> {
@@ -4140,6 +4300,52 @@ mod gloas_scoring_tests {
                 .iter()
                 .any(|att| att.data == data && att.committee_bits.count_ones() == 2)
         );
+        // The chosen bid may build on another parent than the one attestations were packed for.
+        // Packing for the EMPTY parent picks other votes than packing for the FULL parent that
+        // the bid builds on, so the block has to be packed again before it is processed.
+        let full_parent_hash = block
+            .body
+            .signed_execution_payload_bid
+            .message
+            .parent_block_hash;
+        let empty_parent_hash = proposal_state
+            .post_gloas()
+            .expect("fixture state is post-Gloas")
+            .latest_block_hash();
+        assert_ne!(empty_parent_hash, full_parent_hash);
+        let mut packed_for_empty = (*block).clone();
+        packed_for_empty.state_root = H256::zero();
+        let mut packed_for_empty = BeaconBlock::Gloas(Hc::new(packed_for_empty));
+        context
+            .pack_gloas_attestations(&mut packed_for_empty, empty_parent_hash)
+            .await?;
+        let BeaconBlock::Gloas(empty_block) = &packed_for_empty else {
+            unreachable!("packing keeps the phase")
+        };
+        assert_ne!(empty_block.body.attestations, block.body.attestations);
+        let produced = context
+            .produce_with_payload_bid(
+                proposal_state
+                    .post_gloas()
+                    .expect("fixture state is post-Gloas"),
+                packed_for_empty,
+                empty_parent_hash,
+                Some((block.body.signed_execution_payload_bid.clone(), None)),
+                None,
+                None,
+                None,
+            )
+            .await?
+            .expect("block packed again for the parent of the bid must process");
+        let BeaconBlock::Gloas(repacked) = produced.block else {
+            panic!("expected Gloas")
+        };
+        assert_eq!(repacked.body.attestations, block.body.attestations);
+        assert_eq!(
+            repacked.body.parent_execution_requests,
+            block.body.parent_execution_requests
+        );
+        assert_eq!(repacked.state_root, block.state_root);
         assert_eq!(proposal_state.hash_tree_root(), before);
         service.abort();
         executor.shutdown();
