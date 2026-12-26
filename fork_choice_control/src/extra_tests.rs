@@ -5432,6 +5432,86 @@ async fn gloas_data_column_sidecar_for_anchor_at_finalized_slot_is_accepted() {
 // 0 -e- 1 -f- 2
 // ```
 //
+// Same as `gloas_proposal_reorgs_late_weak_head_onto_parent_node`, but the proposal for slot 3
+// is requested at the start of the slot, before the store has applied the tick of slot 3.
+// The store is still at slot 2 then, so the late head cannot be re-orged yet.
+// `Controller::wait_for_store_slot` waits for the tick, after which the proposal re-orgs 2.
+// It does not wait for any slot other than the next one, and gives up if the tick never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn gloas_proposal_requested_before_tick_waits_for_it_to_reorg_late_head() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_2, _) = context.empty_block_extending_parent_payload(&state_1, 2, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_2 = block_2.message().hash_tree_root();
+
+    context.on_slot(1);
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
+
+    context.on_tick(Tick {
+        slot: 2,
+        kind: TickKind::Aggregate,
+    });
+
+    context.on_acceptable_block(&block_2);
+
+    for slot in 1..=2 {
+        let attesters = accessors::beacon_committees(&state_1, slot)
+            .expect("committees of the current epoch can be computed")
+            .flatten()
+            .collect_vec();
+
+        for validator_index in attesters {
+            if slot == 1 {
+                context.on_acceptable_singular_attestation(
+                    &state_1,
+                    GENESIS_EPOCH,
+                    validator_index,
+                );
+            } else {
+                context.on_acceptable_singular_attestation_for_payload(
+                    &state_1,
+                    GENESIS_EPOCH,
+                    validator_index,
+                );
+            }
+        }
+    }
+
+    context.assert_head(2, root_2);
+    context.assert_predicted_proposer_head(root_1);
+
+    // Before the tick of slot 3 is applied, a proposal for slot 3 cannot re-org 2.
+    assert_eq!(context.proposer_head_at_start_of(3), root_2);
+
+    // Slots other than the next one are not waited for.
+    assert!(!context.wait_for_store_slot(4).await);
+    assert!(context.wait_for_store_slot(2).await);
+
+    // The tick never comes, so the wait gives up.
+    assert!(!context.wait_for_store_slot(3).await);
+
+    // The tick comes while the proposal waits for it.
+    assert!(
+        context
+            .wait_for_store_slot_while_moving_to(3, 3, Duration::from_millis(50))
+            .await
+    );
+
+    context.assert_head(2, root_2);
+    assert_eq!(context.proposer_head_at_start_of(3), root_1);
+}
+
+// ```text
+// 0 -e- 1 -f- 2
+// ```
+//
 // 2 arrives after the attestation deadline and gets no votes.
 // The attesters of slots 1 and 2 vote for 1, which makes it strong.
 // A proposal at slot 3 re-orgs 2 and builds on the node of 1 that 2 extended.

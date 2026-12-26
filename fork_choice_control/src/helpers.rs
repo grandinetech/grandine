@@ -1636,6 +1636,56 @@ impl<P: Preset> Context<P> {
         assert_eq!(self.controller().finalized_epoch(), expected_epoch);
     }
 
+    // The head a proposal for `slot` would build on at the start of `slot`,
+    // as `Controller::proposer_head` would decide it with the store as it is.
+    // The store may still be at an earlier slot.
+    pub fn proposer_head_at_start_of(&self, slot: Slot) -> H256 {
+        let controller = self.controller();
+
+        let slot_start = clock::duration_until_due_bps(
+            controller.chain_config(),
+            controller.genesis_time(),
+            slot,
+            0,
+            Duration::ZERO,
+        );
+
+        controller.store_snapshot().proposer_head(slot, slot_start)
+    }
+
+    // Moves the store to `new_slot` after `delay` while `Controller::wait_for_store_slot` waits
+    // for `waited_slot`, like a proposal requested just before the tick is applied.
+    // Returns what `Controller::wait_for_store_slot` returned.
+    pub async fn wait_for_store_slot_while_moving_to(
+        &mut self,
+        waited_slot: Slot,
+        new_slot: Slot,
+        delay: Duration,
+    ) -> bool {
+        let old_slot = self.controller().slot();
+        let controller = self.controller();
+
+        let (reached, ()) = futures::join!(controller.wait_for_store_slot(waited_slot), async {
+            tokio::time::sleep(delay).await;
+            controller.on_slot(new_slot);
+        });
+
+        self.controller().wait_for_tasks();
+
+        if old_slot < new_slot {
+            assert!(matches!(
+                self.next_p2p_message(),
+                Some(P2pMessage::Slot(slot)) if slot == new_slot,
+            ));
+        }
+
+        reached
+    }
+
+    pub async fn wait_for_store_slot(&self, slot: Slot) -> bool {
+        self.controller().wait_for_store_slot(slot).await
+    }
+
     pub fn assert_predicted_proposer_head(&self, expected_root: H256) {
         assert_eq!(
             self.controller().store_snapshot().predicted_proposer_head(),

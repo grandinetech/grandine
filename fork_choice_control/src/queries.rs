@@ -2379,6 +2379,30 @@ where
         self.store_snapshot().node_payload_status(block_root, full)
     }
 
+    // Waits for the store to apply the tick that starts `slot`, for at most 500 milliseconds.
+    // The tick applies the attestations of the previous slot, which decide whether the head
+    // is weak enough to be re-orged. Applying them takes tens of milliseconds, so a proposal
+    // requested at the very start of `slot` would otherwise see the store one slot behind,
+    // and `Store::proposer_head` would never consider re-orging a late head.
+    // Only waits for the next slot. Any other request is answered from the store as it is.
+    // Returns whether the store has reached `slot`.
+    pub async fn wait_for_store_slot(&self, slot: Slot) -> bool {
+        const TIMEOUT: Duration = Duration::from_millis(500);
+        const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+        if self.slot().saturating_add(1) != slot {
+            return self.slot() >= slot;
+        }
+
+        let wait_for_tick = async {
+            while self.slot() < slot {
+                sleep(POLL_INTERVAL).await;
+            }
+        };
+
+        timeout(TIMEOUT, wait_for_tick).await.is_ok()
+    }
+
     // Waits for the payload a new block extends to be validated, for at most 1 second.
     // A proposal must never extend a payload the execution engine has not validated.
     // Production can pick a payload whose verdict is still on its way,
