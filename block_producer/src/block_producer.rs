@@ -3641,24 +3641,32 @@ mod gloas_scoring_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn self_build_and_builder_run_pool_packing_and_block_processing() -> Result<()> {
-        proposal_fixture::<Minimal>(ChainConfig::minimal(), 64, ProposalScenario::ProducerPaths)
-            .await
+        Box::pin(proposal_fixture::<Minimal>(
+            ChainConfig::minimal(),
+            64,
+            ProposalScenario::ProducerPaths,
+        ))
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn packing_failure_still_proposes_a_valid_block_without_attestations() -> Result<()> {
-        proposal_fixture::<Minimal>(ChainConfig::minimal(), 64, ProposalScenario::PackingFailure)
-            .await
+        Box::pin(proposal_fixture::<Minimal>(
+            ChainConfig::minimal(),
+            64,
+            ProposalScenario::PackingFailure,
+        ))
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "manual release Mainnet-scale synthetic proposal latency measurement"]
     async fn measure_mainnet_scale_gloas_proposal() -> Result<()> {
-        proposal_fixture::<types::preset::Mainnet>(
+        Box::pin(proposal_fixture::<types::preset::Mainnet>(
             ChainConfig::mainnet(),
             0x0010_0000,
             ProposalScenario::Measure,
-        )
+        ))
         .await
     }
 
@@ -3914,7 +3922,7 @@ mod gloas_scoring_tests {
                 .await
                 .expect_err("packing task must fail after its executor shuts down");
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let result = context
             .build_blinded_beacon_block(
                 randao,
@@ -3982,7 +3990,7 @@ mod gloas_scoring_tests {
             let mut times = Vec::new();
             for _ in 0..5 {
                 let mut scoring_block = (*block).clone();
-                let started = std::time::Instant::now();
+                let started = Instant::now();
                 let scoring_state = prepare_gloas_scoring_state(
                     &config,
                     &pubkeys,
@@ -4323,7 +4331,7 @@ mod gloas_scoring_tests {
             unreachable!("packing keeps the phase")
         };
         assert_ne!(empty_block.body.attestations, block.body.attestations);
-        let produced = context
+        let rebuilt = context
             .produce_with_payload_bid(
                 proposal_state
                     .post_gloas()
@@ -4337,7 +4345,7 @@ mod gloas_scoring_tests {
             )
             .await?
             .expect("block packed again for the parent of the bid must process");
-        let BeaconBlock::Gloas(repacked) = produced.block else {
+        let BeaconBlock::Gloas(repacked) = rebuilt.block else {
             panic!("expected Gloas")
         };
         assert_eq!(repacked.body.attestations, block.body.attestations);
