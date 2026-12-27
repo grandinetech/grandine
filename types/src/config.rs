@@ -404,7 +404,7 @@ pub struct GasLimitScheduleEntry {
 //                      tests that verify built-in configurations match YAML files in them.
 
 impl Config {
-    /// [Mainnet configuration](https://github.com/eth-clients/mainnet/blob/e94bf5f2b5032ddba01d030173be89039f980e28/metadata/config.yaml).
+    /// [Mainnet configuration](https://github.com/eth-clients/mainnet/blob/8b2c59b0cc847907ff867c485491e8e22ea934c9/metadata/config.yaml).
     #[must_use]
     pub fn mainnet() -> Self {
         Self {
@@ -421,6 +421,7 @@ impl Config {
             deneb_fork_epoch: 269_568,
             electra_fork_epoch: 364_032,
             fulu_fork_epoch: 411_392,
+            gloas_fork_epoch: 505_600,
 
             // Fork choice
             attester_slashings_disabled_epoch: 501_248,
@@ -441,6 +442,10 @@ impl Config {
                     max_blobs_per_block: 21,
                 },
             ],
+            gas_limit_schedule: vec![GasLimitScheduleEntry {
+                epoch: 505_600,
+                gas_limit: 200_000_000,
+            }],
 
             // Transition
             terminal_total_difficulty: Difficulty::from_u128(58_750_000_000_000_000_000_000),
@@ -1560,15 +1565,36 @@ mod tests {
 
     #[test]
     fn get_scheduled_gas_limit_returns_none_with_empty_schedule() {
-        assert_eq!(Config::mainnet().get_scheduled_gas_limit(1_000_000), None);
+        let config = Config {
+            gas_limit_schedule: vec![],
+            ..Config::mainnet()
+        };
+
+        assert_eq!(config.get_scheduled_gas_limit(1_000_000), None);
     }
 
     #[test]
     fn gas_limit_falls_back_to_preferred_without_schedule() {
+        let config = Config {
+            gas_limit_schedule: vec![],
+            ..Config::mainnet()
+        };
+
         assert_eq!(
-            Config::mainnet().gas_limit(None, 1_000_000),
+            config.gas_limit(None, 1_000_000),
             PREFERRED_EXECUTION_GAS_LIMIT,
         );
+    }
+
+    #[test]
+    fn mainnet_schedules_gloas_with_200m_gas_limit() {
+        let config = Config::mainnet();
+
+        assert_eq!(config.gloas_fork_epoch, 505_600);
+        assert_eq!(config.phase_at_epoch(505_599), Phase::Fulu);
+        assert_eq!(config.phase_at_epoch(505_600), Phase::Gloas);
+        assert_eq!(config.get_scheduled_gas_limit(505_599), None);
+        assert_eq!(config.get_scheduled_gas_limit(505_600), Some(200_000_000));
     }
 
     #[test_case(99 => None)]
