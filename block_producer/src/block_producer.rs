@@ -436,10 +436,29 @@ impl<P: Preset, W: Wait> BlockProducer<P, W> {
         self.producer_context.voluntary_exits.lock().await.clone()
     }
 
+    /// Whether attester slashings are disabled at the current slot (EIP-8560).
+    #[must_use]
+    pub fn attester_slashings_disabled(&self) -> bool {
+        self.producer_context
+            .chain_config
+            .attester_slashings_disabled_at_slot::<P>(self.producer_context.controller.slot())
+    }
+
     pub async fn handle_external_attester_slashing(
         &self,
         slashing: AttesterSlashing<P>,
     ) -> Result<PoolAdditionOutcome> {
+        // > [IGNORE] The current epoch is before `ATTESTER_SLASHINGS_DISABLED_EPOCH`
+        if self.attester_slashings_disabled() {
+            log_with_feature(format_args!(
+                "external attester slashing ignored: attester slashings are disabled \
+                 (slot: {}, slashing: {slashing:?})",
+                self.producer_context.controller.slot(),
+            ));
+
+            return Ok(PoolAdditionOutcome::Ignore);
+        }
+
         let mut attester_slashings = self.producer_context.attester_slashings.lock().await;
 
         let seen_indices = attester_slashings
@@ -1781,6 +1800,18 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
         max_slashings: usize,
         mut slashed_indices: HashSet<ValidatorIndex>,
     ) -> impl Iterator<Item = AttesterSlashing<P>> + 'slashings {
+        // From `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560) a block with attester slashings is
+        // invalid. `take(0)` never pulls from `extract_if`, so the pool keeps every slashing.
+        let max_slashings = if self
+            .producer_context
+            .chain_config
+            .attester_slashings_disabled_at_slot::<P>(self.beacon_state.slot())
+        {
+            0
+        } else {
+            max_slashings
+        };
+
         slashings
             .extract_if(.., move |slashing| {
                 let config = &self.producer_context.chain_config;
@@ -1969,6 +2000,16 @@ impl<P: Preset, W: Wait> BlockBuildContext<P, W> {
             .iter()
             .map(|slashing| slashing.signed_header_1.message.proposer_index)
             .collect::<HashSet<_>>();
+
+        // From `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560) the pooled attester slashings can no
+        // longer be included, so they must not hold back exits of the validators they cover.
+        if self
+            .producer_context
+            .chain_config
+            .attester_slashings_disabled_at_slot::<P>(self.beacon_state.slot())
+        {
+            return indices;
+        }
 
         for slashing in self.producer_context.attester_slashings.lock().await.iter() {
             match slashing {
@@ -4675,10 +4716,7 @@ mod payload_id_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slashings_that_slash_no_new_validator_are_left_out() -> Result<()> {
         use helper_functions::signing::{RandaoEpoch, SignForSingleFork as _};
-        use types::{
-            electra::containers::IndexedAttestation,
-            phase0::containers::{BeaconBlockHeader, SignedBeaconBlockHeader},
-        };
+        use types::phase0::containers::{BeaconBlockHeader, SignedBeaconBlockHeader};
 
         let fixture = Fixture::new(Phase::Electra, true)?;
         let context = &fixture.context;
@@ -4708,33 +4746,8 @@ mod payload_id_tests {
             signed_header_2: signed_header(H256::repeat_byte(2)),
         };
 
-        // A double vote of `attesters`.
-        let attester_slashing = |attesters: &[ValidatorIndex]| {
-            let indexed_attestation = |beacon_block_root| {
-                let data = AttestationData {
-                    beacon_block_root,
-                    ..AttestationData::default()
-                };
-
-                let signature = attesters
-                    .iter()
-                    .map(|index| data.sign(config, state, &interop::secret_key(*index)))
-                    .reduce(bls::traits::Signature::aggregate)
-                    .expect("attesters is not empty");
-
-                IndexedAttestation {
-                    attesting_indices: ContiguousList::try_from(attesters.to_vec())
-                        .expect("attesters fit in an indexed attestation"),
-                    data,
-                    signature: signature.into(),
-                }
-            };
-
-            AttesterSlashing::Electra(ElectraAttesterSlashing {
-                attestation_1: indexed_attestation(H256::repeat_byte(1)),
-                attestation_2: indexed_attestation(H256::repeat_byte(2)),
-            })
-        };
+        let attester_slashing =
+            |attesters: &[ValidatorIndex]| double_vote(config, state, attesters);
 
         // `first` is proposer slashed, so the first attester slashing slashes no new validator.
         // The second slashes `second`, which the third then slashes again.
@@ -4787,6 +4800,229 @@ mod payload_id_tests {
             *producer_context.attester_slashings.lock().await,
             [attester_slashings[0].clone(), attester_slashings[2].clone()],
         );
+
+        Ok(())
+    }
+
+    // A double vote of `attesters` in the genesis epoch, signed with their interop keys.
+    fn double_vote(
+        config: &ChainConfig,
+        state: &BeaconState<Minimal>,
+        attesters: &[ValidatorIndex],
+    ) -> AttesterSlashing<Minimal> {
+        use helper_functions::signing::SignForSingleFork as _;
+        use types::electra::containers::IndexedAttestation;
+
+        let indexed_attestation = |beacon_block_root| {
+            let data = AttestationData {
+                beacon_block_root,
+                ..AttestationData::default()
+            };
+
+            let signature = attesters
+                .iter()
+                .map(|index| data.sign(config, state, &interop::secret_key(*index)))
+                .reduce(bls::traits::Signature::aggregate)
+                .expect("attesters is not empty");
+
+            IndexedAttestation {
+                attesting_indices: ContiguousList::try_from(attesters.to_vec())
+                    .expect("attesters fit in an indexed attestation"),
+                data,
+                signature: signature.into(),
+            }
+        };
+
+        AttesterSlashing::Electra(ElectraAttesterSlashing {
+            attestation_1: indexed_attestation(H256::repeat_byte(1)),
+            attestation_2: indexed_attestation(H256::repeat_byte(2)),
+        })
+    }
+
+    // Builds and signs a block with whatever the pool of `fixture` holds.
+    async fn build_signed_block(
+        fixture: &Fixture,
+    ) -> Result<Arc<types::combined::SignedBeaconBlock<Minimal>>> {
+        use helper_functions::signing::{RandaoEpoch, SignForSingleFork as _};
+
+        let context = &fixture.context;
+        let config = &context.producer_context.chain_config;
+        let state = context.beacon_state.as_ref();
+        let secret_key = interop::secret_key(fixture.proposer_index);
+
+        let randao_reveal = RandaoEpoch::from(0).sign(config, state, &secret_key).into();
+
+        let (block, _, _) = context
+            .build_beacon_block(randao_reveal, context.get_local_execution_payload(), None)
+            .await?
+            .expect("the block should be valid");
+
+        let signature = block.value.sign(config, state, &secret_key).into();
+
+        Ok(Arc::new(block.value.with_signature(signature)))
+    }
+
+    // Submits `block` through the API and returns the outcome fork choice reports.
+    async fn submit_block(
+        fixture: &Fixture,
+        block: Arc<types::combined::SignedBeaconBlock<Minimal>>,
+    ) -> Result<types::nonstandard::ValidationOutcome> {
+        let (tx, mut rx) = futures::channel::mpsc::channel(1);
+
+        fixture
+            .context
+            .producer_context
+            .controller
+            .on_api_block(block, tx);
+
+        tokio::time::timeout(TIMEOUT, rx.next())
+            .await?
+            .expect("fork choice replies to every API block")
+    }
+
+    // EIP-8560: from `ATTESTER_SLASHINGS_DISABLED_EPOCH` a block with attester slashings is
+    // invalid and attester slashings on gossip are ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(clippy::too_many_lines)]
+    async fn attester_slashings_are_left_out_ignored_and_rejected_once_disabled() -> Result<()> {
+        let enabled = Fixture::new(Phase::Fulu, true)?;
+
+        let disabled = Fixture::with_config(
+            ChainConfig {
+                attester_slashings_disabled_epoch: 0,
+                ..ChainConfig::minimal().start_and_stay_in(Phase::Fulu)
+            },
+            true,
+        )?;
+
+        // The setting is not part of the genesis state, so both chains propose the same slot.
+        assert_eq!(enabled.parent_root, disabled.parent_root);
+        assert_eq!(enabled.proposer_index, disabled.proposer_index);
+
+        let validator_count = enabled.genesis_state.validators().len_u64();
+
+        let attester = (0..validator_count)
+            .find(|index| *index != enabled.proposer_index)
+            .expect("the genesis state has more than one validator");
+
+        let slashing = double_vote(
+            &enabled.context.producer_context.chain_config,
+            enabled.context.beacon_state.as_ref(),
+            &[attester],
+        );
+
+        for fixture in [&enabled, &disabled] {
+            fixture
+                .context
+                .producer_context
+                .attester_slashings
+                .lock()
+                .await
+                .push(slashing.clone());
+        }
+
+        // A pooled slashing holds back exits only while it can still be included.
+        let no_proposer_slashings = ContiguousList::default();
+
+        assert!(
+            enabled
+                .context
+                .slashed_validator_indices(&no_proposer_slashings)
+                .await
+                .contains(&attester),
+        );
+
+        assert!(
+            disabled
+                .context
+                .slashed_validator_indices(&no_proposer_slashings)
+                .await
+                .is_empty(),
+        );
+
+        // While attester slashings are enabled, the slashing goes into the block.
+        let block_with_slashing = build_signed_block(&enabled).await?;
+
+        assert_eq!(
+            block_with_slashing
+                .message()
+                .body()
+                .combined_attester_slashings()
+                .collect::<Vec<_>>(),
+            core::slice::from_ref(&slashing),
+        );
+
+        assert_eq!(
+            submit_block(&enabled, block_with_slashing.clone_arc()).await?,
+            types::nonstandard::ValidationOutcome::Accept,
+        );
+
+        // Once disabled, the block is left without it and the pool keeps it.
+        let block_without_slashing = build_signed_block(&disabled).await?;
+
+        assert_eq!(
+            block_without_slashing
+                .message()
+                .body()
+                .combined_attester_slashings()
+                .count(),
+            0,
+        );
+
+        assert_eq!(
+            *disabled
+                .context
+                .producer_context
+                .attester_slashings
+                .lock()
+                .await,
+            core::slice::from_ref(&slashing),
+        );
+
+        // A block that carries one is rejected, while the same proposal without it is valid.
+        let error = submit_block(&disabled, block_with_slashing)
+            .await
+            .expect_err("a block with attester slashings must be rejected");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(fork_choice_store::Error::<Minimal>::BlockWithAttesterSlashings { .. }),
+        ));
+
+        assert_eq!(
+            submit_block(&disabled, block_without_slashing).await?,
+            types::nonstandard::ValidationOutcome::Accept,
+        );
+
+        // New slashings from gossip or the API are ignored without validating them.
+        let other_attester = (0..validator_count)
+            .find(|index| ![enabled.proposer_index, attester].contains(index))
+            .expect("the genesis state has more than two validators");
+
+        let other_slashing = double_vote(
+            &disabled.context.producer_context.chain_config,
+            disabled.context.beacon_state.as_ref(),
+            &[other_attester],
+        );
+
+        assert!(disabled.producer.attester_slashings_disabled());
+        assert!(!enabled.producer.attester_slashings_disabled());
+
+        assert!(matches!(
+            disabled
+                .producer
+                .handle_external_attester_slashing(other_slashing.clone())
+                .await?,
+            PoolAdditionOutcome::Ignore,
+        ));
+
+        assert!(matches!(
+            enabled
+                .producer
+                .handle_external_attester_slashing(other_slashing)
+                .await?,
+            PoolAdditionOutcome::Accept,
+        ));
 
         Ok(())
     }

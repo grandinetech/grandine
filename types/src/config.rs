@@ -1,7 +1,7 @@
 use core::{cmp::Ordering, num::NonZeroU64, time::Duration};
 use std::{borrow::Cow, collections::BTreeMap};
 
-use arithmetic::UsizeExt as _;
+use arithmetic::{U64Ext as _, UsizeExt as _};
 use derive_more::Constructor;
 use enum_iterator::Sequence as _;
 use hex_literal::hex;
@@ -159,6 +159,8 @@ pub struct Config {
     pub reorg_max_epochs_since_finalization: u64,
     #[serde(with = "serde_utils::string_or_native")]
     pub reorg_parent_weight_threshold: u64,
+    #[serde(with = "serde_utils::string_or_native")]
+    pub attester_slashings_disabled_epoch: Epoch,
 
     // Fast confirmation rule
     #[serde(with = "serde_utils::string_or_native")]
@@ -322,6 +324,7 @@ impl Default for Config {
             reorg_head_weight_threshold: 20,
             reorg_max_epochs_since_finalization: 2,
             reorg_parent_weight_threshold: 160,
+            attester_slashings_disabled_epoch: FAR_FUTURE_EPOCH,
 
             // Fast confirmation rule
             confirmation_byzantine_threshold: 25,
@@ -418,6 +421,9 @@ impl Config {
             deneb_fork_epoch: 269_568,
             electra_fork_epoch: 364_032,
             fulu_fork_epoch: 411_392,
+
+            // Fork choice
+            attester_slashings_disabled_epoch: 501_248,
 
             // Deposit contract
             deposit_chain_id: 1,
@@ -559,7 +565,11 @@ impl Config {
         }
     }
 
-    /// [Sepolia configuration](https://github.com/eth-clients/sepolia/blob/237ad0dcfa4b93921fbfb178b2317b52d3c3e767/metadata/config.yaml)
+    /// [Sepolia configuration](https://github.com/eth-clients/sepolia/blob/3963e1bb391a91ad70ccb2ea879d64b8ec284591/metadata/config.yaml)
+    ///
+    /// `TERMINAL_BLOCK_HASH` and `TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH` keep their defaults, as in
+    /// Lighthouse and Teku. The linked file pins the terminal block of the merge, which happened
+    /// by total difficulty.
     #[must_use]
     pub fn sepolia() -> Self {
         Self {
@@ -587,6 +597,9 @@ impl Config {
             fulu_fork_version: H32(hex!("90000075")),
             gloas_fork_epoch: 353_024,
             gloas_fork_version: H32(hex!("90000076")),
+
+            // Fork choice
+            attester_slashings_disabled_epoch: 373_880,
 
             // Deposit contract
             deposit_chain_id: 11_155_111,
@@ -789,7 +802,7 @@ impl Config {
         }
     }
 
-    /// [Hoodi configuration](https://github.com/eth-clients/hoodi/blob/615af5e5c734f1515f1ee1b9f935220bb2601b50/metadata/config.yaml)
+    /// [Hoodi configuration](https://github.com/eth-clients/hoodi/blob/766d69ecc412b969d036535df8ef88e30e175113/metadata/config.yaml)
     #[must_use]
     pub fn hoodi() -> Self {
         Self {
@@ -819,6 +832,9 @@ impl Config {
 
             // Time parameters
             seconds_per_eth1_block: 12,
+
+            // Fork choice
+            attester_slashings_disabled_epoch: 148_672,
 
             // Deposit contract
             deposit_chain_id: 560_048,
@@ -1150,6 +1166,20 @@ impl Config {
             .unwrap_or(Phase::Phase0)
     }
 
+    /// Whether [EIP-8560] disables attester slashings at `slot`.
+    ///
+    /// From `ATTESTER_SLASHINGS_DISABLED_EPOCH`, blocks with attester slashings are invalid and
+    /// attester slashings on gossip are ignored. The rule never applies before Fulu.
+    /// A network that does not set the epoch never activates it, because the epoch then defaults
+    /// to `FAR_FUTURE_EPOCH`.
+    ///
+    /// [EIP-8560]: https://eips.ethereum.org/EIPS/eip-8560
+    #[must_use]
+    pub fn attester_slashings_disabled_at_slot<P: Preset>(&self, slot: Slot) -> bool {
+        self.phase_at_slot::<P>(slot) >= Phase::Fulu
+            && slot.div_typenum::<P::SlotsPerEpoch>() >= self.attester_slashings_disabled_epoch
+    }
+
     #[must_use]
     pub fn next_phase_at_slot<P: Preset>(&self, slot: Slot) -> Option<Phase> {
         self.fork_slots::<P>()
@@ -1447,6 +1477,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::preset::Minimal;
 
     #[test]
     fn min_epochs_for_block_requests_matches_specification() {
@@ -1658,6 +1689,46 @@ mod tests {
         assert_eq!(fork.previous_version, config.altair_fork_version);
         assert_eq!(fork.current_version, config.bellatrix_fork_version);
         assert_eq!(fork.epoch, 4);
+    }
+
+    #[test]
+    fn attester_slashings_disabled_epoch_matches_network_configurations() {
+        assert_eq!(Config::mainnet().attester_slashings_disabled_epoch, 501_248);
+        assert_eq!(Config::hoodi().attester_slashings_disabled_epoch, 148_672);
+        assert_eq!(Config::sepolia().attester_slashings_disabled_epoch, 373_880);
+        assert_eq!(
+            Config::holesky().attester_slashings_disabled_epoch,
+            FAR_FUTURE_EPOCH
+        );
+        assert_eq!(
+            Config::minimal().attester_slashings_disabled_epoch,
+            FAR_FUTURE_EPOCH
+        );
+    }
+
+    #[test]
+    fn attester_slashings_are_disabled_from_the_configured_epoch() {
+        let config = Config {
+            attester_slashings_disabled_epoch: 4,
+            ..Config::minimal().start_and_stay_in(Phase::Fulu)
+        };
+        let first_slot = 4 * <Minimal as Preset>::SlotsPerEpoch::U64;
+
+        assert!(!config.attester_slashings_disabled_at_slot::<Minimal>(first_slot - 1));
+        assert!(config.attester_slashings_disabled_at_slot::<Minimal>(first_slot));
+        assert!(config.attester_slashings_disabled_at_slot::<Minimal>(Slot::MAX));
+    }
+
+    // EIP-8560 is part of Fulu, so the epoch has no effect before it.
+    #[test]
+    fn attester_slashings_stay_enabled_before_fulu() {
+        let config = Config {
+            attester_slashings_disabled_epoch: 0,
+            ..Config::minimal().start_and_stay_in(Phase::Electra)
+        };
+
+        assert!(!config.attester_slashings_disabled_at_slot::<Minimal>(0));
+        assert!(!config.attester_slashings_disabled_at_slot::<Minimal>(Slot::MAX));
     }
 
     // A custom config's slot duration or bps saturates the duration rather than panicking.

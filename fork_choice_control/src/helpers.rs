@@ -1410,6 +1410,16 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message().unwrap_none();
     }
 
+    pub fn validate_attester_slashing(
+        &self,
+        attester_slashing: &AttesterSlashing<P>,
+        origin: AttesterSlashingOrigin,
+    ) -> Result<Vec<ValidatorIndex>> {
+        self.controller()
+            .store_snapshot()
+            .validate_attester_slashing(attester_slashing, origin)
+    }
+
     pub fn on_test_attester_slashing(
         &mut self,
         attester_slashing: AttesterSlashing<P>,
@@ -2436,6 +2446,15 @@ impl Context<Minimal> {
     pub fn fulu_minimal() -> Self {
         Self::with_config(Config::minimal().start_and_stay_in(Phase::Fulu))
             .expect("minimal configuration modified to start in Fulu is valid")
+    }
+
+    #[must_use]
+    pub fn fulu_minimal_with_attester_slashings_disabled_from(epoch: Epoch) -> Self {
+        Self::with_config(Config {
+            attester_slashings_disabled_epoch: epoch,
+            ..Config::minimal().start_and_stay_in(Phase::Fulu)
+        })
+        .expect("minimal configuration modified to start in Fulu is valid")
     }
 
     #[must_use]

@@ -78,8 +78,11 @@ use types::{
         CustodyMode, DEFAULT_BUILDER_MAX_SKIPPED_SLOTS,
         DEFAULT_BUILDER_MAX_SKIPPED_SLOTS_PER_EPOCH, Phase, PublishedDuty, StorageMode,
     },
-    phase0::primitives::{
-        Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber, Gwei, H256, Slot,
+    phase0::{
+        consts::FAR_FUTURE_EPOCH,
+        primitives::{
+            Epoch, ExecutionAddress, ExecutionBlockHash, ExecutionBlockNumber, Gwei, H256, Slot,
+        },
     },
     preset::PresetName,
     redacting_url::RedactingUrl,
@@ -226,6 +229,12 @@ pub struct BeaconNodeOptions {
     /// Override TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH
     #[clap(help_heading = "Chain", long, value_name = "EPOCH")]
     terminal_block_hash_activation_epoch_override: Option<Epoch>,
+
+    /// Accept attester slashings after ATTESTER_SLASHINGS_DISABLED_EPOCH (opt out of EIP-8560).
+    /// Only meant for when nodes enforcing EIP-8560 are a minority and this node stopped following
+    /// the chain.
+    #[clap(help_heading = "Chain", long)]
+    disable_attester_slashing_rejection: bool,
 
     /// Disable additional 1 second wait before attesting for late blocks that are being processed at the start of the attest duty.
     /// There is no such wait in the first slot of an epoch, where a late block is also the target.
@@ -540,6 +549,7 @@ impl BeaconNodeOptions {
             terminal_total_difficulty_override: _,
             terminal_block_hash_override: _,
             terminal_block_hash_activation_epoch_override: _,
+            disable_attester_slashing_rejection: _,
             disable_wait_for_late_blocks: _,
             disable_blockprint_graffiti: _,
             disable_proposer_reorgs,
@@ -1958,6 +1968,15 @@ impl GrandineArgs {
 
             if let Some(value) = options.terminal_block_hash_activation_epoch_override {
                 chain_config.terminal_block_hash_activation_epoch = value;
+            }
+
+            if options.disable_attester_slashing_rejection {
+                warn_with_peers!(
+                    "attester slashing rejection (EIP-8560) is disabled: blocks with attester \
+                     slashings are accepted after ATTESTER_SLASHINGS_DISABLED_EPOCH",
+                );
+
+                chain_config.attester_slashings_disabled_epoch = FAR_FUTURE_EPOCH;
             }
         }
 
@@ -3762,6 +3781,35 @@ mod tests {
         .expect_err(
             "passing both --keystore-password-file and --keystore-password-dir should fail",
         );
+    }
+
+    #[test]
+    fn attester_slashing_rejection_can_be_disabled() {
+        let config = config_from_args(["--network", "mainnet"]);
+
+        assert_eq!(
+            config.chain_config.attester_slashings_disabled_epoch,
+            501_248
+        );
+
+        let config = config_from_args([
+            "--network",
+            "mainnet",
+            "--disable-attester-slashing-rejection",
+        ]);
+
+        assert_eq!(
+            config.chain_config.attester_slashings_disabled_epoch,
+            FAR_FUTURE_EPOCH,
+        );
+
+        try_config_from_args([
+            "vc",
+            "--beacon-node-urls",
+            "http://localhost:5052",
+            "--disable-attester-slashing-rejection",
+        ])
+        .expect_err("attester slashing rejection is the built-in node's concern");
     }
 
     #[test]
