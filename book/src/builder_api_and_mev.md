@@ -182,8 +182,9 @@ With `grandine vc`, a validator without a fee recipient is not registered at all
 
 The Gloas fork brings enshrined proposer-builder separation (ePBS, EIP-7732). Builders become part
 of the protocol: they bid for blocks over the peer-to-peer network, and the execution payload is
-published separately from the beacon block. At the time of writing, this Grandine version schedules
-Gloas on Sepolia and Hoodi, but not on mainnet. What changes in Grandine:
+published separately from the beacon block. This Grandine version schedules Gloas on Sepolia
+(epoch 353024), Hoodi (epoch 143616) and mainnet (epoch 505600, January 26, 2027, 14:40:23 UTC).
+What changes in Grandine:
 
 - **Bids come from gossip.** The beacon node picks the highest bid it has seen for the slot.
   `--builder-url` and validator registrations are no longer used for this. Grandine stops sending
