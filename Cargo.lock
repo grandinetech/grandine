@@ -905,6 +905,7 @@ dependencies = [
  "factory",
  "features",
  "fork_choice_control",
+ "fork_choice_store",
  "futures",
  "genesis",
  "grandine_version",

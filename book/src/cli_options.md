@@ -99,12 +99,15 @@ Options that select the network and its configuration.
 | `--terminal-total-difficulty-override <DIFFICULTY>` | none | Override `TERMINAL_TOTAL_DIFFICULTY`. | grandine, bn |
 | `--terminal-block-hash-override <BLOCK_HASH>` | none | Override `TERMINAL_BLOCK_HASH`. | grandine, bn |
 | `--terminal-block-hash-activation-epoch-override <EPOCH>` | none | Override `TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH`. | grandine, bn |
+| `--disable-attester-slashing-rejection` | disabled | Accept attester slashings after `ATTESTER_SLASHINGS_DISABLED_EPOCH`, opting out of [EIP-8560](https://eips.ethereum.org/EIPS/eip-8560). Only meant for when nodes enforcing EIP-8560 are a minority and the node stopped following the chain. | grandine, bn |
 
 Notes:
 
 - When both `--configuration-directory` and `--configuration-file` (or `--genesis-state-file`) are
   given, the explicit file wins and Grandine logs a warning.
-- The three `--terminal-*` overrides are applied after the verification options run.
+- The three `--terminal-*` overrides and `--disable-attester-slashing-rejection` are applied after
+  the verification options run. The latter sets `ATTESTER_SLASHINGS_DISABLED_EPOCH` to
+  `FAR_FUTURE_EPOCH`, which `/eth/v1/config/spec` then reports.
 
 ## Beacon node
 

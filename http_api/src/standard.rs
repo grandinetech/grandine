@@ -3352,6 +3352,11 @@ pub async fn submit_pool_attester_slashing<P: Preset, W: Wait>(
 ) -> Result<(), Error> {
     let attester_slashing = Box::new(AttesterSlashing::Phase0(*attester_slashing));
 
+    // The slashing would be dropped, so tell the caller instead of answering 200.
+    if block_producer.attester_slashings_disabled() {
+        return Err(Error::AttesterSlashingsDisabled);
+    }
+
     let outcome = block_producer
         .handle_external_attester_slashing(*attester_slashing.clone())
         .await?;
@@ -3380,6 +3385,11 @@ pub async fn submit_pool_attester_slashing_v2<P: Preset, W: Wait>(
     State(api_to_p2p_tx): State<UnboundedSender<ApiToP2p<P>>>,
     EthJson(attester_slashing): EthJson<Box<AttesterSlashing<P>>>,
 ) -> Result<(), Error> {
+    // The slashing would be dropped, so tell the caller instead of answering 200.
+    if block_producer.attester_slashings_disabled() {
+        return Err(Error::AttesterSlashingsDisabled);
+    }
+
     let outcome = block_producer
         .handle_external_attester_slashing(*attester_slashing.clone())
         .await?;

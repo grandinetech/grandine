@@ -864,6 +864,16 @@ pub enum AttesterSlashingOrigin {
 }
 
 impl AttesterSlashingOrigin {
+    /// Whether EIP-8560 drops slashings of this origin once attester slashings are disabled.
+    ///
+    /// Slashings from gossip and from the slasher would reach fork choice by gossip in the
+    /// specification, where they are ignored from `ATTESTER_SLASHINGS_DISABLED_EPOCH`.
+    /// Blocks with slashings are rejected as a whole, and tests apply slashings directly.
+    #[must_use]
+    pub const fn is_disabled_with_attester_slashings(self) -> bool {
+        matches!(self, Self::Gossip | Self::Own)
+    }
+
     #[must_use]
     pub fn verify_signatures(self) -> bool {
         match self {

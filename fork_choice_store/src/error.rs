@@ -98,6 +98,13 @@ pub enum Error<P: Preset> {
     },
     #[error("block with root {block_root} not found in fork choice")]
     BlockNotFound { block_root: H256 },
+    #[error("attester slashings are disabled (slot: {slot})")]
+    AttesterSlashingsDisabled { slot: Slot },
+    // Only the root, because the block may be unsigned junk of any size.
+    #[error(
+        "block contains attester slashings while they are disabled (block root: {block_root:?})"
+    )]
+    BlockWithAttesterSlashings { block_root: H256 },
     #[error("block rejected without a valid proposer signature (block root: {block_root:?})")]
     BlockWithoutValidProposerSignature { block_root: H256 },
     #[error("block parent rejected (block: {block:?}")]

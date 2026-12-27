@@ -31,6 +31,8 @@ use types::{
 pub enum Error {
     #[error("attestation cannot be found")]
     AttestationNotFound,
+    #[error("attester slashings are disabled (EIP-8560)")]
+    AttesterSlashingsDisabled,
     #[error("block {block_root} not validated")]
     BlockNotValidatedForAggregation { block_root: H256 },
     #[error("block not found")]
@@ -306,7 +308,8 @@ impl Error {
             | Self::TargetStateNotFound
             | Self::ValidatorNotFound => StatusCode::NOT_FOUND,
             Self::BlockNotSeen => StatusCode::NO_CONTENT,
-            Self::BlockNotBlindable(_)
+            Self::AttesterSlashingsDisabled
+            | Self::BlockNotBlindable(_)
             | Self::BlockPreFulu
             | Self::BlockPreGloas
             | Self::CommitteesAtSlotMismatch { .. }
@@ -443,6 +446,13 @@ mod tests {
         json!({
             "code": 404,
             "message": "block not found",
+        })
+    )]
+    #[test_case(
+        Error::AttesterSlashingsDisabled,
+        json!({
+            "code": 400,
+            "message": "attester slashings are disabled (EIP-8560)",
         })
     )]
     #[test_case(

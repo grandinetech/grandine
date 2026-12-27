@@ -3139,6 +3139,84 @@ fn repeated_attester_slashing_removes_vote_once() {
     context.assert_status(expected_status());
 }
 
+// EIP-8560: from `ATTESTER_SLASHINGS_DISABLED_EPOCH` fork choice ignores attester slashings
+// received on gossip and those the node produced itself, such as with its slasher. Slashings in
+// blocks get here only from blocks before the epoch, because later blocks with them are rejected.
+#[test]
+fn attester_slashings_outside_blocks_are_ignored_once_disabled() {
+    use fork_choice_store::AttesterSlashingOrigin;
+    use types::{
+        combined::AttesterSlashing,
+        electra::containers::{
+            AttesterSlashing as ElectraAttesterSlashing,
+            IndexedAttestation as ElectraIndexedAttestation,
+        },
+    };
+
+    let config = Config::minimal().start_and_stay_in(Phase::Fulu);
+    let mut context = Context::fulu_minimal_with_attester_slashings_disabled_from(1);
+
+    let (_, state_0) = context.genesis();
+    let attesters = vec![1, 2];
+
+    let indexed_attestation = |beacon_block_root| {
+        let data = AttestationData {
+            beacon_block_root,
+            ..AttestationData::default()
+        };
+
+        let signature = attesters
+            .iter()
+            .map(|index| data.sign(&config, &*state_0, &interop::secret_key(*index)))
+            .reduce(bls::traits::Signature::aggregate)
+            .expect("attesters is not empty");
+
+        ElectraIndexedAttestation {
+            attesting_indices: ContiguousList::try_from(attesters.clone())
+                .expect("attesters fit in an indexed attestation"),
+            data,
+            signature: signature.into(),
+        }
+    };
+
+    let attester_slashing = AttesterSlashing::Electra(ElectraAttesterSlashing {
+        attestation_1: indexed_attestation(H256::repeat_byte(1)),
+        attestation_2: indexed_attestation(H256::repeat_byte(2)),
+    });
+
+    let validate = |context: &Context<Minimal>, origin| {
+        context.validate_attester_slashing(&attester_slashing, origin)
+    };
+
+    for origin in [
+        AttesterSlashingOrigin::Gossip,
+        AttesterSlashingOrigin::Own,
+        AttesterSlashingOrigin::Block,
+    ] {
+        let slashable_indices = validate(&context, origin)
+            .expect("attester slashings are accepted before ATTESTER_SLASHINGS_DISABLED_EPOCH");
+
+        assert_eq!(slashable_indices, attesters);
+    }
+
+    context.on_slot(start_of_epoch(1));
+
+    for origin in [AttesterSlashingOrigin::Gossip, AttesterSlashingOrigin::Own] {
+        let error = validate(&context, origin)
+            .expect_err("attester slashings outside blocks are ignored once disabled");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(StoreError::<Minimal>::AttesterSlashingsDisabled { .. }),
+        ));
+    }
+
+    let slashable_indices = validate(&context, AttesterSlashingOrigin::Block)
+        .expect("slashings from earlier blocks are still applied");
+
+    assert_eq!(slashable_indices, attesters);
+}
+
 // ```text
 //   / 1a
 // 0

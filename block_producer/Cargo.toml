@@ -49,6 +49,7 @@ clock = { workspace = true }
 crossbeam-utils = { workspace = true }
 eth1_api = { workspace = true, features = ['test-utils'] }
 factory = { workspace = true }
+fork_choice_store = { workspace = true }
 genesis = { workspace = true }
 interop = { workspace = true }
 

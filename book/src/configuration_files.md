@@ -150,6 +150,29 @@ needed outside of testing:
 | `--deposit-contract-starting-block <BLOCK_NUMBER>` | The deposit contract block |
 | `--boot-nodes <ENRS>` | The boot node list |
 | `--genesis-state-file <SSZ_FILE>` | The genesis state |
+| `--disable-attester-slashing-rejection` | `ATTESTER_SLASHINGS_DISABLED_EPOCH`, set to `FAR_FUTURE_EPOCH` |
+
+### Disabled attester slashings (EIP-8560)
+
+From `ATTESTER_SLASHINGS_DISABLED_EPOCH`, Grandine follows
+[EIP-8560](https://eips.ethereum.org/EIPS/eip-8560). The epoch is 501248 on mainnet, 148672 on Hoodi
+and 373880 on Sepolia (all on January 7, 2027, around 06:30 UTC). A custom network enables the rule
+by setting `ATTESTER_SLASHINGS_DISABLED_EPOCH` in its `config.yaml`. Without it, the rule never
+applies. From that epoch:
+
+- Blocks that contain an attester slashing are invalid and rejected on gossip.
+- Attester slashings received on gossip are ignored and not forwarded.
+- `POST /eth/v1/beacon/pool/attester_slashings` and `POST /eth/v2/beacon/pool/attester_slashings`
+  answer `400` with the message `attester slashings are disabled (EIP-8560)`.
+- Blocks proposed by Grandine contain no attester slashings. Slashings already in the pool stay
+  there but are never included.
+
+Proposer slashings are not affected.
+
+Enforcement is on by default. `--disable-attester-slashing-rejection` turns it off, and the node
+then behaves as if it did not implement EIP-8560. It is meant for when nodes enforcing the rule are
+a minority and the node stopped following the chain because of it. Grandine logs a warning at
+startup when the option is set, and `/eth/v1/config/spec` then reports `FAR_FUTURE_EPOCH`.
 
 ## Devnets
 

@@ -2434,6 +2434,25 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return Ok(Either::Right(BlockAction::Ignore(true)));
         }
 
+        // > [REJECT] The block contains no attester slashings
+        //
+        // From `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560) this is also part of `on_block`,
+        // so it applies to blocks from any source. The specification checks it before the
+        // conditions that can only ignore a block, such as being from the future or finalized.
+        if self
+            .chain_config
+            .attester_slashings_disabled_at_slot::<P>(block.item.message().slot())
+            && block
+                .item
+                .message()
+                .body()
+                .combined_attester_slashings()
+                .next()
+                .is_some()
+        {
+            bail!(Error::<P>::BlockWithAttesterSlashings { block_root });
+        }
+
         // > Blocks cannot be in the future.
         // > If they are, their consideration must be delayed until the are in the past.
         if block.item.message().slot()
@@ -3849,6 +3868,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         attester_slashing: &AttesterSlashing<P>,
         origin: AttesterSlashingOrigin,
     ) -> Result<Vec<ValidatorIndex>> {
+        // > [IGNORE] The current epoch is before `ATTESTER_SLASHINGS_DISABLED_EPOCH`
+        //
+        // Slashings in blocks are rejected along with the block before they get here.
+        if origin.is_disabled_with_attester_slashings()
+            && self
+                .chain_config
+                .attester_slashings_disabled_at_slot::<P>(self.slot())
+        {
+            bail!(Error::<P>::AttesterSlashingsDisabled { slot: self.slot() });
+        }
+
         match attester_slashing {
             AttesterSlashing::Phase0(attester_slashing) => {
                 if origin.verify_signatures() {
