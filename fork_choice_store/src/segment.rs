@@ -143,6 +143,15 @@ impl<P: Preset> Segment<P> {
         )
     }
 
+    // The position of the block after `position`, if the segment has one.
+    #[must_use]
+    pub fn child_position(&self, position: Position) -> Option<Position> {
+        position
+            .next()
+            .ok()
+            .filter(|next| *next <= self.last_position())
+    }
+
     #[must_use]
     pub fn block_before_or_at(
         &self,

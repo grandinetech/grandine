@@ -48,10 +48,10 @@ use types::{
     gloas::{
         consts::BUILDER_INDEX_SELF_BUILD,
         containers::{
-            BeaconBlock as GloasBeaconBlock, BeaconBlockBody as GloasBeaconBlockBody,
-            ExecutionPayload as GloasExecutionPayload, ExecutionPayloadBid,
-            ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
-            SignedExecutionPayloadEnvelope,
+            Attestation as GloasAttestation, BeaconBlock as GloasBeaconBlock,
+            BeaconBlockBody as GloasBeaconBlockBody, ExecutionPayload as GloasExecutionPayload,
+            ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
+            SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
         },
         primitives::BlobKzgCommitments as GloasBlobKzgCommitments,
     },
@@ -1006,12 +1006,23 @@ fn full_block_attestations<P: Preset>(
                 .unwrap_or_default()
                 .into();
 
-            attestations.push(Attestation::from(ElectraAttestation {
-                aggregation_bits,
-                data,
-                signature,
-                committee_bits,
-            }));
+            let attestation = if advanced_state.phase() < Phase::Gloas {
+                Attestation::from(ElectraAttestation {
+                    aggregation_bits,
+                    data,
+                    signature,
+                    committee_bits,
+                })
+            } else {
+                Attestation::from(GloasAttestation {
+                    aggregation_bits: aggregation_bits.into(),
+                    data,
+                    signature,
+                    committee_bits,
+                })
+            };
+
+            attestations.push(attestation);
         }
     }
 

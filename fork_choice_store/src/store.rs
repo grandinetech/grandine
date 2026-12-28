@@ -125,8 +125,18 @@ use crate::{
     validations::validate_merge_block,
 };
 
-// Parent root and parent payload presence of the first block of each segment.
-type BranchChildren = StdHashSet<(H256, PayloadPresence)>;
+// A block root and a payload presence, standing for one variant of the block.
+type PayloadVariant = (H256, PayloadPresence);
+
+type BranchSegments = StdHashMap<PayloadVariant, Vec<SegmentId>>;
+
+#[derive(Default)]
+struct PayloadBranches {
+    // Segments by the parent root and parent payload presence of their first block.
+    segments: BranchSegments,
+    // Variants with children, none of which leads to a viable leaf.
+    without_viable_leaf: StdHashSet<PayloadVariant>,
+}
 
 const BID_LIMIT_REACHED: &str = "the builder has reached its bid limit for this slot and parent";
 
@@ -6825,7 +6835,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         block: &UnfinalizedBlock<P>,
         parent_balances: BlockBalances,
         proposer_boost: Gwei,
-        branch_children: &BranchChildren,
+        payload_branches: &PayloadBranches,
     ) -> bool {
         // Pre-Gloas the payload rides along in the block, so a rejected payload takes the block with it.
         if block.is_invalid() && !block.is_post_gloas() {
@@ -6840,13 +6850,17 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             return true;
         }
 
-        if self.is_previous_slot_payload_decision(parent_balances.slot, parent_payload_presence) {
-            let should_extend_payload = self.should_extend_payload(parent_balances.block_root);
+        let parent_root = parent_balances.block_root;
+
+        let sibling_preferred = if self
+            .is_previous_slot_payload_decision(parent_balances.slot, parent_payload_presence)
+        {
+            let should_extend_payload = self.should_extend_payload(parent_root);
 
             match parent_payload_presence {
-                PayloadPresence::Full if !should_extend_payload => true,
-                PayloadPresence::Empty if should_extend_payload => true,
-                _ => false,
+                PayloadPresence::Full => !should_extend_payload,
+                PayloadPresence::Empty => should_extend_payload,
+                PayloadPresence::Pending => false,
             }
         } else {
             // If parent does not have a payload presence (pre-Gloas block)
@@ -6856,8 +6870,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
 
             let (parent_empty, parent_full) = self.payload_weights(parent_balances, proposer_boost);
-            let parent_payload_verified = self.is_payload_verified(parent_balances.block_root)
-                && !self.is_payload_invalid(parent_balances.block_root);
+            let parent_payload_verified =
+                self.is_payload_verified(parent_root) && !self.is_payload_invalid(parent_root);
 
             // Only proceed selecting the child block if:
             // - it's indicating that it is the child of parent with no payload
@@ -6866,78 +6880,232 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             //   and parent does not have more votes for its empty payload state;
             // - it's a child of parent with "pending" payload
             //   (meaning parent does not have payload presence at all, i.e. pre-Gloas block).
-            //
-            // A heavier variant only wins if it is viable.
-            // See `is_pruned_payload_variant`.
             match parent_payload_presence {
-                PayloadPresence::Empty
-                    if parent_payload_verified && parent_empty <= parent_full =>
-                {
-                    !self.is_pruned_payload_variant(
-                        parent_balances.block_root,
-                        PayloadPresence::Full,
-                        branch_children,
-                    )
-                }
-                PayloadPresence::Full if parent_empty > parent_full => !self
-                    .is_pruned_payload_variant(
-                        parent_balances.block_root,
-                        PayloadPresence::Empty,
-                        branch_children,
-                    ),
-                _ => false,
+                PayloadPresence::Empty => parent_payload_verified && parent_empty <= parent_full,
+                PayloadPresence::Full => parent_empty > parent_full,
+                PayloadPresence::Pending => false,
             }
-        }
+        };
+
+        // The preferred variant only wins if it is viable.
+        // See `is_pruned_payload_variant`.
+        sibling_preferred
+            && !self.is_pruned_payload_variant(
+                parent_root,
+                parent_payload_presence.other_variant(),
+                payload_branches,
+            )
     }
 
-    // `filter_node_tree` drops a childless variant of a block that fails the FFG test.
+    // `filter_node_tree` drops a variant of a block if no leaf under it passes the FFG test.
     // Such a variant cannot be the head, so it should not outweigh its sibling.
-    // See <https://github.com/ethereum/consensus-specs/issues/5496>.
+    // See <https://github.com/ethereum/consensus-specs/pull/5509>.
     //
-    // Only the childless case is handled.
-    // A variant whose descendants are all non-viable is not detected here.
-    //
-    // Children are checked first.
-    // They are O(1) lookups, while viability walks ancestors.
+    // A childless variant is a leaf, so it goes with its block.
+    // Viability walks ancestors, so it is only checked when needed.
     fn is_pruned_payload_variant(
         &self,
         block_root: H256,
         presence: PayloadPresence,
-        branch_children: &BranchChildren,
+        payload_branches: &PayloadBranches,
     ) -> bool {
         // The finalized block is always viable.
         let Some(location) = self.unfinalized_locations.get(&block_root).copied() else {
             return false;
         };
 
-        if branch_children.contains(&(block_root, presence)) {
+        if payload_branches
+            .without_viable_leaf
+            .contains(&(block_root, presence))
+        {
+            return true;
+        }
+
+        if payload_branches
+            .segments
+            .contains_key(&(block_root, presence))
+        {
             return false;
         }
 
         let segment = &self.unfinalized[&location.segment_id];
 
-        let has_child_in_segment = location.position < segment.last_position()
-            && location
-                .position
-                .next()
-                .is_ok_and(|position| segment[position].parent_payload_presence() == presence);
+        let has_child_in_segment = segment
+            .child_position(location.position)
+            .is_some_and(|position| segment[position].parent_payload_presence() == presence);
 
         !has_child_in_segment && !self.is_block_viable(&segment[location.position])
     }
 
-    // Parent root and payload presence of every segment's first block.
     // Built once per head update so `is_pruned_payload_variant` does not scan all segments.
-    fn branch_children(&self) -> BranchChildren {
-        self.unfinalized
-            .values()
-            .map(Segment::first_block)
-            .map(|block| {
-                (
-                    block.chain_link.parent_root(),
-                    block.parent_payload_presence(),
-                )
+    //
+    // Pruning only decides between the variants of a block with children on both.
+    // Only those variants are checked, stopping at the first viable leaf.
+    fn payload_branches(&self) -> PayloadBranches {
+        // Payload variants only exist from Gloas on.
+        if self.phase() < Phase::Gloas {
+            return PayloadBranches::default();
+        }
+
+        let mut segments = BranchSegments::new();
+
+        for (segment_id, segment) in &self.unfinalized {
+            let first_block = segment.first_block();
+            let key = (
+                first_block.chain_link.parent_root(),
+                first_block.parent_payload_presence(),
+            );
+
+            segments.entry(key).or_default().push(*segment_id);
+        }
+
+        let mut without_viable_leaf = StdHashSet::new();
+        let mut checked = StdHashSet::new();
+        let mut memo = StdHashMap::new();
+
+        for &(parent_root, presence) in segments.keys() {
+            if presence == PayloadPresence::Pending || !checked.insert(parent_root) {
+                continue;
+            }
+
+            // The finalized block is always viable.
+            let Some(location) = self.unfinalized_locations.get(&parent_root).copied() else {
+                continue;
+            };
+
+            let segment = &self.unfinalized[&location.segment_id];
+
+            let child_in_segment = segment
+                .child_position(location.position)
+                .map(|position| (position, segment[position].parent_payload_presence()));
+
+            let has_child = |presence| {
+                segments.contains_key(&(parent_root, presence))
+                    || child_in_segment
+                        .is_some_and(|(_, child_presence)| child_presence == presence)
+            };
+
+            if !has_child(PayloadPresence::Empty) || !has_child(PayloadPresence::Full) {
+                continue;
+            }
+
+            for presence in [PayloadPresence::Empty, PayloadPresence::Full] {
+                let viable =
+                    child_in_segment.is_some_and(|(position, child_presence)| {
+                        child_presence == presence
+                            && self.has_viable_leaf_from(segment, position, &segments, &mut memo)
+                    }) || self.has_viable_branch(parent_root, presence, &segments, &mut memo);
+
+                if !viable {
+                    without_viable_leaf.insert((parent_root, presence));
+                }
+            }
+        }
+
+        PayloadBranches {
+            segments,
+            without_viable_leaf,
+        }
+    }
+
+    fn has_viable_branch(
+        &self,
+        block_root: H256,
+        presence: PayloadPresence,
+        segments: &BranchSegments,
+        memo: &mut StdHashMap<SegmentId, bool>,
+    ) -> bool {
+        segments
+            .get(&(block_root, presence))
+            .into_iter()
+            .flatten()
+            .any(|segment_id| {
+                if let Some(viable) = memo.get(segment_id) {
+                    return *viable;
+                }
+
+                let segment = &self.unfinalized[segment_id];
+                let viable =
+                    self.has_viable_leaf_from(segment, segment.first_position(), segments, memo);
+
+                memo.insert(*segment_id, viable);
+
+                viable
             })
-            .collect()
+    }
+
+    // Whether the block or anything under it can descend from the justified block.
+    // Old forks left behind by justification fail this, so they are not walked.
+    fn may_lead_to_justified(&self, block: &UnfinalizedBlock<P>) -> bool {
+        if self.justified_epoch() == GENESIS_EPOCH {
+            return true;
+        }
+
+        let Some(justified) = self.justified_chain_link() else {
+            return true;
+        };
+
+        if block.slot() <= justified.slot() {
+            self.ancestor(justified.block_root, block.slot()) == Some(block.block_root())
+        } else {
+            self.ancestor(block.block_root(), justified.slot()) == Some(justified.block_root)
+        }
+    }
+
+    // Whether any leaf under the block at `position` passes the FFG test.
+    // Leaves closer to the block are checked first.
+    fn has_viable_leaf_from(
+        &self,
+        segment: &Segment<P>,
+        mut position: Position,
+        segments: &BranchSegments,
+        memo: &mut StdHashMap<SegmentId, bool>,
+    ) -> bool {
+        if !self.may_lead_to_justified(&segment[position]) {
+            return false;
+        }
+
+        loop {
+            let block = &segment[position];
+            let block_root = block.block_root();
+
+            // > if is_payload_verified(store, node.root):
+            // >     children.append(ForkChoiceNode(root=node.root, payload_status=PAYLOAD_STATUS_FULL))
+            let variants: &[PayloadPresence] = if !block.is_post_gloas() {
+                &[PayloadPresence::Pending]
+            } else if self.is_payload_verified(block_root) && !block.is_invalid() {
+                &[PayloadPresence::Empty, PayloadPresence::Full]
+            } else {
+                &[PayloadPresence::Empty]
+            };
+
+            let next = segment
+                .child_position(position)
+                .map(|next| (next, segment[next].parent_payload_presence()))
+                .filter(|(_, presence)| variants.contains(presence));
+
+            let has_childless_variant = variants.iter().any(|presence| {
+                next.map(|(_, next_presence)| next_presence) != Some(*presence)
+                    && !segments.contains_key(&(block_root, *presence))
+            });
+
+            if has_childless_variant && self.is_block_viable(block) {
+                return true;
+            }
+
+            if variants
+                .iter()
+                .any(|presence| self.has_viable_branch(block_root, *presence, segments, memo))
+            {
+                return true;
+            }
+
+            let Some((next, _)) = next else {
+                return false;
+            };
+
+            position = next;
+        }
     }
 
     fn payload_weights(&self, parent: BlockBalances, proposer_boost: Gwei) -> (Gwei, Gwei) {
@@ -7014,7 +7182,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &mut self,
         segment_id: SegmentId,
         proposer_boost: Gwei,
-        branch_children: &BranchChildren,
+        payload_branches: &PayloadBranches,
     ) {
         let segment = self
             .unfinalized
@@ -7033,7 +7201,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let mut head_index = 0;
 
         for (index, block) in segment.into_iter().enumerate().skip(1) {
-            if self.ignore_child(block, parent_balances, proposer_boost, branch_children) {
+            if self.ignore_child(block, parent_balances, proposer_boost, payload_branches) {
                 break;
             }
 
@@ -7061,10 +7229,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             0
         };
 
-        let branch_children = self.branch_children();
+        let payload_branches = self.payload_branches();
 
         for segment_id in self.unfinalized.keys().copied().collect_vec() {
-            self.update_segment_head(segment_id, proposer_boost, &branch_children);
+            self.update_segment_head(segment_id, proposer_boost, &payload_branches);
         }
 
         for (segment_id, segment) in self.unfinalized.iter().rev() {
@@ -7102,7 +7270,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     first_branch_block,
                     common_parent_balances,
                     proposer_boost,
-                    &branch_children,
+                    &payload_branches,
                 ) {
                     continue;
                 }
@@ -7127,7 +7295,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     sibling,
                     common_parent_balances,
                     proposer_boost,
-                    &branch_children,
+                    &payload_branches,
                 );
 
                 if (sibling_score < branch_point_score || sibling_ignored)
