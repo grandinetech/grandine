@@ -150,6 +150,11 @@ where
     }
 
     #[must_use]
+    pub fn is_gossip_block_slot_in_range(&self, slot: Slot) -> bool {
+        self.store_snapshot().is_gossip_block_slot_in_range(slot)
+    }
+
+    #[must_use]
     pub fn finalized_root(&self) -> H256 {
         self.store_snapshot().finalized_root()
     }

@@ -78,6 +78,7 @@ use types::{
 };
 
 use crate::{
+    gossip_block_limit::GossipBlockLimit,
     messages::{
         ApiToP2p, P2pToSlasher, P2pToSync, P2pToValidator, ServiceInboundMessage,
         ServiceOutboundMessage, SubnetServiceToP2p, SyncToP2p, ValidatorToP2p,
@@ -149,6 +150,7 @@ pub struct Network<P: Preset, W: Wait> {
     next_fork_topics_digest: Option<ForkDigest>,
     backfill_custody_groups: bool,
     storage_mode: StorageMode,
+    gossip_block_limit: GossipBlockLimit,
 }
 
 impl<P: Preset, W: Wait> Network<P, W> {
@@ -303,6 +305,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
             next_fork_topics_digest: None,
             backfill_custody_groups,
             storage_mode,
+            gossip_block_limit: GossipBlockLimit::default(),
         };
 
         Ok(network)
@@ -558,6 +561,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
                                 );
                             }
                         }
+                        P2pMessage::GossipBlockDelayed(gossip_id) => {
+                            // Parked blocks can wait long. Keep them from filling the limit.
+                            self.gossip_block_limit.remove(&gossip_id.message_id);
+                        }
                         P2pMessage::BlockNeeded(root, peer_id) => {
                             P2pToSync::BlockNeeded(root, peer_id)
                                 .send(&self.channels.p2p_to_sync_tx);
@@ -645,6 +652,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     let debug_info = message_debug_info(&message);
 
                     match message {
+                        SyncToP2p::Ignore(gossip_id) => {
+                            self.report_outcome(gossip_id, MessageAcceptance::Ignore);
+                        }
                         SyncToP2p::ReportPeer(peer_id, peer_action, report_source, reason) => {
                             self.report_peer(
                                 peer_id,
@@ -719,6 +729,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
     fn on_slot(&mut self, slot: Slot) {
         P2pToSync::Slot(slot).send(&self.channels.p2p_to_sync_tx);
+
+        self.gossip_block_limit.prune(slot);
 
         let chain_config = self.controller.chain_config();
         let phase_by_slot = chain_config.phase_at_slot::<P>(slot);
@@ -1325,7 +1337,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
         self.earliest_available_slot = slot;
     }
 
-    fn handle_network_event(&self, network_event: NetworkEvent<P>) {
+    fn handle_network_event(&mut self, network_event: NetworkEvent<P>) {
         match network_event {
             NetworkEvent::PeerConnectedIncoming(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected incoming");
@@ -2493,7 +2505,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     fn handle_pubsub_message(
-        &self,
+        &mut self,
         message_id: MessageId,
         source: PeerId,
         message: PubsubMessage<P>,
@@ -2508,7 +2520,39 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     P2pToSlasher::Block(beacon_block.clone_arc()).send(network_to_slasher_tx);
                 }
 
-                P2pToSync::GossipBlock(beacon_block, source, GossipId { source, message_id })
+                let gossip_id = GossipId { source, message_id };
+                let block_slot = beacon_block.message().slot();
+
+                // Cheap, so run it before the block takes a queue slot.
+                if !self.controller.is_gossip_block_slot_in_range(block_slot) {
+                    debug_with_peers!(
+                        "ignoring gossip block outside the accepted slot range \
+                        (block slot: {block_slot}, peer_id: {source})",
+                    );
+
+                    self.report_outcome(gossip_id, MessageAcceptance::Ignore);
+                    return;
+                }
+
+                // The block counts against the limit until its result is reported.
+                if let Err(limit_reached) = self
+                    .gossip_block_limit
+                    .try_insert(&gossip_id, self.controller.slot())
+                {
+                    debug_with_peers!(
+                        "ignoring gossip block because too many are waiting for validation \
+                        (limit: {limit_reached:?}, block slot: {block_slot}, peer_id: {source})",
+                    );
+
+                    if let Some(metrics) = self.metrics.as_ref() {
+                        metrics.register_gossip_block_over_limit(&[limit_reached.into()]);
+                    }
+
+                    self.report_outcome(gossip_id, MessageAcceptance::Ignore);
+                    return;
+                }
+
+                P2pToSync::GossipBlock(beacon_block, source, gossip_id)
                     .send(&self.channels.p2p_to_sync_tx);
             }
             PubsubMessage::DataColumnSidecar(data) => {
@@ -3113,7 +3157,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
     }
 
-    fn report_outcome(&self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
+    fn report_outcome(&mut self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
+        self.gossip_block_limit.remove(&gossip_id.message_id);
+
         ServiceInboundMessage::ReportMessageValidationResult(gossip_id, message_acceptance)
             .send(&self.network_to_service_tx);
     }

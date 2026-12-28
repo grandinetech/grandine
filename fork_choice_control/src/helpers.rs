@@ -677,6 +677,16 @@ impl<P: Preset> Context<P> {
             Some(P2pMessage::PayloadEnvelopeNeeded(block_root, _))
                 if block_root == block.message().parent_root(),
         ));
+
+        self.assert_gossip_block_delayed();
+    }
+
+    // Parked gossip blocks must stop counting against the p2p gossip block limit.
+    fn assert_gossip_block_delayed(&mut self) {
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::GossipBlockDelayed(_)),
+        ));
     }
 
     // Sync must be told to forget the root, so the genuine block can still arrive.
@@ -706,6 +716,8 @@ impl<P: Preset> Context<P> {
             self.on_block(block),
             Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == parent_root,
         ));
+
+        self.assert_gossip_block_delayed();
     }
 
     // A block delayed until its parent is retried once the parent is accepted.
@@ -751,6 +763,7 @@ impl<P: Preset> Context<P> {
         match self.on_block(block) {
             Some(P2pMessage::PayloadEnvelopeNeeded(actual_root, _)) => {
                 assert_eq!(actual_root, block.message().parent_root());
+                self.assert_gossip_block_delayed();
             }
             message => {
                 assert!(matches!(

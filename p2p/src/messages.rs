@@ -166,6 +166,7 @@ impl SyncToMetrics {
 
 #[derive(Debug)]
 pub enum SyncToP2p<P: Preset> {
+    Ignore(GossipId),
     ReportPeer(PeerId, PeerAction, ReportSource, PeerReportReason),
     RequestBlobsByRange(AppRequestId, PeerId, Slot, u64),
     RequestBlobsByRoot(AppRequestId, PeerId, Vec<BlobIdentifier>),

@@ -450,6 +450,9 @@ impl<P: Preset> BlockSyncService<P> {
 
                                 self.controller
                                     .on_gossip_block(beacon_block, gossip_id);
+                            } else {
+                                // Report it so gossipsub and the network task's limit let it go.
+                                SyncToP2p::Ignore(gossip_id).send(&self.sync_to_p2p_tx);
                             }
                         }
                         P2pToSync::RequestedBlock(block, peer_id, request_id, request_type) => {
