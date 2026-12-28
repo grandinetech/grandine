@@ -1720,6 +1720,26 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    pub fn assert_payload_votes_stored(&self, block_root: H256, expected: bool) {
+        let store = self.controller().store_snapshot();
+
+        assert_eq!(
+            store.payload_vote(block_root).is_some(),
+            expected,
+            "payload_vote",
+        );
+        assert_eq!(
+            store.payload_timeliness_vote(block_root).is_some(),
+            expected,
+            "payload_timeliness_vote",
+        );
+        assert_eq!(
+            store.payload_data_availability_vote(block_root).is_some(),
+            expected,
+            "payload_data_availability_vote",
+        );
+    }
+
     pub fn assert_payload_timeliness_vote(
         &self,
         block_root: H256,
