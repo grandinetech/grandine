@@ -1605,6 +1605,7 @@ impl<P: Preset> BeaconNodeApi<P> for RemoteBeaconNode {
     async fn produce_block(
         &self,
         slot: Slot,
+        _proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
@@ -3040,6 +3041,7 @@ mod tests {
         let produced = BeaconNodeApi::<Mainnet>::produce_block(
             &node,
             slot,
+            0,
             SignatureBytes::default(),
             None,
             Uint256::from_u64(100),

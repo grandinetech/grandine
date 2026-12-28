@@ -275,6 +275,9 @@ pub enum P2pMessage<P: Preset> {
     PublishDataColumnSidecar(Arc<DataColumnSidecar<P>>),
     PenalizePeer(PeerId, MutatorRejectionReason),
     Reject(Option<GossipId>, MutatorRejectionReason),
+    /// A gossip block was parked until its parent, parent payload or slot arrives.
+    /// Its result comes later, so it should stop counting as waiting for validation.
+    GossipBlockDelayed(GossipId),
     BlockNeeded(H256, Option<PeerId>),
     PayloadEnvelopeNeeded(H256, Option<PeerId>),
     PayloadEnvelopeInvalidated(H256),

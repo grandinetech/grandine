@@ -1,5 +1,6 @@
 use core::{ops::Range, time::Duration};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -14,10 +15,10 @@ use execution_engine::{
     ForkchoiceUpdatedHead, MockExecutionEngine, PayloadStatusV1, PayloadValidationStatus,
 };
 use fork_choice_store::{
-    AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
-    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, FastConfirmationStore, PayloadPresence,
-    StoreConfig,
+    AggregateAndProofOrigin, AttestationAction, AttestationItem, AttestationOrigin,
+    AttestationValidationError, AttesterSlashingOrigin, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus,
+    FastConfirmationStore, PayloadPresence, StoreConfig,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use helper_functions::{accessors, misc, signing::SignForSingleFork as _, verifier::NullVerifier};
@@ -38,14 +39,17 @@ use types::{
     gloas::{
         containers::{
             CombinedPayloadAttestation, PayloadAttestationData, PayloadAttestationMessage,
-            PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope,
+            PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
         },
         primitives::{BlobKzgCommitments, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{PayloadStatus, Phase, StorageMode, TimedPowBlock, ValidationOutcome},
     phase0::{
         consts::GENESIS_SLOT,
-        containers::Checkpoint,
+        containers::{
+            AggregateAndProof as Phase0AggregateAndProof, Checkpoint,
+            SignedAggregateAndProof as Phase0SignedAggregateAndProof,
+        },
         primitives::{
             Epoch, ExecutionBlockHash, Gwei, H256, Slot, SubnetId, UnixSeconds, ValidatorIndex,
         },
@@ -634,6 +638,17 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    // A queued data column sidecar was evicted to make room, not the one for `kept_root`.
+    pub fn assert_data_column_evicted_for_other_root(&mut self, kept_root: H256) {
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::IgnoreWithReason(
+                Some(_),
+                MutatorIgnoreReason::DataColumnQueueFull { data_column_identifier },
+            )) if data_column_identifier.block_root != kept_root,
+        ));
+    }
+
     // A retried column whose block is unknown asks sync for that block.
     pub fn assert_block_needed(&mut self, expected_root: H256, expected_peer_id: PeerId) {
         assert!(matches!(
@@ -641,6 +656,25 @@ impl<P: Preset> Context<P> {
             Some(P2pMessage::BlockNeeded(block_root, Some(peer_id)))
                 if block_root == expected_root && peer_id == expected_peer_id,
         ));
+    }
+
+    // The block task takes its snapshot first. The tick reaches the mutator before its result,
+    // since the task runs a state transition.
+    pub fn on_acceptable_block_during_slot_change(
+        &mut self,
+        block: &Arc<SignedBeaconBlock<P>>,
+        new_slot: Slot,
+    ) {
+        self.controller()
+            .on_requested_block(block.clone_arc(), None);
+        self.controller().on_slot(new_slot);
+        self.controller().wait_for_tasks();
+        self.drain_p2p_messages();
+
+        assert!(
+            self.controller()
+                .contains_block(block.message().hash_tree_root())
+        );
     }
 
     pub fn on_acceptable_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
@@ -661,6 +695,26 @@ impl<P: Preset> Context<P> {
         );
     }
 
+    // A requested block that is not imported, and whose sender is not penalized.
+    pub fn on_unimportable_requested_block_without_penalty(
+        &mut self,
+        block: &Arc<SignedBeaconBlock<P>>,
+    ) {
+        self.controller()
+            .on_requested_block(block.clone_arc(), Some(PeerId::random()));
+        self.controller().wait_for_tasks();
+
+        while let Some(message) = self.next_p2p_message() {
+            assert!(!matches!(message, P2pMessage::PenalizePeer(..)));
+        }
+
+        assert!(
+            !self
+                .controller()
+                .contains_block(block.message().hash_tree_root())
+        );
+    }
+
     pub fn on_ignorable_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
         assert!(matches!(
             self.on_block(block),
@@ -676,6 +730,31 @@ impl<P: Preset> Context<P> {
             self.on_block(block),
             Some(P2pMessage::PayloadEnvelopeNeeded(block_root, _))
                 if block_root == block.message().parent_root(),
+        ));
+
+        self.assert_gossip_block_delayed();
+    }
+
+    pub fn on_block_delayed_until_slot(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::GossipBlockDelayed(_)),
+        ));
+    }
+
+    // Parked gossip blocks must stop counting against the p2p gossip block limit.
+    fn assert_gossip_block_delayed(&mut self) {
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::GossipBlockDelayed(_)),
+        ));
+    }
+
+    // Rejected for a fault in the message itself, so its root is condemned.
+    pub fn on_rejected_block(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::Reject(_, MutatorRejectionReason::InvalidBlock)),
         ));
     }
 
@@ -693,10 +772,7 @@ impl<P: Preset> Context<P> {
     }
 
     pub fn on_block_not_descending_from_finalized(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
-        assert!(matches!(
-            self.on_block(block),
-            Some(P2pMessage::Reject(_, MutatorRejectionReason::InvalidBlock)),
-        ));
+        self.on_rejected_block(block);
     }
 
     pub fn on_block_with_unknown_parent(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
@@ -706,6 +782,49 @@ impl<P: Preset> Context<P> {
             self.on_block(block),
             Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == parent_root,
         ));
+
+        self.assert_gossip_block_delayed();
+    }
+
+    // The queue of blocks waiting for their parent is full, so the block is ignored.
+    // Its parent is not requested.
+    pub fn on_block_with_unknown_parent_over_limit(&mut self, block: &Arc<SignedBeaconBlock<P>>) {
+        let block_root = block.message().hash_tree_root();
+
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::IgnoreWithReason(
+                _,
+                MutatorIgnoreReason::BlockQueueFull { block_root: ignored_root },
+            )) if ignored_root == block_root,
+        ));
+    }
+
+    // The queue of blocks waiting for their parent is full.
+    // The block takes the place of `evicted`, which has a lower slot.
+    pub fn on_block_with_unknown_parent_evicting(
+        &mut self,
+        block: &Arc<SignedBeaconBlock<P>>,
+        evicted: &SignedBeaconBlock<P>,
+    ) {
+        let evicted_root = evicted.message().hash_tree_root();
+
+        assert!(matches!(
+            self.on_block(block),
+            Some(P2pMessage::IgnoreWithReason(
+                _,
+                MutatorIgnoreReason::BlockQueueFull { block_root },
+            )) if block_root == evicted_root,
+        ));
+
+        let parent_root = block.message().parent_root();
+
+        assert!(matches!(
+            self.next_p2p_message(),
+            Some(P2pMessage::BlockNeeded(block_root, _)) if block_root == parent_root,
+        ));
+
+        self.assert_gossip_block_delayed();
     }
 
     // A block delayed until its parent is retried once the parent is accepted.
@@ -751,6 +870,7 @@ impl<P: Preset> Context<P> {
         match self.on_block(block) {
             Some(P2pMessage::PayloadEnvelopeNeeded(actual_root, _)) => {
                 assert_eq!(actual_root, block.message().parent_root());
+                self.assert_gossip_block_delayed();
             }
             message => {
                 assert!(matches!(
@@ -762,6 +882,8 @@ impl<P: Preset> Context<P> {
                                 MutatorIgnoreReason::BlockIgnored { .. }
                             )
                             | P2pMessage::Reject(_, _)
+                            // Blocks from a future slot are parked until their slot.
+                            | P2pMessage::GossipBlockDelayed(_)
                     ) | None,
                 ));
             }
@@ -1235,6 +1357,18 @@ impl<P: Preset> Context<P> {
         ));
     }
 
+    pub fn on_acceptable_aggregate_and_proof(
+        &mut self,
+        state: &Arc<BeaconState<P>>,
+        epoch: Epoch,
+        aggregator_index: ValidatorIndex,
+    ) {
+        assert!(matches!(
+            self.on_aggregate_and_proof(state, epoch, aggregator_index),
+            Some(P2pMessage::Accept(_)),
+        ));
+    }
+
     pub fn on_merge_block(&self, block_hash: ExecutionBlockHash, timed_pow_block: TimedPowBlock) {
         self.execution_engine
             .lock()
@@ -1421,9 +1555,8 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message().unwrap_none();
     }
 
-    // Adds `validator_indices` to `Store.equivocating_indices` like a validated attester slashing.
-    // Fork choice only accepts slashings of validators not slashed in the justified state.
-    // This makes equivocators of validators slashed in it without advancing justification.
+    // Adds `validator_indices` to `Store.equivocating_indices` without building and validating an
+    // attester slashing.
     pub fn on_equivocating_validators(&self, validator_indices: Vec<ValidatorIndex>) {
         MutatorMessage::AttesterSlashing {
             wait_group: self.controller().owned_wait_group(),
@@ -2135,6 +2268,79 @@ impl<P: Preset> Context<P> {
         self.next_p2p_message()
     }
 
+    // As the built-in validator advances its head for duties on a stalled chain.
+    pub fn stalled_head_state(
+        &self,
+        slot: Slot,
+        previous: Option<Arc<BeaconState<P>>>,
+    ) -> Result<Arc<BeaconState<P>>> {
+        let head = self.controller().head().value;
+
+        self.controller()
+            .stalled_head_state_blocking(&head, slot, previous)
+    }
+
+    // As the Beacon API advances a state for a requested slot.
+    pub fn state_post_block(&self, block_root: H256, slot: Slot) -> Result<Arc<BeaconState<P>>> {
+        self.controller()
+            .preprocessed_state_post_block_blocking(block_root, slot)
+    }
+
+    pub fn assert_no_state_cached_at(&self, block_root: H256, slot: Slot) {
+        let store = self.controller().store_snapshot();
+
+        assert!(
+            store
+                .state_cache()
+                .existing_state_at_slot(&store, block_root, slot)
+                .is_none()
+        );
+    }
+
+    // Leaves only `state`, the post-state of `block_root`, in the state cache for that block.
+    pub fn cache_only_post_state(&self, block_root: H256, state: &Arc<BeaconState<P>>) {
+        self.evict_cached_states(block_root);
+
+        self.controller()
+            .store_snapshot()
+            .state_cache()
+            .get_or_insert_with(block_root, state.slot(), true, || {
+                Ok((state.clone_arc(), None))
+            })
+            .expect("inserting a state into the state cache should succeed");
+    }
+
+    // Drops the states of `block_root` from the state cache, as pruning may.
+    pub fn evict_cached_states(&self, block_root: H256) {
+        self.controller()
+            .store_snapshot()
+            .state_cache()
+            .prune(0, &HashSet::new(), &HashSet::from([block_root]))
+            .expect("pruning the state cache should succeed");
+    }
+
+    // Validates `attestation` the way attestations included in the block `block_root` are.
+    pub fn validate_block_attestation(
+        &self,
+        attestation: Arc<Attestation<P>>,
+        block_root: H256,
+    ) -> Result<AttestationAction<P, GossipId>, AttestationValidationError<P, GossipId>> {
+        self.controller().store_snapshot().validate_attestation(
+            AttestationItem::unverified(attestation, AttestationOrigin::Block(block_root)),
+            true,
+        )
+    }
+
+    pub fn on_gossip_proposer_preferences(
+        &mut self,
+        signed_preferences: Arc<SignedProposerPreferences>,
+    ) -> Option<P2pMessage<P>> {
+        self.controller()
+            .on_gossip_proposer_preferences(signed_preferences, GossipId::default());
+        self.controller().wait_for_tasks();
+        self.next_p2p_message()
+    }
+
     pub fn on_payload_attestation_message(
         &mut self,
         payload_attestation: Arc<PayloadAttestationMessage>,
@@ -2163,6 +2369,48 @@ impl<P: Preset> Context<P> {
         .expect("attestation should be constructed successfully");
 
         self.on_gossip_attestation(attestation, subnet_id)
+    }
+
+    // Every committee member is an aggregator in the minimal preset with few validators.
+    fn on_aggregate_and_proof(
+        &mut self,
+        state: &Arc<BeaconState<P>>,
+        epoch: Epoch,
+        aggregator_index: ValidatorIndex,
+    ) -> Option<P2pMessage<P>> {
+        let (attestation, _) = factory::singular_attestation(
+            self.config(),
+            &self.pubkey_cache,
+            state.clone_arc(),
+            epoch,
+            aggregator_index,
+            false,
+        )
+        .expect("attestation should be constructed successfully");
+
+        let Attestation::Phase0(aggregate) = attestation else {
+            panic!("aggregates are only built for Phase 0 here");
+        };
+
+        let secret_key = interop::secret_key(aggregator_index);
+
+        let selection_proof = aggregate
+            .data
+            .slot
+            .sign(self.config(), state, &secret_key)
+            .into();
+
+        let message = Phase0AggregateAndProof {
+            aggregator_index,
+            aggregate,
+            selection_proof,
+        };
+
+        let signature = message.sign(self.config(), state, &secret_key).into();
+
+        self.on_gossip_aggregate_and_proof(SignedAggregateAndProof::Phase0(
+            Phase0SignedAggregateAndProof { message, signature },
+        ))
     }
 
     pub fn on_gossip_attestation(
@@ -2198,13 +2446,22 @@ impl<P: Preset> Context<P> {
 
     /// Returns the score of an unfinalized block as kept by the fork choice store.
     pub fn stored_attestation_score(&self, block_root: H256) -> Option<Gwei> {
+        self.stored_attesting_balances(block_root)
+            .map(|(pending, _, _)| pending)
+    }
+
+    /// The `(pending, empty, full)` attesting balances of an unfinalized block.
+    pub fn stored_attesting_balances(&self, block_root: H256) -> Option<(Gwei, Gwei, Gwei)> {
         self.controller()
             .store_snapshot()
             .unfinalized()
             .values()
             .flatten()
             .find(|unfinalized_block| unfinalized_block.block_root() == block_root)
-            .map(|unfinalized_block| unfinalized_block.attesting_balances.pending)
+            .map(|unfinalized_block| {
+                let balances = unfinalized_block.attesting_balances;
+                (balances.pending, balances.empty, balances.full)
+            })
     }
 
     // The single attestation `member` would send in `epoch`, signed by `signer`. `state` must

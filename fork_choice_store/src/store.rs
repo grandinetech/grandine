@@ -1,5 +1,4 @@
 use core::{
-    cell::OnceCell,
     cmp::Ordering::{Equal, Greater, Less},
     ops::{Bound, RangeInclusive},
     time::Duration,
@@ -79,7 +78,8 @@ use types::{
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{
-        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode, WithStatus,
+        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, RelativeEpoch,
+        StorageMode, WithStatus,
     },
     phase0::{
         consts::{
@@ -90,8 +90,8 @@ use types::{
     },
     preset::Preset,
     traits::{
-        self, BeaconBlock as _, BeaconState as _, PostGloasBeaconState, SignedBeaconBlock as _,
-        SszValidatorList,
+        self, BeaconBlock as _, BeaconState as _, IndexedAttestation as _, PostGloasBeaconState,
+        SignedBeaconBlock as _, SszValidatorList,
     },
 };
 use unwrap_none::UnwrapNone as _;
@@ -197,8 +197,9 @@ pub struct Store<P: Preset, S: Storage<P>> {
     finalized_indices: HashMap<H256, usize>,
     unfinalized_locations: HashMap<H256, Location>,
     // `Store.head_segment_id` holds the ID of the segment in `Store.unfinalized` whose last block
-    // is the head. A `None` in `Store.head_segment_id` indicates that there are no viable forks in
-    // `Store.unfinalized`.
+    // is the head. A `None` in `Store.head_segment_id` indicates that no segment in
+    // `Store.unfinalized` can be the head: none is viable, or post-Gloas every root segment builds
+    // on the losing payload node of the finalized block.
     head_segment_id: Option<SegmentId>,
     // `Store.justified_active_balances` is a cache used to speed up validator balance lookups.
     // Repeatedly looking them up in `BeaconState.validators` is costly because `PersistentList` is
@@ -331,7 +332,12 @@ pub struct Store<P: Preset, S: Storage<P>> {
     data_column_cache: DataColumnCache<P>,
     execution_payload_envelope_cache: ExecutionPayloadEnvelopeCache<P>,
     rejected_envelopes: HashMap<H256, Slot>,
-    rejected_block_roots: HashSet<H256>,
+    // Keyed by the store slot when the block was rejected. A rejected block is never imported,
+    // so its own slot is not at hand. Entries are dropped once that slot is finalized.
+    rejected_block_roots: HashMap<H256, Slot>,
+    // Roots of blocks whose own payload, or an ancestor's, the execution engine found invalid.
+    // A subset of `rejected_block_roots`, keyed and pruned the same way.
+    invalid_payload_block_roots: HashMap<H256, Slot>,
     finished_initial_forward_sync: bool,
     finished_back_sync: bool,
     blacklisted_blocks: StdHashSet<H256>,
@@ -452,7 +458,8 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             data_column_cache: DataColumnCache::default(),
             execution_payload_envelope_cache: ExecutionPayloadEnvelopeCache::default(),
             rejected_envelopes: HashMap::default(),
-            rejected_block_roots: HashSet::default(),
+            rejected_block_roots: HashMap::default(),
+            invalid_payload_block_roots: HashMap::default(),
             finished_initial_forward_sync,
             finished_back_sync,
             blacklisted_blocks,
@@ -1599,17 +1606,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         last_usable_block.is_some_and(|block| self.is_block_viable(block))
     }
 
+    // > The voting source should be at the same height as the store's justified checkpoint or
+    // > not more than two epochs ago
+    fn is_voting_source_viable(&self, voting_source: Checkpoint) -> bool {
+        self.justified_epoch() == GENESIS_EPOCH
+            || voting_source.epoch == self.justified_checkpoint.epoch
+            || voting_source.epoch.saturating_add(2) >= self.current_epoch()
+    }
+
     // If the anchor is a non-genesis block, no blocks will be viable for at least 2/3 of an epoch.
     // The anchor feature is underdeveloped and poorly specified, so this might not be intended.
     fn is_block_viable(&self, unfinalized_block: &UnfinalizedBlock<P>) -> bool {
         let block_root = unfinalized_block.block_root();
         let voting_source = self.voting_source(&unfinalized_block.chain_link);
-
-        // > The voting source should be at the same height as the store's justified checkpoint or
-        // > not more than two epochs ago
-        let correct_justified = self.justified_epoch() == GENESIS_EPOCH
-            || voting_source.epoch == self.justified_checkpoint.epoch
-            || voting_source.epoch.saturating_add(2) >= self.current_epoch();
+        let correct_justified = self.is_voting_source_viable(voting_source);
 
         // `correct_finalized` should always be true because our implementation prunes orphans as
         // soon as possible. We check it anyway to be safe.
@@ -2059,6 +2069,33 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         checkpoint.epoch > self.anchor_epoch() && !self.contains_checkpoint_state(checkpoint)
     }
 
+    /// The checkpoint whose state must be in the store before `chain_link` is applied.
+    ///
+    /// Ensures that the new justified state is present in the store when
+    /// `Store::update_balances_after_justification` is executed. This prevents the problem
+    /// described in <https://github.com/ethereum/consensus-specs/issues/1887>.
+    ///
+    /// The answer depends on the current epoch. The mutator asks again right before applying the
+    /// block, since an epoch may have started after it was validated.
+    #[must_use]
+    pub fn justified_state_to_wait_for(&self, chain_link: &ChainLink<P>) -> Option<Checkpoint> {
+        let justified_checkpoint = chain_link.current_justified_checkpoint;
+        let unrealized_justified_checkpoint = chain_link.unrealized_justified_checkpoint;
+
+        if self.should_wait_for_justified_state(justified_checkpoint) {
+            return Some(justified_checkpoint);
+        }
+
+        // > If the block is from a prior epoch, apply the realized values
+        if self.is_block_from_prior_epoch(chain_link)
+            && self.should_wait_for_justified_state(unrealized_justified_checkpoint)
+        {
+            return Some(unrealized_justified_checkpoint);
+        }
+
+        None
+    }
+
     fn is_block_from_prior_epoch(&self, chain_link: &ChainLink<P>) -> bool {
         chain_link.epoch() < self.current_epoch()
     }
@@ -2340,21 +2377,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         execution_engine: impl ExecutionEngine<P> + Send,
         mut verifier: impl Verifier + Send,
     ) -> Result<BlockAction<P>> {
-        let cached = OnceCell::new();
-
         let state_fn = || {
-            cached
-                .get_or_init(|| {
-                    self.state_cache.before_or_at_slot(
-                        self,
-                        block.message().parent_root(),
-                        block.message().slot(),
-                    )
-                })
-                .clone()
+            self.state_cache.before_or_at_slot(
+                self,
+                block.message().parent_root(),
+                block.message().slot(),
+            )
         };
 
-        self.validate_block_with_custom_state_transition(BlockItem::unverified(block.clone_arc()), data_availability_policy, state_fn, |block, parent| {
+        self.validate_block_with_custom_state_transition(BlockItem::unverified(block.clone_arc()), data_availability_policy, |block, parent| {
             // > Make a copy of the state to avoid mutability issues
             let mut state = state_fn()
                 .unwrap_or_else(|| {
@@ -2422,43 +2453,82 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         })
     }
 
+    /// Whether a block at `slot` can pass gossip validation.
+    ///
+    /// Blocks outside the range are ignored.
+    /// Only the slot is needed, so the network task can check it before queueing a block.
+    #[must_use]
+    pub fn is_gossip_block_slot_in_range(&self, slot: Slot) -> bool {
+        // Blocks too far in the future are ignored rather than delayed.
+        let max_slot = self
+            .slot()
+            .saturating_add(self.chain_config.max_gossip_future_slots());
+
+        // > Check that block is later than the finalized epoch slot
+        //
+        // This is redundant but may be faster than loading the parent block.
+        slot <= max_slot && !self.is_slot_finalized(slot)
+    }
+
     #[instrument(level = "debug", skip_all)]
     fn validate_gossip_rules(
         &self,
         mut block: BlockItem<P>,
         block_root: H256,
-        state_for_signature: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
     ) -> Result<Either<BlockItem<P>, BlockAction<P>>> {
         // Skip blocks that are already known.
         if self.contains_block(block_root) {
             return Ok(Either::Right(BlockAction::Ignore(true)));
         }
 
-        // > Blocks cannot be in the future.
-        // > If they are, their consideration must be delayed until the are in the past.
-        if block.item.message().slot()
-            > self
-                .slot()
-                .saturating_add(self.chain_config.max_gossip_future_slots())
-        {
+        if !self.is_gossip_block_slot_in_range(block.item.message().slot()) {
             return Ok(Either::Right(BlockAction::Ignore(false)));
         }
 
+        // > Blocks cannot be in the future.
+        // > If they are, their consideration must be delayed until the are in the past.
         if self.slot() < block.item.message().slot() {
             return Ok(Either::Right(BlockAction::DelayUntilSlot(block)));
         }
 
-        // > Check that block is later than the finalized epoch slot
-        //
-        // This is redundant but may be faster than loading the parent block.
-        if block.item.message().slot() <= self.finalized_slot() {
-            return Ok(Either::Right(BlockAction::Ignore(false)));
-        }
-
         if !block.base_signature_status.is_verified() {
-            let state = state_for_signature().unwrap_or_else(|| self.head().state(self));
+            // The signature is checked before the parent state is advanced to the block's slot.
+            // Advancing and caching a state for every unsigned block would let anyone fill memory.
+            // Slot processing adds no validator that can propose, so the parent state is enough.
+            let parent = self.chain_link(block.item.message().parent_root());
+            let state = parent.map_or_else(|| self.head().state(self), |parent| parent.state(self));
+            let proposer_index = block.item.message().proposer_index();
 
-            let pubkey = accessors::public_key(&state, block.item.message().proposer_index())
+            // # [REJECT] The block is proposed by the expected proposer_index for the block's slot
+            //
+            // An index past the parent's registry is never the expected proposer.
+            // Without a parent the head state is used, which may lack recent deposits.
+            ensure!(
+                parent.is_none() || proposer_index < state.validators().len_u64(),
+                Error::<P>::BlockProposerIndexOutOfRange {
+                    block: block.item.clone_arc(),
+                },
+            );
+
+            // From Fulu the parent state holds the proposers of its epoch and the next one.
+            // Blocks after a longer gap are checked by the state transition.
+            if parent.is_some()
+                && let Some(expected_proposer_index) = Self::proposer_from_lookahead(
+                    &self.chain_config,
+                    &state,
+                    block.item.message().slot(),
+                )
+            {
+                ensure!(
+                    proposer_index == expected_proposer_index,
+                    Error::<P>::BlockProposerUnexpected {
+                        block: block.item.clone_arc(),
+                        expected_proposer_index,
+                    },
+                );
+            }
+
+            let pubkey = accessors::public_key(&state, proposer_index)
                  .inspect_err(|error| {
                      debug_with_peers!(
                          "unable to verify block {block_root:?} signature for gossip validation: {error:?}"
@@ -2503,9 +2573,27 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let parent_root = block.item.message().parent_root();
 
         let Some(parent) = self.chain_link(parent_root) else {
+            // > [IGNORE] The block's parent failed validation and its execution payload is processed
+            //
+            // The parent's payload, or that of one of its ancestors, was found invalid.
+            // The block is ignored, and remembered so that its own descendants are ignored too.
+            // Only a signed block is remembered. Anyone could add unsigned ones without penalty.
+            if self.invalid_payload_block_roots.contains_key(&parent_root)
+                && !block.base_signature_status.is_verified()
+            {
+                return Ok(Either::Right(BlockAction::Ignore(false)));
+            }
+
+            ensure!(
+                !self.invalid_payload_block_roots.contains_key(&parent_root),
+                Error::<P>::BlockParentHasInvalidPayload {
+                    block: block.item.clone_arc()
+                },
+            );
+
             // # [REJECT] The block's parent passes validation
             ensure!(
-                !self.rejected_block_roots.contains(&parent_root),
+                !self.rejected_block_roots.contains_key(&parent_root),
                 Error::<P>::BlockParentRejectedBlock {
                     block: block.item.clone_arc()
                 },
@@ -2533,10 +2621,27 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         Ok(Either::Left(block))
     }
 
+    // Reading the lookahead needs no slot processing.
+    fn proposer_from_lookahead(
+        config: &ChainConfig,
+        state: &BeaconState<P>,
+        slot: Slot,
+    ) -> Option<ValidatorIndex> {
+        state.post_fulu()?;
+
+        let epoch = misc::compute_epoch_at_slot::<P>(slot);
+
+        match accessors::relative_epoch(state, epoch).ok()? {
+            RelativeEpoch::Current | RelativeEpoch::Next => {
+                accessors::get_beacon_proposer_index_at_slot(config, state, slot).ok()
+            }
+            RelativeEpoch::Previous => None,
+        }
+    }
+
     pub fn validate_block_for_gossip(
         &self,
         block: BlockItem<P>,
-        state_for_signature: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         state_transition_for_gossip: impl FnOnce(&ChainLink<P>) -> Result<Option<BlockAction<P>>>,
     ) -> Result<Option<BlockAction<P>>> {
         let block_root = block.item.message().hash_tree_root();
@@ -2545,7 +2650,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             bail!("blacklisted beacon block: (block root: {block_root:?})");
         }
 
-        let block_or_action = self.validate_gossip_rules(block, block_root, state_for_signature)?;
+        let block_or_action = self.validate_gossip_rules(block, block_root)?;
 
         let block = match block_or_action {
             Either::Left(block_item) => block_item,
@@ -2567,7 +2672,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         &self,
         block: BlockItem<P>,
         data_availability_policy: DataAvailabilityPolicy,
-        state_for_signature: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         state_transition: impl FnOnce(
             &BlockItem<P>,
             &ChainLink<P>,
@@ -2580,7 +2684,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             bail!("blacklisted beacon block: (block root: {block_root:?})");
         }
 
-        let block_or_action = self.validate_gossip_rules(block, block_root, state_for_signature)?;
+        let block_or_action = self.validate_gossip_rules(block, block_root)?;
 
         let block = match block_or_action {
             Either::Left(block_item) => block_item,
@@ -2725,25 +2829,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             parent_payload_presence,
         };
 
-        // Ensure that the new justified state is present in the store when
-        // `Store::update_balances_after_justification` is executed. This prevents the problem
-        // described in <https://github.com/ethereum/consensus-specs/issues/1887>.
-        if self.should_wait_for_justified_state(justified_checkpoint) {
+        if let Some(checkpoint) = self.justified_state_to_wait_for(&chain_link) {
             return Ok(BlockAction::WaitForJustifiedState(
                 chain_link,
                 attester_slashing_results,
-                justified_checkpoint,
-            ));
-        }
-
-        // > If the block is from a prior epoch, apply the realized values
-        if self.is_block_from_prior_epoch(&chain_link)
-            && self.should_wait_for_justified_state(unrealized_justified_checkpoint)
-        {
-            return Ok(BlockAction::WaitForJustifiedState(
-                chain_link,
-                attester_slashing_results,
-                unrealized_justified_checkpoint,
+                checkpoint,
             ));
         }
 
@@ -3245,6 +3335,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 ));
             };
 
+            let Some(state) = self.advance_target_state(state, target, false) else {
+                return Ok(AggregateAndProofAction::Ignore);
+            };
+
             state
         };
 
@@ -3410,6 +3504,29 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         }
 
+        // The state transition of a block checked the signatures of its attestations against the
+        // committees of the block's branch, so they are not checked again here. If the target is
+        // on a branch with another shuffling, the committees may differ, and the bits would name
+        // validators that did not sign. `on_attestation` would reject such a vote, as the signature
+        // would not verify. The indices are then computed with the block's state too and must
+        // match. An including block that is no longer in the store cannot be checked.
+        let including_block_state = match attestation.origin {
+            AttestationOrigin::Block(block_root)
+                if self.shuffling_dependent_root(target.root, target.epoch)
+                    != self
+                        .contains_block(block_root)
+                        .then(|| self.shuffling_dependent_root(block_root, target.epoch))
+                        .flatten() =>
+            {
+                let Some(chain_link) = self.chain_link(block_root) else {
+                    return Ok(AttestationAction::Ignore(attestation));
+                };
+
+                Some(chain_link.state(self))
+            }
+            _ => None,
+        };
+
         // > Get state at the `target` to fully validate attestation
         //
         // This should only be done after `Store::validate_attestation_internal` to ensure that the
@@ -3428,11 +3545,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 .state_cache
                 .before_or_at_slot_in_cache_only(target.root, slot);
 
+            // During state transition, all block attestations are validated against block state.
+            // Same logic applies here, but only where the block's committees are the target's.
+            // A cached target state too old for the target epoch would need a long advance.
             if let AttestationOrigin::Block(block_root) = attestation.origin
-                && target_state.is_none()
+                && target_state
+                    .as_ref()
+                    .is_none_or(|state| accessors::relative_epoch(state, target.epoch).is_err())
+                && including_block_state.is_none()
             {
-                // During state transition, all block attestations are validated against block state.
-                // Same logic applies here.
                 target_state = self
                     .chain_link(block_root)
                     .map(|chain_link| chain_link.state(self));
@@ -3445,6 +3566,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 )
             }) else {
                 return Ok(AttestationAction::DelayUntilBlock(attestation, target.root));
+            };
+
+            let Some(state) =
+                self.advance_target_state(state, target, attestation.origin.is_from_block())
+            else {
+                return Ok(AttestationAction::Ignore(attestation));
             };
 
             state
@@ -3503,6 +3630,16 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             }
         };
 
+        if let Some(block_state) = including_block_state
+            && self
+                .attesting_indices(&block_state, &attestation.item, false)
+                .ok()
+                .as_ref()
+                != Some(&attesting_indices)
+        {
+            return Ok(AttestationAction::Ignore(attestation));
+        }
+
         // > [IGNORE] No other valid attestation seen for this validator and target epoch
         //
         // Deferred check for Phase0 attestations where the attester index was not yet
@@ -3520,6 +3657,52 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             attestation,
             attesting_indices,
         })
+    }
+
+    /// Advances a state of the target block to the start of the target epoch when it is too old
+    /// to compute committees for that epoch.
+    ///
+    /// This is what [`store_target_checkpoint_state`] does. The advance is bounded like other
+    /// state lookups for attestations. Returns `None` if the state cannot be advanced.
+    ///
+    /// For other than block attestations the state is built before any signature is checked, so
+    /// anyone can ask for it. Only the canonical target checkpoint
+    /// (`ancestor(head, start of target epoch) == target.root`) is advanced for them. Votes for
+    /// other old targets are ignored. Block attestations were verified by the state transition of
+    /// their block, so their targets need not be canonical.
+    ///
+    /// Only the canonical state is cached, per checkpoint. A block can name old targets on other
+    /// branches, and cached states are kept until finalization.
+    ///
+    /// [`store_target_checkpoint_state`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/phase0/fork-choice.md#store_target_checkpoint_state
+    fn advance_target_state(
+        &self,
+        state: Arc<BeaconState<P>>,
+        target: Checkpoint,
+        is_from_block: bool,
+    ) -> Option<Arc<BeaconState<P>>> {
+        if accessors::relative_epoch(&state, target.epoch).is_ok() {
+            return Some(state);
+        }
+
+        let target_slot = misc::compute_start_slot_at_epoch::<P>(target.epoch);
+
+        let canonical = self.ancestor(self.head().block_root, target_slot) == Some(target.root);
+
+        if !is_from_block && !canonical {
+            return None;
+        }
+
+        self.state_cache
+            .try_state_at_slot(
+                &self.pubkey_cache,
+                self,
+                target.root,
+                target_slot,
+                canonical,
+            )
+            .ok()
+            .flatten()
     }
 
     /// Gossip validation for attestations in Electra and Fulu.
@@ -3641,7 +3824,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let Some(ghost_vote_block) = self.block(beacon_block_root).map(WithStatus::value) else {
             // [REJECT] The block being voted for passes validation
             ensure!(
-                !self.rejected_block_roots.contains(&beacon_block_root),
+                !self.rejected_block_roots.contains_key(&beacon_block_root),
                 Error::AttestationForRejectedBlock {
                     attestation: attestation.clone_arc()
                 },
@@ -3704,18 +3887,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 ));
             }
         }
-
-        // > Attestations must not be for blocks in the future.
-        // > If not, the attestation should not be considered
-        //
-        // This validation is present in the fork choice rule but not the Networking specification.
-        ensure!(
-            ghost_vote_block.message().slot() <= slot,
-            Error::AttestationForFutureBlock {
-                attestation: attestation.clone_arc(),
-                block: ghost_vote_block.clone_arc(),
-            },
-        );
 
         let ancestor_at_target_epoch_start = self
             .ancestor(beacon_block_root, Self::start_of_epoch(target.epoch))
@@ -3844,67 +4015,86 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
     }
 
+    /// Returns the validators to record as equivocators.
+    ///
+    /// Roughly corresponds to [`on_attester_slashing`] from the Fork Choice specification.
+    /// Unlike block processing, every validator in both attestations counts, already slashed or not.
+    /// `is_head_weak` adds the balances of equivocators slashed but still in committees.
+    ///
+    /// [`on_attester_slashing`]: https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/phase0/fork-choice.md#on_attester_slashing
     pub fn validate_attester_slashing(
         &self,
         attester_slashing: &AttesterSlashing<P>,
         origin: AttesterSlashingOrigin,
     ) -> Result<Vec<ValidatorIndex>> {
+        let verify = origin.verify_signatures();
+
         match attester_slashing {
+            AttesterSlashing::Phase0(attester_slashing) if verify => {
+                self.equivocating_indices_of(attester_slashing, SingleVerifier)
+            }
             AttesterSlashing::Phase0(attester_slashing) => {
-                if origin.verify_signatures() {
-                    unphased::validate_attester_slashing(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                    )
-                } else {
-                    unphased::validate_attester_slashing_with_verifier(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                        NullVerifier,
-                    )
-                }
+                self.equivocating_indices_of(attester_slashing, NullVerifier)
+            }
+            AttesterSlashing::Electra(attester_slashing) if verify => {
+                self.equivocating_indices_of(attester_slashing, SingleVerifier)
             }
             AttesterSlashing::Electra(attester_slashing) => {
-                if origin.verify_signatures() {
-                    unphased::validate_attester_slashing(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                    )
-                } else {
-                    unphased::validate_attester_slashing_with_verifier(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                        NullVerifier,
-                    )
-                }
+                self.equivocating_indices_of(attester_slashing, NullVerifier)
+            }
+            AttesterSlashing::Gloas(attester_slashing) if verify => {
+                self.equivocating_indices_of(attester_slashing, SingleVerifier)
             }
             AttesterSlashing::Gloas(attester_slashing) => {
-                if origin.verify_signatures() {
-                    unphased::validate_attester_slashing(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                    )
-                } else {
-                    unphased::validate_attester_slashing_with_verifier(
-                        &self.chain_config,
-                        &self.pubkey_cache,
-                        self.justified_state(),
-                        attester_slashing,
-                        NullVerifier,
-                    )
-                }
+                self.equivocating_indices_of(attester_slashing, NullVerifier)
             }
         }
+    }
+
+    fn equivocating_indices_of(
+        &self,
+        attester_slashing: &impl traits::AttesterSlashing<P>,
+        mut verifier: impl Verifier,
+    ) -> Result<Vec<ValidatorIndex>> {
+        let attestation_1 = attester_slashing.attestation_1();
+        let attestation_2 = attester_slashing.attestation_2();
+
+        let data_1 = attestation_1.data();
+        let data_2 = attestation_2.data();
+
+        // > assert is_slashable_attestation_data(attestation_1.data, attestation_2.data)
+        ensure!(
+            predicates::is_slashable_attestation_data(data_1, data_2),
+            unphased::Error::<P>::AttestationDataNotSlashable { data_1, data_2 },
+        );
+
+        // > state = store.block_states[store.justified_checkpoint.root]
+        // > assert is_valid_indexed_attestation(state, attestation_1)
+        // > assert is_valid_indexed_attestation(state, attestation_2)
+        //
+        // Grandine validates against the justified checkpoint state rather than the justified
+        // block's state. They differ only by epoch processing, which can add validators.
+        // Those are inactive and have no votes, so recording them changes nothing.
+        let state = self.justified_state();
+
+        predicates::validate_received_indexed_attestation(
+            &self.chain_config,
+            &self.pubkey_cache,
+            state,
+            attestation_1,
+            &mut verifier,
+        )?;
+
+        predicates::validate_received_indexed_attestation(
+            &self.chain_config,
+            &self.pubkey_cache,
+            state,
+            attestation_2,
+            verifier,
+        )?;
+
+        // > indices = set(attestation_1.attesting_indices).intersection(attestation_2.attesting_indices)
+        Ok(accessors::slashable_indices(attester_slashing).collect())
     }
 
     // TODO(feature/deneb): Format quotes and log message like everything else.
@@ -4006,7 +4196,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         ensure!(
             !self
                 .rejected_block_roots
-                .contains(&block_header.parent_root),
+                .contains_key(&block_header.parent_root),
             Error::BlobSidecarInvalidParentOfBlock { blob_sidecar },
         );
 
@@ -4310,7 +4500,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             ensure!(
                 !self
                     .rejected_block_roots
-                    .contains(&block_header.parent_root),
+                    .contains_key(&block_header.parent_root),
                 Error::DataColumnSidecarInvalidParentOfBlock {
                     data_column_sidecar
                 },
@@ -4706,7 +4896,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // [REJECT] block passes validation.
         ensure!(
-            !self.rejected_block_roots.contains(&beacon_block_root),
+            !self.rejected_block_roots.contains_key(&beacon_block_root),
             Error::<P>::PayloadEnvelopeInvalidBlock {
                 block_root: beacon_block_root,
             },
@@ -5051,7 +5241,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         }
 
         // [REJECT] The message's block data.beacon_block_root passes validation.
-        if self.rejected_block_roots.contains(&block_root) {
+        if self.rejected_block_roots.contains_key(&block_root) {
             return Err(
                 PayloadAttestationValidationError::PayloadAttestationInvalidBlock {
                     payload_attestation: Box::new(payload_attestation),
@@ -6289,6 +6479,10 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             .prune_finalized(finalized_slot);
         self.rejected_envelopes
             .retain(|_, slot| finalized_slot <= *slot);
+        self.rejected_block_roots
+            .retain(|_, slot| finalized_slot <= *slot);
+        self.invalid_payload_block_roots
+            .retain(|_, slot| finalized_slot <= *slot);
         self.block_timeliness
             .retain(|block_root, _| self.unfinalized_locations.contains_key(block_root));
         let last_finalized_root = self.last_finalized().block_root;
@@ -6408,6 +6602,18 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 ..
             } = data;
 
+            // > Attestations must not be for blocks in the future.
+            // > If not, the attestation should not be considered
+            //
+            // This rule is in the Fork Choice specification but not the Networking specification.
+            // Such votes pass gossip validation and are forwarded, but they are not counted.
+            if self
+                .chain_link(root)
+                .is_some_and(|chain_link| chain_link.slot() > slot)
+            {
+                continue;
+            }
+
             // > Attestations can only affect the fork choice of subsequent slots.
             // > Delay consideration in the fork choice until their slot is in the past.
             //
@@ -6465,16 +6671,19 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     }
 
                     if old_root == root && payload_present == old_payload_present {
-                        // Even if root and payload presence are unchanged, this vote may have
-                        // moved from "pending" (vote for the current-slot block, doesn't count
-                        // toward empty/full) to "empty" (vote for a now-previous-slot block) if
-                        // `chain_link.slot()` was equal to `old_slot` but is now less than
-                        // `slot` - balances still need updating in that case.
-                        let payload_status_changed = old_message
-                            .post_gloas::<P>(&self.chain_config)
-                            && self.chain_link(old_root).is_some_and(|chain_link| {
-                                (old_slot..slot).contains(&chain_link.slot())
-                            });
+                        // Even if root and payload presence are unchanged, the vote may now count
+                        // toward the empty or full node. Only a vote cast after Gloas and after
+                        // the slot of its block does. The old one may have been cast in that slot
+                        // or before Gloas. Balances still need updating in that case.
+                        let counts_toward_payload = |message: &LatestMessage| {
+                            message.post_gloas::<P>(&self.chain_config)
+                                && self
+                                    .chain_link(root)
+                                    .is_some_and(|chain_link| chain_link.slot() < message.slot)
+                        };
+
+                        let payload_status_changed = counts_toward_payload(old_message)
+                            != counts_toward_payload(&latest_message);
 
                         if !payload_status_changed {
                             // If nothing changed, it should still update latest message's slot
@@ -7021,7 +7230,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
     fn update_head_segment_id(&mut self) {
         let mut branch_points = BinaryHeap::<BranchPoint>::new();
-        let mut best = None;
+        let mut root_candidates = vec![];
 
         let proposer_boost = if self.phase() < Phase::Gloas
             || (self.phase() >= Phase::Gloas && self.should_apply_proposer_boost())
@@ -7118,19 +7327,33 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     continue;
                 }
 
-                let best_root_segment_score = best.map(|(score, _)| score);
                 let finalized_parent = (self.phase() >= Phase::Gloas).then(|| BlockBalances {
                     block_root: self.last_finalized().block_root,
                     slot: self.last_finalized().slot(),
                     attesting_balances: self.last_finalized_attesting_balances(),
                 });
-                let score = self.score(segment.first_block(), finalized_parent, proposer_boost);
 
-                if best_root_segment_score < Some(score) {
-                    best = Some((score, best_descendant));
-                }
+                let score = self.score(segment.first_block(), finalized_parent, proposer_boost);
+                let presence = segment.first_block().parent_payload_presence();
+
+                root_candidates.push((score, best_descendant, presence));
             }
         }
+
+        // `update_segment_head` does not filter the first block of a segment.
+        // Branches are filtered above. Root segments are filtered here, once all are known.
+        // Otherwise a child of the finalized block's losing payload node can be the head.
+        let losing_presence = self.losing_finalized_payload_presence(
+            &root_candidates,
+            proposer_boost,
+            &branch_children,
+        );
+
+        let best = root_candidates
+            .into_iter()
+            .filter(|(_, _, presence)| Some(*presence) != losing_presence)
+            .max_by_key(|(score, _, _)| *score)
+            .map(|(score, best_descendant, _)| (score, best_descendant));
 
         assert!(branch_points.is_empty());
 
@@ -7139,6 +7362,64 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // That would arguably be a deviation from `consensus-specs`.
         // <https://github.com/ethereum/hive/pull/637#issuecomment-1219219657> claims otherwise.
         self.head_segment_id = best.map(|(_, segment_id)| segment_id);
+    }
+
+    // The payload node of the finalized block that `get_head` does not pick, if it compares them.
+    // `candidates` are the root segments with a viable subtree and the node each builds on.
+    //
+    // `get_head` starts at the justified block. Only when that is the finalized block does it
+    // choose between the finalized block's payload nodes. Rejected payloads and previous-slot
+    // decisions are handled by `is_segment_viable`, so only weights are compared here.
+    // As in `filter_node_tree`, a node can win only if it can lead to the head: some child is
+    // viable, or it has no children and the finalized block itself is viable.
+    fn losing_finalized_payload_presence(
+        &self,
+        candidates: &[(Score, SegmentId, PayloadPresence)],
+        proposer_boost: Gwei,
+        branch_children: &BranchChildren,
+    ) -> Option<PayloadPresence> {
+        if self.phase() < Phase::Gloas {
+            return None;
+        }
+
+        let finalized = self.last_finalized();
+
+        if self.justified_checkpoint.root != finalized.block_root
+            || self.is_previous_slot_payload_decision(finalized.slot(), PayloadPresence::Empty)
+            || !self.is_payload_verified(finalized.block_root)
+            || self.is_payload_invalid(finalized.block_root)
+        {
+            return None;
+        }
+
+        let finalized_parent = BlockBalances {
+            block_root: finalized.block_root,
+            slot: finalized.slot(),
+            attesting_balances: self.last_finalized_attesting_balances(),
+        };
+
+        let (empty, full) = self.payload_weights(finalized_parent, proposer_boost);
+
+        // Ties go to the full node, as in `get_payload_status_tiebreaker`.
+        let (winning, losing) = if empty > full {
+            (PayloadPresence::Empty, PayloadPresence::Full)
+        } else {
+            (PayloadPresence::Full, PayloadPresence::Empty)
+        };
+
+        let winning_has_viable_child = candidates
+            .iter()
+            .any(|(_, _, presence)| *presence == winning);
+
+        let winning_has_child = branch_children.contains(&(finalized.block_root, winning));
+
+        let winning_is_viable = if winning_has_child {
+            winning_has_viable_child
+        } else {
+            self.is_voting_source_viable(self.voting_source(finalized))
+        };
+
+        winning_is_viable.then_some(losing)
     }
 
     pub(crate) fn active_balances(state: &BeaconState<P>) -> Arc<[Gwei]> {
@@ -7879,7 +8160,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     pub fn register_rejected_block(&mut self, block_root: H256) {
-        self.rejected_block_roots.insert(block_root);
+        self.rejected_block_roots.insert(block_root, self.slot());
+    }
+
+    pub fn register_block_with_invalid_payload(&mut self, block_root: H256) {
+        self.rejected_block_roots.insert(block_root, self.slot());
+        self.invalid_payload_block_roots
+            .insert(block_root, self.slot());
     }
 
     pub fn has_unpersisted_blob_sidecars(&self) -> bool {

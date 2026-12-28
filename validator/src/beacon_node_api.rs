@@ -188,9 +188,17 @@ pub trait BeaconNodeApi<P: Preset> {
     /// <https://ethereum.github.io/beacon-APIs/#/Validator/produceBlockV4> from it on.
     ///
     /// `min_bid` and `builders` only apply from Gloas on, when bids are requested from `builders`.
+    ///
+    /// `proposer_index` is the proposer the block is for. A block for another slot or proposer
+    /// cannot be signed, so with several nodes the next one is asked instead.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the produceBlock parameters plus the proposer the block is checked against"
+    )]
     fn produce_block(
         &self,
         slot: Slot,
+        proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,

@@ -111,6 +111,15 @@ use crate::{
 const DATA_COLUMN_RETAIN_DURATION_IN_SLOTS: Slot = 2;
 const MAX_DELAYED_FUTURE_BLOCKS_PER_SLOT: usize = 16;
 pub const MAX_DELAYED_BLOCKS_UNTIL_BLOCK: usize = 64;
+
+// Gossip blocks with a verified signature parked until their parent.
+// Any validator can sign blocks with made-up parents for its own index, and only finalization
+// prunes them. Honest proposers rarely have more than one block waiting.
+//
+// Requested blocks are not limited. Range sync parks them when batches arrive out of order, and a
+// cap could stall it. A peer answering parent lookups can still make us park blocks it signed.
+pub const MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK: usize = 64;
+pub const MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER: usize = 2;
 // Failed archives keep their blocks in memory, so a persistent failure must not keep them forever.
 const MAX_CONSECUTIVE_FAILED_ARCHIVES: u8 = 2;
 // Room for requested envelopes waiting for their blocks.
@@ -135,6 +144,8 @@ pub struct Mutator<P: Preset, E, W, TS, PS, LS, NS, SS, VS> {
     // Gossip payload attestations in `delayed_until_block`.
     // Counted here so the cap can be checked without scanning the map.
     delayed_gossip_payload_attestations_until_block: usize,
+    // Gossip proposer preferences in `delayed_until_block`, counted for the same reason.
+    delayed_gossip_proposer_preferences_until_block: usize,
     delayed_until_data: HashMap<H256, PendingExecutionPayloadEnvelope<P>>,
     delayed_until_envelope: HashMap<H256, Delayed<P>>,
     delayed_until_slot: BTreeMap<Slot, Delayed<P>>,
@@ -228,6 +239,7 @@ where
             delayed_until_blobs: HashMap::new(),
             delayed_until_block: HashMap::new(),
             delayed_gossip_payload_attestations_until_block: 0,
+            delayed_gossip_proposer_preferences_until_block: 0,
             delayed_until_data: HashMap::new(),
             delayed_until_envelope: HashMap::new(),
             delayed_until_slot: BTreeMap::new(),
@@ -795,6 +807,10 @@ where
             for gossip_id in self.prune_payload_attestation_messages_delayed_until_block() {
                 self.send_to_p2p(P2pMessage::Ignore(gossip_id));
             }
+
+            for gossip_id in self.prune_proposer_preferences_delayed_until_block() {
+                self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+            }
         }
 
         if changes.is_finalized_checkpoint_updated() {
@@ -1012,47 +1028,12 @@ where
         tracing_span: Span,
     ) -> Result<()> {
         match *result {
-            Ok(BlockAction::Accept(mut chain_link, attester_slashing_results)) => {
+            Ok(BlockAction::Accept(chain_link, attester_slashing_results)) => {
                 let block_root = chain_link.block_root;
-                let parent_root = chain_link.parent_root();
 
                 if origin.should_send_gossip_event() {
                     self.event_channels
                         .send_block_gossip_event(chain_link.slot(), block_root);
-                }
-
-                if let Some(delayed) = self.delayed_until_block.get_mut(&block_root)
-                    && let Some((payload_status, _)) = delayed.payload_status.take()
-                {
-                    debug_with_peers!(
-                        "applying delayed payload status \
-                            (payload_status: {payload_status:?}, beacon_block_root: {block_root:?})",
-                    );
-
-                    if let Some(valid_hash) = payload_status.latest_valid_hash
-                        && let Some(parent) = self.store.chain_link(parent_root)
-                    {
-                        let parent_execution_block_hash = parent.block.execution_block_hash();
-
-                        self.store_mut()
-                            .update_chain_payload_statuses(valid_hash, parent_execution_block_hash);
-
-                        self.update_store_snapshot();
-                    }
-
-                    if payload_status.status.is_valid() {
-                        chain_link.payload_status = PayloadStatus::Valid;
-                    }
-
-                    if payload_status.status.is_invalid() && chain_link.block.phase() < Phase::Gloas
-                    {
-                        self.reject_block(
-                            Error::<P>::InvalidExecutionPayload.into(),
-                            block_root,
-                            origin,
-                        );
-                        return Ok(());
-                    }
                 }
 
                 let pending_chain_link = PendingChainLink {
@@ -1317,12 +1298,11 @@ where
 
                     let peer_id = pending_block.origin.peer_id();
 
-                    self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
-
                     // Spec test runners queue early blocks and redeliver them later.
                     // Parking them here too would import them in a different order.
                     // The order decides which block attestations count as from-block.
                     if matches!(pending_block.origin, BlockOrigin::Test(_)) {
+                        self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
                         debug_with_peers!("test block with unknown parent dropped: {block_root:?}");
                         return Ok(());
                     }
@@ -1331,17 +1311,43 @@ where
 
                     let gossip_id = pending_block.origin.gossip_id_ref().cloned();
 
-                    if let Err(error) = self.try_delay_block_until_parent(pending_block) {
-                        debug_with_peers!(
-                            "unable to delay block until parent: {block_root:?} {error:?}"
-                        );
+                    match self.try_delay_block_until_parent(pending_block) {
+                        Ok(evicted) => {
+                            debug_with_peers!("block delayed until parent: {block_root:?}");
 
-                        self.send_to_p2p(P2pMessage::IgnoreWithReason(
-                            gossip_id,
-                            MutatorIgnoreReason::BlockQueueFull { block_root },
-                        ));
-                    } else {
-                        debug_with_peers!("block delayed until parent: {block_root:?}");
+                            // Sync forgets the evicted root.
+                            // Do that first, in case it is the root requested below.
+                            if let Some((evicted, evicted_root)) = evicted {
+                                debug_with_peers!(
+                                    "block delayed until parent evicted: {evicted_root:?}"
+                                );
+
+                                self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                                    evicted.origin.gossip_id(),
+                                    MutatorIgnoreReason::BlockQueueFull {
+                                        block_root: evicted_root,
+                                    },
+                                ));
+                            }
+
+                            // Request the parent only for parked blocks.
+                            // A peer could otherwise make us look up any number of made-up roots.
+                            self.send_to_p2p(P2pMessage::BlockNeeded(parent_root, peer_id));
+
+                            if let Some(gossip_id) = gossip_id {
+                                self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                            }
+                        }
+                        Err(error) => {
+                            debug_with_peers!(
+                                "unable to delay block until parent: {block_root:?} {error:?}"
+                            );
+
+                            self.send_to_p2p(P2pMessage::IgnoreWithReason(
+                                gossip_id,
+                                MutatorIgnoreReason::BlockQueueFull { block_root },
+                            ));
+                        }
                     }
                 }
             }
@@ -1371,7 +1377,13 @@ where
 
                     self.send_to_p2p(P2pMessage::PayloadEnvelopeNeeded(parent_root, peer_id));
 
+                    let gossip_id = pending_block.origin.gossip_id_ref().cloned();
+
                     self.delay_block_until_payload_envelope(parent_root, pending_block);
+
+                    if let Some(gossip_id) = gossip_id {
+                        self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                    }
                 }
             }
             Ok(BlockAction::DelayUntilSlot(block)) => {
@@ -1410,6 +1422,13 @@ where
                     } else {
                         debug_with_peers!("block delayed until slot: {block_root:?}");
                         trace_with_peers!("block delayed until slot");
+
+                        // `delayed_until_slot` has its own cap.
+                        // Holding a gossip limit place until the slot would let future blocks
+                        // crowd out blocks of the current slot.
+                        if let Some(gossip_id) = gossip_id {
+                            self.send_to_p2p(P2pMessage::GossipBlockDelayed(gossip_id));
+                        }
                     }
                 }
             }
@@ -1429,31 +1448,7 @@ where
                 if self.store.contains_checkpoint_state(checkpoint) {
                     self.accept_block(&wait_group, pending_chain_link)?;
                 } else {
-                    debug_with_peers!(
-                        "block waiting for checkpoint state \
-                         (block_root: {:?}, checkpoint: {checkpoint:?})",
-                        pending_chain_link.chain_link.block_root,
-                    );
-
-                    trace_with_peers!(
-                        "block waiting for checkpoint state \
-                         (block_root: {:?}, block: {:?}, checkpoint: {checkpoint:?})",
-                        pending_chain_link.chain_link.block_root,
-                        pending_chain_link.chain_link.block,
-                    );
-
-                    let waiting = self
-                        .waiting_for_checkpoint_states
-                        .entry(checkpoint)
-                        .or_default();
-
-                    let new = waiting.is_empty();
-
-                    waiting.chain_links.push(pending_chain_link);
-
-                    if new {
-                        self.spawn_checkpoint_state_task(wait_group, checkpoint);
-                    }
+                    self.wait_for_checkpoint_state(&wait_group, pending_chain_link, checkpoint);
                 }
             }
             Err(error) => self.reject_block(error, block_root, origin),
@@ -2643,11 +2638,6 @@ where
                     );
                 }
 
-                if should_generate_event {
-                    self.event_channels
-                        .send_execution_payload_available_event(slot, beacon_block_root);
-                }
-
                 if should_send_gossip_event {
                     self.event_channels.send_execution_payload_gossip_event(
                         slot,
@@ -2676,6 +2666,14 @@ where
                     seen_before_deadline,
                     is_persisted,
                 );
+
+                // Sent only once the envelope is applied and the snapshot updated.
+                // Validator clients request payload attestation data as soon as they see it,
+                // and the data says whether the payload is present.
+                if should_generate_event {
+                    self.event_channels
+                        .send_execution_payload_available_event(slot, beacon_block_root);
+                }
 
                 if should_generate_event
                     && let Some(chain_link) = self.store.chain_link(beacon_block_root)
@@ -3359,10 +3357,6 @@ where
                 reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(publishable)));
             }
             Ok(ProposerPreferencesAction::DelayUntilBlock(signed_preferences)) => {
-                if let Some(metrics) = self.metrics.as_ref() {
-                    metrics.register_mutator_proposer_preferences(&["delayed_until_block"]);
-                }
-
                 let dependent_root = signed_preferences.message.dependent_root;
 
                 self.delay_proposer_preferences_until_block(
@@ -3887,6 +3881,39 @@ where
         self.update_store_snapshot();
     }
 
+    fn wait_for_checkpoint_state(
+        &mut self,
+        wait_group: &W,
+        pending_chain_link: PendingChainLink<P>,
+        checkpoint: Checkpoint,
+    ) {
+        debug_with_peers!(
+            "block waiting for checkpoint state \
+             (block_root: {:?}, checkpoint: {checkpoint:?})",
+            pending_chain_link.chain_link.block_root,
+        );
+
+        trace_with_peers!(
+            "block waiting for checkpoint state \
+             (block_root: {:?}, block: {:?}, checkpoint: {checkpoint:?})",
+            pending_chain_link.chain_link.block_root,
+            pending_chain_link.chain_link.block,
+        );
+
+        let waiting = self
+            .waiting_for_checkpoint_states
+            .entry(checkpoint)
+            .or_default();
+
+        let new = waiting.is_empty();
+
+        waiting.chain_links.push(pending_chain_link);
+
+        if new {
+            self.spawn_checkpoint_state_task(wait_group.clone(), checkpoint);
+        }
+    }
+
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     #[instrument(level = "debug", skip_all)]
@@ -3896,7 +3923,7 @@ where
         pending_chain_link: PendingChainLink<P>,
     ) -> Result<()> {
         let PendingChainLink {
-            chain_link,
+            mut chain_link,
             attester_slashing_results,
             origin,
             processing_timings,
@@ -3964,6 +3991,56 @@ where
             }
 
             reply_block_validation_result_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
+
+            return Ok(());
+        }
+
+        // Applied here rather than when the block is validated, so that a status
+        // that arrives while the block waits for a checkpoint state is not lost.
+        if let Some(delayed) = self.delayed_until_block.get_mut(&block_root)
+            && let Some((payload_status, _)) = delayed.payload_status.take()
+        {
+            debug_with_peers!(
+                "applying delayed payload status \
+                        (payload_status: {payload_status:?}, beacon_block_root: {block_root:?})",
+            );
+
+            if let Some(valid_hash) = payload_status.latest_valid_hash
+                && let Some(parent) = self.store.chain_link(parent_root)
+            {
+                let parent_execution_block_hash = parent.block.execution_block_hash();
+
+                self.store_mut()
+                    .update_chain_payload_statuses(valid_hash, parent_execution_block_hash);
+
+                self.update_store_snapshot();
+            }
+
+            if payload_status.status.is_valid() {
+                chain_link.payload_status = PayloadStatus::Valid;
+            }
+
+            if payload_status.status.is_invalid() && chain_link.block.phase() < Phase::Gloas {
+                self.reject_block(
+                    Error::<P>::InvalidExecutionPayload.into(),
+                    block_root,
+                    origin,
+                );
+                return Ok(());
+            }
+        }
+
+        // The block was validated against a snapshot. If an epoch started since, it is now from
+        // a prior epoch, and its unrealized justified checkpoint may become the justified one.
+        if let Some(checkpoint) = self.store.justified_state_to_wait_for(&chain_link) {
+            let pending_chain_link = PendingChainLink {
+                chain_link,
+                attester_slashing_results,
+                origin,
+                processing_timings: processing_timings.delayed(),
+            };
+
+            self.wait_for_checkpoint_state(wait_group, pending_chain_link, checkpoint);
 
             return Ok(());
         }
@@ -4327,6 +4404,20 @@ where
             Some(Error::<P>::BlockWithoutValidProposerSignature { .. }),
         );
 
+        // The block or one of its ancestors has an invalid execution payload, so it cannot be
+        // imported. Optimistic peers forward such blocks without fault, so they are ignored rather
+        // than rejected, and the peer is not penalized:
+        //
+        // > transmission of an INVALID execution payload via the Req/Resp domain SHOULD NOT cause
+        // > a node to be down-scored or disconnected.
+        let invalid_payload = matches!(
+            error.downcast_ref(),
+            Some(
+                Error::<P>::InvalidExecutionPayload
+                    | Error::<P>::BlockParentHasInvalidPayload { .. }
+            ),
+        );
+
         let rejection_reason = if condemns_root {
             MutatorRejectionReason::InvalidBlock
         } else {
@@ -4335,13 +4426,19 @@ where
 
         let sender = match origin {
             BlockOrigin::Gossip(gossip_id) => {
-                self.send_to_p2p(P2pMessage::Reject(Some(gossip_id), rejection_reason));
+                if invalid_payload {
+                    self.send_to_p2p(P2pMessage::Ignore(gossip_id));
+                } else {
+                    self.send_to_p2p(P2pMessage::Reject(Some(gossip_id), rejection_reason));
+                }
 
                 None
             }
             BlockOrigin::Api(sender) => sender,
             BlockOrigin::Requested(peer_id) => {
-                if let Some(peer_id) = peer_id {
+                if let Some(peer_id) = peer_id
+                    && !invalid_payload
+                {
                     // During block sync (and especially during non-finality events)
                     // it's important to drop peers that send invalid blocks
                     self.send_to_p2p(P2pMessage::PenalizePeer(peer_id, rejection_reason));
@@ -4357,7 +4454,11 @@ where
             }
         };
 
-        if condemns_root {
+        if invalid_payload {
+            self.store_mut()
+                .register_block_with_invalid_payload(block_root);
+            self.update_store_snapshot();
+        } else if condemns_root {
             self.store_mut().register_rejected_block(block_root);
             self.update_store_snapshot();
         }
@@ -4737,13 +4838,113 @@ where
             .sum::<usize>()
     }
 
-    fn try_delay_block_until_parent(&mut self, pending_block: PendingBlock<P>) -> Result<()> {
+    // Gossip blocks with a verified signature parked until their parent:
+    // in total and from `proposer_index`.
+    fn delayed_gossip_blocks_until_block(&self, proposer_index: ValidatorIndex) -> (usize, usize) {
+        self.delayed_until_block
+            .values()
+            .flat_map(|delayed| &delayed.blocks)
+            .filter(|pending| matches!(pending.origin, BlockOrigin::Gossip(_)))
+            .fold((0, 0), |(total, from_proposer), pending| {
+                let same_proposer = pending.block.item.message().proposer_index() == proposer_index;
+
+                (
+                    total.saturating_add(1),
+                    from_proposer.saturating_add(usize::from(same_proposer)),
+                )
+            })
+    }
+
+    // Removes the verified gossip block with the lowest slot below `slot` parked until its parent,
+    // only from `proposer_index` if given. Returns it with its root.
+    // Low slots go first: their parents are the least likely to arrive.
+    // Blocks that other parked blocks wait for are kept, so importing them still cascades.
+    fn evict_delayed_gossip_block_until_block(
+        &mut self,
+        slot: Slot,
+        proposer_index: Option<ValidatorIndex>,
+    ) -> Option<(PendingBlock<P>, H256)> {
+        let candidates = self
+            .delayed_until_block
+            .iter()
+            .flat_map(|(parent_root, delayed)| {
+                delayed
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, pending)| (*parent_root, index, pending))
+            })
+            .filter(|(_, _, pending)| {
+                let message = pending.block.item.message();
+
+                matches!(pending.origin, BlockOrigin::Gossip(_))
+                    && message.slot() < slot
+                    && proposer_index.is_none_or(|index| message.proposer_index() == index)
+            })
+            .sorted_by_key(|(_, _, pending)| pending.block.item.message().slot());
+
+        // Block roots are cached after gossip validation, so hashing here is cheap.
+        // Only verified blocks protect their parent: anyone can park an unverified one.
+        let (parent_root, index, block_root) = candidates
+            .map(|(parent_root, index, pending)| {
+                (
+                    parent_root,
+                    index,
+                    pending.block.item.message().hash_tree_root(),
+                )
+            })
+            .find(|(_, _, block_root)| {
+                self.delayed_until_block
+                    .get(block_root)
+                    .is_none_or(|delayed| delayed.blocks.is_empty())
+            })?;
+
+        let delayed = self.delayed_until_block.get_mut(&parent_root)?;
+        let evicted = delayed.blocks.swap_remove(index);
+
+        if delayed.is_empty() {
+            self.delayed_until_block.remove(&parent_root);
+        }
+
+        Some((evicted, block_root))
+    }
+
+    // Returns a block evicted to make room and its root, if any.
+    fn try_delay_block_until_parent(
+        &mut self,
+        pending_block: PendingBlock<P>,
+    ) -> Result<Option<(PendingBlock<P>, H256)>> {
         // Blocks produced by the application itself should never be delayed.
         assert!(!matches!(pending_block.origin, BlockOrigin::Own));
 
         let parent_root = pending_block.block.item.message().parent_root();
+        let mut evicted = None;
 
         if pending_block.block.base_signature_status.is_verified() {
+            if matches!(pending_block.origin, BlockOrigin::Gossip(_)) {
+                let proposer_index = pending_block.block.item.message().proposer_index();
+                let slot = pending_block.block.item.message().slot();
+                let (total, from_proposer) = self.delayed_gossip_blocks_until_block(proposer_index);
+
+                // Without eviction, stale blocks would hold the places until finalization.
+                // Making room in the proposer's quota also makes room in the total.
+                let evict_from =
+                    if from_proposer >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK_PER_PROPOSER {
+                        Some(Some(proposer_index))
+                    } else if total >= MAX_DELAYED_GOSSIP_BLOCKS_UNTIL_BLOCK {
+                        Some(None)
+                    } else {
+                        None
+                    };
+
+                if let Some(proposer_index) = evict_from {
+                    evicted = Some(
+                        self.evict_delayed_gossip_block_until_block(slot, proposer_index)
+                            .ok_or(Error::<P>::DelayedUntilParentQueueFull)?,
+                    );
+                }
+            }
+
             self.delayed_until_block
                 .entry(parent_root)
                 .or_default()
@@ -4761,7 +4962,7 @@ where
             return Err(Error::<P>::DelayedUntilParentQueueFull.into());
         }
 
-        Ok(())
+        Ok(evicted)
     }
 
     fn delay_block_until_payload_envelope(
@@ -5014,6 +5215,34 @@ where
         if self.store.contains_block(block_root) {
             self.retry_proposer_preferences(wait_group, pending_proposer_preferences);
         } else {
+            let from_gossip = is_gossip_proposer_preferences(&pending_proposer_preferences);
+
+            // Their signatures are checked only once the dependent block is known.
+            if from_gossip
+                && self.delayed_gossip_proposer_preferences_until_block
+                    >= max_delayed_gossip_proposer_preferences_until_block::<P>()
+            {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.register_mutator_proposer_preferences(&["delayed_until_block_full"]);
+                }
+
+                debug_with_peers!(
+                    "proposer preferences dropped: too many delayed until block \
+                     (block_root: {block_root:?})",
+                );
+
+                if let Some(gossip_id) = pending_proposer_preferences.origin.gossip_id_ref() {
+                    self.send_to_p2p(P2pMessage::Ignore(gossip_id.clone()));
+                }
+
+                return;
+            }
+
+            // Counted here, after the cap check.
+            if let Some(metrics) = self.metrics.as_ref() {
+                metrics.register_mutator_proposer_preferences(&["delayed_until_block"]);
+            }
+
             trace_with_peers!(
                 "proposer preferences delayed until checkpoint block (block_root: {block_root:?})",
             );
@@ -5030,6 +5259,12 @@ where
                 .or_default()
                 .proposer_preferences
                 .push(pending_proposer_preferences);
+
+            if from_gossip {
+                self.delayed_gossip_proposer_preferences_until_block = self
+                    .delayed_gossip_proposer_preferences_until_block
+                    .saturating_add(1);
+            }
         }
     }
 
@@ -5366,11 +5601,21 @@ where
         pending_data_column_sidecar: PendingDataColumnSidecar<P>,
         block_root: H256,
     ) -> Result<()> {
+        // Gossip sidecars waiting for their block (Gloas) or their parent (before Gloas) are
+        // evicted oldest first, as in the until-state queue. Sync keeps the lowest slots.
+        // Gloas sidecars are queued after only a shape check, so anyone can fill the queue.
+        // Junk at a low slot must not keep newer gossip sidecars out until finalization.
+        let eviction = if pending_data_column_sidecar.origin.is_from_sync() {
+            Eviction::HighestSlot
+        } else {
+            Eviction::LowestSlot
+        };
+
         let evicted = make_room_for_delayed_data_column_sidecar(
             &mut self.delayed_until_block,
             &pending_data_column_sidecar,
             self.store.sampling_columns_count(),
-            Eviction::HighestSlot,
+            eviction,
         )?;
 
         if let Some((evicted_block_root, evicted)) = evicted {
@@ -5435,6 +5680,16 @@ where
         self.delayed_gossip_payload_attestations_until_block = self
             .delayed_gossip_payload_attestations_until_block
             .saturating_sub(payload_attestations);
+
+        let proposer_preferences = delayed
+            .proposer_preferences
+            .iter()
+            .filter(|pending| is_gossip_proposer_preferences(pending))
+            .count();
+
+        self.delayed_gossip_proposer_preferences_until_block = self
+            .delayed_gossip_proposer_preferences_until_block
+            .saturating_sub(proposer_preferences);
 
         Some(delayed)
     }
@@ -5850,6 +6105,7 @@ where
 
         let mut gossip_ids = vec![];
         let mut pruned_gossip_payload_attestations = 0_usize;
+        let mut pruned_gossip_proposer_preferences = 0_usize;
 
         self.delayed_until_block.retain(|_, delayed| {
             let Delayed {
@@ -5966,13 +6222,16 @@ where
                     .filter_map(|pending| pending.origin.gossip_id()),
             );
 
-            gossip_ids.extend(
-                proposer_preferences
-                    .extract_if(.., |pending| {
-                        pending.signed_preferences.message.proposal_slot <= finalized_slot
-                    })
-                    .filter_map(|pending| pending.origin.gossip_id()),
-            );
+            for pending in proposer_preferences.extract_if(.., |pending| {
+                pending.signed_preferences.message.proposal_slot <= finalized_slot
+            }) {
+                if is_gossip_proposer_preferences(&pending) {
+                    pruned_gossip_proposer_preferences =
+                        pruned_gossip_proposer_preferences.saturating_add(1);
+                }
+
+                gossip_ids.extend(pending.origin.gossip_id());
+            }
 
             !delayed.is_empty()
         });
@@ -5980,6 +6239,10 @@ where
         self.delayed_gossip_payload_attestations_until_block = self
             .delayed_gossip_payload_attestations_until_block
             .saturating_sub(pruned_gossip_payload_attestations);
+
+        self.delayed_gossip_proposer_preferences_until_block = self
+            .delayed_gossip_proposer_preferences_until_block
+            .saturating_sub(pruned_gossip_proposer_preferences);
 
         gossip_ids
     }
@@ -6015,6 +6278,39 @@ where
         self.delayed_gossip_payload_attestations_until_block = self
             .delayed_gossip_payload_attestations_until_block
             .saturating_sub(pruned_gossip_payload_attestations);
+
+        gossip_ids
+    }
+
+    // Proposer preferences for a slot that has started would be ignored when retried.
+    // They are dropped every slot, so junk ones cannot hold the capped queue until finalization.
+    fn prune_proposer_preferences_delayed_until_block(&mut self) -> Vec<GossipId> {
+        let current_slot = self.store.slot();
+
+        let mut gossip_ids = vec![];
+        let mut pruned_gossip_proposer_preferences = 0_usize;
+
+        self.delayed_until_block.retain(|_, delayed| {
+            for pending in delayed.proposer_preferences.extract_if(.., |pending| {
+                pending.signed_preferences.message.proposal_slot <= current_slot
+            }) {
+                if is_gossip_proposer_preferences(&pending) {
+                    pruned_gossip_proposer_preferences =
+                        pruned_gossip_proposer_preferences.saturating_add(1);
+                }
+
+                let (gossip_id, sender) = pending.origin.split();
+
+                gossip_ids.extend(gossip_id);
+                reply_to_http_api(sender, Ok(ValidationOutcome::Ignore(false)));
+            }
+
+            !delayed.is_empty()
+        });
+
+        self.delayed_gossip_proposer_preferences_until_block = self
+            .delayed_gossip_proposer_preferences_until_block
+            .saturating_sub(pruned_gossip_proposer_preferences);
 
         gossip_ids
     }
@@ -7053,6 +7349,18 @@ const fn max_delayed_gossip_payload_attestations_until_block<P: Preset>() -> usi
 
 const fn is_gossip_payload_attestation<P: Preset>(pending: &PayloadAttestationItem<P>) -> bool {
     matches!(pending.origin, PayloadAttestationOrigin::Gossip(_))
+}
+
+// Room for two messages for every slot proposer preferences can be sent for:
+// the current epoch and `MIN_SEED_LOOKAHEAD` epochs after it.
+const fn max_delayed_gossip_proposer_preferences_until_block<P: Preset>() -> usize {
+    P::SlotsPerEpoch::USIZE
+        .saturating_mul(P::MinSeedLookahead::USIZE.saturating_add(1))
+        .saturating_mul(2)
+}
+
+const fn is_gossip_proposer_preferences(pending: &PendingProposerPreferences) -> bool {
+    matches!(pending.origin, ProposerPreferencesOrigin::Gossip(_))
 }
 
 const fn is_requested_envelope<P: Preset>(pending: &PendingExecutionPayloadEnvelope<P>) -> bool {

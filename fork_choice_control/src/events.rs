@@ -16,6 +16,7 @@ use ssz::ContiguousList;
 use strum::{AsRefStr, EnumString};
 use tap::Pipe as _;
 use tokio::sync::broadcast::{self, Receiver, Sender};
+use typenum::Unsigned as _;
 use types::{
     altair::containers::SignedContributionAndProof,
     bellatrix::primitives::Gas,
@@ -158,6 +159,9 @@ pub struct EventChannels<P: Preset> {
     pub voluntary_exits: Sender<Event<P>>,
     // See <https://github.com/grandinetech/grandine/issues/254> for rationale
     optimistic_reorgs: SccHashMap<(H256, Slot), ChainReorgEvent>,
+    // Blocks submitted through the API pass the gossip checks there and in fork choice.
+    // Each block is announced in `block_gossip` once.
+    announced_gossip_blocks: SccHashMap<H256, Slot>,
 }
 
 impl<P: Preset> Default for EventChannels<P> {
@@ -193,6 +197,7 @@ impl<P: Preset> EventChannels<P> {
             single_attestations: broadcast::channel(max_events).0,
             voluntary_exits: broadcast::channel(max_events).0,
             optimistic_reorgs: SccHashMap::default(),
+            announced_gossip_blocks: SccHashMap::default(),
         }
     }
 
@@ -263,6 +268,20 @@ impl<P: Preset> EventChannels<P> {
     }
 
     pub fn send_block_gossip_event(&self, slot: Slot, block_root: H256) {
+        if self
+            .announced_gossip_blocks
+            .insert_sync(block_root, slot)
+            .is_err()
+        {
+            return;
+        }
+
+        // A block is announced when it is new, so older entries are not needed for long.
+        self.announced_gossip_blocks
+            .retain_sync(|_, announced_slot| {
+                announced_slot.saturating_add(P::SlotsPerEpoch::U64) >= slot
+            });
+
         features::log!(
             LogBlockProcessingTime,
             "send block gossip event (slot: {slot}, block_root: {block_root:?})"
@@ -523,6 +542,13 @@ impl<P: Preset> EventChannels<P> {
             &type_name,
             "optimistic_reorgs",
             self.optimistic_reorgs.len(),
+        );
+
+        metrics.set_collection_length(
+            module_path!(),
+            &type_name,
+            "announced_gossip_blocks",
+            self.announced_gossip_blocks.len(),
         );
     }
 
@@ -1381,5 +1407,36 @@ impl<P: Preset> From<PayloadAttributes<P>> for CombinedPayloadAttributesEventDat
                 Self::Gloas(payload_attributes_v4.into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use types::preset::Minimal;
+
+    use super::*;
+
+    // A block published through the API passes the gossip checks there and again in fork choice.
+    // Subscribers must hear about it once.
+    #[test]
+    fn block_gossip_event_is_sent_once_per_block() {
+        let event_channels = EventChannels::<Minimal>::default();
+        let mut receiver = event_channels.receiver_for(Topic::BlockGossip);
+
+        let first = H256::repeat_byte(1);
+        let second = H256::repeat_byte(2);
+
+        event_channels.send_block_gossip_event(1, first);
+        event_channels.send_block_gossip_event(1, first);
+        event_channels.send_block_gossip_event(2, second);
+
+        let roots = core::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|event| match event {
+                Event::BlockGossip(BlockGossipEvent { block, .. }) => block,
+                _ => panic!("only block gossip events were sent"),
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(roots, [first, second]);
     }
 }

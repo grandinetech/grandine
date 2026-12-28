@@ -10,7 +10,7 @@ use typenum::U1;
 use types::{
     combined::{BeaconBlock, BlindedBeaconBlock, ExecutionPayload},
     nonstandard::{Phase, WithBlobsAndMev},
-    phase0::primitives::{ExecutionAddress, H256, ValidatorIndex},
+    phase0::primitives::{ExecutionAddress, H256, Slot, ValidatorIndex},
     preset::Preset,
     traits::BeaconBlock as _,
 };
@@ -113,6 +113,14 @@ impl<P: Preset> ValidatorBlindedBlock<P> {
         match self {
             Self::BlindedBeaconBlock(block) => block.parent_root(),
             Self::BeaconBlock(block) => block.parent_root(),
+        }
+    }
+
+    #[must_use]
+    pub fn slot_and_proposer(&self) -> (Slot, ValidatorIndex) {
+        match self {
+            Self::BlindedBeaconBlock(block) => (block.slot(), block.proposer_index()),
+            Self::BeaconBlock(block) => (block.slot(), block.proposer_index()),
         }
     }
 }

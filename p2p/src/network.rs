@@ -54,7 +54,7 @@ use types::{
     altair::containers::{SignedContributionAndProof, SyncCommitteeMessage},
     capella::containers::SignedBlsToExecutionChange,
     combined::{
-        Attestation, AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof,
+        Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedAggregateAndProof,
         SignedBeaconBlock,
     },
     config::Config,
@@ -78,6 +78,7 @@ use types::{
 };
 
 use crate::{
+    gossip_block_limit::{GossipBlockLimit, Pool},
     messages::{
         ApiToP2p, P2pToSlasher, P2pToSync, P2pToValidator, ServiceInboundMessage,
         ServiceOutboundMessage, SubnetServiceToP2p, SyncToP2p, ValidatorToP2p,
@@ -85,6 +86,7 @@ use crate::{
     misc::{
         AttestationSubnetActions, RPCRequestType, SubnetPeerDiscovery, SyncCommitteeSubnetAction,
     },
+    status_deadline::StatusDeadline,
     upnp::PortMappings,
 };
 
@@ -149,6 +151,8 @@ pub struct Network<P: Preset, W: Wait> {
     next_fork_topics_digest: Option<ForkDigest>,
     backfill_custody_groups: bool,
     storage_mode: StorageMode,
+    gossip_block_limit: GossipBlockLimit,
+    status_deadline: StatusDeadline,
 }
 
 impl<P: Preset, W: Wait> Network<P, W> {
@@ -303,6 +307,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
             next_fork_topics_digest: None,
             backfill_custody_groups,
             storage_mode,
+            gossip_block_limit: GossipBlockLimit::default(),
+            status_deadline: StatusDeadline::default(),
         };
 
         Ok(network)
@@ -558,6 +564,10 @@ impl<P: Preset, W: Wait> Network<P, W> {
                                 );
                             }
                         }
+                        P2pMessage::GossipBlockDelayed(gossip_id) => {
+                            // Parked blocks can wait long. Keep them from filling the limit.
+                            self.gossip_block_limit.remove(&gossip_id.message_id);
+                        }
                         P2pMessage::BlockNeeded(root, peer_id) => {
                             P2pToSync::BlockNeeded(root, peer_id)
                                 .send(&self.channels.p2p_to_sync_tx);
@@ -645,6 +655,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     let debug_info = message_debug_info(&message);
 
                     match message {
+                        SyncToP2p::Ignore(gossip_id) => {
+                            self.report_outcome(gossip_id, MessageAcceptance::Ignore);
+                        }
                         SyncToP2p::ReportPeer(peer_id, peer_action, report_source, reason) => {
                             self.report_peer(
                                 peer_id,
@@ -719,6 +732,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
     fn on_slot(&mut self, slot: Slot) {
         P2pToSync::Slot(slot).send(&self.channels.p2p_to_sync_tx);
+
+        self.gossip_block_limit.prune(slot);
+        self.disconnect_peers_without_status();
 
         let chain_config = self.controller.chain_config();
         let phase_by_slot = chain_config.phase_at_slot::<P>(slot);
@@ -1325,11 +1341,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
         self.earliest_available_slot = slot;
     }
 
-    fn handle_network_event(&self, network_event: NetworkEvent<P>) {
+    fn handle_network_event(&mut self, network_event: NetworkEvent<P>) {
         match network_event {
             NetworkEvent::PeerConnectedIncoming(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected incoming");
                 self.update_peer_count();
+                self.status_deadline.on_connected(peer_id, Instant::now());
+                // The dialer must send `Status`. Asking too completes the handshake sooner,
+                // and an honest peer is not dropped if its own `Status` is lost.
+                self.init_status_peer_request(peer_id);
             }
             NetworkEvent::PeerConnectedOutgoing(peer_id) => {
                 debug_with_peers!("peer {peer_id} connected outgoing");
@@ -1338,6 +1358,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
             }
             NetworkEvent::PeerDisconnected(peer_id) => {
                 debug_with_peers!("peer {peer_id} disconnected");
+                self.status_deadline.on_disconnected(&peer_id);
                 P2pToSync::RemovePeer(peer_id).send(&self.channels.p2p_to_sync_tx);
                 self.update_peer_count();
             }
@@ -1388,7 +1409,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     }
 
     fn handle_request(
-        &self,
+        &mut self,
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         request_type: RequestType<P>,
@@ -1501,7 +1522,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     }
 
     fn handle_status_request(
-        &self,
+        &mut self,
         peer_id: PeerId,
         inbound_request_id: InboundRequestId,
         remote: StatusMessage,
@@ -2247,7 +2268,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     fn handle_response(
-        &self,
+        &mut self,
         peer_id: PeerId,
         app_request_id: AppRequestId,
         response: Response<P>,
@@ -2493,7 +2514,7 @@ impl<P: Preset, W: Wait> Network<P, W> {
     #[expect(clippy::cognitive_complexity)]
     #[expect(clippy::too_many_lines)]
     fn handle_pubsub_message(
-        &self,
+        &mut self,
         message_id: MessageId,
         source: PeerId,
         message: PubsubMessage<P>,
@@ -2504,11 +2525,51 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     metrics.register_gossip_object(&["beacon_block"]);
                 }
 
+                let gossip_id = GossipId { source, message_id };
+                let block_slot = beacon_block.message().slot();
+
+                // Cheap, so run it before the block takes a queue slot.
+                if !self.controller.is_gossip_block_slot_in_range(block_slot) {
+                    debug_with_peers!(
+                        "ignoring gossip block outside the accepted slot range \
+                        (block slot: {block_slot}, peer_id: {source})",
+                    );
+
+                    self.report_outcome(gossip_id, MessageAcceptance::Ignore);
+                    return;
+                }
+
+                // The block counts against the limit until its result is reported.
+                let pool = gossip_block_pool(
+                    &self.controller.head_state().value,
+                    self.controller.slot(),
+                    &beacon_block,
+                );
+
+                if let Err(limit_reached) =
+                    self.gossip_block_limit
+                        .try_insert(&gossip_id, self.controller.slot(), pool)
+                {
+                    debug_with_peers!(
+                        "ignoring gossip block because too many are waiting for validation \
+                        (limit: {limit_reached:?}, block slot: {block_slot}, peer_id: {source})",
+                    );
+
+                    if let Some(metrics) = self.metrics.as_ref() {
+                        metrics.register_gossip_block_over_limit(&[limit_reached.into()]);
+                    }
+
+                    self.report_outcome(gossip_id, MessageAcceptance::Ignore);
+                    return;
+                }
+
+                // The slasher queue is unbounded too.
+                // Blocks over the limit or out of range never reach it.
                 if let Some(network_to_slasher_tx) = &self.channels.network_to_slasher_tx {
                     P2pToSlasher::Block(beacon_block.clone_arc()).send(network_to_slasher_tx);
                 }
 
-                P2pToSync::GossipBlock(beacon_block, source, GossipId { source, message_id })
+                P2pToSync::GossipBlock(beacon_block, source, gossip_id)
                     .send(&self.channels.p2p_to_sync_tx);
             }
             PubsubMessage::DataColumnSidecar(data) => {
@@ -2764,6 +2825,18 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
     }
 
+    // Inbound peers that do not complete the `Status` handshake in time cannot be used for sync.
+    // Without this they could hold every inbound connection slot.
+    // They are disconnected without a ban: an honest peer may have lost its `Status`.
+    fn disconnect_peers_without_status(&mut self) {
+        for peer_id in self.status_deadline.take_expired(Instant::now()) {
+            debug_with_peers!("disconnecting peer {peer_id}: no Status within the deadline");
+
+            ServiceInboundMessage::DisconnectPeer(peer_id, GoodbyeReason::UnableToVerifyNetwork)
+                .send(&self.network_to_service_tx);
+        }
+    }
+
     fn init_status_peer_request(&self, peer_id: PeerId) {
         P2pToSync::StatusPeer(peer_id).send(&self.channels.p2p_to_sync_tx);
     }
@@ -2798,7 +2871,11 @@ impl<P: Preset, W: Wait> Network<P, W> {
         })
     }
 
-    fn check_status(&self, local: &StatusMessage, remote: StatusMessage, peer_id: PeerId) {
+    fn check_status(&mut self, local: &StatusMessage, remote: StatusMessage, peer_id: PeerId) {
+        // The handshake is complete even if the peer is rejected below.
+        // Rejected peers get a goodbye there.
+        self.status_deadline.on_status(&peer_id);
+
         if local.fork_digest() != remote.fork_digest() {
             debug_with_peers!(
                 "local fork digest doesn't match remote fork digest \
@@ -3113,7 +3190,9 @@ impl<P: Preset, W: Wait> Network<P, W> {
         }
     }
 
-    fn report_outcome(&self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
+    fn report_outcome(&mut self, gossip_id: GossipId, message_acceptance: MessageAcceptance) {
+        self.gossip_block_limit.remove(&gossip_id.message_id);
+
         ServiceInboundMessage::ReportMessageValidationResult(gossip_id, message_acceptance)
             .send(&self.network_to_service_tx);
     }
@@ -3344,6 +3423,19 @@ fn run_network_service<P: Preset>(
                         ServiceInboundMessage::GoodbyePeer(peer_id, goodbye_reason, report_source) => {
                             service.goodbye_peer(&peer_id, goodbye_reason, report_source);
                         }
+                        ServiceInboundMessage::DisconnectPeer(peer_id, goodbye_reason) => {
+                            // The peer may already be disconnecting, possibly to be banned.
+                            // Disconnecting it again would overwrite that.
+                            let is_connected = service
+                                .network_globals()
+                                .peers
+                                .read()
+                                .is_connected(&peer_id);
+
+                            if is_connected {
+                                service.peer_manager_mut().disconnect_peer(peer_id, goodbye_reason);
+                            }
+                        }
                         ServiceInboundMessage::Publish(message) => {
                             service.publish(message);
                         }
@@ -3424,19 +3516,68 @@ fn run_network_service<P: Preset>(
     });
 }
 
+/// The gossip limit places a block takes.
+///
+/// Expected-proposer places are only for a block of the current slot whose proposer is the one the
+/// head state's lookahead names, while no block of that slot is the head yet.
+/// Other junk could hold them without a penalty:
+/// - Fork choice delays future blocks before checking their signature.
+/// - Copies of a block that is already the head are ignored as duplicates.
+fn gossip_block_pool<P: Preset>(
+    head_state: &BeaconState<P>,
+    current_slot: Slot,
+    block: &SignedBeaconBlock<P>,
+) -> Pool {
+    let block_slot = block.message().slot();
+
+    if block_slot != current_slot || head_state.slot() >= block_slot {
+        return Pool::Other;
+    }
+
+    let Some(post_fulu) = head_state.post_fulu() else {
+        return Pool::Other;
+    };
+
+    let start_slot =
+        misc::compute_start_slot_at_epoch::<P>(accessors::get_current_epoch(head_state));
+
+    let expected = block_slot
+        .checked_sub(start_slot)
+        .and_then(|offset| post_fulu.proposer_lookahead().get(offset).ok())
+        .is_some_and(|proposer_index| *proposer_index == block.message().proposer_index());
+
+    if expected {
+        Pool::ExpectedProposer
+    } else {
+        Pool::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, sync::Arc};
 
+    use bls::SignatureBytes;
     use eth2_libp2p::types::ForkContext;
     use helper_functions::misc;
     use ssz::ContiguousList;
     use test_case::test_case;
     use try_from_iterator::TryFromIterator as _;
     use types::{
+        combined::{BeaconState, SignedBeaconBlock},
         config::{BlobScheduleEntry, Config},
+        electra::{
+            beacon_state::BeaconState as ElectraBeaconState,
+            containers::{
+                BeaconBlock as ElectraBeaconBlock, SignedBeaconBlock as ElectraSignedBeaconBlock,
+            },
+        },
         fulu::{
-            containers::{DataColumnIdentifier, DataColumnsByRootIdentifier},
+            beacon_state::BeaconState as FuluBeaconState,
+            containers::{
+                BeaconBlock as FuluBeaconBlock, DataColumnIdentifier, DataColumnsByRootIdentifier,
+                SignedBeaconBlock as FuluSignedBeaconBlock,
+            },
             primitives::ColumnIndex,
         },
         nonstandard::Phase,
@@ -3444,12 +3585,15 @@ mod tests {
             consts::FAR_FUTURE_EPOCH,
             primitives::{Epoch, H256, Slot},
         },
-        preset::Mainnet,
+        preset::{Mainnet, Minimal},
     };
 
-    use crate::network::{
-        MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, end_slot_exclusive, requested_column_indices,
-        requested_data_column_ids,
+    use crate::{
+        gossip_block_limit::Pool,
+        network::{
+            MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, end_slot_exclusive, gossip_block_pool,
+            requested_column_indices, requested_data_column_ids,
+        },
     };
 
     fn by_root_identifier(
@@ -3563,5 +3707,101 @@ mod tests {
             chain_config.version(expected_version_phase),
         );
         assert_eq!(enr_fork_id.next_fork_epoch, expected_next_fork_epoch);
+    }
+
+    // Minimal preset: the head state is at slot 8, the start of epoch 1.
+    // The lookahead names validator 5 for slot 9.
+    #[test_case(9, 9, 5 => Pool::ExpectedProposer; "current slot, expected proposer")]
+    #[test_case(9, 9, 6 => Pool::Other; "current slot, other proposer")]
+    #[test_case(9, 8, 5 => Pool::Other; "future slot")]
+    #[test_case(9, 10, 5 => Pool::Other; "past slot")]
+    fn gossip_block_pool_by_slot_and_proposer(
+        block_slot: Slot,
+        current_slot: Slot,
+        proposer_index: u64,
+    ) -> Pool {
+        let mut state = FuluBeaconState::<Minimal> {
+            slot: 8,
+            ..FuluBeaconState::default()
+        };
+
+        *state
+            .proposer_lookahead
+            .get_mut(1)
+            .expect("the lookahead covers two epochs") = 5;
+
+        let block = FuluSignedBeaconBlock::<Minimal> {
+            message: FuluBeaconBlock {
+                slot: block_slot,
+                proposer_index,
+                ..FuluBeaconBlock::default()
+            }
+            .into(),
+            signature: SignatureBytes::default(),
+        };
+
+        gossip_block_pool(
+            &BeaconState::Fulu(state.into()),
+            current_slot,
+            &SignedBeaconBlock::Fulu(block),
+        )
+    }
+
+    #[test]
+    fn gossip_block_pool_when_head_is_at_block_slot() {
+        let mut state = FuluBeaconState::<Minimal> {
+            slot: 9,
+            ..FuluBeaconState::default()
+        };
+
+        *state
+            .proposer_lookahead
+            .get_mut(1)
+            .expect("the lookahead covers two epochs") = 5;
+
+        let block = FuluSignedBeaconBlock::<Minimal> {
+            message: FuluBeaconBlock {
+                slot: 9,
+                proposer_index: 5,
+                ..FuluBeaconBlock::default()
+            }
+            .into(),
+            signature: SignatureBytes::default(),
+        };
+
+        assert_eq!(
+            gossip_block_pool(
+                &BeaconState::Fulu(state.into()),
+                9,
+                &SignedBeaconBlock::Fulu(block),
+            ),
+            Pool::Other,
+        );
+    }
+
+    #[test]
+    fn gossip_block_pool_before_fulu() {
+        let state = ElectraBeaconState::<Minimal> {
+            slot: 8,
+            ..ElectraBeaconState::default()
+        };
+
+        let block = ElectraSignedBeaconBlock::<Minimal> {
+            message: ElectraBeaconBlock {
+                slot: 9,
+                ..ElectraBeaconBlock::default()
+            }
+            .into(),
+            signature: SignatureBytes::default(),
+        };
+
+        assert_eq!(
+            gossip_block_pool(
+                &BeaconState::Electra(state.into()),
+                9,
+                &SignedBeaconBlock::Electra(block),
+            ),
+            Pool::Other,
+        );
     }
 }

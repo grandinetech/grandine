@@ -57,6 +57,7 @@ pub struct Metrics {
 
     // Network / Gossip stats
     gossip_objects: IntCounterVec,
+    gossip_blocks_over_limit: IntCounterVec,
     pub received_sync_contribution_subsets: IntCounter,
     pub received_aggregated_attestation_subsets: IntCounter,
 
@@ -338,6 +339,14 @@ impl Metrics {
                     "Counter for different objects received via gossip",
                 ),
                 &["type"],
+            )?,
+
+            gossip_blocks_over_limit: IntCounterVec::new(
+                opts!(
+                    "GOSSIP_BLOCKS_OVER_LIMIT",
+                    "Gossip blocks ignored because too many were waiting for validation",
+                ),
+                &["limit"],
             )?,
 
             received_sync_contribution_subsets: IntCounter::new(
@@ -1085,6 +1094,7 @@ impl Metrics {
 
         default_registry.register(Box::new(self.http_api_response_times.clone()))?;
         default_registry.register(Box::new(self.gossip_objects.clone()))?;
+        default_registry.register(Box::new(self.gossip_blocks_over_limit.clone()))?;
         default_registry.register(Box::new(self.received_sync_contribution_subsets.clone()))?;
         default_registry.register(Box::new(
             self.received_aggregated_attestation_subsets.clone(),
@@ -1425,6 +1435,20 @@ impl Metrics {
             Err(error) => {
                 warn_with_peers!(
                     "unable to register received object over gossip for {labels:?}: {error:?}"
+                )
+            }
+        }
+    }
+
+    pub fn register_gossip_block_over_limit(&self, labels: &[&str]) {
+        match self
+            .gossip_blocks_over_limit
+            .get_metric_with_label_values(labels)
+        {
+            Ok(counter) => counter.inc(),
+            Err(error) => {
+                warn_with_peers!(
+                    "unable to register gossip block over limit for {labels:?}: {error:?}"
                 )
             }
         }

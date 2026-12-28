@@ -66,3 +66,81 @@ fn remove_upnp_mapping(gateway: &Gateway, protocol: PortMappingProtocol, externa
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    use std::{
+        io::{Read as _, Write as _},
+        net::{TcpListener, UdpSocket},
+        sync::Arc,
+        thread,
+    };
+
+    use super::*;
+
+    // A gateway is found by an unauthenticated SSDP reply, and its description is fetched from the
+    // address in that reply. Anyone who can answer the search controls the XML.
+    // A parser that recurses into every element would overflow the stack and abort the process.
+    #[test]
+    fn deeply_nested_gateway_description_is_an_error() -> Result<()> {
+        const DEPTH: usize = 100_000;
+
+        let description = format!("{}{}", "<a>".repeat(DEPTH), "</a>".repeat(DEPTH));
+        let http = TcpListener::bind("127.0.0.1:0")?;
+        let http_port = http.local_addr()?.port();
+        let served = Arc::new(AtomicBool::new(false));
+        let served_by_thread = Arc::clone(&served);
+
+        thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = http.accept()?;
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request)?;
+
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{description}",
+                description.len(),
+            )?;
+
+            served_by_thread.store(true, Ordering::SeqCst);
+
+            Ok(())
+        });
+
+        let ssdp = UdpSocket::bind("127.0.0.1:0")?;
+        let ssdp_addr = ssdp.local_addr()?;
+
+        thread::spawn(move || -> Result<()> {
+            let mut search = [0; 1024];
+            let (_, searcher) = ssdp.recv_from(&mut search)?;
+
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\n\
+                 ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nUSN: uuid:test\r\n\
+                 LOCATION: http://127.0.0.1:{http_port}/description.xml\r\n\r\n",
+            );
+
+            ssdp.send_to(reply.as_bytes(), searcher)?;
+
+            Ok(())
+        });
+
+        let mut options = SearchOptions::default();
+
+        options.bind_addr = "127.0.0.1:0".parse()?;
+        options.broadcast_address = ssdp_addr;
+        options.timeout = Some(Duration::from_secs(5));
+        // Loopback gateways are not trusted by default.
+        options.allowed_gateway_ips = vec!["127.0.0.1".parse()?];
+
+        igd_next::search_gateway(options).expect_err("the only gateway should be skipped");
+        assert!(served.load(Ordering::SeqCst));
+
+        Ok(())
+    }
+}

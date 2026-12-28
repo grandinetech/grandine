@@ -3245,7 +3245,6 @@ dependencies = [
  "mime",
  "num-traits",
  "num_cpus",
- "once_cell",
  "panics",
  "parking_lot",
  "prometheus_metrics",
@@ -4462,23 +4461,11 @@ dependencies = [
 
 [[package]]
 name = "igd-next"
-version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de7238d487a9aff61f81b5ab41c0a841532a115a398b5fa92a2fadd0885e2581"
-dependencies = [
- "attohttpc",
- "log",
- "rand 0.10.4",
- "url",
- "xmltree",
-]
-
-[[package]]
-name = "igd-next"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
 dependencies = [
+ "attohttpc",
  "bytes",
  "futures",
  "http",
@@ -5438,7 +5425,7 @@ source = "git+https://github.com/sigp/rust-libp2p.git?rev=a5abdd2038d68362bdd3c0
 dependencies = [
  "futures",
  "futures-timer",
- "igd-next 0.18.0",
+ "igd-next",
  "libp2p-core",
  "libp2p-swarm",
  "tokio",
@@ -6237,6 +6224,7 @@ dependencies = [
  "eth1_api",
  "eth2_cache_utils",
  "eth2_libp2p",
+ "factory",
  "features",
  "fork_choice_control",
  "fork_choice_store",
@@ -6314,7 +6302,7 @@ dependencies = [
  "futures",
  "genesis",
  "helper_functions",
- "igd-next 0.17.1",
+ "igd-next",
  "itertools 0.14.0",
  "log",
  "logging",
@@ -7058,8 +7046,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+source = "git+https://github.com/quinn-rs/quinn.git?rev=e533a3fddf49e17dea32e6cbf48842e0142bf7e6#e533a3fddf49e17dea32e6cbf48842e0142bf7e6"
 dependencies = [
  "aws-lc-rs",
  "bytes",

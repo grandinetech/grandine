@@ -35,6 +35,7 @@ Warnings to look for:
 | --- | --- |
 | `validator client cannot perform duties: beacon node is syncing ...` | The built-in beacon node is not synced yet. Duties are skipped. |
 | `validator client cannot perform duties: beacon node is out of sync ...` | The head is too far behind the clock. Check peers and the execution client. |
+| `validator client cannot perform duties: no peer has a later head, but the head is too far behind to propose on ...` | The chain has had no block for over 100 times `--max-empty-slots` slots. See [`--max-empty-slots`](./performance_tuning.md#--max-empty-slots). |
 | `validator cannot perform its duties because chain head has not been fully verified by an execution engine` | The head is optimistic: the execution client is syncing or unreachable. |
 | `no beacon node given with --beacon-node-urls reported a head recent enough to perform duties for slot N` | `grandine vc` only: none of its beacon nodes is usable. |
 | `validator N skipping beacon block proposal in slot S: ...` | Block production failed. The message gives the reason. |

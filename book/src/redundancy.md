@@ -57,9 +57,11 @@ A lasting optimistic state gets its own warning, described under [Troubleshootin
 
 For each duty, the validator client ranks the nodes by health first and by head second: among nodes of equal health, the one with the newest head goes first, and among nodes with equal heads, the one listed first in `--beacon-node-urls`. Incompatible nodes are left out. An unreachable node stays in the list as a last resort, because a failed poll does not mean the next request fails.
 
-Requests for data then go to the nodes in that order until one succeeds: duties, attestation data, aggregates, sync committee data, validator indices and block production. A failure on one node falls back to the next one in the same slot, and is logged as a warning.
+Requests for data then go to the nodes in that order until one succeeds: duties, attestation data, aggregates, sync committee data and block production. A failure on one node falls back to the next one in the same slot, and is logged as a warning.
 
 Some requests are special:
+
+- **Validator indices.** Each node is asked only for the keys the previous ones did not return, so one node's incomplete answer does not hide indices another node has. The request fails only if no node answers.
 
 - **Attesting on a new head.** When a node streams the slot's block as its new head before attestation time, the validator client attests to it without waiting for the attestation tick, and asks that node first, as it is the one known to have the block.
 - **Doppelganger liveness.** Liveness is asked from every Ready node at once. A validator seen live by any of them counts as live.

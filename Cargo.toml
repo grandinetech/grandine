@@ -358,7 +358,7 @@ http = '1'
 http-body-util = '0.1'
 httparse = '1'
 httpmock = '0.8'
-igd-next = '0.17'
+igd-next = '0.18'
 # Possible optimization: fork `im` and make it use `triomphe`.
 # It's easy to do, but the amount of memory it saves is negligible.
 im = '15'
@@ -607,6 +607,10 @@ lto = false
 # `geth` responds to invalid payloads with objects containing `method` and `params`.
 # We had to fork `jsonrpc` because it does not allow nonstandard members.
 jsonrpc-core = { git = 'https://github.com/grandinetech/jsonrpc.git' }
+# quinn-proto 0.11.19 accepts a STREAM frame with FIN that ends below data already received.
+# A RESET_STREAM frame then underflows in `StreamsState::received_reset`, and with overflow checks
+# that panic aborts the node. Remove this patch once a release includes quinn commit `e533a3f`.
+quinn-proto = { git = 'https://github.com/quinn-rs/quinn.git', rev = 'e533a3fddf49e17dea32e6cbf48842e0142bf7e6' }
 
 [patch.'https://github.com/libp2p/rust-libp2p.git']
 libp2p = { git = "https://github.com/sigp/rust-libp2p.git", rev = "a5abdd2038d68362bdd3c0226ae177fe64a3a3d0" }

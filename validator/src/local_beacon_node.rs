@@ -666,6 +666,7 @@ impl<P: Preset, W: Wait + Sync> BeaconNodeApi<P> for LocalBeaconNode<P, W> {
     async fn produce_block(
         &self,
         slot: Slot,
+        _proposer_index: ValidatorIndex,
         randao_reveal: SignatureBytes,
         graffiti: Option<H256>,
         builder_boost_factor: Uint256,
