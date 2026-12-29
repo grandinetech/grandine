@@ -7,7 +7,7 @@ use types::{
     phase0::{
         consts::FAR_FUTURE_EPOCH,
         containers::Validator,
-        primitives::{Epoch, ValidatorIndex},
+        primitives::{Epoch, Gwei, ValidatorIndex},
     },
 };
 
@@ -109,7 +109,7 @@ pub enum ValidatorStatus {
 }
 
 impl ValidatorStatus {
-    pub const fn new(validator: &Validator, current_epoch: Epoch) -> Self {
+    pub const fn new(validator: &Validator, balance: Gwei, current_epoch: Epoch) -> Self {
         if validator.activation_epoch > current_epoch {
             if validator.activation_eligibility_epoch == FAR_FUTURE_EPOCH {
                 return Self::PendingInitialized;
@@ -139,7 +139,7 @@ impl ValidatorStatus {
         }
 
         if validator.withdrawable_epoch <= current_epoch {
-            if validator.effective_balance == 0 {
+            if balance == 0 {
                 return Self::WithdrawalDone;
             }
 
@@ -199,6 +199,21 @@ mod tests {
     #[test_case(ValidatorStatus::ActiveExiting, ValidatorStatus::ActiveOngoing => false)]
     fn validator_status_matches(status: ValidatorStatus, other: ValidatorStatus) -> bool {
         status.matches(other)
+    }
+
+    // `effective_balance` lags behind `balance`, e.g. after a withdrawal or a small top-up.
+    #[test_case(0, 32_000_000_000 => ValidatorStatus::WithdrawalDone)]
+    #[test_case(500_000_000, 0 => ValidatorStatus::WithdrawalPossible)]
+    fn withdrawable_validator_status_follows_balance(
+        balance: Gwei,
+        effective_balance: Gwei,
+    ) -> ValidatorStatus {
+        let validator = Validator {
+            effective_balance,
+            ..Validator::default()
+        };
+
+        ValidatorStatus::new(&validator, balance, 1)
     }
 
     #[test_case("active_ongoing", ValidatorStatus::ActiveOngoing)]

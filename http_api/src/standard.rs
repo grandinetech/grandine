@@ -902,7 +902,7 @@ pub async fn state_validator<P: Preset, W: Wait>(
     let response = StateValidatorResponse {
         balance,
         index: validator_index,
-        status: ValidatorStatus::new(&validator, misc::compute_epoch_at_slot::<P>(slot)),
+        status: ValidatorStatus::new(&validator, balance, misc::compute_epoch_at_slot::<P>(slot)),
         validator: validator.clone(),
     };
 
@@ -5922,7 +5922,7 @@ fn state_validators<P: Preset, W: Wait>(
     let statuses = ids_and_statuses.statuses();
 
     let response = |index, validator: Validator, balance| {
-        let validator_status = ValidatorStatus::new(&validator, epoch);
+        let validator_status = ValidatorStatus::new(&validator, balance, epoch);
 
         let allowed_by_status = statuses.is_empty()
             || statuses
