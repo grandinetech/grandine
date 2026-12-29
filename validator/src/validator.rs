@@ -95,7 +95,7 @@ use types::{
     },
     nonstandard::{CustodyMode, ForkInfo, OwnAttestation, PayloadStatus, Phase},
     phase0::{
-        consts::GENESIS_SLOT,
+        consts::{GENESIS_EPOCH, GENESIS_SLOT},
         containers::{
             AggregateAndProof as Phase0AggregateAndProof, Attestation as Phase0Attestation,
             AttestationData, SignedAggregateAndProof as Phase0SignedAggregateAndProof,
@@ -4058,7 +4058,13 @@ impl<P: Preset, W: Wait + Sync> Validator<P, W> {
         let preferences = proposals
             .into_iter()
             .filter(|(_, proposal_slot, _, _)| {
+                let proposal_epoch = misc::compute_epoch_at_slot::<P>(*proposal_slot);
+
+                // no preferences are published for the Izar upgrade epoch since the upgrade
+                // will rebuild the `proposer_lookahead`
                 chain_config.phase_at_slot::<P>(*proposal_slot) >= Phase::Gloas
+                    && (proposal_epoch != chain_config.izar_fork_epoch
+                        || proposal_epoch == GENESIS_EPOCH)
             })
             .filter(|(dependent_root, proposal_slot, validator_index, _)| {
                 !published.contains(&(*dependent_root, *proposal_slot, *validator_index))
