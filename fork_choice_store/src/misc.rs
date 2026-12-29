@@ -177,6 +177,16 @@ impl PayloadPresence {
     pub const fn is_empty(self) -> bool {
         matches!(self, Self::Empty)
     }
+
+    // The other variant of the same block. `Pending` has none.
+    #[must_use]
+    pub const fn other_variant(self) -> Self {
+        match self {
+            Self::Empty => Self::Full,
+            Self::Full => Self::Empty,
+            Self::Pending => Self::Pending,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -3637,6 +3637,50 @@ fn gloas_invalid_payload_switches_head_to_sibling_on_empty_node() {
 }
 
 // ```text
+// 0 -e- 1 -e- 23
+//       |
+//       f- 24
+// ```
+//
+// 23 justifies epoch 2. 24 justifies nothing, so in epoch 5 it fails the FFG test, and so does 1.
+// Every validator then votes for 24, which makes the full node of 1 heavier.
+// Nothing under it can be the head, so 23 must be, through the empty node.
+// See <https://github.com/ethereum/consensus-specs/pull/5509>.
+#[test]
+fn gloas_heavier_variant_without_viable_descendants_loses_to_viable_one() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_23, _) = context.block_justifying_current_epoch(&state_1, 2, H256::default());
+    let (block_24, state_24) =
+        context.empty_block_extending_parent_payload(&state_1, 24, H256::default());
+
+    let envelope_1 = context.execution_payload_envelope(&block_1, &state_1);
+
+    context.on_slot(block_24.message().slot());
+
+    context.on_acceptable_block(&block_1);
+    context.on_valid_execution_payload(&envelope_1, BlsSetting::Required, true);
+    context.on_acceptable_block(&block_23);
+    context.on_acceptable_block(&block_24);
+
+    context.assert_justified_checkpoint(Checkpoint {
+        epoch: 2,
+        root: block_1.message().hash_tree_root(),
+    });
+
+    context.on_slot(start_of_epoch(5));
+
+    for validator_index in 0..state_0.validators().len_u64() {
+        context.on_acceptable_singular_attestation(&state_24, 4, validator_index);
+    }
+
+    context.assert_head(23, block_23.message().hash_tree_root());
+    context.assert_head_payload_status(PAYLOAD_STATUS_EMPTY);
+}
+
+// ```text
 // 0 -e- 1 -f- 2 -e- 4
 //       |
 //       e- 3
