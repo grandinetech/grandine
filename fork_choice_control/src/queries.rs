@@ -2862,13 +2862,15 @@ where
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     #[instrument(ret(level = "debug"), level = "debug", skip_all)]
-    pub fn validate_data_column_sidecar_with_state(
+    pub fn validate_data_column_sidecar_with_state<'block>(
         &self,
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
         block_seen: bool,
         origin: &DataColumnSidecarOrigin,
         validate_block_presence: bool,
+        block_info: impl FnOnce() -> Option<&'block SignedBeaconBlock<P>>,
         parent_fn: impl FnOnce() -> Option<(Slot, PayloadStatus)>,
         state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
     ) -> Result<DataColumnSidecarAction<P>> {
@@ -2878,9 +2880,26 @@ where
                 block_seen,
                 origin,
                 validate_block_presence,
+                block_info,
                 parent_fn,
                 state_fn,
                 None,
+            )
+    }
+
+    pub fn validate_back_synced_execution_payload_envelope(
+        &self,
+        envelope: &SignedExecutionPayloadEnvelope<P>,
+        block: &SignedBeaconBlock<P>,
+        next_parent_block_hash: ExecutionBlockHash,
+        state: &BeaconState<P>,
+    ) -> Result<()> {
+        self.store_snapshot()
+            .validate_back_synced_execution_payload_envelope(
+                envelope,
+                block,
+                next_parent_block_hash,
+                state,
             )
     }
 

@@ -19,6 +19,7 @@ use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
 use eth2_libp2p::{GossipId, PeerId};
+use execution_engine::compute_block_hash;
 use helper_functions::{accessors, izar, misc, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
@@ -29,7 +30,9 @@ use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
 use types::preset::Medalla;
 use types::{
-    combined::{Attestation, BeaconState, DataColumnSidecar, SignedBeaconBlock},
+    combined::{
+        Attestation, BeaconState, DataColumnSidecar, EnvelopeExecutionRequests, SignedBeaconBlock,
+    },
     config::Config,
     deneb::primitives::{KzgCommitment, KzgProof},
     electra::containers::{
@@ -44,7 +47,7 @@ use types::{
         consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::{
             DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
-            PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+            PayloadAttestationMessage, PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope,
         },
     },
     izar::containers::SingleAttestation,
@@ -63,8 +66,9 @@ use types::{
 use xmss::XmssSecretKey;
 
 use fork_choice_store::{
-    Error as StoreError, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence, StoreConfig,
+    DataColumnSidecarAction, Error as StoreError, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
+    StoreConfig,
 };
 
 use crate::{
@@ -6505,4 +6509,137 @@ fn fast_confirmation_rule_keeps_block_confirmed_before_restart_while_not_synced(
         context.persisted_fast_confirmed_root(),
         Some(root_before_restart),
     );
+}
+
+// A finalized block is no longer in fork choice, so back sync passes it in.
+// Without it, a Gloas sidecar would wait for a block that never arrives.
+#[test]
+fn back_synced_gloas_data_column_sidecar_takes_its_block_from_back_sync() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    context.on_slot(block_1.message().slot());
+
+    let data_column_sidecar = || {
+        DataColumnSidecar::Gloas(GloasDataColumnSidecar {
+            column: ProgressiveList::try_from(vec![Box::default()])
+                .expect("progressive lists have no practical limit"),
+            kzg_proofs: ProgressiveList::try_from(vec![zero_blob_kzg_commitment()])
+                .expect("progressive lists have no practical limit"),
+            slot: block_1.message().slot(),
+            beacon_block_root: block_1.message().hash_tree_root(),
+            ..Default::default()
+        })
+    };
+
+    assert!(matches!(
+        context.validate_back_synced_data_column_sidecar(data_column_sidecar(), None),
+        Ok(DataColumnSidecarAction::DelayUntilBlock(_)),
+    ));
+
+    assert!(matches!(
+        context.validate_back_synced_data_column_sidecar(data_column_sidecar(), Some(&block_1)),
+        Ok(DataColumnSidecarAction::Accept(..)),
+    ));
+}
+
+// The factory's bids name placeholder block hashes. Back sync checks the real one.
+fn back_syncable_block_and_envelope(
+    block: &SignedBeaconBlock<Minimal>,
+    state: &BeaconState<Minimal>,
+) -> (
+    SignedBeaconBlock<Minimal>,
+    SignedExecutionPayloadEnvelope<Minimal>,
+) {
+    let config = Config::minimal().start_and_stay_in(Phase::Gloas);
+
+    let mut envelope = factory::execution_payload_envelope(&config, block, state)
+        .expect("execution payload envelope should be constructed successfully")
+        .gloas()
+        .expect("Gloas envelope")
+        .clone();
+
+    let block_hash = compute_block_hash(
+        &envelope.message.payload,
+        envelope.message.parent_beacon_block_root,
+        EnvelopeExecutionRequests::Gloas(&envelope.message.execution_requests),
+    )
+    .expect("block hash should be computed successfully");
+
+    let mut block = block.clone();
+
+    let SignedBeaconBlock::Gloas(gloas_block) = &mut block else {
+        panic!("block should be a Gloas block");
+    };
+
+    gloas_block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .block_hash = block_hash;
+
+    envelope.message.payload.block_hash = block_hash;
+    envelope.message.beacon_block_root = block.message().hash_tree_root();
+
+    let secret_key = interop::secret_key(block.message().proposer_index());
+    envelope.signature = envelope.message.sign(&config, state, &secret_key).into();
+
+    (block, envelope)
+}
+
+#[test]
+fn back_synced_execution_payload_envelope_needs_the_next_block_to_build_on_it() {
+    let context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_1, envelope_1) = back_syncable_block_and_envelope(&block_1, &state_1);
+    let block_hash = envelope_1.message.payload.block_hash;
+
+    context
+        .validate_back_synced_execution_payload_envelope(
+            &envelope_1.clone().into(),
+            &block_1,
+            block_hash,
+            &state_1,
+        )
+        .expect("the next block builds on the payload");
+
+    context
+        .validate_back_synced_execution_payload_envelope(
+            &envelope_1.clone().into(),
+            &block_1,
+            ExecutionBlockHash::zero(),
+            &state_1,
+        )
+        .expect_err("the next block does not build on the payload");
+
+    let forged = SignedExecutionPayloadEnvelope {
+        signature: SignatureBytes::default(),
+        ..envelope_1.clone()
+    };
+
+    context
+        .validate_back_synced_execution_payload_envelope(
+            &forged.into(),
+            &block_1,
+            block_hash,
+            &state_1,
+        )
+        .expect_err("the proposer did not sign the envelope");
+
+    let mut tampered = envelope_1;
+    tampered.message.payload.gas_used = 1;
+
+    context
+        .validate_back_synced_execution_payload_envelope(
+            &tampered.into(),
+            &block_1,
+            block_hash,
+            &state_1,
+        )
+        .expect_err("the payload no longer hashes to its block hash");
 }

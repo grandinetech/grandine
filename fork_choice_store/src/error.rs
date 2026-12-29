@@ -54,6 +54,14 @@ pub enum Error<P: Preset> {
     #[error("attestation votes for a checkpoint in the wrong epoch: {attestation:?}")]
     AttestationTargetsWrongEpoch { attestation: Arc<Attestation<P>> },
     #[error(
+        "back-synced execution payload {block_hash:?} is not the parent of the next payload \
+         (next parent block hash: {next_parent_block_hash:?})"
+    )]
+    BackSyncedExecutionPayloadNotInChain {
+        block_hash: Box<ExecutionBlockHash>,
+        next_parent_block_hash: Box<ExecutionBlockHash>,
+    },
+    #[error(
         "the current finalized_checkpoint is not an ancestor of the sidecar's block: {blob_sidecar:?}"
     )]
     BlobSidecarBlockNotADescendantOfFinalized { blob_sidecar: Arc<BlobSidecar<P>> },

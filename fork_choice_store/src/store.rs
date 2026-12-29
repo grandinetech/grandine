@@ -78,7 +78,8 @@ use types::{
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{
-        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode, WithStatus,
+        BlobSidecarWithId, DataColumnSidecarWithId, ForkInfo, PayloadStatus, Phase, StorageMode,
+        WithStatus,
     },
     phase0::{
         consts::{
@@ -4345,12 +4346,13 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     #[expect(clippy::too_many_arguments)]
     #[expect(clippy::too_many_lines)]
     #[instrument(level = "debug", skip_all)]
-    pub fn validate_data_column_sidecar_with_state(
+    pub fn validate_data_column_sidecar_with_state<'block>(
         &self,
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
         block_seen: bool,
         origin: &DataColumnSidecarOrigin,
         validate_block_presence: bool,
+        block_info: impl FnOnce() -> Option<&'block SignedBeaconBlock<P>>,
         parent_info: impl FnOnce() -> Option<(Slot, PayloadStatus)>,
         state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         metrics: Option<&Arc<Metrics>>,
@@ -4448,7 +4450,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         } else {
             // [IGNORE] A valid block for the sidecar's `slot` has been seen (via gossip or non-gossip sources).
             // A client MUST queue the sidecar for processing once the block is received or retrieved.
-            let Some(block) = self.block(block_root).map(WithStatus::value) else {
+            let Some(block) = block_info() else {
                 return Ok(DataColumnSidecarAction::DelayUntilBlock(
                     data_column_sidecar,
                 ));
@@ -4674,11 +4676,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             })
         };
 
+        let block_root = data_column_sidecar.beacon_block_root();
+        let block_info = || self.block(block_root).map(|block| block.value.as_ref());
+
         self.validate_data_column_sidecar_with_state(
             data_column_sidecar,
             block_seen,
             origin,
             validate_block_presence,
+            block_info,
             parent_info,
             state_fn,
             metrics,
@@ -4737,7 +4743,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     fn check_execution_payload_for_quick_ignore<E>(
         &self,
         envelope: &Arc<E>,
-        origin: &ExecutionPayloadEnvelopeOrigin,
     ) -> Option<ExecutionPayloadEnvelopeAction<P, E>>
     where
         E: traits::SignedExecutionPayloadEnvelope<P>,
@@ -4756,7 +4761,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // [IGNORE] The envelope is from a slot greater than or equal to the latest finalized slot
         // Spec: envelope.slot >= compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)
-        if !origin.is_from_back_sync() && slot < self.finalized_slot() {
+        if slot < self.finalized_slot() {
             return Some(ExecutionPayloadEnvelopeAction::Ignore(false));
         }
 
@@ -4788,9 +4793,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let slot = envelope.message().slot();
         let beacon_block_root = envelope.message().block_root();
 
-        if let Some(payload_action) =
-            self.check_execution_payload_for_quick_ignore(&envelope, origin)
-        {
+        if let Some(payload_action) = self.check_execution_payload_for_quick_ignore(&envelope) {
             return Ok(payload_action);
         }
 
@@ -4872,9 +4875,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     {
         let beacon_block_root = envelope.message().block_root();
 
-        if let Some(payload_action) =
-            self.check_execution_payload_for_quick_ignore(envelope, origin)
-        {
+        if let Some(payload_action) = self.check_execution_payload_for_quick_ignore(envelope) {
             // Only an identical envelope is safe to publish without validating it again.
             if matches!(payload_action, ExecutionPayloadEnvelopeAction::Ignore(true)) {
                 let identical = self
@@ -5071,6 +5072,112 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         );
 
         Ok(bid)
+    }
+
+    /// [`verify_backfilled_execution_payload_envelope`](https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/gloas/p2p-interface.md#executionpayloadenvelopesbyrange-v1)
+    /// and `verify_backfilled_execution_payload_envelope_signature`.
+    ///
+    /// `next_parent_block_hash` is the `parent_block_hash` in the bid of the next block in the chain.
+    /// `state` may be any state at or after `block`.
+    pub fn validate_back_synced_execution_payload_envelope(
+        &self,
+        envelope: &SignedExecutionPayloadEnvelope<P>,
+        block: &SignedBeaconBlock<P>,
+        next_parent_block_hash: ExecutionBlockHash,
+        state: &BeaconState<P>,
+    ) -> Result<()> {
+        let message = envelope.message();
+        let block_hash = message.block_hash();
+
+        // > assert next_bid.parent_block_hash == envelope.payload.block_hash
+        ensure!(
+            next_parent_block_hash == block_hash,
+            Error::<P>::BackSyncedExecutionPayloadNotInChain {
+                block_hash: Box::new(block_hash),
+                next_parent_block_hash: Box::new(next_parent_block_hash),
+            },
+        );
+
+        // > assert execution_payload_envelope_matches_block(...)
+        let bid = Self::validate_execution_payload_envelope_against_bid(envelope, block)?;
+
+        ensure!(
+            message.parent_hash() == bid.parent_block_hash,
+            Error::<P>::ExecutionPayloadParentHashMismatch {
+                expected: Box::new(bid.parent_block_hash),
+                actual: Box::new(message.parent_hash()),
+            },
+        );
+
+        // > assert execution_engine.is_valid_block_hash(...)
+        if let Some(payload) = message.execution_payload() {
+            let computed_block_hash =
+                compute_block_hash(payload, message.parent_root(), message.execution_requests())?;
+
+            ensure!(
+                computed_block_hash == block_hash,
+                Error::<P>::ExecutionPayloadBlockHashInvalid {
+                    in_envelope: Box::new(block_hash),
+                    computed: Box::new(computed_block_hash),
+                },
+            );
+        }
+
+        let Some(post_gloas_state) = state.post_gloas() else {
+            return Ok(());
+        };
+
+        let slot = block.message().slot();
+        let epoch = misc::compute_epoch_at_slot::<P>(slot);
+        let builder_index = message.builder_index();
+        let proposer_index = block.message().proposer_index();
+
+        // Builder indices are reused, so only a builder that already held its index is known.
+        let self_build = builder_index == BUILDER_INDEX_SELF_BUILD;
+
+        if !self_build
+            && !post_gloas_state
+                .builders()
+                .get(builder_index)
+                .is_ok_and(|builder| builder.deposit_epoch < epoch)
+        {
+            return Ok(());
+        }
+
+        let fork_info =
+            ForkInfo::at_epoch(&self.chain_config, epoch, state.genesis_validators_root());
+        let signing_root = message.signing_root_from_fork_info(&self.chain_config, fork_info);
+
+        match envelope.signature() {
+            SignatureRef::Bls(signature) => {
+                let pubkey = if self_build {
+                    *accessors::public_key(state, proposer_index)?
+                } else {
+                    post_gloas_state.builders().get(builder_index)?.pubkey
+                };
+
+                SingleVerifier.verify_singular(
+                    signing_root,
+                    signature,
+                    self.pubkey_cache.get_or_insert(pubkey)?,
+                    SignatureKind::ExecutionPayloadEnvelope,
+                )
+            }
+            SignatureRef::Xmss(signature) => {
+                let public_key = if self_build {
+                    izar::validator_pubkey(state, proposer_index)?
+                } else {
+                    izar::builder_pubkey(post_gloas_state, builder_index)?
+                };
+
+                izar::verify_signature(
+                    &public_key,
+                    &izar::signing_root_message(signing_root),
+                    signature,
+                    SignatureKind::ExecutionPayloadEnvelope,
+                )
+            }
+        }
     }
 
     #[expect(clippy::too_many_lines)]

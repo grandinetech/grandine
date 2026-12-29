@@ -9,11 +9,9 @@ use anyhow::{Result, bail, ensure};
 use database::{Database, PrefixableKey};
 use derive_more::Display;
 use eth1_api::RealController;
-use execution_engine::NullExecutionEngine;
 use fork_choice_control::StoredBlock;
 use fork_choice_store::{
     BlobSidecarAction, BlobSidecarOrigin, DataColumnSidecarAction, DataColumnSidecarOrigin,
-    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
 };
 use futures::channel::mpsc::UnboundedSender;
 use genesis::AnchorCheckpointProvider;
@@ -33,7 +31,7 @@ use types::{
     nonstandard::{PayloadStatus, Phase, StorageMode, WithStatus},
     phase0::{
         consts::GENESIS_SLOT,
-        primitives::{H256, Slot},
+        primitives::{ExecutionBlockHash, H256, Slot},
     },
     preset::Preset,
     traits::{self, BeaconBlock, BeaconState as _, SignedBeaconBlock as _},
@@ -405,6 +403,7 @@ impl<P: Preset> Batch<P> {
         config: &Config,
         controller: &RealController<P>,
         block: &impl traits::SignedBeaconBlock<P>,
+        full_block: Option<&Arc<SignedBeaconBlock<P>>>,
         parent: &impl traits::SignedBeaconBlock<P>,
         storage_mode: StorageMode,
         validatable_columns: &HashSet<ColumnIndex>,
@@ -451,6 +450,7 @@ impl<P: Preset> Batch<P> {
                         true,
                         &DataColumnSidecarOrigin::BackSync,
                         validate_block_presence,
+                        || full_block.map(Arc::as_ref),
                         || Some((parent.message().slot(), PayloadStatus::Optimistic)),
                         || Some(head_state.clone_arc()),
                     )
@@ -475,8 +475,9 @@ impl<P: Preset> Batch<P> {
         config: &Config,
         controller: &RealController<P>,
         block: &Arc<SignedBeaconBlock<P>>,
+        block_root: H256,
+        next_parent_block_hash: Option<ExecutionBlockHash>,
     ) -> Result<Option<Arc<SignedExecutionPayloadEnvelope<P>>>> {
-        let block_root = block.message().hash_tree_root();
         let slot = block.message().slot();
 
         // Only process envelopes for Gloas phase
@@ -490,26 +491,32 @@ impl<P: Preset> Batch<P> {
             return Ok(None);
         };
 
-        let head_state = controller.head_state().value;
+        // Nothing requests finalized envelopes again, so this leaves a gap in the history.
+        // Failing the batch instead would request the same range again and again.
+        let Some(next_parent_block_hash) = next_parent_block_hash else {
+            warn_with_peers!(
+                "dropping back-synced execution payload envelope without the next block \
+                 (block_root: {block_root:?}, slot: {slot})",
+            );
 
-        let action = tokio::task::block_in_place(|| {
-            controller.validate_execution_payload_envelope_with_state(
-                envelope.clone_arc(),
-                &ExecutionPayloadEnvelopeOrigin::BackSync,
-                || Some(block.clone_arc()),
-                || Some(head_state.clone_arc()),
-                // TODO(Gloas): not sure if we should notify execution engine when we do back sync
-                &NullExecutionEngine,
-            )
-        })?;
+            return Ok(None);
+        };
 
-        if !action.accepted() {
-            bail!(Error::ExecutionPayloadEnvelopeNotAccepted::<P> {
-                action,
-                block_root,
-                slot,
-            })
+        if envelope.message().block_hash() != next_parent_block_hash {
+            debug_with_peers!(
+                "dropping back-synced execution payload envelope that the next block \
+                 does not build on (block_root: {block_root:?}, slot: {slot})",
+            );
+
+            return Ok(None);
         }
+
+        controller.validate_back_synced_execution_payload_envelope(
+            envelope,
+            block,
+            next_parent_block_hash,
+            &controller.head_state().value,
+        )?;
 
         debug_with_peers!(
             "validated execution payload envelope for back sync (block_root: {:?}, slot: {})",
@@ -542,6 +549,10 @@ impl<P: Preset> Batch<P> {
         let mut verified_data_column_sidecars = vec![];
         let mut verified_execution_payload_envelopes = vec![];
         let head_state = controller.head_state().value();
+
+        let mut next_parent_block_hash = controller
+            .stored_block_by_root(checkpoint.block_root)?
+            .and_then(|block| Some(block.value.message().payload_bid()?.parent_block_hash));
 
         let mut blocks = self
             .blocks
@@ -585,17 +596,20 @@ impl<P: Preset> Batch<P> {
                     .phase_at_slot::<P>(block.message().slot())
                     .is_peerdas_activated()
                 {
-                    let mut data_columns = self.valid_data_column_sidecars_for(
-                        config,
-                        controller,
-                        block,
-                        *parent,
-                        storage_mode,
-                        &controller.sampling_columns(),
-                        false,
-                    )?;
+                    if has_data_columns(block.as_ref(), actual, next_parent_block_hash) {
+                        let mut data_columns = self.valid_data_column_sidecars_for(
+                            config,
+                            controller,
+                            block,
+                            Some(block),
+                            *parent,
+                            storage_mode,
+                            &controller.sampling_columns(),
+                            false,
+                        )?;
 
-                    verified_data_column_sidecars.append(&mut data_columns);
+                        verified_data_column_sidecars.append(&mut data_columns);
+                    }
                 } else {
                     let mut blobs = self.valid_blob_sidecars_for(
                         config,
@@ -609,9 +623,13 @@ impl<P: Preset> Batch<P> {
                 }
 
                 // Validate execution payload envelopes for Gloas phase
-                if let Some(envelope) =
-                    self.valid_execution_payload_envelopes_for(config, controller, block)?
-                {
+                if let Some(envelope) = self.valid_execution_payload_envelopes_for(
+                    config,
+                    controller,
+                    block,
+                    actual,
+                    next_parent_block_hash,
+                )? {
                     verified_execution_payload_envelopes.push(envelope);
                 }
 
@@ -625,6 +643,7 @@ impl<P: Preset> Batch<P> {
                 verified_blocks.push(block.clone_arc());
 
                 next_parent_root = message.parent_root();
+                next_parent_block_hash = message.payload_bid().map(|bid| bid.parent_block_hash);
             }
         }
 
@@ -701,10 +720,16 @@ impl<P: Preset> Batch<P> {
                 continue;
             }
 
+            let full_block = match block {
+                StoredBlock::Full(block) => Some(block),
+                StoredBlock::Blinded(_) => None,
+            };
+
             let mut data_columns = self.valid_data_column_sidecars_for(
                 config,
                 controller,
                 block,
+                full_block,
                 parent,
                 storage_mode,
                 column_indices,
@@ -937,19 +962,36 @@ pub enum Error<P: Preset> {
         slot: Slot,
         index: ColumnIndex,
     },
-    #[error(
-        "execution payload envelope for block {block_root:?} in slot {slot} not accepted: {action:?}"
-    )]
-    ExecutionPayloadEnvelopeNotAccepted {
-        action: ExecutionPayloadEnvelopeAction<P>,
-        block_root: H256,
-        slot: Slot,
-    },
     #[error("final back-sync checkpoint mismatch (expected: {expected:?}, actual: {actual:?})")]
     FinalCheckpointMismatch {
         expected: SyncCheckpoint,
         actual: SyncCheckpoint,
     },
+}
+
+// A payload that the next block does not build on was never revealed, so it has no columns.
+// Without the next block, the columns are skipped like the envelope.
+fn has_data_columns<P: Preset>(
+    block: &impl traits::SignedBeaconBlock<P>,
+    block_root: H256,
+    next_parent_block_hash: Option<ExecutionBlockHash>,
+) -> bool {
+    match (
+        block.message().payload_bid().map(|bid| bid.block_hash),
+        next_parent_block_hash,
+    ) {
+        (Some(block_hash), Some(next_parent_block_hash)) => block_hash == next_parent_block_hash,
+        (Some(_), None) => {
+            warn_with_peers!(
+                "skipping back-synced data columns without the next block \
+                 (block_root: {block_root:?}, slot: {})",
+                block.message().slot(),
+            );
+
+            false
+        }
+        (None, _) => true,
+    }
 }
 
 #[cfg(test)]
