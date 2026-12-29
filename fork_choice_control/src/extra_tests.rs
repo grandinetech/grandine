@@ -5737,6 +5737,63 @@ fn gloas_outdated_preprocessed_states_do_not_prepare_payloads() {
     assert_eq!(context.next_prepared_payload(), (3, root_2));
 }
 
+#[test]
+fn gloas_next_slot_state_is_not_preprocessed_after_importing_old_block() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let (block_3, _) = context.empty_block(&state_1, 3, H256::default());
+
+    let root_1 = block_1.message().hash_tree_root();
+    let root_3 = block_3.message().hash_tree_root();
+
+    context.on_slot(3);
+    context.on_acceptable_block(&block_1);
+
+    context.on_slot(4);
+
+    context.on_tick(Tick {
+        slot: 4,
+        kind: TickKind::Attest,
+    });
+
+    assert_eq!(context.next_prepared_payload(), (5, root_1));
+
+    context.on_acceptable_block(&block_3);
+
+    assert_eq!(context.next_prepared_payload(), (5, root_3));
+}
+
+#[test]
+fn gloas_next_slot_state_is_preprocessed_at_last_tick_after_importing_old_block() {
+    let mut context = Context::gloas_minimal();
+
+    let (block_0, state_0) = context.genesis();
+    let (block_1, _) = context.empty_block(&state_0, 1, H256::default());
+
+    let root_0 = block_0.message().hash_tree_root();
+    let root_1 = block_1.message().hash_tree_root();
+
+    context.on_slot(3);
+
+    context.on_tick(Tick {
+        slot: 3,
+        kind: TickKind::Attest,
+    });
+
+    assert_eq!(context.next_prepared_payload(), (4, root_0));
+
+    context.on_acceptable_block(&block_1);
+
+    context.on_tick(Tick {
+        slot: 3,
+        kind: TickKind::PayloadAttestFourth,
+    });
+
+    assert_eq!(context.next_prepared_payload(), (4, root_1));
+}
+
 // ```text
 // 0 -e- 1 -e- 2
 // ```

@@ -844,7 +844,16 @@ where
                 self.prepare_execution_payload_for_possible_reorg(proposer_head, head_root);
             }
 
-            self.prepare_execution_payload_for_head(head_root);
+            if let Some(state) = self.state_cache.existing_state_at_slot(
+                &self.store,
+                head_root,
+                tick.slot.saturating_add(1),
+            ) {
+                self.prepare_execution_payload_for_next_slot(head_root, &state);
+            } else {
+                self.spawn_preprocess_head_state_for_next_slot_task();
+            }
+
             self.track_collection_metrics();
         }
 
@@ -4283,12 +4292,12 @@ where
                 self.notify_forkchoice_updated(&new_head);
 
                 self.maybe_spawn_preprocess_head_state_for_current_slot_task(block_slot);
-                self.spawn_preprocess_head_state_for_next_slot_task();
+                self.maybe_spawn_preprocess_head_state_for_next_slot_task();
             }
             ApplyBlockChanges::Reorganized { old_head, .. } => {
                 self.notify_about_reorganization(wait_group.clone(), &old_head, ReorgSource::Block);
                 self.maybe_spawn_preprocess_head_state_for_current_slot_task(block_slot);
-                self.spawn_preprocess_head_state_for_next_slot_task();
+                self.maybe_spawn_preprocess_head_state_for_next_slot_task();
             }
             ApplyBlockChanges::AlternateChainExtended { .. } => {}
         }
@@ -6320,6 +6329,12 @@ where
                 pubkey_cache: self.pubkey_cache.clone_arc(),
                 metrics: self.metrics.clone(),
             })
+        }
+    }
+
+    fn maybe_spawn_preprocess_head_state_for_next_slot_task(&self) {
+        if self.store.head().slot().saturating_add(1) >= self.store.slot() {
+            self.spawn_preprocess_head_state_for_next_slot_task();
         }
     }
 
