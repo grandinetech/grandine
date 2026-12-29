@@ -15,9 +15,7 @@ use execution_engine::{ExecutionEngine, MAX_PAYLOAD_BODIES_PER_REQUEST};
 use fork_choice_store::FastConfirmationStore;
 use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, BlobSidecarAction, BlobSidecarOrigin, ChainLink,
-    DataColumnSidecarAction, DataColumnSidecarOrigin, ExecutionPayloadEnvelopeAction,
-    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
-    StateCacheProcessor, Store,
+    DataColumnSidecarAction, DataColumnSidecarOrigin, PayloadPresence, StateCacheProcessor, Store,
 };
 use futures::{Future, StreamExt, channel::oneshot};
 use helper_functions::{accessors, misc};
@@ -2781,45 +2779,42 @@ where
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     #[instrument(ret(level = "debug"), level = "debug", skip_all)]
-    pub fn validate_data_column_sidecar_with_state(
+    pub fn validate_data_column_sidecar_with_state<'block, B>(
         &self,
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
         block_seen: bool,
         origin: &DataColumnSidecarOrigin,
         validate_block_presence: bool,
+        block_info: impl FnOnce() -> Option<&'block B>,
         parent_fn: impl FnOnce() -> Option<(Slot, PayloadStatus)>,
         state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
-    ) -> Result<DataColumnSidecarAction<P>> {
+    ) -> Result<DataColumnSidecarAction<P>>
+    where
+        B: traits::BeaconBlock<P> + ?Sized + 'block,
+    {
         self.store_snapshot()
             .validate_data_column_sidecar_with_state(
                 data_column_sidecar,
                 block_seen,
                 origin,
                 validate_block_presence,
+                block_info,
                 parent_fn,
                 state_fn,
                 None,
             )
     }
 
-    pub fn validate_execution_payload_envelope_with_state(
+    pub fn validate_back_synced_execution_payload_envelope(
         &self,
-        envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
-        origin: &ExecutionPayloadEnvelopeOrigin,
-        block_info: impl FnOnce() -> Option<Arc<SignedBeaconBlock<P>>>,
-        state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
-        execution_engine: &(impl ExecutionEngine<P> + Send),
-    ) -> Result<ExecutionPayloadEnvelopeAction<P>> {
+        envelope: &SignedExecutionPayloadEnvelope<P>,
+        block: &SignedBeaconBlock<P>,
+        state: &BeaconState<P>,
+    ) -> Result<()> {
         self.store_snapshot()
-            .validate_execution_payload_envelope_with_state(
-                envelope,
-                origin,
-                ExecutionPayloadEnvelopeVerificationStatus::Unverified,
-                block_info,
-                state_fn,
-                execution_engine,
-            )
+            .validate_back_synced_execution_payload_envelope(envelope, block, state)
     }
 
     async fn unblind_block(

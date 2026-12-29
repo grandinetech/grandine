@@ -948,6 +948,11 @@ impl<P: Preset> BlockSyncService<P> {
                         .random_peer(direction == SyncDirection::Back);
 
                     if let Some(peer_id) = peer {
+                        self.record_back_sync_request(SyncBatch {
+                            peer_id,
+                            ..batch.clone()
+                        });
+
                         if target == SyncTarget::BlobSidecar {
                             SyncToP2p::RequestBlobsByRange(request_id, peer_id, start_slot, count)
                                 .send(&self.sync_to_p2p_tx);
@@ -1030,6 +1035,8 @@ impl<P: Preset> BlockSyncService<P> {
                                 request_id, peer_id, start_slot, count, columns,
                             )
                             .send(&self.sync_to_p2p_tx);
+
+                            self.record_back_sync_request(batch.clone());
 
                             self.sync_manager
                                 .retry_batch(request_id, batch, Some(peer_id));
@@ -1209,6 +1216,8 @@ impl<P: Preset> BlockSyncService<P> {
                 continue;
             }
 
+            self.record_back_sync_request(batch.clone());
+
             match target {
                 SyncTarget::DataColumnSidecar => {
                     let columns = batch.data_columns.clone().unwrap_or_default();
@@ -1248,6 +1257,14 @@ impl<P: Preset> BlockSyncService<P> {
         }
 
         Ok(())
+    }
+
+    fn record_back_sync_request(&mut self, batch: SyncBatch<P>) {
+        if batch.direction == SyncDirection::Back
+            && let Some(back_sync) = self.back_sync.as_mut()
+        {
+            back_sync.record_request(batch);
+        }
     }
 
     fn request_custody_group_backfill(

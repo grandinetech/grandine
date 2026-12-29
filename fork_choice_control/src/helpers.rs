@@ -15,9 +15,9 @@ use execution_engine::{
 };
 use fork_choice_store::{
     AggregateAndProofOrigin, AttestationItem, AttestationOrigin, AttesterSlashingOrigin,
-    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, FastConfirmationStore, PayloadPresence,
-    StoreConfig,
+    DataColumnSidecarAction, DataColumnSidecarOrigin, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus,
+    FastConfirmationStore, PayloadPresence, StoreConfig,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use helper_functions::{accessors, misc, signing::SignForSingleFork as _, verifier::NullVerifier};
@@ -51,7 +51,7 @@ use types::{
         },
     },
     preset::{Minimal, Preset},
-    traits::{BeaconState as _, SignedBeaconBlock as _},
+    traits::{self, BeaconState as _, SignedBeaconBlock as _},
 };
 use unwrap_none::UnwrapNone as _;
 
@@ -612,6 +612,34 @@ impl<P: Preset> Context<P> {
 
         self.controller().wait_for_tasks();
         self.next_p2p_message()
+    }
+
+    pub fn validate_back_synced_data_column_sidecar(
+        &self,
+        data_column_sidecar: DataColumnSidecar<P>,
+        block: Option<&Arc<SignedBeaconBlock<P>>>,
+    ) -> Result<DataColumnSidecarAction<P>> {
+        let controller = self.controller();
+
+        controller.validate_data_column_sidecar_with_state(
+            Arc::new(data_column_sidecar),
+            true,
+            &DataColumnSidecarOrigin::BackSync,
+            false,
+            || block.map(traits::SignedBeaconBlock::message),
+            || None,
+            || Some(controller.head_state().value),
+        )
+    }
+
+    pub fn validate_back_synced_execution_payload_envelope(
+        &self,
+        envelope: &SignedExecutionPayloadEnvelope<P>,
+        block: &SignedBeaconBlock<P>,
+        state: &BeaconState<P>,
+    ) -> Result<()> {
+        self.controller()
+            .validate_back_synced_execution_payload_envelope(envelope, block, state)
     }
 
     pub async fn on_requested_data_column_sidecar(

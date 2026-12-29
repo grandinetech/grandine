@@ -105,6 +105,13 @@ pub struct SyncBatch<P: Preset> {
     pub is_delayed: bool,
 }
 
+impl<P: Preset> SyncBatch<P> {
+    pub fn covers(&self, target: SyncTarget, slot: Slot) -> bool {
+        self.target == target
+            && (self.start_slot..self.start_slot.saturating_add(self.count)).contains(&slot)
+    }
+}
+
 pub struct SyncManager<P: Preset> {
     peers: HashMap<PeerId, StatusMessage>,
     blob_requests: RangeAndRootRequests<BlobIdentifier, P>,

@@ -9,15 +9,15 @@ use anyhow::{Result, bail, ensure};
 use database::{Database, PrefixableKey};
 use derive_more::Display;
 use eth1_api::RealController;
-use execution_engine::NullExecutionEngine;
 use fork_choice_control::StoredBlock;
 use fork_choice_store::{
     BlobSidecarAction, BlobSidecarOrigin, DataColumnSidecarAction, DataColumnSidecarOrigin,
-    ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
+    PayloadPresence,
 };
 use futures::channel::mpsc::UnboundedSender;
 use genesis::AnchorCheckpointProvider;
 use helper_functions::misc;
+use itertools::Itertools as _;
 use logging::{debug_with_peers, info_with_peers, warn_with_peers};
 use ssz::{Ssz, SszHash as _, SszReadDefault as _, SszWrite as _};
 use std_ext::ArcExt as _;
@@ -41,7 +41,10 @@ use types::{
 };
 use wincode::{SchemaRead, SchemaWrite};
 
-use crate::messages::ArchiverToSync;
+use crate::{
+    messages::ArchiverToSync,
+    sync_manager::{SyncBatch, SyncTarget},
+};
 
 #[derive(Debug)]
 pub struct BackSync<P: Preset> {
@@ -133,6 +136,10 @@ impl<P: Preset> BackSync<P> {
 
     pub fn reset_batch(&mut self) {
         self.batch = Batch::default();
+    }
+
+    pub fn record_request(&mut self, batch: SyncBatch<P>) {
+        self.batch.requests.push(batch);
     }
 
     pub fn push_blob_sidecar(
@@ -312,6 +319,7 @@ struct Batch<P: Preset> {
     blob_sidecars: HashMap<BlobIdentifier, Arc<BlobSidecar<P>>>,
     data_column_sidecars: HashMap<DataColumnIdentifier, Arc<DataColumnSidecar<P>>>,
     execution_payload_envelopes: HashMap<H256, Arc<SignedExecutionPayloadEnvelope<P>>>,
+    requests: Vec<SyncBatch<P>>,
 }
 
 impl<P: Preset> Batch<P> {
@@ -406,7 +414,8 @@ impl<P: Preset> Batch<P> {
         config: &Config,
         controller: &RealController<P>,
         block: &impl traits::SignedBeaconBlock<P>,
-        parent: &impl traits::SignedBeaconBlock<P>,
+        block_root: H256,
+        parent_slot: Slot,
         storage_mode: StorageMode,
         validatable_columns: &HashSet<ColumnIndex>,
         validate_block_presence: bool,
@@ -423,7 +432,6 @@ impl<P: Preset> Batch<P> {
         }
 
         let head_state = controller.head_state().value;
-        let block_root = block.hash_tree_root();
         let slot = block.slot();
         let head_slot = head_state.slot();
 
@@ -452,7 +460,8 @@ impl<P: Preset> Batch<P> {
                         true,
                         &DataColumnSidecarOrigin::BackSync,
                         validate_block_presence,
-                        || Some((parent.message().slot(), PayloadStatus::Optimistic)),
+                        || Some(block),
+                        || Some((parent_slot, PayloadStatus::Optimistic)),
                         || Some(head_state.clone_arc()),
                     )
                 })?;
@@ -476,8 +485,9 @@ impl<P: Preset> Batch<P> {
         config: &Config,
         controller: &RealController<P>,
         block: &Arc<SignedBeaconBlock<P>>,
+        block_root: H256,
+        payload_presence: Option<PayloadPresence>,
     ) -> Result<Option<Arc<SignedExecutionPayloadEnvelope<P>>>> {
-        let block_root = block.message().hash_tree_root();
         let slot = block.message().slot();
 
         // Only process envelopes for Gloas phase
@@ -485,32 +495,31 @@ impl<P: Preset> Batch<P> {
             return Ok(None);
         }
 
-        // Check if envelope exists for this block
-        let Some(envelope) = self.execution_payload_envelopes.get(&block_root) else {
-            // Envelope might not exist if block was empty (no payload)
-            return Ok(None);
+        let envelope = self.execution_payload_envelopes.get(&block_root);
+
+        let envelope = match (payload_presence, envelope) {
+            (Some(PayloadPresence::Full), Some(envelope)) => envelope,
+            (Some(PayloadPresence::Full), None) => {
+                bail!(Error::ExecutionPayloadEnvelopeMissing::<P> { block_root, slot })
+            }
+            // Nothing requests finalized envelopes again, so this leaves a gap in the history.
+            // Failing the batch instead would request the same range again and again.
+            (None, Some(_)) => {
+                warn_with_peers!(
+                    "dropping back-synced execution payload envelope without the next block \
+                     (block_root: {block_root:?}, slot: {slot})",
+                );
+
+                return Ok(None);
+            }
+            _ => return Ok(None),
         };
 
-        let head_state = controller.head_state().value;
-
-        let action = tokio::task::block_in_place(|| {
-            controller.validate_execution_payload_envelope_with_state(
-                envelope.clone_arc(),
-                &ExecutionPayloadEnvelopeOrigin::BackSync,
-                || Some(block.clone_arc()),
-                || Some(head_state.clone_arc()),
-                // TODO(Gloas): not sure if we should notify execution engine when we do back sync
-                &NullExecutionEngine,
-            )
-        })?;
-
-        if !action.accepted() {
-            bail!(Error::ExecutionPayloadEnvelopeNotAccepted::<P> {
-                action,
-                block_root,
-                slot,
-            })
-        }
+        controller.validate_back_synced_execution_payload_envelope(
+            envelope,
+            block,
+            &controller.head_state().value,
+        )?;
 
         debug_with_peers!(
             "validated execution payload envelope for back sync (block_root: {:?}, slot: {})",
@@ -544,6 +553,10 @@ impl<P: Preset> Batch<P> {
         let mut verified_execution_payload_envelopes = vec![];
         let head_state = controller.head_state().value();
 
+        let mut child = controller
+            .stored_block_by_root(checkpoint.block_root)?
+            .map(WithStatus::value);
+
         let mut blocks = self
             .blocks
             .values()
@@ -554,6 +567,11 @@ impl<P: Preset> Batch<P> {
         while let Some(block) = blocks.next() {
             let message = block.message();
             let actual = message.hash_tree_root();
+
+            // `None` when the next block is unknown.
+            let payload_presence = child
+                .as_ref()
+                .map(|child| PayloadPresence::of_parent(child.message(), message));
 
             if block.message().slot() == GENESIS_SLOT {
                 // The genesis block has no signature to verify, but it must still be
@@ -586,17 +604,20 @@ impl<P: Preset> Batch<P> {
                     .phase_at_slot::<P>(block.message().slot())
                     .is_peerdas_activated()
                 {
-                    let mut data_columns = self.valid_data_column_sidecars_for(
-                        config,
-                        controller,
-                        block,
-                        *parent,
-                        storage_mode,
-                        &controller.sampling_columns(),
-                        false,
-                    )?;
+                    if has_data_columns(block, actual, payload_presence) {
+                        let mut data_columns = self.valid_data_column_sidecars_for(
+                            config,
+                            controller,
+                            block,
+                            actual,
+                            parent.message().slot(),
+                            storage_mode,
+                            &controller.sampling_columns(),
+                            false,
+                        )?;
 
-                    verified_data_column_sidecars.append(&mut data_columns);
+                        verified_data_column_sidecars.append(&mut data_columns);
+                    }
                 } else {
                     let mut blobs = self.valid_blob_sidecars_for(
                         config,
@@ -610,9 +631,13 @@ impl<P: Preset> Batch<P> {
                 }
 
                 // Validate execution payload envelopes for Gloas phase
-                if let Some(envelope) =
-                    self.valid_execution_payload_envelopes_for(config, controller, block)?
-                {
+                if let Some(envelope) = self.valid_execution_payload_envelopes_for(
+                    config,
+                    controller,
+                    block,
+                    actual,
+                    payload_presence,
+                )? {
                     verified_execution_payload_envelopes.push(envelope);
                 }
 
@@ -626,6 +651,7 @@ impl<P: Preset> Batch<P> {
                 verified_blocks.push(block.clone_arc());
 
                 next_parent_root = message.parent_root();
+                child = Some(StoredBlock::Full(block.clone_arc()));
             }
         }
 
@@ -664,88 +690,105 @@ impl<P: Preset> Batch<P> {
 
         let mut verified_data_column_sidecars = vec![];
 
-        let block_roots = self
-            .data_column_sidecars
-            .keys()
-            .map(|key| key.block_root)
-            .collect::<HashSet<_>>();
+        // Walk every stored block in the requested range, so a block without columns is not skipped.
+        let Some(lowest_requested_slot) = self
+            .requests
+            .iter()
+            .filter(|request| request.target == SyncTarget::DataColumnSidecar)
+            .map(|request| request.start_slot)
+            .min()
+        else {
+            return Ok((checkpoint, vec![], vec![], vec![], vec![]));
+        };
 
-        let mut blocks_with_roots = HashMap::new();
-        let mut earliest_block: Option<StoredBlock<P>> = None;
+        let lowest_slot = lowest_requested_slot.max(low_slot);
 
-        for root in block_roots {
-            if let Some(block) = controller
-                .stored_block_by_root(root)?
-                .map(WithStatus::value)
-            {
-                blocks_with_roots.insert(root, block);
-            }
-        }
+        let mut child = controller
+            .stored_block_by_root(checkpoint.block_root)?
+            .map(WithStatus::value);
 
-        for block in blocks_with_roots.values() {
-            let parent_root = block.message().parent_root();
+        let mut next_block = controller
+            .stored_block_by_root(checkpoint.parent_root)?
+            .map(WithStatus::value);
 
-            let parent = match blocks_with_roots.get(&parent_root) {
-                Some(parent) => parent,
-                None => &match controller
-                    .stored_block_by_root(parent_root)?
-                    .map(WithStatus::value)
-                {
-                    Some(parent) => parent,
-                    None => continue,
-                },
-            };
-
+        while let Some(block) = next_block {
+            let block_root = block.message().hash_tree_root();
             let block_slot = block.message().slot();
 
-            if !config.phase_at_slot::<P>(block_slot).is_peerdas_activated() {
-                continue;
-            }
-
-            let mut data_columns = self.valid_data_column_sidecars_for(
-                config,
-                controller,
-                block,
-                parent,
-                storage_mode,
-                column_indices,
-                false,
-            )?;
-
-            verified_data_column_sidecars.append(&mut data_columns);
-
-            if earliest_block
-                .as_ref()
-                .map(|block| block_slot < block.message().slot())
-                .unwrap_or(true)
-            {
-                earliest_block = Some(block.clone());
-            }
-        }
-
-        if let Some(mut earliest_block) = earliest_block {
-            // Iterate through ancestor blocks without blobs if any to find the earliest block
-            loop {
-                let parent_root = earliest_block.message().parent_root();
-
-                if let Some(parent) = controller.stored_block_by_root(parent_root)? {
-                    let parent = parent.value;
-
-                    // TODO: (gloas): get `blob_kzg_commitments` from post-gloas payload envelope
-                    if let Some(body) = parent.message().body().with_blob_kzg_commitments()
-                        && parent.message().slot() >= low_slot
-                        && body.blob_kzg_commitments().len_usize() == 0
-                    {
-                        // Set earliest block without blobs as earliest block
-                        earliest_block = parent;
-                        continue;
-                    }
-                }
-
+            if block_slot < lowest_slot {
                 break;
             }
 
-            checkpoint = earliest_block.message().into();
+            // Only the lowest stored block has no stored parent. It is the last block to walk.
+            let parent = controller
+                .stored_block_by_root(block.message().parent_root())?
+                .map(WithStatus::value);
+
+            let payload_presence = child
+                .as_ref()
+                .map(|child| PayloadPresence::of_parent(child.message(), block.message()));
+
+            if config.phase_at_slot::<P>(block_slot).is_peerdas_activated()
+                && has_data_columns(&block, block_root, payload_presence)
+            {
+                // Every custody column must be stored or received.
+                let unreceived_ids = column_indices
+                    .iter()
+                    .map(|index| DataColumnIdentifier {
+                        block_root,
+                        index: *index,
+                    })
+                    .filter(|id| !self.data_column_sidecars.contains_key(id))
+                    .collect_vec();
+
+                let stored_columns = controller
+                    .accepted_data_column_sidecars_by_ids(unreceived_ids.iter().copied())?
+                    .into_iter()
+                    .map(|data_column_sidecar| data_column_sidecar.index())
+                    .collect::<HashSet<_>>();
+
+                // A column nobody was asked for is left to the next round, which starts here.
+                let requested_columns = self.requested_columns_at(block_slot);
+
+                if unreceived_ids.iter().any(|id| {
+                    !stored_columns.contains(&id.index) && !requested_columns.contains(&id.index)
+                }) {
+                    break;
+                }
+
+                let required_columns = column_indices
+                    .difference(&stored_columns)
+                    .copied()
+                    .collect();
+
+                // The parent only has to be older. The block was validated against it when stored.
+                let parent_slot = parent.as_ref().map_or_else(
+                    || block_slot.saturating_sub(1),
+                    |parent| parent.message().slot(),
+                );
+
+                let mut data_columns = self.valid_data_column_sidecars_for(
+                    config,
+                    controller,
+                    &block,
+                    block_root,
+                    parent_slot,
+                    storage_mode,
+                    &required_columns,
+                    false,
+                )?;
+
+                verified_data_column_sidecars.append(&mut data_columns);
+            }
+
+            checkpoint = SyncCheckpoint {
+                slot: block_slot,
+                block_root,
+                parent_root: block.message().parent_root(),
+            };
+
+            child = Some(block);
+            next_block = parent;
         }
 
         debug_with_peers!("next batch checkpoint: {checkpoint:?}");
@@ -757,6 +800,15 @@ impl<P: Preset> Batch<P> {
             verified_data_column_sidecars,
             vec![],
         ))
+    }
+
+    fn requested_columns_at(&self, slot: Slot) -> HashSet<ColumnIndex> {
+        self.requests
+            .iter()
+            .filter(|request| request.covers(SyncTarget::DataColumnSidecar, slot))
+            .filter_map(|request| request.data_columns.as_ref())
+            .flat_map(|columns| columns.iter().copied())
+            .collect()
     }
 }
 
@@ -938,19 +990,48 @@ pub enum Error<P: Preset> {
         slot: Slot,
         index: ColumnIndex,
     },
-    #[error(
-        "execution payload envelope for block {block_root:?} in slot {slot} not accepted: {action:?}"
-    )]
-    ExecutionPayloadEnvelopeNotAccepted {
-        action: ExecutionPayloadEnvelopeAction<P>,
-        block_root: H256,
-        slot: Slot,
-    },
+    #[error("missing execution payload envelope for block {block_root:?} in slot {slot}")]
+    ExecutionPayloadEnvelopeMissing { block_root: H256, slot: Slot },
     #[error("final back-sync checkpoint mismatch (expected: {expected:?}, actual: {actual:?})")]
     FinalCheckpointMismatch {
         expected: SyncCheckpoint,
         actual: SyncCheckpoint,
     },
+}
+
+// The columns of a payload that the next block does not build on are not required,
+// even if it was revealed late. Without the next block, they are skipped like the envelope.
+fn has_data_columns<P: Preset>(
+    block: &impl traits::SignedBeaconBlock<P>,
+    block_root: H256,
+    payload_presence: Option<PayloadPresence>,
+) -> bool {
+    let has_blobs = block
+        .message()
+        .body()
+        .with_blob_kzg_commitments()
+        .is_some_and(|body| body.blob_kzg_commitments().len_usize() > 0);
+
+    if !has_blobs {
+        return false;
+    }
+
+    if block.message().payload_bid().is_none() {
+        return true;
+    }
+
+    match payload_presence {
+        Some(payload_presence) => payload_presence.is_full(),
+        None => {
+            warn_with_peers!(
+                "skipping back-synced data columns without the next block \
+                 (block_root: {block_root:?}, slot: {})",
+                block.message().slot(),
+            );
+
+            false
+        }
+    }
 }
 
 #[cfg(test)]

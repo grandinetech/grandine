@@ -72,14 +72,15 @@ use types::{
             PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR,
         },
         containers::{
-            Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayloadBid,
-            ExecutionRequests, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-            SignedProposerPreferences,
+            Builder, BuilderExitRequest, CombinedPayloadAttestation, ExecutionPayload,
+            ExecutionPayloadBid, ExecutionRequests, SignedExecutionPayloadBid,
+            SignedExecutionPayloadEnvelope, SignedProposerPreferences,
         },
         primitives::{BuilderIndex, PayloadStatus as ExecutionPayloadStatus},
     },
     nonstandard::{
-        BlobSidecarWithId, DataColumnSidecarWithId, PayloadStatus, Phase, StorageMode, WithStatus,
+        BlobSidecarWithId, DataColumnSidecarWithId, ForkInfo, PayloadStatus, Phase, StorageMode,
+        WithStatus,
     },
     phase0::{
         consts::{
@@ -4158,16 +4159,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     #[expect(clippy::too_many_arguments)]
     #[expect(clippy::too_many_lines)]
     #[instrument(level = "debug", skip_all)]
-    pub fn validate_data_column_sidecar_with_state(
+    pub fn validate_data_column_sidecar_with_state<'block, B>(
         &self,
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
         block_seen: bool,
         origin: &DataColumnSidecarOrigin,
         validate_block_presence: bool,
+        block_info: impl FnOnce() -> Option<&'block B>,
         parent_info: impl FnOnce() -> Option<(Slot, PayloadStatus)>,
         state_fn: impl FnOnce() -> Option<Arc<BeaconState<P>>>,
         metrics: Option<&Arc<Metrics>>,
-    ) -> Result<DataColumnSidecarAction<P>> {
+    ) -> Result<DataColumnSidecarAction<P>>
+    where
+        B: traits::BeaconBlock<P> + ?Sized + 'block,
+    {
         let column_index = data_column_sidecar.index();
         let slot = data_column_sidecar.slot();
         let block_root = data_column_sidecar.beacon_block_root();
@@ -4261,7 +4266,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         } else {
             // [IGNORE] A valid block for the sidecar's `slot` has been seen (via gossip or non-gossip sources).
             // A client MUST queue the sidecar for processing once the block is received or retrieved.
-            let Some(block) = self.block(block_root).map(WithStatus::value) else {
+            let Some(block) = block_info() else {
                 return Ok(DataColumnSidecarAction::DelayUntilBlock(
                     data_column_sidecar,
                 ));
@@ -4269,15 +4274,14 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
             // [REJECT] The sidecars's `slot` matches the slot of the block with root `beacon_block_root`.
             ensure!(
-                slot == block.message().slot(),
+                slot == block.slot(),
                 Error::DataColumnSidecarSlotMismatch {
                     data_column_sidecar,
-                    block_slot: block.message().slot(),
+                    block_slot: block.slot(),
                 }
             );
 
             let kzg_commitments = block
-                .message()
                 .body()
                 .with_payload_bid()
                 .map(|body| body.signed_execution_payload_bid().blob_kzg_commitments())
@@ -4487,11 +4491,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             })
         };
 
+        let block_root = data_column_sidecar.beacon_block_root();
+        let block_info = || self.block(block_root).map(|block| block.value.message());
+
         self.validate_data_column_sidecar_with_state(
             data_column_sidecar,
             block_seen,
             origin,
             validate_block_presence,
+            block_info,
             parent_info,
             state_fn,
             metrics,
@@ -4550,7 +4558,6 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     fn check_execution_payload_for_quick_ignore<E>(
         &self,
         envelope: &Arc<E>,
-        origin: &ExecutionPayloadEnvelopeOrigin,
     ) -> Option<ExecutionPayloadEnvelopeAction<P, E>>
     where
         E: traits::SignedExecutionPayloadEnvelope<P>,
@@ -4569,7 +4576,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         // [IGNORE] The envelope is from a slot greater than or equal to the latest finalized slot
         // Spec: envelope.slot >= compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)
-        if !origin.is_from_back_sync() && slot < self.finalized_slot() {
+        if slot < self.finalized_slot() {
             return Some(ExecutionPayloadEnvelopeAction::Ignore(false));
         }
 
@@ -4601,9 +4608,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         let slot = envelope.message().slot();
         let beacon_block_root = envelope.message().block_root();
 
-        if let Some(payload_action) =
-            self.check_execution_payload_for_quick_ignore(&envelope, origin)
-        {
+        if let Some(payload_action) = self.check_execution_payload_for_quick_ignore(&envelope) {
             return Ok(payload_action);
         }
 
@@ -4676,9 +4681,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     {
         let beacon_block_root = envelope.message().block_root();
 
-        if let Some(payload_action) =
-            self.check_execution_payload_for_quick_ignore(envelope, origin)
-        {
+        if let Some(payload_action) = self.check_execution_payload_for_quick_ignore(envelope) {
             // Only an identical envelope is safe to publish without validating it again.
             if matches!(payload_action, ExecutionPayloadEnvelopeAction::Ignore(true)) {
                 let identical = self
@@ -4865,6 +4868,68 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         Ok(bid)
     }
 
+    /// [`verify_backfilled_execution_payload_envelope`](https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/gloas/p2p-interface.md#executionpayloadenvelopesbyrange-v1)
+    /// and `verify_backfilled_execution_payload_envelope_signature`.
+    ///
+    /// The caller checks that the next block builds on the payload of `block`.
+    /// `state` may be any state at or after `block`.
+    pub fn validate_back_synced_execution_payload_envelope(
+        &self,
+        envelope: &SignedExecutionPayloadEnvelope<P>,
+        block: &SignedBeaconBlock<P>,
+        state: &BeaconState<P>,
+    ) -> Result<()> {
+        let message = &envelope.message;
+        let block_hash = message.payload.block_hash;
+
+        // > assert execution_payload_envelope_matches_block(...)
+        let bid = Self::validate_execution_payload_envelope_against_bid(envelope, block)?;
+
+        ensure!(
+            message.payload.parent_hash == bid.parent_block_hash,
+            Error::<P>::ExecutionPayloadParentHashMismatch {
+                expected: Box::new(bid.parent_block_hash),
+                actual: Box::new(message.payload.parent_hash),
+            },
+        );
+
+        // > assert execution_engine.is_valid_block_hash(...)
+        ensure_valid_block_hash(
+            &message.payload,
+            message.parent_beacon_block_root,
+            &message.execution_requests,
+            block_hash,
+        )?;
+
+        let Some(post_gloas_state) = state.post_gloas() else {
+            return Ok(());
+        };
+
+        let slot = block.message().slot();
+        let epoch = misc::compute_epoch_at_slot::<P>(slot);
+
+        // Builder indices are reused, so only a builder that already held its index is known.
+        let pubkey = if message.builder_index == BUILDER_INDEX_SELF_BUILD {
+            *accessors::public_key(state, block.message().proposer_index())?
+        } else if let Ok(builder) = post_gloas_state.builders().get(message.builder_index)
+            && builder.deposit_epoch < epoch
+        {
+            builder.pubkey
+        } else {
+            return Ok(());
+        };
+
+        let fork_info =
+            ForkInfo::at_epoch(&self.chain_config, epoch, state.genesis_validators_root());
+
+        SingleVerifier.verify_singular(
+            message.signing_root_from_fork_info(&self.chain_config, fork_info),
+            envelope.signature,
+            self.pubkey_cache.get_or_insert(pubkey)?,
+            SignatureKind::ExecutionPayloadEnvelope,
+        )
+    }
+
     #[expect(clippy::too_many_lines)]
     fn validate_execution_payload_envelope_against_state<E>(
         &self,
@@ -5004,19 +5069,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             // > assert execution_engine.verify_and_notify_new_payload(...)
             // That includes `is_valid_block_hash`. It is checked here, without the execution layer.
             // It runs after the signature check, so unsigned junk payloads are not hashed.
-            let computed_block_hash = compute_block_hash(
+            ensure_valid_block_hash(
                 payload,
                 envelope.message().parent_root(),
                 envelope.message().execution_requests(),
+                envelope.message().block_hash(),
             )?;
-
-            ensure!(
-                computed_block_hash == envelope.message().block_hash(),
-                Error::<P>::ExecutionPayloadBlockHashInvalid {
-                    in_envelope: Box::new(envelope.message().block_hash()),
-                    computed: Box::new(computed_block_hash),
-                },
-            );
         }
 
         Ok(())
@@ -8284,6 +8342,26 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             self.timely_payloads.len(),
         );
     }
+}
+
+fn ensure_valid_block_hash<P: Preset>(
+    payload: &ExecutionPayload<P>,
+    parent_beacon_block_root: H256,
+    execution_requests: &ExecutionRequests<P>,
+    block_hash: ExecutionBlockHash,
+) -> Result<()> {
+    let computed_block_hash =
+        compute_block_hash(payload, parent_beacon_block_root, execution_requests)?;
+
+    ensure!(
+        computed_block_hash == block_hash,
+        Error::<P>::ExecutionPayloadBlockHashInvalid {
+            in_envelope: Box::new(block_hash),
+            computed: Box::new(computed_block_hash),
+        },
+    );
+
+    Ok(())
 }
 
 fn is_builder_exiting<P: Preset>(
