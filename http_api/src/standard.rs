@@ -243,8 +243,8 @@ pub struct BlockHeadersQuery {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoolAttestationQuery {
-    slot: Slot,
-    committee_index: CommitteeIndex,
+    slot: Option<Slot>,
+    committee_index: Option<CommitteeIndex>,
 }
 
 #[derive(Deserialize)]
@@ -3227,7 +3227,7 @@ pub async fn sync_committee_rewards<P: Preset, W: Wait>(
 /// `GET /eth/v1/beacon/pool/attestations`
 #[instrument(skip_all, level = "debug", name = "http_api::pool_attestations")]
 pub async fn pool_attestations<P: Preset, W: Wait>(
-    State(chain_config): State<Arc<ChainConfig>>,
+    State(controller): State<ApiController<P, W>>,
     State(attestation_agg_pool): State<Arc<AttestationAggPool<P, W>>>,
     EthQuery(query): EthQuery<PoolAttestationQuery>,
 ) -> Result<EthResponse<Vec<Attestation<P>>>, Error> {
@@ -3236,9 +3236,18 @@ pub async fn pool_attestations<P: Preset, W: Wait>(
         committee_index,
     } = query;
 
-    let phase = chain_config.phase_at_slot::<P>(slot);
-    let attestations =
-        get_pool_attestations(attestation_agg_pool, slot, committee_index, phase).await;
+    let current_slot = controller.slot();
+    let phase = controller
+        .chain_config()
+        .phase_at_slot::<P>(slot.unwrap_or(current_slot));
+    let attestations = get_pool_attestations(
+        attestation_agg_pool,
+        slot,
+        committee_index,
+        current_slot,
+        phase,
+    )
+    .await;
 
     Ok(EthResponse::json(attestations))
 }
@@ -3246,7 +3255,7 @@ pub async fn pool_attestations<P: Preset, W: Wait>(
 /// `GET /eth/v2/beacon/pool/attestations`
 #[instrument(skip_all, level = "debug", name = "http_api::pool_attestations_v2")]
 pub async fn pool_attestations_v2<P: Preset, W: Wait>(
-    State(chain_config): State<Arc<ChainConfig>>,
+    State(controller): State<ApiController<P, W>>,
     State(attestation_agg_pool): State<Arc<AttestationAggPool<P, W>>>,
     EthQuery(query): EthQuery<PoolAttestationQuery>,
 ) -> Result<EthResponse<Vec<Attestation<P>>>, Error> {
@@ -3255,9 +3264,18 @@ pub async fn pool_attestations_v2<P: Preset, W: Wait>(
         committee_index,
     } = query;
 
-    let phase = chain_config.phase_at_slot::<P>(slot);
-    let attestations =
-        get_pool_attestations(attestation_agg_pool, slot, committee_index, phase).await;
+    let current_slot = controller.slot();
+    let phase = controller
+        .chain_config()
+        .phase_at_slot::<P>(slot.unwrap_or(current_slot));
+    let attestations = get_pool_attestations(
+        attestation_agg_pool,
+        slot,
+        committee_index,
+        current_slot,
+        phase,
+    )
+    .await;
 
     Ok(EthResponse::json(attestations).version(phase))
 }
@@ -6487,25 +6505,46 @@ async fn publish_signed_block_v2_with_data_column_sidecar<P: Preset, W: Wait>(
 #[instrument(skip_all, level = "debug")]
 async fn get_pool_attestations<P: Preset, W: Wait>(
     attestation_agg_pool: Arc<AttestationAggPool<P, W>>,
-    slot: Slot,
-    committee_index: CommitteeIndex,
+    slot: Option<Slot>,
+    committee_index: Option<CommitteeIndex>,
+    current_slot: Slot,
     phase: Phase,
 ) -> Vec<Attestation<P>> {
-    let epoch = misc::compute_epoch_at_slot::<P>(slot);
+    let epochs = match slot {
+        Some(slot) => {
+            let epoch = misc::compute_epoch_at_slot::<P>(slot);
+            epoch..=epoch
+        }
+        // The pool keeps attestations from the previous epoch on.
+        None => {
+            let epoch = misc::compute_epoch_at_slot::<P>(current_slot);
+            misc::previous_epoch(epoch)..=epoch
+        }
+    };
 
-    let aggregates = attestation_agg_pool
-        .aggregate_attestations_by_epoch(epoch)
-        .await;
+    let mut aggregates = vec![];
+    let mut singular_attestations = vec![];
 
-    let singular_attestations = attestation_agg_pool
-        .singular_attestations_by_epoch(epoch)
-        .await;
+    for epoch in epochs {
+        aggregates.extend(
+            attestation_agg_pool
+                .aggregate_attestations_by_epoch(epoch)
+                .await,
+        );
+
+        singular_attestations.extend(
+            attestation_agg_pool
+                .singular_attestations_by_epoch(epoch)
+                .await,
+        );
+    }
 
     aggregates
         .iter()
         .chain(singular_attestations.iter().map(Arc::as_ref))
         .filter(|attestation| {
-            attestation.committee_index == committee_index && attestation.data.slot == slot
+            committee_index.is_none_or(|index| attestation.committee_index == index)
+                && slot.is_none_or(|slot| attestation.data.slot == slot)
         })
         .cloned()
         .filter_map(|attestation| {
@@ -7364,6 +7403,27 @@ mod tests {
 
         assert!(query.include_payload);
         assert!(query.graffiti.is_none());
+
+        Ok(())
+    }
+
+    // Both filters of `getPoolAttestationsV2` are optional.
+    #[tokio::test]
+    async fn parses_pool_attestation_query_with_optional_filters() -> Result<()> {
+        let query = extract_query::<PoolAttestationQuery>("").await?;
+
+        assert_eq!(query.slot, None);
+        assert_eq!(query.committee_index, None);
+
+        let query = extract_query::<PoolAttestationQuery>("committee_index=1").await?;
+
+        assert_eq!(query.slot, None);
+        assert_eq!(query.committee_index, Some(1));
+
+        let query = extract_query::<PoolAttestationQuery>("slot=31&committee_index=1").await?;
+
+        assert_eq!(query.slot, Some(31));
+        assert_eq!(query.committee_index, Some(1));
 
         Ok(())
     }
