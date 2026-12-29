@@ -34,6 +34,9 @@ use crate::{
 ///
 /// PQ states keep validator and builder public keys in this form in memory, so that code keyed by
 /// `PublicKeyBytes` works across forks.
+// TODO(PQ): Give state keys a type that tells BLS from XMSS, so that misreading one is a compile
+//           error rather than a runtime one. It changes every reader of state keys and the
+//           persisted pubkey lists.
 #[must_use]
 pub fn padded_pubkey(pubkey: XmssPublicKey) -> PublicKeyBytes {
     let mut bytes = [0; 48];

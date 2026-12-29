@@ -31,7 +31,7 @@ use types::{
             SingleAttestation,
         },
         primitives::{AttestingSetIndices, VrfProof, VrfRoot, XmssSignatures},
-        validator_list::{truncated_pubkey, unpadded_pubkey},
+        validator_list::unpadded_pubkey,
     },
     phase0::{
         consts::{DOMAIN_BEACON_ATTESTER, FAR_FUTURE_EPOCH, GENESIS_EPOCH},
@@ -177,11 +177,13 @@ pub(crate) fn vrf_root_from_branch(secret: Bytes40, index: u64, branch: &[Bytes4
 }
 
 /// The XMSS public key of the validator at `index`. PQ states keep keys padded to 48 bytes.
+/// Fails for a BLS key, as held by a state from before PQ.
 pub fn validator_pubkey<P: Preset>(
     state: &(impl BeaconState<P> + ?Sized),
     index: ValidatorIndex,
 ) -> Result<XmssPublicKey> {
-    Ok(truncated_pubkey(state.validators().pubkey(index)?))
+    unpadded_pubkey(state.validators().pubkey(index)?)
+        .ok_or_else(|| Error::ValidatorPubkeyNotXmss { index }.into())
 }
 
 /// The XMSS public key of the builder at `index`. PQ states keep keys padded to 48 bytes.
@@ -189,7 +191,8 @@ pub fn builder_pubkey<P: Preset>(
     state: &(impl PostGloasBeaconState<P> + ?Sized),
     index: BuilderIndex,
 ) -> Result<XmssPublicKey> {
-    Ok(truncated_pubkey(&state.builders().get(index)?.pubkey))
+    unpadded_pubkey(&state.builders().get(index)?.pubkey)
+        .ok_or_else(|| Error::BuilderPubkeyNotXmss { index }.into())
 }
 
 /// `xmss_verify` that fails with the kind of signature.
@@ -883,6 +886,15 @@ pub fn get_orbit_attestation_signature_count<P: Preset>(
 #[cfg(test)]
 mod tests {
     use hex_literal::hex;
+    use ssz::SszListMut as _;
+    use types::{
+        gloas::{
+            beacon_state::BeaconState as GloasBeaconState, containers::Builder as GloasBuilder,
+        },
+        izar::validator_list::padded_pubkey,
+        phase0::containers::Validator as Phase0Validator,
+        preset::Minimal,
+    };
 
     use super::*;
 
@@ -895,6 +907,43 @@ mod tests {
                 "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200"
             )),
         );
+    }
+
+    #[test]
+    fn pubkeys_must_be_xmss() -> Result<()> {
+        let xmss_pubkey = XmssPublicKey::from_array([3; xmss::PUBLIC_KEY_SIZE]);
+        let bls_pubkey = PublicKeyBytes::repeat_byte(0x80);
+        let mut state = GloasBeaconState::<Minimal>::default();
+
+        for pubkey in [padded_pubkey(xmss_pubkey), bls_pubkey] {
+            state.validators.push(Phase0Validator {
+                pubkey,
+                ..Phase0Validator::default()
+            })?;
+
+            state.builders.push(GloasBuilder {
+                pubkey,
+                ..GloasBuilder::default()
+            })?;
+        }
+
+        assert_eq!(validator_pubkey(&state, 0)?, xmss_pubkey);
+        assert_eq!(builder_pubkey(&state, 0)?, xmss_pubkey);
+        assert!(matches!(
+            validator_pubkey(&state, 1)
+                .expect_err("a BLS key is not an XMSS key")
+                .downcast_ref(),
+            Some(Error::ValidatorPubkeyNotXmss { index: 1 }),
+        ));
+
+        assert!(matches!(
+            builder_pubkey(&state, 1)
+                .expect_err("a BLS key is not an XMSS key")
+                .downcast_ref(),
+            Some(Error::BuilderPubkeyNotXmss { index: 1 }),
+        ));
+
+        Ok(())
     }
 
     #[test]

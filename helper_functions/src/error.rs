@@ -2,7 +2,10 @@ use anyhow::Error as AnyhowError;
 use parse_display::Display;
 use ssz::H256;
 use thiserror::Error;
-use types::phase0::primitives::{CommitteeIndex, Epoch, Slot, ValidatorIndex};
+use types::{
+    gloas::primitives::BuilderIndex,
+    phase0::primitives::{CommitteeIndex, Epoch, Slot, ValidatorIndex},
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -40,6 +43,8 @@ pub enum Error {
         "attempted to construct a blob sidecar for post-Gloas block: slot: {slot}, root: {root:?}"
     )]
     BlobsForPostGloasBlock { root: H256, slot: Slot },
+    #[error("builder {index} has a BLS public key, not an XMSS one")]
+    BuilderPubkeyNotXmss { index: BuilderIndex },
     #[error("committee index is out of bounds")]
     CommitteeIndexOutOfBounds,
     #[error("committee index start is out of bounds")]
@@ -94,6 +99,8 @@ pub enum Error {
     SlotOutOfRange,
     #[error("subnet ID overflowed")]
     SubnetIdOverflow,
+    #[error("validator {index} has a BLS public key, not an XMSS one")]
+    ValidatorPubkeyNotXmss { index: ValidatorIndex },
 }
 
 #[derive(Debug, Display)]
