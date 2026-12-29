@@ -2950,10 +2950,16 @@ where
 
             let execution_block_hash = block.execution_payload_header().block_hash();
 
+            // Pre-merge blocks and genesis blocks of post-merge networks have empty payloads.
             if execution_block_hash.is_zero() {
+                let payload_body = ExecutionPayloadBody {
+                    withdrawals: (block.phase() >= Phase::Capella).then(Default::default),
+                    ..ExecutionPayloadBody::default()
+                };
+
                 output.push(
                     Arc::unwrap_or_clone(block)
-                        .unblind(ExecutionPayloadBody::default())
+                        .unblind(payload_body)
                         .map(Arc::new)
                         .map_err(|error| BlockError::Other(error.into())),
                 );
@@ -3815,7 +3821,7 @@ pub enum BlockError {
 
 #[cfg(test)]
 mod tests {
-    use types::{config::Config, preset::Minimal};
+    use types::{combined::SignedBlindedBeaconBlock, config::Config, preset::Minimal};
 
     use crate::specialized::TestController;
 
@@ -3891,6 +3897,28 @@ mod tests {
 
         assert!(controller.status_at_slot(15)?.is_some());
         assert!(controller.status_at_slot(16).is_err());
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn post_capella_genesis_block_can_be_unblinded() -> Result<()> {
+        let config = Arc::new(Config::minimal().start_and_stay_in(Phase::Fulu));
+        let genesis_state = factory::min_genesis_state::<Minimal>(&config, &PubkeyCache::default())
+            .expect("should build beacon state")
+            .0;
+        let genesis_block = Arc::new(genesis::beacon_block(&genesis_state));
+        let blinded_block = SignedBlindedBeaconBlock::try_from(genesis_block.as_ref().clone())?;
+        let (controller, _mutator_handle) =
+            TestController::quiet(config, genesis_block.clone_arc(), genesis_state);
+
+        let [unblinded_block] = controller
+            .unblind_blocks(vec![StoredBlock::Blinded(Arc::new(blinded_block))])
+            .await
+            .try_into()
+            .expect("unblind_blocks returns one block per input block");
+
+        assert_eq!(unblinded_block?, genesis_block);
 
         Ok(())
     }
