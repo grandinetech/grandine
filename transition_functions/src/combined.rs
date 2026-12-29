@@ -489,6 +489,11 @@ pub fn verify_base_signature_with_head_state<P: Preset>(
         return izar::verify_block_signature(config, state, block);
     }
 
+    // PQ states no longer hold the BLS keys that signed earlier blocks.
+    if head_state.is_post_izar() {
+        return Ok(());
+    }
+
     let phase = config.phase_at_slot::<P>(block.message().slot());
     let fork_version = config.version(phase);
 
@@ -1763,9 +1768,11 @@ mod spec_tests {
 
 #[cfg(test)]
 mod extra_tests {
+    use bls::SignatureBytes;
     use helper_functions::izar::compute_signing_root;
     use ssz::Hc;
     use types::{
+        gloas::containers::SignedBeaconBlock as GloasSignedBeaconBlock,
         izar::{
             beacon_state::BeaconState as IzarBeaconState,
             containers::{
@@ -1821,5 +1828,21 @@ mod extra_tests {
         verify(XmssSignature::empty()).expect_err("an empty signature is invalid");
 
         Ok(())
+    }
+
+    #[test]
+    fn skips_base_signature_of_pre_pq_block_with_pq_head_state() -> Result<()> {
+        let config = Config::minimal().start_and_stay_in(Phase::Izar);
+        let state = BeaconState::from(Hc::from(IzarBeaconState::<Minimal>::default()));
+
+        verify_base_signature_with_head_state(
+            &config,
+            &PubkeyCache::default(),
+            &state,
+            &SignedBeaconBlock::Gloas(GloasSignedBeaconBlock {
+                message: Hc::default(),
+                signature: SignatureBytes::default(),
+            }),
+        )
     }
 }

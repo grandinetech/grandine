@@ -4206,16 +4206,20 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         };
 
         // [REJECT] The proposer signature of blob_sidecar.signed_block_header, is valid with respect to the block_header.proposer_index pubkey.
-        SingleVerifier.verify_singular(
-            blob_sidecar
-                .signed_block_header
-                .message
-                .signing_root(&self.chain_config, &state),
-            blob_sidecar.signed_block_header.signature,
-            self.pubkey_cache
-                .get_or_insert(*accessors::public_key(&state, block_header.proposer_index)?)?,
-            SignatureKind::BlockInBlobSidecar,
-        )?;
+        //
+        // Back sync checks with the head state. PQ states no longer hold BLS keys.
+        if !(origin.is_from_back_sync() && state.is_post_izar()) {
+            SingleVerifier.verify_singular(
+                blob_sidecar
+                    .signed_block_header
+                    .message
+                    .signing_root(&self.chain_config, &state),
+                blob_sidecar.signed_block_header.signature,
+                self.pubkey_cache
+                    .get_or_insert(*accessors::public_key(&state, block_header.proposer_index)?)?,
+                SignatureKind::BlockInBlobSidecar,
+            )?;
+        }
 
         // [REJECT] The sidecar's block's parent (defined by block_header.parent_root) passes validation.
         // Part 1/2:
@@ -4514,13 +4518,19 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             };
 
             // [REJECT] The proposer signature of sidecar.signed_block_header, is valid with respect to the block_header.proposer_index pubkey.
-            SingleVerifier.verify_singular(
-                block_header.signing_root(&self.chain_config, &state),
-                signed_block_header.signature,
-                self.pubkey_cache
-                    .get_or_insert(*accessors::public_key(&state, block_header.proposer_index)?)?,
-                SignatureKind::BlockInBlobSidecar,
-            )?;
+            //
+            // Back sync checks with the head state. PQ states no longer hold BLS keys.
+            if !(origin.is_from_back_sync() && state.is_post_izar()) {
+                SingleVerifier.verify_singular(
+                    block_header.signing_root(&self.chain_config, &state),
+                    signed_block_header.signature,
+                    self.pubkey_cache.get_or_insert(*accessors::public_key(
+                        &state,
+                        block_header.proposer_index,
+                    )?)?,
+                    SignatureKind::BlockInBlobSidecar,
+                )?;
+            }
 
             // [REJECT] The sidecar's block's parent (defined by block_header.parent_root) passes validation.
             // Part 1/2:
@@ -5150,6 +5160,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
         match envelope.signature() {
             SignatureRef::Bls(signature) => {
+                // PQ states no longer hold the BLS keys that signed earlier envelopes.
+                if state.is_post_izar() {
+                    return Ok(());
+                }
+
                 let pubkey = if self_build {
                     *accessors::public_key(state, proposer_index)?
                 } else {
