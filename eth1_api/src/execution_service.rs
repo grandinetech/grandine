@@ -1,4 +1,4 @@
-use core::num::NonZeroUsize;
+use core::{fmt::Arguments, num::NonZeroUsize};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,7 +13,7 @@ use futures::{
     StreamExt as _,
     channel::mpsc::{UnboundedReceiver, UnboundedSender},
 };
-use logging::{debug_with_peers, warn_with_peers};
+use logging::{debug_with_peers, info_with_peers, warn_with_peers};
 use lru::LruCache;
 use nonzero_ext::nonzero;
 use std_ext::ArcExt as _;
@@ -39,6 +39,7 @@ pub struct ExecutionService<P: Preset, W: Wait> {
     rx: UnboundedReceiver<ExecutionServiceMessage<P>>,
     blob_fetcher_tx: UnboundedSender<Eth1ApiToBlobFetcher<P>>,
     rejected_heads: RejectedHeads,
+    sync_status: SyncStatus,
 }
 
 impl<P: Preset, W: Wait> ExecutionService<P, W> {
@@ -57,6 +58,7 @@ impl<P: Preset, W: Wait> ExecutionService<P, W> {
             rx,
             blob_fetcher_tx,
             rejected_heads: RejectedHeads::default(),
+            sync_status: SyncStatus::default(),
         }
     }
 
@@ -228,7 +230,7 @@ impl<P: Preset, W: Wait> ExecutionService<P, W> {
     }
 
     async fn notify_forkchoice_updated(
-        &self,
+        &mut self,
         head_eth1_block_hash: ExecutionBlockHash,
         safe_eth1_block_hash: ExecutionBlockHash,
         finalized_eth1_block_hash: ExecutionBlockHash,
@@ -262,15 +264,16 @@ impl<P: Preset, W: Wait> ExecutionService<P, W> {
                     );
                 }
 
-                if response.payload_status.status.is_syncing() {
-                    warn_with_peers!(
+                self.log_sync_status(
+                    response.payload_status.status,
+                    format_args!(
                         "engine_forkchoiceUpdated returned SYNCING status \
                          (head_eth1_block_hash: {head_eth1_block_hash:?}, \
                           safe_eth1_block_hash: {safe_eth1_block_hash:?}, \
                           finalized_eth1_block_hash: {finalized_eth1_block_hash:?}, \
                           response: {response:?})",
-                    );
-                }
+                    ),
+                );
 
                 Some(response)
             }
@@ -282,7 +285,7 @@ impl<P: Preset, W: Wait> ExecutionService<P, W> {
     }
 
     async fn notify_new_payload(
-        &self,
+        &mut self,
         beacon_block_root: H256,
         payload: ExecutionPayload<P>,
         params: Option<ExecutionPayloadParams<P>>,
@@ -301,17 +304,74 @@ impl<P: Preset, W: Wait> ExecutionService<P, W> {
             );
         }
 
-        if response.status.is_syncing() {
-            warn_with_peers!(
+        self.log_sync_status(
+            response.status,
+            format_args!(
                 "engine_newPayload returned SYNCING status \
                  (beacon_block_root: {beacon_block_root:?}, \
                   block_number: {block_number}, \
                   block_hash: {block_hash:?}, \
                   response: {response:?})",
-            );
-        }
+            ),
+        );
 
         Ok(response)
+    }
+
+    fn log_sync_status(&mut self, status: PayloadValidationStatus, syncing: Arguments<'_>) {
+        match self.sync_status.on_response(status) {
+            Some(SyncEvent::Started) => warn_with_peers!(
+                "execution engine is syncing; repeated SYNCING responses are logged at debug level: \
+                 {syncing}",
+            ),
+            Some(SyncEvent::Continued) => debug_with_peers!("{syncing}"),
+            Some(SyncEvent::Finished) => info_with_peers!("execution engine is synced"),
+            None => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncEvent {
+    Started,
+    Continued,
+    Finished,
+}
+
+// Whether the execution engine is syncing, as far as its responses tell.
+//
+// A syncing execution engine answers every call with SYNCING, often for hours.
+// Only the start and the end of the sync are news to the operator.
+#[derive(Default)]
+struct SyncStatus {
+    syncing: bool,
+}
+
+impl SyncStatus {
+    const fn on_response(&mut self, status: PayloadValidationStatus) -> Option<SyncEvent> {
+        match status {
+            PayloadValidationStatus::Syncing => {
+                let event = if self.syncing {
+                    SyncEvent::Continued
+                } else {
+                    SyncEvent::Started
+                };
+
+                self.syncing = true;
+
+                Some(event)
+            }
+            PayloadValidationStatus::Valid if self.syncing => {
+                self.syncing = false;
+
+                Some(SyncEvent::Finished)
+            }
+            // These are verdicts about one payload. They do not tell whether a sync is over.
+            PayloadValidationStatus::Valid
+            | PayloadValidationStatus::Accepted
+            | PayloadValidationStatus::Invalid
+            | PayloadValidationStatus::InvalidBlockHash => None,
+        }
     }
 }
 
@@ -487,6 +547,33 @@ mod tests {
             hashes[1..]
                 .iter()
                 .all(|hash| rejected_heads.contains(*hash, None))
+        );
+    }
+
+    #[test]
+    fn sync_status_reports_start_and_end_once() {
+        use PayloadValidationStatus::{Accepted, Invalid, Syncing, Valid};
+
+        let mut sync_status = SyncStatus::default();
+
+        let events = [
+            Valid, Syncing, Syncing, Accepted, Invalid, Syncing, Valid, Valid, Syncing,
+        ]
+        .map(|status| sync_status.on_response(status));
+
+        assert_eq!(
+            events,
+            [
+                None,
+                Some(SyncEvent::Started),
+                Some(SyncEvent::Continued),
+                None,
+                None,
+                Some(SyncEvent::Continued),
+                Some(SyncEvent::Finished),
+                None,
+                Some(SyncEvent::Started),
+            ],
         );
     }
 }
