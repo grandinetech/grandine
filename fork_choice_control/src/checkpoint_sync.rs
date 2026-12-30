@@ -13,7 +13,11 @@ use types::{
     combined::{BeaconState, SignedBeaconBlock},
     config::Config,
     nonstandard::FinalizedCheckpoint,
-    phase0::{consts::GENESIS_EPOCH, containers::Checkpoint, primitives::H256},
+    phase0::{
+        consts::GENESIS_EPOCH,
+        containers::Checkpoint,
+        primitives::{Epoch, H256, Version},
+    },
     preset::Preset,
     redacting_url::RedactingUrl,
     traits::{BeaconState as _, SignedBeaconBlock as _},
@@ -69,6 +73,7 @@ pub async fn load_from_remote<P: Preset>(
         .ok_or(Error::MissingPostState { block_root })?;
 
     validate_block_and_state(&block, &state)?;
+    validate_network(config, &state)?;
 
     info_with_peers!("loaded state at slot {slot} from {url}");
 
@@ -103,6 +108,7 @@ pub async fn load_from_remote<P: Preset>(
                     })?;
 
             validate_block_and_state(&finalized_block, &finalized_state)?;
+            validate_network(config, &finalized_state)?;
 
             (Some(finalized_block), Some(finalized_state))
         };
@@ -190,8 +196,36 @@ fn validate_block_and_state<P: Preset>(
     Ok(())
 }
 
+/// Rejects states from networks other than the configured one.
+///
+/// Fork versions are unique to each public network, unlike fork epochs and most other parameters.
+fn validate_network<P: Preset>(config: &Config, state: &BeaconState<P>) -> Result<()> {
+    let epoch = misc::compute_epoch_at_slot::<P>(state.slot());
+    let expected = config.version_at_epoch(epoch);
+    let actual = state.fork().current_version;
+
+    if actual != expected {
+        bail!(Error::NetworkMismatch {
+            epoch,
+            expected,
+            actual,
+        });
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 enum Error {
+    #[error(
+        "downloaded state does not belong to the configured network \
+         (epoch: {epoch}, expected fork version: {expected:?}, actual fork version: {actual:?})"
+    )]
+    NetworkMismatch {
+        epoch: Epoch,
+        expected: Version,
+        actual: Version,
+    },
     #[error(
         "downloaded block state root {block_state_root:?} does not match downloaded state root {state_root:?}"
     )]
@@ -234,6 +268,56 @@ mod tests {
     use types::preset::Minimal;
 
     use super::*;
+
+    #[test]
+    fn state_from_another_network_is_rejected() -> Result<()> {
+        let config = Config::minimal();
+        let pubkey_cache = PubkeyCache::default();
+        let (state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)?;
+
+        let other_network = Config {
+            genesis_fork_version: Version::repeat_byte(0x10),
+            ..Config::minimal()
+        };
+
+        validate_network(&config, &state)?;
+
+        let error = validate_network(&other_network, &state)
+            .expect_err("state from another network should be rejected");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(Error::NetworkMismatch { .. }),
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_block_and_state_are_rejected() -> Result<()> {
+        let config = Config::minimal();
+        let pubkey_cache = PubkeyCache::default();
+        let (genesis_state, _) = factory::min_genesis_state::<Minimal>(&config, &pubkey_cache)?;
+        let (block, post_state) = factory::empty_block(
+            &config,
+            &pubkey_cache,
+            genesis_state.clone_arc(),
+            1,
+            H256::zero(),
+        )?;
+
+        validate_block_and_state(&block, &post_state)?;
+
+        let error = validate_block_and_state(&block, &genesis_state)
+            .expect_err("a state that is not the post-state of the block should be rejected");
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(Error::BlockStateRootMismatch { .. }),
+        ));
+
+        Ok(())
+    }
 
     // Regression test for a bug found during Hoodi testing: the protocol-finalized state was
     // requested using the checkpoint's block root instead of the finalized block's state root.

@@ -21,7 +21,11 @@ and never requests block ranges from before it.
 The real justified checkpoint is also reported separately from the anchor. Its state is not
 downloaded, so looking up the `justified` state fails until a later checkpoint is justified.
 
-The existing `finalized` checkpoint-sync path is unchanged: when
+Every downloaded state must have the fork version that the configured network uses at that epoch.
+This rejects states from other public networks, but not from a custom network that reuses the same
+fork versions.
+
+Except for that check, the existing `finalized` checkpoint-sync path is unchanged: when
 `--checkpoint-sync-block-id` is omitted, the downloaded anchor remains Grandine's initial finalized
 checkpoint.
 
