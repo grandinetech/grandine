@@ -208,6 +208,7 @@ impl ArchiverToSync {
 
 pub enum BlockSyncServiceMessage<P: Preset> {
     BackSync { back_sync: Box<Option<BackSync<P>>> },
+    BlameBackSyncPeer(PeerId),
     RequestData,
 }
 

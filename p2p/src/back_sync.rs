@@ -5,10 +5,11 @@ use std::{
     thread::Builder,
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Error as AnyhowError, Result, bail, ensure};
 use database::{Database, PrefixableKey};
 use derive_more::Display;
 use eth1_api::RealController;
+use eth2_libp2p::PeerId;
 use fork_choice_control::StoredBlock;
 use fork_choice_store::{
     BlobSidecarAction, BlobSidecarOrigin, DataColumnSidecarAction, DataColumnSidecarOrigin,
@@ -142,6 +143,59 @@ impl<P: Preset> BackSync<P> {
         self.batch.requests.push(batch);
     }
 
+    // Invalid data is blamed on the peer that sent it, missing data on the last peer asked for it.
+    pub fn peer_to_blame(&self, error: &AnyhowError) -> Option<PeerId> {
+        match error.downcast_ref::<Error<P>>()? {
+            Error::DataColumnInvalid {
+                block_root, index, ..
+            }
+            | Error::DataColumnNotAccepted {
+                block_root, index, ..
+            } => self
+                .batch
+                .data_column_sidecars
+                .get(&DataColumnIdentifier {
+                    block_root: *block_root,
+                    index: *index,
+                })
+                .map(|(_, peer_id)| *peer_id),
+            Error::ExecutionPayloadEnvelopeInvalid { block_root, .. } => self
+                .batch
+                .execution_payload_envelopes
+                .get(block_root)
+                .map(|(_, peer_id)| *peer_id),
+            Error::DataColumnMissing { slot, index, .. } => {
+                self.last_peer_asked(SyncTarget::DataColumnSidecar, *slot, Some(*index))
+            }
+            Error::ExecutionPayloadEnvelopeMissing { slot, .. } => {
+                self.last_peer_asked(SyncTarget::ExecutionPayloadEnvelope, *slot, None)
+            }
+            _ => None,
+        }
+    }
+
+    fn last_peer_asked(
+        &self,
+        target: SyncTarget,
+        slot: Slot,
+        index: Option<ColumnIndex>,
+    ) -> Option<PeerId> {
+        self.batch
+            .requests
+            .iter()
+            .rev()
+            .find(|request| {
+                request.covers(target, slot)
+                    && index.is_none_or(|index| {
+                        request
+                            .data_columns
+                            .as_ref()
+                            .is_some_and(|columns| columns.contains(&index))
+                    })
+            })
+            .map(|request| request.peer_id)
+    }
+
     pub fn push_blob_sidecar(
         &mut self,
         controller: &RealController<P>,
@@ -171,11 +225,13 @@ impl<P: Preset> BackSync<P> {
         &mut self,
         controller: &RealController<P>,
         data_column_sidecar: Arc<DataColumnSidecar<P>>,
+        peer_id: PeerId,
     ) {
         let slot = data_column_sidecar.slot();
 
         if slot <= self.high_slot() && !self.is_finished(controller) {
-            self.batch.push_data_column_sidecar(data_column_sidecar);
+            self.batch
+                .push_data_column_sidecar(data_column_sidecar, peer_id);
         } else {
             let data_column_id: DataColumnIdentifier = data_column_sidecar.as_ref().into();
             debug_with_peers!("ignoring data column sidecar: {data_column_id:?}, slot: {slot}");
@@ -186,11 +242,13 @@ impl<P: Preset> BackSync<P> {
         &mut self,
         controller: &RealController<P>,
         envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        peer_id: PeerId,
     ) {
         let slot = envelope.slot();
 
         if slot <= self.high_slot() && !self.is_finished(controller) {
-            self.batch.push_execution_payload_envelope(envelope);
+            self.batch
+                .push_execution_payload_envelope(envelope, peer_id);
         } else {
             let block_root = envelope.block_root();
             debug_with_peers!(
@@ -317,8 +375,8 @@ impl<P: Preset> BackSync<P> {
 struct Batch<P: Preset> {
     blocks: BTreeMap<Slot, Arc<SignedBeaconBlock<P>>>,
     blob_sidecars: HashMap<BlobIdentifier, Arc<BlobSidecar<P>>>,
-    data_column_sidecars: HashMap<DataColumnIdentifier, Arc<DataColumnSidecar<P>>>,
-    execution_payload_envelopes: HashMap<H256, Arc<SignedExecutionPayloadEnvelope<P>>>,
+    data_column_sidecars: HashMap<DataColumnIdentifier, (Arc<DataColumnSidecar<P>>, PeerId)>,
+    execution_payload_envelopes: HashMap<H256, (Arc<SignedExecutionPayloadEnvelope<P>>, PeerId)>,
     requests: Vec<SyncBatch<P>>,
 }
 
@@ -332,18 +390,24 @@ impl<P: Preset> Batch<P> {
         self.blocks.insert(block.message().slot(), block);
     }
 
-    fn push_data_column_sidecar(&mut self, data_column_sidecar: Arc<DataColumnSidecar<P>>) {
-        self.data_column_sidecars
-            .insert(data_column_sidecar.as_ref().into(), data_column_sidecar);
+    fn push_data_column_sidecar(
+        &mut self,
+        data_column_sidecar: Arc<DataColumnSidecar<P>>,
+        peer_id: PeerId,
+    ) {
+        self.data_column_sidecars.insert(
+            data_column_sidecar.as_ref().into(),
+            (data_column_sidecar, peer_id),
+        );
     }
 
     fn push_execution_payload_envelope(
         &mut self,
         envelope: Arc<SignedExecutionPayloadEnvelope<P>>,
+        peer_id: PeerId,
     ) {
-        let block_root = envelope.block_root();
         self.execution_payload_envelopes
-            .insert(block_root, envelope);
+            .insert(envelope.block_root(), (envelope, peer_id));
     }
 
     pub fn valid_blob_sidecars_for(
@@ -443,7 +507,7 @@ impl<P: Preset> Batch<P> {
             .iter()
             .copied()
             .map(|index| {
-                let Some(data_column_sidear) = self
+                let Some((data_column_sidear, _)) = self
                     .data_column_sidecars
                     .get(&DataColumnIdentifier { block_root, index })
                 else {
@@ -464,6 +528,11 @@ impl<P: Preset> Batch<P> {
                         || Some((parent_slot, PayloadStatus::Optimistic)),
                         || Some(head_state.clone_arc()),
                     )
+                })
+                .context(Error::DataColumnInvalid::<P> {
+                    block_root,
+                    slot,
+                    index,
                 })?;
 
                 if !action.accepted() {
@@ -495,7 +564,10 @@ impl<P: Preset> Batch<P> {
             return Ok(None);
         }
 
-        let envelope = self.execution_payload_envelopes.get(&block_root);
+        let envelope = self
+            .execution_payload_envelopes
+            .get(&block_root)
+            .map(|(envelope, _)| envelope);
 
         let envelope = match (payload_presence, envelope) {
             (Some(PayloadPresence::Full), Some(envelope)) => envelope,
@@ -515,11 +587,13 @@ impl<P: Preset> Batch<P> {
             _ => return Ok(None),
         };
 
-        controller.validate_back_synced_execution_payload_envelope(
-            envelope,
-            block,
-            &controller.head_state().value,
-        )?;
+        controller
+            .validate_back_synced_execution_payload_envelope(
+                envelope,
+                block,
+                &controller.head_state().value,
+            )
+            .context(Error::ExecutionPayloadEnvelopeInvalid::<P> { block_root, slot })?;
 
         debug_with_peers!(
             "validated execution payload envelope for back sync (block_root: {:?}, slot: {})",
@@ -984,12 +1058,20 @@ pub enum Error<P: Preset> {
         slot: Slot,
         index: ColumnIndex,
     },
+    #[error("invalid data column {index} for block {block_root:?} in slot {slot}")]
+    DataColumnInvalid {
+        block_root: H256,
+        slot: Slot,
+        index: ColumnIndex,
+    },
     #[error("missing data column {index} for block {block_root:?} in slot {slot}")]
     DataColumnMissing {
         block_root: H256,
         slot: Slot,
         index: ColumnIndex,
     },
+    #[error("invalid execution payload envelope for block {block_root:?} in slot {slot}")]
+    ExecutionPayloadEnvelopeInvalid { block_root: H256, slot: Slot },
     #[error("missing execution payload envelope for block {block_root:?} in slot {slot}")]
     ExecutionPayloadEnvelopeMissing { block_root: H256, slot: Slot },
     #[error("final back-sync checkpoint mismatch (expected: {expected:?}, actual: {actual:?})")]
@@ -1036,7 +1118,12 @@ fn has_data_columns<P: Preset>(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
     use database::Database;
+    use ssz::ContiguousList;
+    use types::preset::Minimal;
+
+    use crate::block_sync_service::SyncDirection;
 
     use super::*;
 
@@ -1075,6 +1162,107 @@ mod tests {
         assert_eq!(Data::find(&database)?, None);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_back_sync_blames_peer_asked_for_missing_data_column() {
+        let asked = PeerId::random();
+        let other = PeerId::random();
+        let mut back_sync = build_back_sync();
+
+        back_sync.record_request(build_request(
+            other,
+            SyncTarget::DataColumnSidecar,
+            32,
+            &[1],
+        ));
+        back_sync.record_request(build_request(
+            other,
+            SyncTarget::DataColumnSidecar,
+            48,
+            &[1],
+        ));
+        back_sync.record_request(build_request(
+            asked,
+            SyncTarget::DataColumnSidecar,
+            48,
+            &[1],
+        ));
+        back_sync.record_request(build_request(
+            other,
+            SyncTarget::DataColumnSidecar,
+            48,
+            &[2],
+        ));
+
+        let error = Error::<Minimal>::DataColumnMissing {
+            block_root: H256::zero(),
+            slot: 50,
+            index: 1,
+        }
+        .into();
+
+        assert_eq!(back_sync.peer_to_blame(&error), Some(asked));
+    }
+
+    // A peer can send data for a range another peer was asked for.
+    #[test]
+    fn test_back_sync_blames_peer_that_sent_invalid_envelope() {
+        let asked = PeerId::random();
+        let sender = PeerId::random();
+        let mut back_sync = build_back_sync();
+
+        back_sync.record_request(build_request(
+            asked,
+            SyncTarget::ExecutionPayloadEnvelope,
+            48,
+            &[],
+        ));
+
+        let envelope = Arc::new(SignedExecutionPayloadEnvelope::<Minimal>::default());
+        let block_root = envelope.block_root();
+
+        back_sync
+            .batch
+            .push_execution_payload_envelope(envelope, sender);
+
+        let error = anyhow!("invalid signature").context(
+            Error::<Minimal>::ExecutionPayloadEnvelopeInvalid {
+                block_root,
+                slot: 50,
+            },
+        );
+
+        assert_eq!(back_sync.peer_to_blame(&error), Some(sender));
+    }
+
+    fn build_back_sync() -> BackSync<Minimal> {
+        BackSync::new(
+            build_sync_data(64, 0),
+            SyncMode::Default,
+            StorageMode::default(),
+        )
+    }
+
+    fn build_request(
+        peer_id: PeerId,
+        target: SyncTarget,
+        start_slot: Slot,
+        columns: &[ColumnIndex],
+    ) -> SyncBatch<Minimal> {
+        SyncBatch {
+            target,
+            direction: SyncDirection::Back,
+            peer_id,
+            start_slot,
+            count: 16,
+            retry_count: 0,
+            response_received: false,
+            data_columns: ContiguousList::try_from(columns.to_vec())
+                .map(Arc::new)
+                .ok(),
+            is_delayed: false,
+        }
     }
 
     fn build_sync_data(high_slot: Slot, low_slot: Slot) -> Data {

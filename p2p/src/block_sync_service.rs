@@ -546,7 +546,7 @@ impl<P: Preset> BlockSyncService<P> {
                                 }
                                 SyncDirection::Back => {
                                     if let Some(back_sync) = self.back_sync.as_mut() {
-                                        back_sync.push_data_column_sidecar(&self.controller, data_column_sidecar);
+                                        back_sync.push_data_column_sidecar(&self.controller, data_column_sidecar, peer_id);
                                     }
                                 }
                             }
@@ -633,7 +633,7 @@ impl<P: Preset> BlockSyncService<P> {
                                 }
                                 SyncDirection::Back => {
                                     if let Some(back_sync) = self.back_sync.as_mut() {
-                                        back_sync.push_execution_payload_envelope(&self.controller, envelope);
+                                        back_sync.push_execution_payload_envelope(&self.controller, envelope, peer_id);
                                         debug_with_peers!(
                                             "received execution payload envelope for back sync (block_root: {block_root:?}, \
                                              peer_id: {peer_id})"
@@ -730,6 +730,17 @@ impl<P: Preset> BlockSyncService<P> {
                                 warn_with_peers!("error while trying to spawn back states archiver: {error:?}");
                             }
                         }
+                        BlockSyncServiceMessage::BlameBackSyncPeer(peer_id) => {
+                            self.sync_manager.add_peer_to_back_sync_black_list(peer_id);
+
+                            SyncToP2p::ReportPeer(
+                                peer_id,
+                                PeerAction::MidToleranceError,
+                                ReportSource::SyncService,
+                                PeerReportReason::InvalidBackSyncBatch,
+                            )
+                            .send(&self.sync_to_p2p_tx);
+                        }
                         BlockSyncServiceMessage::RequestData => {
                             if let Err(error) = self.request_data().await {
                                 warn_with_peers!("unable to request new data from the network: {error:?}");
@@ -767,6 +778,10 @@ impl<P: Preset> BlockSyncService<P> {
             .spawn(async move {
                 if let Err(error) = back_sync.verify_blocks(&config, &database, &controller) {
                     warn_with_peers!("error occurred while verifying back-sync data: {error:?}");
+
+                    if let Some(peer_id) = back_sync.peer_to_blame(&error) {
+                        BlockSyncServiceMessage::BlameBackSyncPeer(peer_id).send(&self_tx);
+                    }
 
                     if let Some(BackSyncError::FinalCheckpointMismatch::<P> { .. }) =
                         error.downcast_ref()
