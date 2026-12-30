@@ -286,35 +286,30 @@ impl<P: Preset> Storage<P> {
 
                 if let Some(url) = checkpoint_sync_url {
                     if local_state_storage.is_none() {
-                        let result = if let Some(checkpoint) =
+                        let FinalizedCheckpoint { block, state } = if let Some(checkpoint) =
                             anchor_checkpoint_provider.checkpoint().checkpoint_synced()
                         {
                             info_with_peers!(
                                 "anchor checkpoint is already loaded from remote checkpoint sync server"
                             );
-                            Ok(checkpoint)
+                            checkpoint
                         } else {
                             checkpoint_sync::load_finalized_from_remote(&self.config, client, &url)
                                 .await
-                                .context(Error::CheckpointSyncFailed)
+                                .context(Error::CheckpointSyncFailed)?
                         };
 
-                        match result {
-                            Ok(FinalizedCheckpoint { block, state }) => {
-                                anchor_block = StoredBlock::Full(block);
-                                anchor_state = state;
-                                unfinalized_blocks = Box::new(core::iter::empty());
-                                loaded_from_remote = true;
-                                break 'block;
-                            }
-                            Err(error) => warn_with_peers!("{error:#}"),
-                        }
-                    } else {
-                        warn_with_peers!(
-                            "skipping checkpoint sync: existing database found; \
-                             to resync, delete the database or pass --force-reset-beacon-db",
-                        );
+                        anchor_block = StoredBlock::Full(block);
+                        anchor_state = state;
+                        unfinalized_blocks = Box::new(core::iter::empty());
+                        loaded_from_remote = true;
+                        break 'block;
                     }
+
+                    warn_with_peers!(
+                        "skipping checkpoint sync: existing database found; \
+                         to resync, delete the database or pass --force-reset-beacon-db",
+                    );
                 }
 
                 if let Some(era_syncer) = era_syncer
@@ -3774,6 +3769,38 @@ mod tests {
         }
 
         assert_eq!(storage.get::<Slot>(StateAnchorKey)?, Some(2048));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_sync_does_not_start_from_genesis() -> Result<()> {
+        let directory = TempDir::new()?;
+        let storage = storage_with_hierarchy(&directory, [11, 9, 5])?;
+
+        let Err(error) = storage
+            .load(
+                &Client::new(),
+                StateLoadStrategy::Auto {
+                    state_slot: None,
+                    checkpoint_sync_url: Some("http://127.0.0.1:1".parse()?),
+                    era_syncer: None,
+                    anchor_checkpoint_provider: AnchorCheckpointProvider::custom_from_genesis(
+                        state_with_slot(0),
+                    ),
+                },
+            )
+            .await
+        else {
+            panic!("a failed checkpoint sync must stop loading");
+        };
+
+        assert!(
+            matches!(error.downcast_ref(), Some(Error::CheckpointSyncFailed)),
+            "{error:?}",
+        );
+
+        assert_eq!(storage.get::<Slot>(StateAnchorKey)?, None);
 
         Ok(())
     }
