@@ -165,6 +165,7 @@ impl<P: Preset> Context<P> {
         self.controller()
             .justified_state()
             .expect("justified block should be present in the store")
+            .expect("justified state should be available")
             .value
     }
 

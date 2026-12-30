@@ -74,17 +74,17 @@ where
 
     #[must_use]
     pub fn justified_checkpoint(&self) -> Checkpoint {
-        self.store_snapshot().justified_checkpoint()
+        self.store_snapshot().protocol_justified_checkpoint()
     }
 
     #[must_use]
     pub fn finalized_epoch(&self) -> Epoch {
-        self.store_snapshot().finalized_epoch()
+        self.store_snapshot().protocol_finalized_epoch()
     }
 
     #[must_use]
     pub fn finalized_root(&self) -> H256 {
-        self.store_snapshot().finalized_root()
+        self.store_snapshot().protocol_finalized_root()
     }
 
     #[must_use]
@@ -108,9 +108,17 @@ where
     /// The returned state may be older than the target state of the justified checkpoint.
     /// It's not clear which of them `justified` refers to in the [Eth Beacon Node API].
     ///
+    /// Returns [`None`] if the justified block is older than a non-finalized startup anchor and its
+    /// state is not available.
+    ///
     /// [Eth Beacon Node API]: https://ethereum.github.io/beacon-APIs/
-    pub fn justified_state(&self) -> Result<WithStatus<Arc<BeaconState<P>>>> {
+    pub fn justified_state(&self) -> Result<Option<WithStatus<Arc<BeaconState<P>>>>> {
         let store = self.store_snapshot();
+        let protocol_justified_checkpoint = store.protocol_justified_checkpoint();
+
+        if protocol_justified_checkpoint != store.justified_checkpoint() {
+            return self.state_by_block_root(protocol_justified_checkpoint.root);
+        }
 
         // `rustfmt` formats the method chain below in a surprising and counterproductive way.
         // <https://github.com/rust-lang/rustfmt/issues/2961> describes a similar problem.
@@ -124,11 +132,11 @@ where
                 finalized_checkpoint: store.finalized_checkpoint(),
             })?;
 
-        Ok(WithStatus {
+        Ok(Some(WithStatus {
             value: chain_link.state(&store),
             status: chain_link.payload_status,
             finalized: store.is_slot_finalized(chain_link.slot()),
-        })
+        }))
     }
 
     #[must_use]
@@ -419,6 +427,32 @@ where
         }
 
         Ok(None)
+    }
+
+    pub fn state_by_block_root(
+        &self,
+        block_root: H256,
+    ) -> Result<Option<WithStatus<Arc<BeaconState<P>>>>> {
+        let store = self.store_snapshot();
+
+        if let Some(state) = store.state_by_block_root(block_root) {
+            let finalized = store
+                .chain_link(block_root)
+                .is_some_and(|chain_link| store.is_slot_finalized(chain_link.slot()));
+
+            return Ok(Some(WithStatus::valid(state, finalized)));
+        }
+
+        let Some(state) = self
+            .storage()
+            .state_by_block_root(block_root, Some(&*store.finalized_validators()))?
+        else {
+            return Ok(None);
+        };
+
+        let finalized = store.is_slot_finalized(state.slot());
+
+        Ok(Some(WithStatus::valid(state, finalized)))
     }
 
     pub fn exhibits_equivocation(&self, block: &Arc<SignedBeaconBlock<P>>) -> bool {
@@ -1077,7 +1111,7 @@ where
 
     #[must_use]
     pub fn justified_epoch(&self) -> Epoch {
-        self.store_snapshot().justified_epoch()
+        self.store_snapshot().protocol_justified_checkpoint().epoch
     }
 
     #[must_use]
@@ -1304,17 +1338,26 @@ impl<P: Preset> Snapshot<'_, P> {
 
     #[must_use]
     pub fn finalized_epoch(&self) -> Epoch {
-        self.store_snapshot.finalized_epoch()
+        self.store_snapshot.protocol_finalized_epoch()
     }
 
     #[must_use]
     pub fn finalized_slot(&self) -> Slot {
-        self.store_snapshot.finalized_slot()
+        self.store_snapshot.protocol_finalized_slot()
     }
 
     #[must_use]
     pub fn finalized_root(&self) -> H256 {
-        self.store_snapshot.finalized_root()
+        self.store_snapshot.protocol_finalized_root()
+    }
+
+    /// Returns the slot below which blocks cannot be imported by forward sync.
+    ///
+    /// This is later than [`Self::finalized_slot`] after starting from a non-finalized anchor,
+    /// because states before the anchor are not available.
+    #[must_use]
+    pub fn local_finalized_slot(&self) -> Slot {
+        self.store_snapshot.finalized_slot()
     }
 
     #[must_use]
