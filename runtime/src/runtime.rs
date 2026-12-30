@@ -1280,23 +1280,7 @@ impl Context {
                         db_size_modifier = db_size_modifier.saturating_mul(2);
                     }
 
-                    if matches!(
-                        error.downcast_ref::<doppelganger_protection::Error>(),
-                        Some(&doppelganger_protection::Error::DoppelgangersDetected { .. })
-                    ) || error.downcast_ref::<ValidatorStartupError>().is_some()
-                    {
-                        break Err(error);
-                    }
-
-                    // Retrying cannot resolve a configuration error, and every
-                    // attempt reopens the databases and re-runs Eth1 startup.
-                    if matches!(
-                        error.downcast_ref::<StorageError>(),
-                        Some(
-                            StorageError::StateHierarchyMismatch { .. }
-                                | StorageError::EraSyncOverExistingAnchor { .. }
-                        )
-                    ) {
+                    if is_fatal(&error) {
                         break Err(error);
                     }
                 }
@@ -2337,6 +2321,27 @@ fn block_on(future: impl Future<Output = Result<()>>) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(future)
+}
+
+fn is_fatal(error: &anyhow::Error) -> bool {
+    if matches!(
+        error.downcast_ref::<doppelganger_protection::Error>(),
+        Some(&doppelganger_protection::Error::DoppelgangersDetected { .. })
+    ) || error.downcast_ref::<ValidatorStartupError>().is_some()
+    {
+        return true;
+    }
+
+    // Retrying cannot resolve a configuration error or a failed checkpoint
+    // sync, and every attempt reopens the databases and re-runs Eth1 startup.
+    matches!(
+        error.downcast_ref::<StorageError>(),
+        Some(
+            StorageError::StateHierarchyMismatch { .. }
+                | StorageError::EraSyncOverExistingAnchor { .. }
+                | StorageError::CheckpointSyncFailed
+        )
+    )
 }
 
 fn remove_database_dir(path: &Path) -> std::io::Result<()> {

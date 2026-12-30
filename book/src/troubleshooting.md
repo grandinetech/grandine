@@ -93,9 +93,8 @@ same message, for example:
   usable as anchor`: the remote node does not serve the needed state. Use another provider.
 - A connection or timeout error: check the URL, and raise `--request-timeout` if the provider is slow.
 
-> **Warning:** A failed checkpoint sync is only a warning, and Grandine falls back to syncing from
-> genesis, which takes much longer. If you see this message on a
-> fresh node, stop Grandine, fix the URL, and start it again.
+Grandine stops after this error instead of syncing from genesis. Fix the cause and start it again.
+The database is still empty, so the next start checkpoint syncs again.
 
 ### `era sync failed: ...`
 

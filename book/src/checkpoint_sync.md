@@ -100,11 +100,9 @@ skipping checkpoint sync: existing database found; to resync, delete the databas
 This is the normal behavior, so you can leave `--checkpoint-sync-url` in your service
 configuration.
 
-> **Warning:** If the checkpoint sync fails, Grandine does not stop. It logs `checkpoint sync failed`
-> with the error and continues from its database, or from genesis if the database is empty. A node
-> that starts from genesis on mainnet takes a very long time to sync. If you see this warning on a
-> new node, stop Grandine, fix the URL or choose another endpoint, delete the beacon directory and
-> start again.
+If the checkpoint sync fails, Grandine logs `checkpoint sync failed` with the error and stops. It
+does not fall back to genesis. Fix the URL or choose another endpoint and start it again. The
+database is still empty, so the next start checkpoint syncs again.
 
 ## Verify the checkpoint
 

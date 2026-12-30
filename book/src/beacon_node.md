@@ -208,7 +208,7 @@ For long-term monitoring, see [Metrics](./metrics.md) and [Logging](./logging.md
 | Message | Meaning |
 |---|---|
 | `skipping checkpoint sync: existing database found; to resync, delete the database or pass --force-reset-beacon-db` | The node resumed from its own database and ignored `--checkpoint-sync-url`. This is the expected behavior on a restart. |
-| `checkpoint sync failed` followed by an error | The download failed and the node fell back to its database or to genesis. See [Checkpoint sync](./checkpoint_sync.md). |
+| `checkpoint sync failed` followed by an error | The download failed and the node stopped. Fix the URL or choose another endpoint, then start again. See [Checkpoint sync](./checkpoint_sync.md). |
 | `execution endpoint ... returned an error: ...` | The execution client did not answer or returned an error. See [Troubleshooting](./troubleshooting.md). |
 | `engine_newPayload returned SYNCING status` | The execution client is still syncing. Blocks are imported optimistically. |
 | `UPnP enabled with manual ENR settings: ...` | You set ENR options while UPnP is on. UPnP might override them. |
