@@ -2,7 +2,7 @@ use core::{cmp::Ordering, time::Duration};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use anyhow::{Result, bail};
@@ -34,7 +34,7 @@ use fork_choice_control::{
 };
 use futures::{
     channel::mpsc::{Receiver, UnboundedReceiver, UnboundedSender},
-    future::FutureExt as _,
+    future::{BoxFuture, Fuse, FutureExt as _},
     select,
     stream::{FuturesOrdered, FuturesUnordered, StreamExt as _},
 };
@@ -318,6 +318,8 @@ impl<P: Preset, W: Wait> Network<P, W> {
         let mut peer_count_update_interval =
             IntervalStream::new(tokio::time::interval(PEER_COUNT_UPDATE_INTERVAL)).fuse();
 
+        let mut next_fork_timer = self.next_fork_timer();
+
         loop {
             select! {
                 _ = health_check.interval.select_next_some() => {
@@ -338,6 +340,15 @@ impl<P: Preset, W: Wait> Network<P, W> {
                     let debug_info = message_debug_info("peer_count_update_interval");
 
                     self.update_peer_count();
+
+                    debug_info.handle();
+                },
+
+                slot = next_fork_timer => {
+                    let debug_info = message_debug_info("next_fork_timer");
+
+                    self.update_fork(slot);
+                    next_fork_timer = self.next_fork_timer();
 
                     debug_info.handle();
                 },
@@ -717,26 +728,50 @@ impl<P: Preset, W: Wait> Network<P, W> {
         Ok(())
     }
 
-    fn on_slot(&mut self, slot: Slot) {
-        P2pToSync::Slot(slot).send(&self.channels.p2p_to_sync_tx);
+    fn next_fork_timer(&self) -> Fuse<BoxFuture<'static, Slot>> {
+        let Some((_, _, next_fork_epoch)) = self.fork_context.next_fork() else {
+            return Fuse::terminated();
+        };
 
+        let next_fork_slot = misc::compute_start_slot_at_epoch::<P>(next_fork_epoch);
         let chain_config = self.controller.chain_config();
-        let phase_by_slot = chain_config.phase_at_slot::<P>(slot);
-        let phase_by_state = self.fork_context.current_fork_name();
+        let genesis_time = self.controller.genesis_time();
+
+        let Some(next_fork_start_at) =
+            clock::slot_start(chain_config, genesis_time, next_fork_slot)
+        else {
+            return Fuse::terminated();
+        };
+
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+
+        tokio::time::sleep(next_fork_start_at.saturating_sub(now))
+            .map(move |()| next_fork_slot)
+            .boxed()
+            .fuse()
+    }
+
+    fn update_fork(&mut self, slot: Slot) {
+        let chain_config = self.controller.chain_config();
         let epoch = misc::compute_epoch_at_slot::<P>(slot);
 
-        let fork_digest_by_epoch = self.fork_context.context_bytes(epoch);
-        let fork_digest_by_state = self.fork_context.current_fork_digest();
+        let old_phase = self.fork_context.current_fork_name();
+        let old_fork_digest = self.fork_context.current_fork_digest();
+        let fork_updated = advance_fork_context(&self.fork_context, epoch);
 
-        if fork_digest_by_state != fork_digest_by_epoch {
-            if phase_by_slot == phase_by_state {
+        if fork_updated {
+            let new_phase = self.fork_context.current_fork_name();
+            let new_fork_digest = self.fork_context.current_fork_digest();
+
+            if new_phase == old_phase {
                 info_with_peers!(
-                    "updating fork digest from {fork_digest_by_state} to {fork_digest_by_epoch}"
+                    "updating fork digest from {old_fork_digest} to {new_fork_digest}"
                 );
             } else {
-                info_with_peers!("switching from {phase_by_state} to {phase_by_slot}");
+                info_with_peers!("switching from {old_phase} to {new_phase}");
             }
-            self.fork_context.update_current_fork();
 
             let new_enr_fork_id = Self::enr_fork_id(&self.controller, &self.fork_context, slot);
 
@@ -747,14 +782,24 @@ impl<P: Preset, W: Wait> Network<P, W> {
         if chain_config.is_peerdas_scheduled() && self.last_nfd_update_epoch != Some(epoch) {
             let next_fork_digest = self.fork_context.next_fork_digest();
 
-            if fork_digest_by_state != fork_digest_by_epoch || self.last_nfd_update_epoch.is_none()
-            {
+            if fork_updated || self.last_nfd_update_epoch.is_none() {
                 ServiceInboundMessage::UpdateNextForkDigest(next_fork_digest)
                     .send(&self.network_to_service_tx);
             }
 
             self.last_nfd_update_epoch = Some(epoch);
         }
+    }
+
+    fn on_slot(&mut self, slot: Slot) {
+        P2pToSync::Slot(slot).send(&self.channels.p2p_to_sync_tx);
+
+        // Normally done by `next_fork_timer` already.
+        self.update_fork(slot);
+
+        let chain_config = self.controller.chain_config();
+        let phase_by_slot = chain_config.phase_at_slot::<P>(slot);
+        let epoch = misc::compute_epoch_at_slot::<P>(slot);
 
         // Subscribe to the topics of the next fork digest.
         // This also covers starting up inside the subscription window.
@@ -2808,12 +2853,17 @@ impl<P: Preset, W: Wait> Network<P, W> {
 
             P2pToSync::RemovePeer(peer_id).send(&self.channels.p2p_to_sync_tx);
 
-            ServiceInboundMessage::GoodbyePeer(
-                peer_id,
-                GoodbyeReason::IrrelevantNetwork,
-                ReportSource::SyncService,
-            )
-            .send(&self.network_to_service_tx);
+            let message = if is_adjacent_fork_digest(&self.fork_context, remote.fork_digest()) {
+                ServiceInboundMessage::DisconnectPeer(peer_id, GoodbyeReason::IrrelevantNetwork)
+            } else {
+                ServiceInboundMessage::GoodbyePeer(
+                    peer_id,
+                    GoodbyeReason::IrrelevantNetwork,
+                    ReportSource::SyncService,
+                )
+            };
+
+            message.send(&self.network_to_service_tx);
 
             return;
         }
@@ -3194,6 +3244,32 @@ impl MessageDebugInfoHandler for Option<MessageDebugInfo> {
     }
 }
 
+fn is_adjacent_fork_digest(fork_context: &ForkContext, fork_digest: ForkDigest) -> bool {
+    let previous = fork_context
+        .current_fork_epoch()
+        .checked_sub(1)
+        .map(|epoch| fork_context.context_bytes(epoch));
+
+    let next = fork_context.next_fork().map(|(_, digest, _)| digest);
+
+    [previous, next].contains(&Some(fork_digest))
+}
+
+// Moves `fork_context` to the last fork starting at or before `epoch`.
+// Never moves back, so a late slot from before a fork changes nothing.
+fn advance_fork_context(fork_context: &ForkContext, epoch: Epoch) -> bool {
+    let mut advanced = false;
+
+    while let Some((_, _, next_fork_epoch)) = fork_context.next_fork()
+        && next_fork_epoch <= epoch
+    {
+        fork_context.update_current_fork();
+        advanced = true;
+    }
+
+    advanced
+}
+
 // See <https://github.com/ethereum/consensus-specs/blob/82b6e507dc31f6f7052e79b16ecfe3778c1b38f6/specs/fulu/p2p-interface.md#eth2-field>.
 fn compute_enr_fork_id<P: Preset>(
     chain_config: &Config,
@@ -3338,6 +3414,9 @@ fn run_network_service<P: Preset>(
                     let debug_info = message_debug_info(&message);
 
                     match message {
+                        ServiceInboundMessage::DisconnectPeer(peer_id, goodbye_reason) => {
+                            service.peer_manager_mut().disconnect_peer(peer_id, goodbye_reason);
+                        }
                         ServiceInboundMessage::DiscoverSubnetPeers(subnet_discoveries) => {
                             service.discover_subnet_peers(subnet_discoveries);
                         }
@@ -3448,8 +3527,8 @@ mod tests {
     };
 
     use crate::network::{
-        MAX_FOR_DOS_PREVENTION, compute_enr_fork_id, end_slot_exclusive, requested_column_indices,
-        requested_data_column_ids,
+        MAX_FOR_DOS_PREVENTION, advance_fork_context, compute_enr_fork_id, end_slot_exclusive,
+        is_adjacent_fork_digest, requested_column_indices, requested_data_column_ids,
     };
 
     fn by_root_identifier(
@@ -3518,6 +3597,74 @@ mod tests {
         assert_eq!(end_slot_exclusive(10, 5), 15);
         assert_eq!(end_slot_exclusive(Slot::MAX - 2, 5), Slot::MAX);
         assert!((Slot::MAX..end_slot_exclusive(Slot::MAX, 5)).is_empty());
+    }
+
+    // `rapid_upgrade` puts each fork one epoch after the previous one. Electra is at epoch 5.
+    #[test_case(4, true; "previous fork")]
+    #[test_case(6, true; "next fork")]
+    #[test_case(3, false; "two forks back")]
+    #[test_case(7, false; "two forks ahead")]
+    fn is_adjacent_fork_digest_accepts_only_neighbouring_forks(epoch: Epoch, expected: bool) {
+        let chain_config = Arc::new(Config::mainnet().rapid_upgrade());
+        let slot = misc::compute_start_slot_at_epoch::<Mainnet>(5);
+        let fork_context = ForkContext::new::<Mainnet>(&chain_config, slot, H256::zero());
+        let fork_digest = misc::compute_fork_digest(&chain_config, H256::zero(), epoch);
+
+        assert_eq!(
+            is_adjacent_fork_digest(&fork_context, fork_digest),
+            expected
+        );
+    }
+
+    #[test]
+    fn is_adjacent_fork_digest_rejects_other_networks() {
+        let chain_config = Arc::new(Config::mainnet().rapid_upgrade());
+        let slot = misc::compute_start_slot_at_epoch::<Mainnet>(5);
+        let fork_context = ForkContext::new::<Mainnet>(&chain_config, slot, H256::zero());
+        let fork_digest = misc::compute_fork_digest(&chain_config, H256::repeat_byte(1), 6);
+
+        assert!(!is_adjacent_fork_digest(&fork_context, fork_digest));
+    }
+
+    // `rapid_upgrade` puts Electra at epoch 5 and Fulu at epoch 6.
+    #[test]
+    fn advance_fork_context_ignores_earlier_epoch() {
+        let chain_config = Arc::new(Config::mainnet().rapid_upgrade());
+        let slot = misc::compute_start_slot_at_epoch::<Mainnet>(4);
+        let fork_context = ForkContext::new::<Mainnet>(&chain_config, slot, H256::zero());
+
+        assert!(advance_fork_context(&fork_context, 5));
+        assert!(!advance_fork_context(&fork_context, 4));
+        assert_eq!(fork_context.current_fork_name(), Phase::Electra);
+    }
+
+    #[test]
+    fn advance_fork_context_catches_up_on_several_forks() {
+        let chain_config = Arc::new(Config::mainnet().rapid_upgrade());
+        let slot = misc::compute_start_slot_at_epoch::<Mainnet>(4);
+        let fork_context = ForkContext::new::<Mainnet>(&chain_config, slot, H256::zero());
+
+        assert!(advance_fork_context(&fork_context, 6));
+        assert_eq!(fork_context.current_fork_name(), Phase::Fulu);
+    }
+
+    // The blob entry before Fulu has the same digest as the fork before it.
+    #[test]
+    fn advance_fork_context_passes_entry_with_same_digest() {
+        let mut chain_config = Config::mainnet().rapid_upgrade();
+        chain_config.fulu_fork_epoch = 20;
+        chain_config.gloas_fork_epoch = FAR_FUTURE_EPOCH;
+        chain_config.blob_schedule = vec![BlobScheduleEntry::new(10, 12)];
+        let chain_config = Arc::new(chain_config);
+        let slot = misc::compute_start_slot_at_epoch::<Mainnet>(9);
+        let fork_context = ForkContext::new::<Mainnet>(&chain_config, slot, H256::zero());
+
+        assert!(advance_fork_context(&fork_context, 10));
+        assert_eq!(fork_context.current_fork_epoch(), 10);
+        assert_eq!(
+            fork_context.next_fork().map(|(_, _, epoch)| epoch),
+            Some(20),
+        );
     }
 
     // `rapid_upgrade` puts Electra at epoch 5.

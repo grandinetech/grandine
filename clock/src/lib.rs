@@ -585,7 +585,7 @@ pub fn duration_until_due_bps(
 
 // Time from the Unix epoch to the start of `slot`.
 // `None` if it does not fit in a `Duration`.
-fn slot_start(config: &Config, genesis_time: UnixSeconds, slot: Slot) -> Option<Duration> {
+pub fn slot_start(config: &Config, genesis_time: UnixSeconds, slot: Slot) -> Option<Duration> {
     let slots_since_genesis = u32::try_from(slot.saturating_sub(GENESIS_SLOT)).ok()?;
 
     config

@@ -274,6 +274,7 @@ impl<P: Preset> P2pToSlasher<P> {
 
 #[derive(Debug)]
 pub enum ServiceInboundMessage<P: Preset> {
+    DisconnectPeer(PeerId, GoodbyeReason),
     DiscoverSubnetPeers(Vec<SubnetDiscovery>),
     GoodbyePeer(PeerId, GoodbyeReason, ReportSource),
     Publish(PubsubMessage<P>),
