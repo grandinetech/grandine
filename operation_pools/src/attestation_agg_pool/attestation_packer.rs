@@ -297,10 +297,18 @@ impl<P: Preset> AttestationPacker<P> {
             .slot
             .saturating_add(P::MIN_ATTESTATION_INCLUSION_DELAY.get());
 
-        let high_slot = attestation.data.slot.saturating_add(P::SlotsPerEpoch::U64);
-
-        if !(low_slot..=high_slot).contains(&self.state.slot()) {
+        if self.state.slot() < low_slot {
             return false;
+        }
+
+        // From Deneb (EIP-7045), an attestation stays includable until the end of the epoch after
+        // its own. The target epoch check below enforces that bound.
+        if !self.state.is_post_deneb() {
+            let high_slot = attestation.data.slot.saturating_add(P::SlotsPerEpoch::U64);
+
+            if self.state.slot() > high_slot {
+                return false;
+            }
         }
 
         let expected_justified_checkpoint = match self.attestation_epoch(attestation) {
@@ -1287,6 +1295,76 @@ mod gloas_payload_context_tests {
             }
             assert_eq!(candidate.data.index, payload_vote);
         }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod inclusion_window_tests {
+    use pubkey_cache::PubkeyCache;
+    use ssz::BitList;
+    use types::{
+        nonstandard::Phase,
+        phase0::{
+            containers::Checkpoint,
+            primitives::{H256, Slot},
+        },
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    fn packer_at_slot(phase: Phase, slot: Slot) -> Result<AttestationPacker<Minimal>> {
+        let config = Arc::new(Config::minimal().start_and_stay_in(phase));
+        let (mut state, _) =
+            factory::min_genesis_state::<Minimal>(&config, &PubkeyCache::default())?;
+        *Arc::make_mut(&mut state).slot_mut() = slot;
+        AttestationPacker::new(config, state, true)
+    }
+
+    // An attestation of slot 0, so of epoch 0, voting with the genesis source.
+    fn attestation_at_slot_0() -> PoolAttestation<Minimal> {
+        PoolAttestation {
+            aggregation_bits: BitList::with_length(1),
+            data: AttestationData {
+                slot: 0,
+                index: 0,
+                beacon_block_root: H256::zero(),
+                source: Checkpoint::default(),
+                target: Checkpoint::default(),
+            },
+            committee_index: 0,
+            signature: bls::AggregateSignatureBytes::default(),
+        }
+    }
+
+    #[test]
+    fn previous_epoch_attestation_is_includable_after_a_full_epoch_from_deneb() -> Result<()> {
+        // Slot 15 is the last slot of epoch 1, more than SLOTS_PER_EPOCH = 8 slots after slot 0.
+        for phase in [Phase::Deneb, Phase::Fulu] {
+            let packer = packer_at_slot(phase, 15)?;
+            assert!(packer.is_valid_for_inclusion(&attestation_at_slot_0()));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn previous_epoch_attestation_expires_after_a_full_epoch_before_deneb() -> Result<()> {
+        let packer = packer_at_slot(Phase::Capella, 8)?;
+        assert!(packer.is_valid_for_inclusion(&attestation_at_slot_0()));
+
+        let packer = packer_at_slot(Phase::Capella, 9)?;
+        assert!(!packer.is_valid_for_inclusion(&attestation_at_slot_0()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn attestation_of_two_epochs_ago_is_not_includable() -> Result<()> {
+        let packer = packer_at_slot(Phase::Fulu, 16)?;
+        assert!(!packer.is_valid_for_inclusion(&attestation_at_slot_0()));
 
         Ok(())
     }
