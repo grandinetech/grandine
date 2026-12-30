@@ -177,6 +177,20 @@ impl<T> WithClientVersions<T> {
     }
 }
 
+impl<T, E> WithClientVersions<Result<T, E>> {
+    pub fn transpose(self) -> Result<WithClientVersions<T>, E> {
+        let Self {
+            client_versions,
+            result,
+        } = self;
+
+        Ok(WithClientVersions {
+            client_versions,
+            result: result?,
+        })
+    }
+}
+
 /// [`ClientVersionV1`](https://github.com/ethereum/execution-apis/blob/f1ea4623e07516ece737e89a2a713dcdea9b8100/src/engine/identification.md#ClientVersionV1)
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]

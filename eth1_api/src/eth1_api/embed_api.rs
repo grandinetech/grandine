@@ -766,7 +766,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.into()
+                value.try_into()?
             }
             PayloadId::Fulu(payload_id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
@@ -785,7 +785,7 @@ impl Eth1Api {
                     value.downcast_ref().ok_or(Error::InvalidPreset)?;
                 let value = value.clone();
 
-                value.into()
+                value.try_into()?
             }
             PayloadId::Gloas(payload_id) => {
                 let _timer = self.metrics.as_ref().map(|metrics| {
