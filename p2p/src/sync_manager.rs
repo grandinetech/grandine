@@ -1248,7 +1248,8 @@ impl<P: Preset> SyncManager<P> {
             ),
         );
 
-        if let Some((mut sync_batch, _)) = self
+        // An empty response is valid: blocks in the range may have no blobs.
+        if let Some((sync_batch, _)) = self
             .data_column_requests
             .request_by_range_finished(app_request_id)
         {
@@ -1260,17 +1261,6 @@ impl<P: Preset> SyncManager<P> {
                     sync_batch.response_received, sync_batch.count, sync_batch.retry_count,
                 ),
             );
-
-            if request_direction == Some(SyncDirection::Back) && !sync_batch.response_received {
-                // Retry no more than 3 times, remove the peer
-                if sync_batch.retry_count < 3 {
-                    sync_batch.retry_count = sync_batch.retry_count.saturating_add(1);
-                    let peer_id = sync_batch.peer_id;
-                    self.retry_batch(app_request_id, sync_batch, Some(peer_id));
-                } else {
-                    self.retry_batch(app_request_id, sync_batch, None);
-                }
-            }
         }
     }
 
