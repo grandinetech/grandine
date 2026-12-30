@@ -250,7 +250,9 @@ impl<P: Preset> Storage<P> {
                 }
 
                 loaded_from_remote = false;
-                protocol_finalized_checkpoint = None;
+                // The block and state of the checkpoint were already stored on the first startup.
+                protocol_finalized_checkpoint =
+                    self.protocol_finality_of_local_anchor(&anchor_block, &anchor_state)?;
                 protocol_finalized_block = None;
                 protocol_finalized_state = None;
             }
@@ -320,6 +322,15 @@ impl<P: Preset> Storage<P> {
             )?,
         ];
 
+        if loaded_from_remote {
+            // A finalized checkpoint clears the root left by an earlier non-finalized one.
+            let non_finalized_anchor_root = protocol_finalized_checkpoint
+                .map(|_| anchor_block_root)
+                .unwrap_or_default();
+
+            batch.push(serialize(NonFinalizedAnchor, non_finalized_anchor_root)?);
+        }
+
         if let Some(protocol_finalized_block) = protocol_finalized_block {
             let block_root = protocol_finalized_block.message().hash_tree_root();
             let block_slot = protocol_finalized_block.message().slot();
@@ -353,6 +364,23 @@ impl<P: Preset> Storage<P> {
             loaded_from_remote,
             protocol_finalized_checkpoint,
         ))
+    }
+
+    /// Returns the checkpoint finalized by the protocol if the database still starts from a
+    /// non-finalized anchor.
+    ///
+    /// Finality reached after the anchor is not included. The store learns about it again from the
+    /// blocks that are reloaded or synced after the anchor.
+    fn protocol_finality_of_local_anchor(
+        &self,
+        anchor_block: &SignedBeaconBlock<P>,
+        anchor_state: &BeaconState<P>,
+    ) -> Result<Option<Checkpoint>> {
+        let non_finalized_anchor_root = self.get::<H256>(NonFinalizedAnchor)?;
+        let anchor_block_root = anchor_block.message().hash_tree_root();
+
+        Ok((non_finalized_anchor_root == Some(anchor_block_root))
+            .then(|| anchor_state.finalized_checkpoint()))
     }
 
     fn load_latest_state(
@@ -1476,6 +1504,20 @@ impl FinalizedValidatorCount {
 }
 
 impl PrefixableKey for FinalizedValidatorCount {
+    const PREFIX: &'static str = Self::KEY;
+}
+
+/// Root of the last startup anchor that was not finalized by the protocol, or zero if the last
+/// checkpoint sync used a finalized checkpoint.
+#[derive(Display)]
+#[display("{}", Self::PREFIX)]
+pub struct NonFinalizedAnchor;
+
+impl NonFinalizedAnchor {
+    const KEY: &'static str = "non_finalized_anchor";
+}
+
+impl PrefixableKey for NonFinalizedAnchor {
     const PREFIX: &'static str = Self::KEY;
 }
 

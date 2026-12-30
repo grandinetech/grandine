@@ -21,6 +21,9 @@ and never requests block ranges from before it.
 The real justified checkpoint is also reported separately from the anchor. Its state is not
 downloaded, so looking up the `justified` state fails until a later checkpoint is justified.
 
+Grandine remembers in its database that the anchor was not finalized, so restarting without
+`--force-checkpoint-sync` keeps reporting the real finalized and justified checkpoints.
+
 Every downloaded state must have the fork version that the configured network uses at that epoch.
 This rejects states from other public networks, but not from a custom network that reuses the same
 fork versions.
@@ -38,4 +41,4 @@ this initial separation:
 * initial storage writes the anchor under `FinalizedBlockByRoot`.
 * back-sync bookkeeping describes and stores its anchor as finalized.
 
-Restart persistence, back-sync behavior, and broader failure-mode coverage remain experimental.
+Back-sync behavior and broader failure-mode coverage remain experimental.

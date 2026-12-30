@@ -261,11 +261,15 @@ enum Error {
 
 #[cfg(test)]
 mod tests {
+    use database::Database;
+    use genesis::AnchorCheckpointProvider;
     use httpmock::{Method, MockServer};
     use pubkey_cache::PubkeyCache;
     use ssz::SszWrite as _;
     use std_ext::ArcExt as _;
-    use types::preset::Minimal;
+    use types::{nonstandard::StorageMode, preset::Minimal};
+
+    use crate::storage::{DEFAULT_ARCHIVAL_EPOCH_INTERVAL, StateLoadStrategy, Storage};
 
     use super::*;
 
@@ -420,6 +424,57 @@ mod tests {
                 .hash_tree_root(),
             finalized_state_root,
         );
+
+        // Startup stores the anchor, then a restart loads it back without the remote node.
+        let storage = Storage::<Minimal>::new(
+            config,
+            Arc::new(pubkey_cache),
+            Database::in_memory(),
+            DEFAULT_ARCHIVAL_EPOCH_INTERVAL,
+            StorageMode::default(),
+        );
+
+        let remote = |checkpoint_sync_block_id| StateLoadStrategy::Remote {
+            checkpoint_sync_url: url.clone(),
+            checkpoint_sync_block_id,
+        };
+
+        let local = || StateLoadStrategy::Auto {
+            state_slot: None,
+            checkpoint_sync_url: None,
+            checkpoint_sync_block_id: BlockId::Finalized,
+            anchor_checkpoint_provider: AnchorCheckpointProvider::custom_from_genesis(
+                chain[0].1.clone_arc(),
+            ),
+        };
+
+        let client = Client::new();
+
+        let (_, _, first_start) = storage
+            .load(&client, remote(BlockId::Slot(anchor_slot)))
+            .await?;
+
+        let ((restarted_state, _, _), loaded_from_remote, restarted) =
+            storage.load(&client, local()).await?;
+
+        assert!(!loaded_from_remote);
+        assert_eq!(restarted_state.slot(), anchor_slot);
+        assert_eq!(first_start, Some(checkpoint));
+        assert_eq!(restarted, Some(checkpoint));
+
+        // A later sync from a finalized checkpoint must not keep the old anchor marked.
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/eth/v2/beacon/blocks/finalized");
+            then.status(200)
+                .body(anchor_block.to_ssz().expect("block should encode"));
+        });
+
+        storage.load(&client, remote(BlockId::Finalized)).await?;
+
+        let (_, _, after_finalized_sync) = storage.load(&client, local()).await?;
+
+        assert_eq!(after_finalized_sync, None);
 
         Ok(())
     }
