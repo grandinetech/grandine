@@ -17,7 +17,7 @@ use std::sync::Arc;
 use eth2_cache_utils::medalla;
 #[cfg(feature = "eth2-cache")]
 use eth2_libp2p::GossipId;
-use helper_functions::misc;
+use helper_functions::{accessors, misc};
 use spec_test_utils::BlsSetting;
 use std_ext::ArcExt as _;
 use types::{
@@ -120,7 +120,7 @@ fn non_finalized_startup_reports_protocol_finality_separately_from_anchor() {
 }
 
 #[test]
-fn protocol_finality_follows_the_chain_after_non_finalized_startup() {
+fn protocol_checkpoints_follow_the_chain_after_non_finalized_startup() {
     let source = Context::minimal();
     let (_, mut state) = source.genesis();
     let anchor_epoch = 5;
@@ -145,9 +145,12 @@ fn protocol_finality_follows_the_chain_after_non_finalized_startup() {
     let mut chain = chain.into_iter();
     let (_, anchor_block, anchor_state) = chain.next().expect("chain should contain the anchor");
     let mut expected_checkpoint = anchor_state.finalized_checkpoint();
+    let mut expected_justified_checkpoint = anchor_state.current_justified_checkpoint();
 
     assert_ne!(expected_checkpoint.root, H256::zero());
     assert!(expected_checkpoint.epoch < anchor_epoch);
+    assert_ne!(expected_justified_checkpoint.root, H256::zero());
+    assert!(expected_justified_checkpoint.epoch < anchor_epoch);
 
     let (controller, _mutator_handle) = TestController::quiet_with_protocol_finality(
         Arc::new(Config::minimal()),
@@ -156,11 +159,32 @@ fn protocol_finality_follows_the_chain_after_non_finalized_startup() {
         expected_checkpoint,
     );
 
+    assert_eq!(
+        controller.justified_checkpoint(),
+        expected_justified_checkpoint,
+    );
+
+    // The justified block is older than the anchor, so its state is not available yet.
+    // The state of the anchor must not be returned in its place.
+    assert!(
+        controller
+            .justified_state()
+            .expect("justified state lookup should succeed")
+            .is_none()
+    );
+
     for (epoch, block, post_state) in chain {
         controller.on_slot(start_of_epoch(epoch));
         controller.wait_for_tasks();
 
-        // After the anchor is finalized, ticks can pull up finality as usual.
+        // After the anchor is justified or finalized, ticks can pull up checkpoints as usual.
+        if expected_justified_checkpoint.epoch < anchor_epoch {
+            assert_eq!(
+                controller.justified_checkpoint(),
+                expected_justified_checkpoint,
+            );
+        }
+
         if expected_checkpoint.epoch < anchor_epoch {
             assert_eq!(controller.finalized_epoch(), expected_checkpoint.epoch);
             assert_eq!(controller.finalized_root(), expected_checkpoint.root);
@@ -170,6 +194,12 @@ fn protocol_finality_follows_the_chain_after_non_finalized_startup() {
         controller.wait_for_tasks();
 
         expected_checkpoint = post_state.finalized_checkpoint();
+        expected_justified_checkpoint = post_state.current_justified_checkpoint();
+
+        assert_eq!(
+            controller.justified_checkpoint(),
+            expected_justified_checkpoint,
+        );
 
         assert_eq!(controller.finalized_epoch(), expected_checkpoint.epoch);
         assert_eq!(controller.finalized_root(), expected_checkpoint.root);
@@ -177,6 +207,17 @@ fn protocol_finality_follows_the_chain_after_non_finalized_startup() {
 
     // Finality should have moved through the epochs before the anchor and then past it.
     assert!(expected_checkpoint.epoch > anchor_epoch);
+
+    let justified_state = controller
+        .justified_state()
+        .expect("justified state lookup should succeed")
+        .expect("justified state should be available after syncing past the anchor")
+        .value;
+
+    assert_eq!(
+        accessors::latest_block_root(&justified_state),
+        expected_justified_checkpoint.root,
+    );
 }
 
 // This test was added to reproduce the bug described in

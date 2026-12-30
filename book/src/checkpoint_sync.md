@@ -18,6 +18,9 @@ validates the protocol-finalized block and state so `finalized` Beacon API looku
 use on-chain finality rather than the trusted anchor. Forward sync starts from the trusted anchor
 and never requests block ranges from before it.
 
+The real justified checkpoint is also reported separately from the anchor. Its state is not
+downloaded, so looking up the `justified` state fails until a later checkpoint is justified.
+
 The existing `finalized` checkpoint-sync path is unchanged: when
 `--checkpoint-sync-block-id` is omitted, the downloaded anchor remains Grandine's initial finalized
 checkpoint.

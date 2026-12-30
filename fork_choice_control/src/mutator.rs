@@ -3736,7 +3736,7 @@ where
 
     fn notify_about_finalized_checkpoint(&self) {
         let finalized_checkpoint = self.store.protocol_finalized_checkpoint();
-        let justified_checkpoint = self.store.justified_checkpoint();
+        let justified_checkpoint = self.store.protocol_justified_checkpoint();
         let head = self.store.head();
 
         info_with_peers!(

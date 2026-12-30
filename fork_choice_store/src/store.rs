@@ -134,6 +134,9 @@ pub struct Store<P: Preset, S: Storage<P>> {
     // finality. Keep the checkpoint reported to peers and APIs separate until on-chain finality
     // advances beyond the anchor.
     protocol_finalized_checkpoint: Checkpoint,
+    // Like `protocol_finalized_checkpoint`, but for justification. Fork choice has to use the
+    // anchor until then because the block and state of the real checkpoint may be unavailable.
+    protocol_justified_checkpoint: Checkpoint,
     unrealized_justified_checkpoint: Checkpoint,
     unrealized_finalized_checkpoint: Checkpoint,
     // It would be more idiomatic to make `Store.proposer_boost_root` an `Option<H256>`, but that
@@ -338,7 +341,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             epoch,
             root: block_root,
         };
-        let protocol_finalized_checkpoint = protocol_finalized_checkpoint.unwrap_or(checkpoint);
+
+        let (protocol_justified_checkpoint, protocol_finalized_checkpoint) =
+            match protocol_finalized_checkpoint {
+                Some(finalized) => (anchor_state.current_justified_checkpoint(), finalized),
+                None => (checkpoint, checkpoint),
+            };
 
         let anchor = ChainLink {
             block_root,
@@ -366,6 +374,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             justified_checkpoint: checkpoint,
             finalized_checkpoint: checkpoint,
             protocol_finalized_checkpoint,
+            protocol_justified_checkpoint,
             unrealized_justified_checkpoint: checkpoint,
             unrealized_finalized_checkpoint: checkpoint,
             proposer_boost_root: H256::zero(),
@@ -548,6 +557,11 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     #[must_use]
     pub const fn protocol_finalized_checkpoint(&self) -> Checkpoint {
         self.protocol_finalized_checkpoint
+    }
+
+    #[must_use]
+    pub const fn protocol_justified_checkpoint(&self) -> Checkpoint {
+        self.protocol_justified_checkpoint
     }
 
     pub const fn override_finalized_checkpoint(&mut self, checkpoint: Checkpoint) {
@@ -4327,8 +4341,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
             finalized_checkpoint_updated = old_finalized_checkpoint != self.finalized_checkpoint;
 
-            // `unrealized_finalized_checkpoint` is initialized to the anchor, which may not be
-            // finalized by the protocol. Only treat it as protocol finality after it has advanced.
+            // The unrealized checkpoints are initialized to the anchor, which may not be justified
+            // or finalized by the protocol. Only report them after they have advanced.
+            if justified_checkpoint_updated {
+                self.update_protocol_justified_checkpoint(self.justified_checkpoint);
+            }
+
             if finalized_checkpoint_updated {
                 self.update_protocol_finalized_checkpoint(self.finalized_checkpoint);
             }
@@ -4452,6 +4470,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
             chain_link.finalized_checkpoint,
         );
 
+        self.update_protocol_justified_checkpoint(chain_link.current_justified_checkpoint);
         self.update_protocol_finalized_checkpoint(chain_link.finalized_checkpoint);
 
         self.update_unrealized_checkpoints(
@@ -4466,6 +4485,7 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                 chain_link.unrealized_finalized_checkpoint,
             );
 
+            self.update_protocol_justified_checkpoint(chain_link.unrealized_justified_checkpoint);
             self.update_protocol_finalized_checkpoint(chain_link.unrealized_finalized_checkpoint);
         }
 
@@ -4563,6 +4583,15 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
         // > Update finalized checkpoint
         if finalized_checkpoint.epoch > self.finalized_checkpoint.epoch {
             self.finalized_checkpoint = finalized_checkpoint;
+        }
+    }
+
+    /// Advances the checkpoint reported as justified by APIs.
+    ///
+    /// `checkpoint` must come from the chain rather than from a non-finalized startup anchor.
+    const fn update_protocol_justified_checkpoint(&mut self, checkpoint: Checkpoint) {
+        if checkpoint.epoch > self.protocol_justified_checkpoint.epoch {
+            self.protocol_justified_checkpoint = checkpoint;
         }
     }
 
