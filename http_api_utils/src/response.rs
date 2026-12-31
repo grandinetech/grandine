@@ -11,10 +11,9 @@ use axum::{
 };
 use logging::warn_with_peers;
 use mediatype::{MediaType, MediaTypeList};
-use mime::APPLICATION_OCTET_STREAM;
+use mime::{APPLICATION_JSON, APPLICATION_OCTET_STREAM};
 use serde::{Deserialize, Serialize};
 use ssz::SszWrite;
-use tap::Pipe as _;
 use tracing::instrument;
 use types::{bellatrix::primitives::Wei, nonstandard::Phase, phase0::primitives::H256};
 
@@ -323,76 +322,69 @@ impl<T> EthResponse<T, (), JsonOrSsz> {
     // but the `headers` crate does not provide a type for the `Accept` header.
     // See <https://github.com/hyperium/headers/issues/53>.
     pub fn json_or_ssz(data: T, request_headers: &HeaderMap) -> Result<Self> {
-        if let Some(accept_header) = request_headers.get(ACCEPT) {
-            let accepted_types = accept_content_type_list(accept_header.to_str()?)?;
-
-            for accept in &accepted_types {
-                if accept == APPLICATION_OCTET_STREAM.as_ref() {
-                    return Ok(Self::new(data, JsonOrSsz::Ssz));
-                }
-            }
+        if let Some(accept_header) = request_headers.get(ACCEPT)
+            && prefers_ssz(accept_header.to_str()?)?
+        {
+            return Ok(Self::new(data, JsonOrSsz::Ssz));
         }
 
         Ok(Self::new(data, JsonOrSsz::Json))
     }
 }
 
-fn accept_content_type_list(accept_header: &str) -> Result<Vec<String>> {
-    let mut scored_types = vec![];
+// SSZ is cheaper to produce, so it is used if both formats have the same quality value.
+fn prefers_ssz(accept_header: &str) -> Result<bool> {
+    let mut json_quality = 0.0_f32;
+    let mut ssz_quality = 0.0_f32;
 
     for media_type in MediaTypeList::new(accept_header) {
         let MediaType {
             ty, subty, params, ..
         } = media_type?;
 
-        let essence = format!("{ty}/{subty}");
-        let q = params
+        // The quality value defaults to 1. See:
+        // <https://www.rfc-editor.org/rfc/rfc9110.html#name-quality-values>
+        let quality = params
             .iter()
             .find(|(name, _)| name == "q")
-            .map(|(_, value)| value.as_str());
+            .and_then(|(_, value)| value.as_str().parse().ok())
+            .unwrap_or(1.0);
 
-        scored_types.push((q, essence));
+        let essence = format!("{ty}/{subty}");
+
+        if essence.eq_ignore_ascii_case(APPLICATION_JSON.as_ref()) {
+            json_quality = json_quality.max(quality);
+        } else if essence.eq_ignore_ascii_case(APPLICATION_OCTET_STREAM.as_ref()) {
+            ssz_quality = ssz_quality.max(quality);
+        }
     }
 
-    scored_types.sort_by_key(|scored_type| scored_type.0);
-
-    scored_types
-        .into_iter()
-        .rev()
-        .map(|(_, essence)| essence)
-        .collect::<Vec<_>>()
-        .pipe(Ok)
+    Ok(ssz_quality > 0.0 && ssz_quality >= json_quality)
 }
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn test_accept_content_type_list() -> Result<()> {
-        assert_eq!(
-            accept_content_type_list("application/octet-stream;q=1,application/json;q=0.9")?,
-            vec![
-                "application/octet-stream".to_owned(),
-                "application/json".to_owned()
-            ],
-        );
+    #[test_case("" => false)]
+    #[test_case("*/*" => false)]
+    #[test_case("application/json" => false)]
+    #[test_case("application/octet-stream" => true)]
+    #[test_case("application/octet-stream;q=1.0,application/json;q=0.9" => true)]
+    #[test_case("application/json;q=0.9,application/octet-stream;q=1" => true)]
+    #[test_case("application/json;q=1,application/octet-stream;q=0.9" => false)]
+    #[test_case("application/octet-stream;q=0.9,application/json" => false)]
+    #[test_case("application/octet-stream,application/json;q=0.9" => true)]
+    #[test_case("application/json,application/octet-stream" => true)]
+    #[test_case("application/octet-stream;q=1,application/json;q=1.0" => true)]
+    #[test_case("application/octet-stream;q=0" => false)]
+    fn json_or_ssz_follows_accept_header(accept: &'static str) -> bool {
+        let headers = HeaderMap::from_iter([(ACCEPT, HeaderValue::from_static(accept))]);
 
-        assert_eq!(
-            accept_content_type_list("application/octet-stream;q=0.9,application/json;q=1")?,
-            vec![
-                "application/json".to_owned(),
-                "application/octet-stream".to_owned()
-            ],
-        );
+        let response = EthResponse::json_or_ssz((), &headers).expect("Accept header is valid");
 
-        assert_eq!(
-            accept_content_type_list("application/octet-stream")?,
-            vec!["application/octet-stream".to_owned()],
-        );
-
-        assert!(accept_content_type_list("")?.is_empty());
-
-        Ok(())
+        matches!(response.format, JsonOrSsz::Ssz)
     }
 }
