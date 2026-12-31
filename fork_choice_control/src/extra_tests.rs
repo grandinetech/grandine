@@ -14,16 +14,17 @@
 use core::{ops::Range, time::Duration};
 use std::sync::Arc;
 
-use bls::SignatureBytes;
+use bls::{SecretKey, SignatureBytes, traits::SecretKey as _};
 use clock::{Tick, TickKind};
 #[cfg(feature = "eth2-cache")]
 use eth2_cache_utils::medalla;
 use eth2_libp2p::{GossipId, PeerId};
+use execution_engine::compute_block_hash;
 use helper_functions::{accessors, misc, signing::SignForSingleFork as _};
 use itertools::Itertools as _;
 use pubkey_cache::PubkeyCache;
 use spec_test_utils::BlsSetting;
-use ssz::{BitVector, ContiguousList, ProgressiveList};
+use ssz::{BitVector, ContiguousList, ProgressiveList, SszList as _, SszListMut as _};
 use std_ext::ArcExt as _;
 use typenum::Unsigned as _;
 #[cfg(feature = "eth2-cache")]
@@ -41,15 +42,16 @@ use types::{
         primitives::ColumnIndex,
     },
     gloas::{
-        consts::{PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
+        consts::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_STATUS_EMPTY, PAYLOAD_STATUS_FULL},
         containers::{
-            DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
-            PayloadAttestationMessage, PayloadEnvelopeIdentifier,
+            Builder, DataColumnSidecar as GloasDataColumnSidecar, PayloadAttestationData,
+            PayloadAttestationMessage, PayloadEnvelopeIdentifier, SignedExecutionPayloadEnvelope,
         },
+        primitives::BuilderIndex,
     },
     nonstandard::{PayloadStatus, Phase, ValidationOutcome},
     phase0::{
-        consts::{GENESIS_EPOCH, GENESIS_SLOT},
+        consts::{FAR_FUTURE_EPOCH, GENESIS_EPOCH, GENESIS_SLOT},
         containers::{
             AttestationData, AttesterSlashing as Phase0AttesterSlashing, Checkpoint,
             IndexedAttestation,
@@ -61,8 +63,9 @@ use types::{
 };
 
 use fork_choice_store::{
-    Error as StoreError, ExecutionPayloadEnvelopeAction, ExecutionPayloadEnvelopeOrigin,
-    ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence, StoreConfig,
+    DataColumnSidecarAction, Error as StoreError, ExecutionPayloadEnvelopeAction,
+    ExecutionPayloadEnvelopeOrigin, ExecutionPayloadEnvelopeVerificationStatus, PayloadPresence,
+    StoreConfig,
 };
 
 use crate::{
@@ -6447,4 +6450,180 @@ fn fast_confirmation_rule_keeps_block_confirmed_before_restart_while_not_synced(
         context.persisted_fast_confirmed_root(),
         Some(root_before_restart),
     );
+}
+
+// A finalized block is no longer in fork choice, so back sync passes it in.
+// Without it, a Gloas sidecar would wait for a block that never arrives.
+#[test]
+fn back_synced_gloas_data_column_sidecar_takes_its_block_from_back_sync() {
+    let mut context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, _) = gloas_block_with_zero_blob(&context, &state_0, 1);
+
+    context.on_slot(block_1.message().slot());
+
+    let data_column_sidecar = || {
+        DataColumnSidecar::Gloas(GloasDataColumnSidecar {
+            column: ProgressiveList::try_from(vec![Box::default()])
+                .expect("progressive lists have no practical limit"),
+            kzg_proofs: ProgressiveList::try_from(vec![zero_blob_kzg_commitment()])
+                .expect("progressive lists have no practical limit"),
+            slot: block_1.message().slot(),
+            beacon_block_root: block_1.message().hash_tree_root(),
+            ..Default::default()
+        })
+    };
+
+    assert!(matches!(
+        context.validate_back_synced_data_column_sidecar(data_column_sidecar(), None),
+        Ok(DataColumnSidecarAction::DelayUntilBlock(_)),
+    ));
+
+    assert!(matches!(
+        context.validate_back_synced_data_column_sidecar(data_column_sidecar(), Some(&block_1)),
+        Ok(DataColumnSidecarAction::Accept(..)),
+    ));
+}
+
+// The factory's bids name placeholder block hashes. Back sync checks the real one.
+fn back_syncable_block_and_envelope(
+    block: &SignedBeaconBlock<Minimal>,
+    state: &BeaconState<Minimal>,
+    builder_index: BuilderIndex,
+    secret_key: &SecretKey,
+) -> (
+    SignedBeaconBlock<Minimal>,
+    SignedExecutionPayloadEnvelope<Minimal>,
+) {
+    let config = Config::minimal().start_and_stay_in(Phase::Gloas);
+
+    let mut envelope = factory::execution_payload_envelope(&config, block, state)
+        .expect("execution payload envelope should be constructed successfully")
+        .as_ref()
+        .clone();
+
+    let block_hash = compute_block_hash(
+        &envelope.message.payload,
+        envelope.message.parent_beacon_block_root,
+        &envelope.message.execution_requests,
+    )
+    .expect("block hash should be computed successfully");
+
+    let mut block = block.clone();
+
+    let SignedBeaconBlock::Gloas(gloas_block) = &mut block else {
+        panic!("block should be a Gloas block");
+    };
+
+    let bid = &mut gloas_block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message;
+
+    bid.block_hash = block_hash;
+    bid.builder_index = builder_index;
+
+    envelope.message.payload.block_hash = block_hash;
+    envelope.message.builder_index = builder_index;
+    envelope.message.beacon_block_root = block.message().hash_tree_root();
+    envelope.signature = envelope.message.sign(&config, state, secret_key).into();
+
+    (block, envelope)
+}
+
+#[test]
+fn back_synced_execution_payload_envelope_is_validated_against_its_block() {
+    let context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let (block_1, state_1) = context.empty_block(&state_0, 1, H256::default());
+    let secret_key = interop::secret_key(block_1.message().proposer_index());
+    let (block_1, envelope_1) =
+        back_syncable_block_and_envelope(&block_1, &state_1, BUILDER_INDEX_SELF_BUILD, &secret_key);
+
+    context
+        .validate_back_synced_execution_payload_envelope(&envelope_1, &block_1, &state_1)
+        .expect("the envelope matches its block");
+
+    let forged = SignedExecutionPayloadEnvelope {
+        signature: SignatureBytes::default(),
+        ..envelope_1.clone()
+    };
+
+    context
+        .validate_back_synced_execution_payload_envelope(&forged, &block_1, &state_1)
+        .expect_err("the proposer did not sign the envelope");
+
+    let mut tampered = envelope_1;
+    tampered.message.payload.gas_used = 1;
+
+    let error = context
+        .validate_back_synced_execution_payload_envelope(&tampered, &block_1, &state_1)
+        .expect_err("the payload no longer hashes to its block hash");
+
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(StoreError::<Minimal>::ExecutionPayloadBlockHashInvalid { .. }),
+    ));
+}
+
+// Builder indices are reused, so a newer builder at the index did not sign an older envelope.
+#[test]
+fn back_synced_builder_envelope_is_checked_only_against_an_earlier_builder() {
+    let context = Context::gloas_minimal();
+
+    let (_, state_0) = context.genesis();
+    let slot = start_of_epoch(1).saturating_add(1);
+    let (block, state) = context.empty_block(&state_0, slot, H256::default());
+
+    let builder_index = state
+        .post_gloas()
+        .expect("state should be a Gloas state")
+        .builders()
+        .len_u64();
+
+    let secret_key = interop::secret_key(0);
+    let (block, envelope) =
+        back_syncable_block_and_envelope(&block, &state, builder_index, &secret_key);
+
+    let state_with_builder = |deposit_epoch| {
+        let mut state = state.as_ref().clone();
+
+        state
+            .post_gloas_mut()
+            .expect("state should be a Gloas state")
+            .builders_mut()
+            .push(Builder {
+                pubkey: secret_key.to_public_key().into(),
+                deposit_epoch,
+                withdrawable_epoch: FAR_FUTURE_EPOCH,
+                ..Builder::default()
+            })
+            .expect("builder should be added");
+
+        state
+    };
+
+    let forged = SignedExecutionPayloadEnvelope {
+        signature: SignatureBytes::default(),
+        ..envelope.clone()
+    };
+
+    let earlier_builder = state_with_builder(GENESIS_EPOCH);
+
+    context
+        .validate_back_synced_execution_payload_envelope(&envelope, &block, &earlier_builder)
+        .expect("the builder signed the envelope");
+
+    context
+        .validate_back_synced_execution_payload_envelope(&forged, &block, &earlier_builder)
+        .expect_err("the builder did not sign the envelope");
+
+    let newer_builder = state_with_builder(epoch_at_slot(slot));
+
+    context
+        .validate_back_synced_execution_payload_envelope(&forged, &block, &newer_builder)
+        .expect("the signature cannot be checked against a newer builder");
 }

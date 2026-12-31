@@ -105,6 +105,13 @@ pub struct SyncBatch<P: Preset> {
     pub is_delayed: bool,
 }
 
+impl<P: Preset> SyncBatch<P> {
+    pub fn covers(&self, target: SyncTarget, slot: Slot) -> bool {
+        self.target == target
+            && (self.start_slot..self.start_slot.saturating_add(self.count)).contains(&slot)
+    }
+}
+
 pub struct SyncManager<P: Preset> {
     peers: HashMap<PeerId, StatusMessage>,
     blob_requests: RangeAndRootRequests<BlobIdentifier, P>,
@@ -1207,7 +1214,8 @@ impl<P: Preset> SyncManager<P> {
             ),
         );
 
-        if let Some((mut sync_batch, _)) = self
+        // An empty response is valid: blocks in the range may have no blobs.
+        if let Some((sync_batch, _)) = self
             .data_column_requests
             .request_by_range_finished(app_request_id)
         {
@@ -1219,17 +1227,6 @@ impl<P: Preset> SyncManager<P> {
                     sync_batch.response_received, sync_batch.count, sync_batch.retry_count,
                 ),
             );
-
-            if request_direction == Some(SyncDirection::Back) && !sync_batch.response_received {
-                // Retry no more than 3 times, remove the peer
-                if sync_batch.retry_count < 3 {
-                    sync_batch.retry_count = sync_batch.retry_count.saturating_add(1);
-                    let peer_id = sync_batch.peer_id;
-                    self.retry_batch(app_request_id, sync_batch, Some(peer_id));
-                } else {
-                    self.retry_batch(app_request_id, sync_batch, None);
-                }
-            }
         }
     }
 
@@ -2670,5 +2667,33 @@ mod tests {
             sync_manager.take_execution_payload_envelope_request_by_root(request_id),
             None,
         );
+    }
+
+    // Blocks in the range may have no blobs, so an empty response finishes the request.
+    #[test]
+    fn test_back_sync_accepts_empty_data_column_response() {
+        let mut sync_manager = build_sync_manager::<Minimal>(Arc::new(Config::minimal()));
+        let request_id = AppRequestId::Application(1);
+
+        sync_manager.add_data_columns_request_by_range(
+            request_id,
+            SyncBatch {
+                target: SyncTarget::DataColumnSidecar,
+                direction: SyncDirection::Back,
+                peer_id: PeerId::random(),
+                start_slot: 16,
+                count: 16,
+                retry_count: 0,
+                response_received: false,
+                data_columns: ContiguousList::try_from(vec![0]).map(Arc::new).ok(),
+                is_delayed: false,
+            },
+        );
+
+        assert!(!sync_manager.ready_to_request_by_range());
+
+        sync_manager.data_columns_by_range_request_finished(request_id, Some(SyncDirection::Back));
+
+        assert!(sync_manager.ready_to_request_by_range());
     }
 }

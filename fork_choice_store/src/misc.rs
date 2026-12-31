@@ -1351,7 +1351,6 @@ pub enum PartialAttestationAction {
 
 #[derive(Debug, Clone, AsRefStr)]
 pub enum ExecutionPayloadEnvelopeOrigin {
-    BackSync,
     Gossip(GossipId),
     Requested(PeerId),
     Own,
@@ -1366,7 +1365,7 @@ impl ExecutionPayloadEnvelopeOrigin {
         match self {
             Self::Gossip(gossip_id) => (Some(gossip_id), None),
             Self::Api(sender) => (None, sender),
-            Self::BackSync | Self::Requested(_) | Self::Own | Self::Persisted => (None, None),
+            Self::Requested(_) | Self::Own | Self::Persisted => (None, None),
             Self::Test(_) => (Some(GossipId::default()), None),
         }
     }
@@ -1375,9 +1374,7 @@ impl ExecutionPayloadEnvelopeOrigin {
     pub fn gossip_id(&self) -> Option<GossipId> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id.clone()),
-            Self::BackSync | Self::Requested(_) | Self::Own | Self::Persisted | Self::Api(_) => {
-                None
-            }
+            Self::Requested(_) | Self::Own | Self::Persisted | Self::Api(_) => None,
             Self::Test(_) => Some(GossipId::default()),
         }
     }
@@ -1386,12 +1383,7 @@ impl ExecutionPayloadEnvelopeOrigin {
     pub const fn gossip_id_ref(&self) -> Option<&GossipId> {
         match self {
             Self::Gossip(gossip_id) => Some(gossip_id),
-            Self::BackSync
-            | Self::Requested(_)
-            | Self::Own
-            | Self::Persisted
-            | Self::Api(_)
-            | Self::Test(_) => None,
+            Self::Requested(_) | Self::Own | Self::Persisted | Self::Api(_) | Self::Test(_) => None,
         }
     }
 
@@ -1408,7 +1400,7 @@ impl ExecutionPayloadEnvelopeOrigin {
     #[must_use]
     pub const fn verify_signatures(&self) -> bool {
         match self {
-            Self::BackSync | Self::Gossip(_) | Self::Requested(_) | Self::Api(_) => true,
+            Self::Gossip(_) | Self::Requested(_) | Self::Api(_) => true,
             Self::Own | Self::Persisted => false,
             Self::Test(bls_setting) => !matches!(bls_setting, BlsSetting::Ignored),
         }
@@ -1419,7 +1411,7 @@ impl ExecutionPayloadEnvelopeOrigin {
     #[must_use]
     pub const fn verify_block_hash(&self) -> bool {
         match self {
-            Self::BackSync | Self::Gossip(_) | Self::Requested(_) | Self::Api(_) => true,
+            Self::Gossip(_) | Self::Requested(_) | Self::Api(_) => true,
             Self::Own | Self::Persisted | Self::Test(_) => false,
         }
     }
@@ -1427,12 +1419,9 @@ impl ExecutionPayloadEnvelopeOrigin {
     #[must_use]
     pub const fn state_root_policy(&self) -> StateRootPolicy {
         match self {
-            Self::BackSync
-            | Self::Gossip(_)
-            | Self::Requested(_)
-            | Self::Own
-            | Self::Api(_)
-            | Self::Test(_) => StateRootPolicy::Verify,
+            Self::Gossip(_) | Self::Requested(_) | Self::Own | Self::Api(_) | Self::Test(_) => {
+                StateRootPolicy::Verify
+            }
             Self::Persisted => StateRootPolicy::Trust,
         }
     }
@@ -1440,12 +1429,9 @@ impl ExecutionPayloadEnvelopeOrigin {
     #[must_use]
     pub const fn data_availability_policy(&self) -> DataAvailabilityPolicy {
         match self {
-            Self::BackSync
-            | Self::Gossip(_)
-            | Self::Requested(_)
-            | Self::Own
-            | Self::Api(_)
-            | Self::Test(_) => DataAvailabilityPolicy::Check,
+            Self::Gossip(_) | Self::Requested(_) | Self::Own | Self::Api(_) | Self::Test(_) => {
+                DataAvailabilityPolicy::Check
+            }
             Self::Persisted => DataAvailabilityPolicy::Trust,
         }
     }
@@ -1458,11 +1444,6 @@ impl ExecutionPayloadEnvelopeOrigin {
     #[must_use]
     pub const fn is_persisted(&self) -> bool {
         matches!(self, Self::Persisted)
-    }
-
-    #[must_use]
-    pub const fn is_from_back_sync(&self) -> bool {
-        matches!(self, Self::BackSync)
     }
 
     #[must_use]
