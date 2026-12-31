@@ -1333,9 +1333,16 @@ impl<P: Preset> BlockSyncService<P> {
             self.storage_mode,
         );
 
-        if !back_sync_process.is_finished(&self.controller) {
-            back_sync_process.save(&self.database)?;
+        // Nothing to backfill, as when custody grows at the anchor. A finished process would
+        // replace the running back sync and never be retired.
+        if back_sync_process.is_finished(&self.controller) {
+            SyncToP2p::UpdateEarliestAvailableSlot(previous_earliest_available_slot)
+                .send(&self.sync_to_p2p_tx);
+
+            return Ok(());
         }
+
+        back_sync_process.save(&self.database)?;
 
         self.back_sync = Some(back_sync_process);
 
