@@ -292,9 +292,7 @@ impl<P: Preset, W: Wait> HandleExternalMessageTask<P, W> {
 
         let contribution_data = ContributionData::from_message(message, subnet_id);
 
-        let already_exists = pool
-            .sync_committee_message_exists(contribution_data, message)
-            .await;
+        let already_exists = pool.sync_committee_message_exists(message, subnet_id).await;
 
         if already_exists {
             return Ok(ValidationOutcome::Ignore(false));
