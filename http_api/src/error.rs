@@ -211,6 +211,11 @@ pub enum Error {
         subcommittee_index: SubcommitteeIndex,
         range: Range<SubcommitteeIndex>,
     },
+    #[error("sync committee index: {sync_committee_index} is not in allowed range: {range:?}")]
+    SyncCommitteeIndexNotInRange {
+        sync_committee_index: usize,
+        range: Range<usize>,
+    },
     #[error("target state not found")]
     TargetStateNotFound,
     #[error(transparent)]
@@ -367,6 +372,7 @@ impl Error {
             | Self::StatePreFulu
             | Self::StatePreGloas
             | Self::SubcommitteeIndexNotInRange { .. }
+            | Self::SyncCommitteeIndexNotInRange { .. }
             | Self::UnableToPublishBlock
             | Self::ValidatorNotInPTC { .. }
             | Self::VersionedHashNotInBlock { .. } => StatusCode::BAD_REQUEST,

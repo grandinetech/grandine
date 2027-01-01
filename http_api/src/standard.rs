@@ -5350,10 +5350,32 @@ pub async fn validator_subscribe_to_sync_committees<P: Preset, W: Wait>(
     State(subnet_service_tx): State<UnboundedSender<ToSubnetService>>,
     EthJson(subscriptions): EthJson<Vec<SyncCommitteeSubscription>>,
 ) -> Result<(), Error> {
+    ensure_sync_committee_indices_in_range::<P>(&subscriptions)?;
+
     let current_epoch = misc::compute_epoch_at_slot::<P>(controller.slot());
 
     ToSubnetService::UpdateSyncCommitteeSubscriptions(current_epoch, subscriptions)
         .send(&subnet_service_tx);
+
+    Ok(())
+}
+
+fn ensure_sync_committee_indices_in_range<P: Preset>(
+    subscriptions: &[SyncCommitteeSubscription],
+) -> Result<(), Error> {
+    let range = 0..P::SyncCommitteeSize::USIZE;
+
+    let out_of_range = subscriptions
+        .iter()
+        .flat_map(|subscription| subscription.sync_committee_indices.iter().copied())
+        .find(|sync_committee_index| !range.contains(sync_committee_index));
+
+    if let Some(sync_committee_index) = out_of_range {
+        return Err(Error::SyncCommitteeIndexNotInRange {
+            sync_committee_index,
+            range,
+        });
+    }
 
     Ok(())
 }
@@ -7541,6 +7563,27 @@ mod tests {
         extract_body::<Vec<SyncCommitteeSubscription>>(invalid_subscriptions)
             .await
             .expect_err("body should be invalid because sync_committee_indices are not strings");
+
+        Ok(())
+    }
+
+    // Mainnet sync committees have 512 members.
+    #[test]
+    fn sync_committee_subscription_with_out_of_range_index_is_a_bad_request() -> Result<()> {
+        let subscriptions = |sync_committee_index| {
+            [SyncCommitteeSubscription {
+                validator_index: 0,
+                sync_committee_indices: vec![0, sync_committee_index],
+                until_epoch: 1,
+            }]
+        };
+
+        ensure_sync_committee_indices_in_range::<Mainnet>(&subscriptions(511))?;
+
+        let error = ensure_sync_committee_indices_in_range::<Mainnet>(&subscriptions(512))
+            .expect_err("sync committee index 512 should be out of range");
+
+        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
 
         Ok(())
     }
