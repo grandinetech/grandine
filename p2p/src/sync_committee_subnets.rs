@@ -5,6 +5,7 @@ use arithmetic::UsizeExt;
 use features::Feature;
 use helper_functions::misc;
 use itertools::izip;
+use logging::warn_with_peers;
 use typenum::Unsigned as _;
 use types::{
     altair::consts::SyncCommitteeSubnetCount,
@@ -96,11 +97,17 @@ impl<P: Preset> SyncCommitteeSubnets<P> {
                 until_epoch,
             } = subscription;
 
-            for subnet_id in sync_committee_indices
-                .into_iter()
-                .map(UsizeExt::div_typenum::<SyncSubcommitteeSize<P>>)
-            {
-                let subnet_state = &mut self.states[subnet_id];
+            for sync_committee_index in sync_committee_indices {
+                let subnet_id = sync_committee_index.div_typenum::<SyncSubcommitteeSize<P>>();
+
+                let Some(subnet_state) = self.states.get_mut(subnet_id) else {
+                    warn_with_peers!(
+                        "ignoring sync committee subscription with out of range \
+                         sync committee index: {sync_committee_index}",
+                    );
+                    continue;
+                };
+
                 let expiration = subnet_state.max_expiration(until_epoch);
 
                 *subnet_state = Subscribed { expiration };
@@ -180,5 +187,21 @@ mod tests {
             actions.get(&0),
             Some(DiscoverPeers { expiration: 16 })
         ));
+    }
+
+    // Sync committee index 512 would lie in subnet 4, but there are only 4 subnets.
+    #[test]
+    fn out_of_range_sync_committee_index_is_ignored() {
+        let mut subnets = SyncCommitteeSubnets::<Mainnet>::default();
+
+        let actions = subnets.update(1, [subscription(512, 8)]);
+
+        assert!(actions.is_empty());
+
+        // Indices in range are still applied.
+        let actions = subnets.update(1, [subscription(512, 8), subscription(511, 8)]);
+
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions.get(&3), Some(Subscribe { expiration: 8 })));
     }
 }
