@@ -4,7 +4,7 @@ use helper_functions::{
     accessors::{
         get_activation_churn_limit, get_current_epoch, get_next_epoch, index_of_public_key,
     },
-    misc::compute_start_slot_at_epoch,
+    misc::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     mutators::{balance, increase_balance},
     predicates::is_valid_deposit_signature,
 };
@@ -188,7 +188,7 @@ fn process_pending_deposits<P: Preset>(
     Ok(())
 }
 
-/// <https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/heze/beacon-chain.md#modified-apply_pending_deposit>
+/// <https://github.com/ethereum/consensus-specs/blob/v1.7.5/specs/heze/beacon-chain.md#modified-apply_pending_deposit>
 fn apply_pending_deposit<P: Preset>(
     config: &Config,
     pubkey_cache: &PubkeyCache,
@@ -199,6 +199,7 @@ fn apply_pending_deposit<P: Preset>(
         pubkey,
         withdrawal_credentials,
         amount,
+        slot,
         ..
     } = deposit;
 
@@ -207,6 +208,7 @@ fn apply_pending_deposit<P: Preset>(
     } else if withdrawal_credentials
         .as_bytes()
         .starts_with(BLS_WITHDRAWAL_PREFIX)
+        && compute_epoch_at_slot::<P>(*slot) >= config.heze_fork_epoch
     {
         // > [New in Heze:EIP8365]
         // > Do not create validators with BLS withdrawal credentials
@@ -238,7 +240,10 @@ mod spec_tests {
     use helper_functions::misc::vec_of_default;
     use spec_test_utils::Case;
     use test_generator::test_resources;
-    use types::preset::{Mainnet, Minimal};
+    use types::{
+        nonstandard::Phase,
+        preset::{Mainnet, Minimal},
+    };
 
     use super::*;
 
@@ -582,9 +587,16 @@ mod spec_tests {
         run_case::<P>(case, altair::process_sync_committee_updates);
     }
 
+    fn config<P: Preset>(case: Case) -> Config {
+        case.try_yaml("config")
+            .unwrap_or_else(|| P::default_config().start_and_stay_in(Phase::Heze))
+    }
+
     fn run_pending_deposits_case<P: Preset>(case: Case) {
+        let config = config::<P>(case);
+
         run_case::<P>(case, |pubkey_cache, state| {
-            process_pending_deposits(&P::default_config(), pubkey_cache, state)
+            process_pending_deposits(&config, pubkey_cache, state)
         });
     }
 
@@ -632,7 +644,7 @@ mod spec_tests {
         };
         let post_option: Option<BeaconState<P>> = case.try_ssz_default("post_epoch");
 
-        let result = process_epoch(&P::default_config(), &pubkey_cache, &mut state).map(|()| state);
+        let result = process_epoch(&config::<P>(case), &pubkey_cache, &mut state).map(|()| state);
 
         if let Some(expected_post) = post_option {
             let actual_post = result.expect("epoch processing should succeed");
