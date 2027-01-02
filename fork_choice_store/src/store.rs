@@ -750,9 +750,9 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 
     fn lowest_unused_segment_id(&self) -> Result<SegmentId> {
-        // A block cannot finalize itself, so once a child of the anchor is added to the store, the
-        // number of unfinalized blocks cannot go down to zero. As a result of this, segment IDs
-        // will never be reused.
+        // Returns one past the highest currently live segment ID.
+        // If the highest-ID segment is pruned as an orphan, its ID can be reused for a later
+        // segment.
         self.unfinalized
             .keys()
             .next_back()
@@ -6001,13 +6001,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
                     .insert(block_root, old_len.saturating_add(offset))
                     .unwrap_none();
 
-                unfinalized_locations.remove(&block_root).expect(
-                    "roots of unfinalized blocks should be present in self.unfinalized_locations",
+                remove_block_locations(
+                    unfinalized_locations,
+                    execution_payload_locations,
+                    block_root,
+                    unfinalized_block.chain_link.execution_block_hash(),
                 );
-
-                if let Some(block_hash) = unfinalized_block.chain_link.execution_block_hash() {
-                    execution_payload_locations.remove(&block_hash);
-                }
 
                 finalized_attesting_balances.insert(
                     unfinalized_block.slot(),
@@ -6078,11 +6077,12 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
 
     fn remove_orphaned(&mut self, orphaned_blocks: Vector<UnfinalizedBlock<P>>) {
         for block in orphaned_blocks {
-            self.unfinalized_locations
-                .remove(&block.block_root())
-                .expect(
-                    "roots of unfinalized blocks should be present in self.unfinalized_locations",
-                );
+            remove_block_locations(
+                &mut self.unfinalized_locations,
+                &mut self.execution_payload_locations,
+                block.block_root(),
+                block.chain_link.execution_block_hash(),
+            );
         }
     }
 
@@ -8286,6 +8286,24 @@ impl<P: Preset, S: Storage<P>> Store<P, S> {
     }
 }
 
+fn remove_block_locations(
+    unfinalized_locations: &mut HashMap<H256, Location>,
+    execution_payload_locations: &mut HashMap<ExecutionBlockHash, Location>,
+    block_root: H256,
+    block_hash: Option<ExecutionBlockHash>,
+) {
+    let location = unfinalized_locations
+        .remove(&block_root)
+        .expect("roots of unfinalized blocks should be present in self.unfinalized_locations");
+
+    // Another beacon block may reference the same execution payload.
+    if let Some(hash) = block_hash
+        && execution_payload_locations.get(&hash) == Some(&location)
+    {
+        execution_payload_locations.remove(&hash);
+    }
+}
+
 fn is_builder_exiting<P: Preset>(
     builder: &Builder,
     execution_requests: &ExecutionRequests<P>,
@@ -8402,6 +8420,37 @@ fn apply_payload_bid<P: Preset>(
     builder_bids.counted = Some(payload_bid);
 
     ExecutionPayloadBidOutcome::Accepted
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    #[test]
+    fn removing_a_block_only_removes_its_own_payload_location() -> Result<()> {
+        let first = Location {
+            segment_id: SegmentId::FIRST,
+            position: Position::default(),
+        };
+        let second = Location {
+            segment_id: SegmentId::FIRST.next()?,
+            ..first
+        };
+        let root = H256::repeat_byte(1);
+        let other_root = H256::repeat_byte(2);
+        let hash = H256::repeat_byte(3);
+        let mut blocks = hashmap! { root => first, other_root => second };
+        let mut payloads = hashmap! { hash => second };
+
+        remove_block_locations(&mut blocks, &mut payloads, root, Some(hash));
+        assert!(!blocks.contains_key(&root));
+        assert_eq!(payloads.get(&hash), Some(&second));
+
+        remove_block_locations(&mut blocks, &mut payloads, other_root, Some(hash));
+        assert!(blocks.is_empty());
+        assert!(payloads.is_empty());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
