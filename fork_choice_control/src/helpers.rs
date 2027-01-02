@@ -1480,6 +1480,20 @@ impl<P: Preset> Context<P> {
     }
 
     // `head_block` is the block whose payload was sent as the head in `engine_forkchoiceUpdated`.
+    pub fn on_notified_valid_fork_choice_update(&self, head_block: &SignedBeaconBlock<P>) {
+        let execution_block_hash = Self::execution_block_hash(head_block);
+
+        self.controller().on_notified_fork_choice_update(
+            execution_block_hash,
+            PayloadStatusV1 {
+                status: PayloadValidationStatus::Valid,
+                latest_valid_hash: Some(execution_block_hash),
+                validation_error: None,
+            },
+        );
+        self.controller().wait_for_tasks();
+    }
+
     pub fn on_notified_invalid_fork_choice_update(
         &self,
         head_block: &SignedBeaconBlock<P>,

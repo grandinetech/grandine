@@ -1218,6 +1218,79 @@ fn non_viable_parent_segment_is_ignored_even_when_it_has_a_higher_score() {
     });
 }
 
+#[test]
+fn fulu_late_status_of_orphan_does_not_touch_block_in_reused_segment() {
+    let mut context = Context::fulu_minimal();
+
+    let hash = H256::repeat_byte;
+    let (_, state_0) = context.genesis();
+    let (block_1, _) =
+        context.block_with_payload(&state_0, start_of_epoch(2) + 1, hash(0), hash(1));
+    let (block_2, state_2) = context.block_with_payload(&state_0, 2, hash(0), hash(2));
+    let (block_3, state_3) =
+        context.block_with_payload_justifying_current_epoch(&state_2, 2, hash(0), hash(3));
+    let (block_4, state_4) =
+        context.block_with_payload_justifying_current_epoch(&state_3, 3, hash(0), hash(4));
+    let (block_5, _) =
+        context.block_with_payload(&state_4, start_of_epoch(4) + 1, hash(0), hash(5));
+    let (block_6, _) =
+        context.block_with_payload(&state_4, start_of_epoch(4) + 2, hash(0), hash(6));
+
+    context.on_slot(start_of_epoch(4) + 2);
+
+    // The orphan gets the highest segment ID.
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_3);
+    context.on_acceptable_block(&block_4);
+    context.assert_finalized_epoch(2);
+    context.on_acceptable_block(&block_5);
+    context.on_acceptable_block(&block_6);
+    context.assert_optimistic(&block_6, true);
+
+    context.on_notified_valid_fork_choice_update(&block_1);
+
+    context.assert_optimistic(&block_6, true);
+}
+
+//     0
+//    / \
+//   |   2  block that gets finalized
+//   |   |
+//   |   3  block with attestations justifying block 2
+//   |   |
+//   1   |  block that gets orphaned before the execution engine rules on its payload
+//       |
+//       4  block with attestations finalizing block 2
+//
+// `Store::execution_payload_locations` must not keep the locations of pruned blocks.
+#[test]
+fn fulu_handles_late_payload_status_of_orphaned_block() {
+    let mut context = Context::fulu_minimal();
+
+    let hash = H256::repeat_byte;
+    let (_, state_0) = context.genesis();
+    let (block_1, _) =
+        context.block_with_payload(&state_0, start_of_epoch(2) + 1, hash(0), hash(1));
+    let (block_2, state_2) = context.block_with_payload(&state_0, 2, hash(0), hash(2));
+    let (block_3, state_3) =
+        context.block_with_payload_justifying_current_epoch(&state_2, 2, hash(0), hash(3));
+    let (block_4, _) =
+        context.block_with_payload_justifying_current_epoch(&state_3, 3, hash(0), hash(4));
+
+    context.on_slot(start_of_epoch(4));
+
+    context.on_acceptable_block(&block_1);
+    context.on_acceptable_block(&block_2);
+    context.on_acceptable_block(&block_3);
+    context.on_acceptable_block(&block_4);
+    context.assert_finalized_epoch(2);
+
+    context.on_notified_valid_fork_choice_update(&block_1);
+
+    context.assert_head(block_4.message().slot(), block_4.message().hash_tree_root());
+}
+
 //   0
 //  / \
 // |   2  block that gets finalized
